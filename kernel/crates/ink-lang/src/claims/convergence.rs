@@ -1,4 +1,16 @@
 use super::*;
+use ink_core::graph::{BinOp, UnOp};
+use ink_core::interval::{self, I, add_o, div_o, hull, mul_o, mul_up, sub_o};
+
+/// Sign tests that stay exact in the subnormal / near-overflow range where `a * b` would underflow
+/// to 0 or overflow to ∞. On `[0, -s, -17s/8]` with `s = 2^-600`, `d1 · d2 = 9/8 · 2^-1200`
+/// underflows to 0 and the old `d1 * d2 > 0.0` test skipped Richardson.
+fn same_sign(a: f64, b: f64) -> bool {
+    (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0)
+}
+fn opposite_sign(a: f64, b: f64) -> bool {
+    (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)
+}
 
 pub fn sig(x: f64) -> String {
     if !x.is_finite() {
@@ -12,8 +24,152 @@ pub fn sig(x: f64) -> String {
     if r.abs() < 1e-3 || r.abs() >= 1e9 { format!("{r:e}") } else { format!("{r}") }
 }
 
-// Roache GCI on grids h, 2h, 4h: 1.25*|d1|/(2^p - 1) floored at 1.25*|d1|, or 3*max(|d1|,|d2|) for two grids/bounded oscillation.
+/// Outward-rounded enclosure of `exp(t) − 1` for every `t ∈ [x.lo, x.hi]`, `x.lo > 0`. For large `t`
+/// (`≥ 0.5`), `exp(t) − 1` via the library's outward `exp` and `sub_o`; for small `t`, truncated
+/// Taylor polynomials with proven bounds. For `0 < t < 0.5`,
+///   `L(t) = t · (1 + t/2 + t²/6 + t³/24)` ≤ `expm1(t)` ≤ `t · (1 + t/2 + t²/6 + t³/24 + t⁴/100) = U(t)`:
+/// `expm1(t) − L(t) = Σ_{k≥5} t^k / k!` is positive, and `U(t) − expm1(t) = t⁵/100 − Σ_{k≥5} t^k/k!`
+/// is positive because `Σ_{k≥5} t^k/k! < t⁵/120 · (1 + t/6 + …) < t⁵/110 < t⁵/100` on `(0, 0.5)`.
+fn expm1_iv(x: I) -> I {
+    let hi_bound = if x.hi >= 0.5 {
+        sub_o(interval::un(UnOp::Exp, I::point(x.hi)), I::point(1.0)).hi
+    } else {
+        let t = I::point(x.hi);
+        let t2 = mul_o(t, t);
+        let t3 = mul_o(t2, t);
+        let t4 = mul_o(t2, t2);
+        let poly = add_o(add_o(add_o(add_o(I::point(1.0), div_o(t, I::point(2.0))), div_o(t2, I::point(6.0))), div_o(t3, I::point(24.0))), div_o(t4, I::point(100.0)));
+        mul_o(t, poly).hi
+    };
+    let lo_bound = if x.lo >= 0.5 {
+        sub_o(interval::un(UnOp::Exp, I::point(x.lo)), I::point(1.0)).lo
+    } else {
+        let t = I::point(x.lo);
+        let t2 = mul_o(t, t);
+        let t3 = mul_o(t2, t);
+        let poly = add_o(add_o(add_o(I::point(1.0), div_o(t, I::point(2.0))), div_o(t2, I::point(6.0))), div_o(t3, I::point(24.0)));
+        mul_o(t, poly).lo
+    };
+    I::new(lo_bound, hi_bound)
+}
+
+/// Outward-rounded enclosure of `ln(expm1(t))` for every `t ∈ [x.lo, x.hi]`, `x.lo > 0`. For
+/// `t > 40`, `ln(expm1(t)) = t + ln(1 − e⁻ᵗ)` with `−1e-16 < ln(1 − e⁻ᵗ) < 0`, so the interval
+/// `[x.lo.next_down(), x.hi]` (`next_down` steps at least `ulp(40) ≈ 8.88e-15 > 1e-16`) encloses
+/// the true value and is finite where `expm1(t)` would overflow.
+fn log_expm1_iv(x: I) -> I {
+    if x.lo > 40.0 {
+        return I::new(x.lo.next_down(), x.hi);
+    }
+    if x.hi <= 40.0 {
+        return interval::un(UnOp::Ln, expm1_iv(x));
+    }
+    hull(interval::un(UnOp::Ln, expm1_iv(I::new(x.lo, 40.0))), I::new(40.0_f64.next_down(), x.hi))
+}
+
+/// The observed order `p > 0` solving `e32 / e21 = r1^p · (r2^p − 1) / (r1^p − 1)` AND a
+/// corresponding outward-rounded upper bound on the GCI `1.25 · |d1| / (r1^p − 1)` (floored at
+/// `1.25 · |d1|`). The ratio is formed outward-rounded (`div_o(d2, d1)`) so `d1 · d2`'s underflow
+/// cannot distort it. Bisection advances `lo` to `mid` ONLY when `log_f_iv(mid).hi ≤ ln_ratio_lo`,
+/// which proves `true log_f(mid) ≤ true ln_ratio`, and since `log_f` is monotone increasing in
+/// `p > 0` (from `log_{r1}(r2)` as `p → 0⁺` to `∞` as `p → ∞`), also `mid ≤ p*`. The final `lo` is
+/// thus a verified lower bound on the true `p*`, and `1.25·|d1| / expm1_iv(lo · ln_r1).lo` an
+/// outward upper bound on the true GCI. `None` when any input is not finite and positive with
+/// `r1, r2 ≥ 2`, or `ratio ≤ log_{r1}(r2)` (the coarsest grid is uninformative for these three).
+fn abs_diff_iv(a: f64, b: f64) -> I {
+    interval::un(UnOp::Abs, sub_o(I::point(a), I::point(b)))
+}
+
+pub(super) fn richardson_order_bounds(r1: f64, r2: f64, d1_abs: I, d2_abs: I) -> Option<(f64, f64)> {
+    if !(r1.is_finite()
+        && r2.is_finite()
+        && r1 >= 2.0 * (1.0 - 1e-9)
+        && r2 >= 2.0 * (1.0 - 1e-9)
+        && d1_abs.lo > 0.0
+        && d1_abs.hi.is_finite()
+        && d2_abs.lo > 0.0
+        && d2_abs.hi.is_finite())
+    {
+        return None;
+    }
+    let ratio_iv = div_o(d2_abs, d1_abs);
+    let ratio_lo = ratio_iv.lo;
+    if !(ratio_lo > 0.0 && ratio_lo.is_finite()) {
+        return None;
+    }
+    let ln_r1 = interval::un(UnOp::Ln, I::point(r1));
+    let ln_r2 = interval::un(UnOp::Ln, I::point(r2));
+    let ln_ratio_lo = interval::un(UnOp::Ln, I::point(ratio_lo)).lo;
+    let floor_hi = div_o(ln_r2, ln_r1).hi;
+    if !(ratio_lo > floor_hi * (1.0 + 1e-9)) {
+        return None;
+    }
+    let log_f_iv = |p: f64| -> I {
+        let a = mul_o(I::point(p), ln_r1);
+        let b = mul_o(I::point(p), ln_r2);
+        // log_f(p) = p·ln r1 + log_expm1(p·ln r2) − log_expm1(p·ln r1) = a − log_expm1(a) + log_expm1(b).
+        add_o(sub_o(a, log_expm1_iv(a)), log_expm1_iv(b))
+    };
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..1024 {
+        let f_hi = log_f_iv(hi).hi;
+        if !f_hi.is_finite() || f_hi >= ln_ratio_lo {
+            break;
+        }
+        hi *= 2.0;
+        if !hi.is_finite() {
+            break;
+        }
+    }
+    if !hi.is_finite() {
+        return None;
+    }
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if log_f_iv(mid).hi <= ln_ratio_lo {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if !(lo.is_finite() && lo > 0.0) {
+        return None;
+    }
+    let denom_lo = expm1_iv(mul_o(I::point(lo), ln_r1)).lo;
+    let num_hi = mul_up(1.25, d1_abs.hi);
+    let gci_upper = if denom_lo > 0.0 {
+        let q_hi = interval::bin(BinOp::Div, I::point(num_hi), I::point(denom_lo)).0.hi;
+        q_hi.max(num_hi)
+    } else {
+        f64::INFINITY
+    };
+    Some((lo, gci_upper))
+}
+
+/// Backwards-compatible wrapper: takes a pre-divided `ratio = |d2| / |d1|`, returns only the
+/// verified lower bound on the Richardson order. Use `richardson_order_bounds` for the sound GCI.
+#[cfg(test)]
+pub(super) fn richardson_order(r1: f64, r2: f64, ratio: f64) -> Option<f64> {
+    richardson_order_bounds(r1, r2, I::point(1.0), I::point(ratio)).map(|(p, _)| p)
+}
+
+/// Roache GCI on grids h, 2h, 4h: 1.25*|d1|/(2^p - 1) floored at 1.25*|d1|, or 3*max(|d1|, |d2|)
+/// for two grids / bounded oscillation. Equivalent to `grid_error_at(x, x2, x4, 2, Some(2), noise)`.
 pub fn grid_error(x: f64, x2: f64, x4: Option<f64>, noise: f64) -> (f64, &'static str) {
+    grid_error_at(x, x2, x4, 2.0, Some(2.0), noise)
+}
+
+/// Roache GCI on grids h1 ≤ h2 (≤ h3) with ratios `r1 = h2/h1`, `r2 = h3/h2` (each ≥ 2). The error
+/// is `Fs * |d1| / (r1^p - 1)` floored at `Fs * |d1|`, where `p` solves the generalized Richardson
+/// equation (`log_r1(d2/d1)` when `r1 = r2 = 2`, else bisection — see `richardson_order`), or
+/// `3 * max(|d1|, |d2|)` for two grids / bounded oscillation. `r2` is only read for three grids.
+/// Any resolved same-sign three (both differences finite, nonzero, above the noise floor) runs
+/// through the generalized solver, even when `|d1| > |d2|`: with non-uniform ratios that can still
+/// name a positive-order fit (e.g. `r1 = 4, r2 = 2` admits `ratio > ln(r2)/ln(r1) = 0.5 < 1`).
+pub fn grid_error_at(x: f64, x2: f64, x4: Option<f64>, r1: f64, r2: Option<f64>, noise: f64) -> (f64, &'static str) {
     let (e, how) = if !(x.is_finite() && x2.is_finite() && x4.is_none_or(f64::is_finite)) {
         let alike = x == x2 && x4.is_none_or(|x4| x4 == x);
         match (alike, x4) {
@@ -26,13 +182,22 @@ pub fn grid_error(x: f64, x2: f64, x4: Option<f64>, noise: f64) -> (f64, &'stati
         match x4.map(|x4| x2 - x4) {
             Some(d2) if d1.abs() <= noise && d2.abs() <= noise => (3.0 * d1.abs().max(d2.abs()), "three grids alike within what the solves resolve"),
             Some(d2) if d1.abs() <= noise || d2.abs() <= noise => (3.0 * d1.abs().max(d2.abs()), "three grids, one difference within what the solves resolve"),
-            Some(d2) if d1 * d2 > 0.0 && d1.abs() < d2.abs() => {
-                let p = (d2 / d1).log2();
-                (1.25 * d1.abs() * (1.0f64 / (2f64.powf(p) - 1.0)).max(1.0), "three grids converging")
+            Some(d2) if same_sign(d1, d2) => {
+                let r2 = r2.expect("three grids need r2");
+                let x4 = x4.expect("three grids need x4");
+                match richardson_order_bounds(r1, r2, abs_diff_iv(x, x2), abs_diff_iv(x2, x4)) {
+                    Some((_, gci)) => (gci, "three grids converging"),
+                    // No Richardson p > 0 fits: the data is outside the asymptotic regime. Same-sign
+                    // triples split by which way the differences lean, for diagnostics only — both
+                    // are unsettled and stay INFINITY (grids_error only widens the "moving apart"
+                    // label on uniform 2:2 finest ladders).
+                    None if d2.abs() < d1.abs() => (f64::INFINITY, "three grids moving apart"),
+                    None => (f64::INFINITY, "three grids too close for the coarsest grid's refinement"),
+                }
             }
             Some(d2) if d1 == 0.0 && d2 == 0.0 => (0.0, "three grids alike"),
-            Some(d2) if d1 * d2 < 0.0 && d1.abs() > 3.0 * d2.abs() => (f64::INFINITY, "three grids swinging wider"),
-            Some(d2) if d1 * d2 < 0.0 => (3.0 * d1.abs().max(d2.abs()), "three grids oscillating"),
+            Some(d2) if opposite_sign(d1, d2) && d1.abs() > 3.0 * d2.abs() => (f64::INFINITY, "three grids swinging wider"),
+            Some(d2) if opposite_sign(d1, d2) => (3.0 * d1.abs().max(d2.abs()), "three grids oscillating"),
             Some(_) => (f64::INFINITY, "three grids moving apart"),
             None => (3.0 * d1.abs(), "two grids"),
         }
@@ -58,32 +223,98 @@ pub(super) fn spread(x: f64, e: f64, read: Option<ReadError>) -> (f64, f64) {
 
 pub(super) const LADDER_TOL: f64 = 1e-8;
 
+/// Conservative refinement-ratio envelope between a ladder's three grids, finer to coarser. The
+/// metric's effective ratios may follow either the base cell sizes `g.res` (what the ladder asked
+/// for: always `2·h0` and `4·h0`) or the metric's finest cells after splitting (`g.finest`, which
+/// a feature thinner than two cells may force below the asked `res`). Since GCI
+/// `1.25·|d1| / (r1^p − 1)` is strictly decreasing in `r1` and strictly increasing in `r2` (at
+/// fixed same-sign `d1, d2`), the conservative choice is the smallest `r1` and the largest `r2`
+/// across that interval: `r1_eff = min(base[1]/base[0], finest[1]/finest[0])` and
+/// `r2_eff = max(base[2]/base[1], finest[2]/finest[1])`. `comparable` has already shown
+/// `finest[i+1] ≥ 2·finest[i]`, so each effective ratio is ≥ 2.
+fn ratios(grids: &[&Measured]) -> (f64, Option<f64>) {
+    let base: Vec<f64> = grids.iter().map(|g| g.res.expect("a grid's measurement")).collect();
+    let finest: Vec<f64> = grids.iter().map(|g| g.finest.or(g.res).expect("a grid's measurement")).collect();
+    let r1 = (base[1] / base[0]).min(finest[1] / finest[0]);
+    let r2 = match (base.get(2), finest.get(2)) {
+        (Some(&b2), Some(&f2)) => Some((b2 / base[1]).max(f2 / finest[1])),
+        _ => None,
+    };
+    (r1, r2)
+}
+
 pub fn grids_error(grids: &[&Measured], order: f64) -> Result<(f64, &'static str), String> {
     comparable(grids)?;
     let x: Vec<f64> = grids.iter().map(|g| g.value.clone().expect("a grid's value")).collect();
+    let mut worst = series_error(grids, &x, order);
+    // The nominal load may vanish on every grid while either endpoint of
+    // its response band still moves as the mesh resolves the applied load.
+    if grids.iter().filter_map(|g| g.band.as_ref()).any(|b| b.parts.iter().any(|(part, _)| part == crate::ext::Band::MODEL_LOADS)) {
+        for upper in [false, true] {
+            let ends: Vec<_> = grids.iter().zip(&x).map(|(g, &v)| g.band.as_ref().map_or(v, |b| if upper { b.high } else { b.low })).collect();
+            let error = series_error(grids, &ends, order);
+            if error.0 > worst.0 {
+                worst = error;
+            }
+        }
+    }
+    Ok(worst)
+}
+
+fn series_error(grids: &[&Measured], x: &[f64], order: f64) -> (f64, &'static str) {
     let floor = noise(grids);
+    let (r1, r2) = ratios(grids);
     if let [x, x2, x4] = x[..]
-        && (x - x2) * (x2 - x4) > 0.0
+        && let Some(r2) = r2
+        && same_sign(x - x2, x2 - x4)
         && (x - x2).abs() > floor
         && (x2 - x4).abs() > floor
-        && ((x2 - x4) / (x - x2)).log2() > order
+        // `p_lo > order` proves `true p > order` because `p_lo` is a verified lower bound.
+        && richardson_order_bounds(r1, r2, abs_diff_iv(x, x2), abs_diff_iv(x2, x4)).is_some_and(|(p, _)| p > order)
     {
-        return Ok((3.0 * (x - x4).abs(), "three grids converging faster than their elements can"));
+        return (3.0 * (x - x4).abs(), "three grids converging faster than their elements can");
     }
-    let (e, how) = grid_error(x[0], x[1], x.get(2).copied(), floor);
+    let (e, how) = grid_error_at(x[0], x[1], x.get(2).copied(), r1, r2, floor);
+    // The "close, not in order" widening to 3·max only applies when the triple is signed as
+    // oscillating/moving (a bounded departure from a common value) — NOT when Richardson refused
+    // the fit because the coarsest grid's refinement is too fine for the observed differences,
+    // where the data genuinely does not constrain the limit and the error must stay INFINITY.
+    // On non-uniform finest ladders (any pair of finest cells with a ratio ≠ 2), a "moving apart"
+    // labelled triple may be a genuinely converging non-uniform power law whose `ratio < 1` fit
+    // Richardson refused — not a bounded oscillation — so the widening is withheld there too.
+    let widen_moving_apart = match how {
+        "three grids moving apart" => {
+            let finest: Vec<f64> = grids.iter().map(|g| g.finest.or(g.res).expect("a grid's measurement")).collect();
+            finest.windows(2).all(|w| w[1] == 2.0 * w[0])
+        }
+        _ => true,
+    };
     if let [x, x2, x4] = x[..]
         && matches!(how, "three grids moving apart" | "three grids swinging wider")
+        && widen_moving_apart
         && grids.iter().all(|g| g.unbounded.is_none())
         && !shrinks_with_the_cells(grids)
     {
         let larger = (x - x2).abs().max((x2 - x4).abs());
-        return Ok(((3.0 * larger).max(floor), "three grids close, not in order"));
+        return ((3.0 * larger).max(floor), "three grids close, not in order");
     }
-    Ok((e, how))
+    (e, how)
+}
+
+/// `h / 2` represents an exact half of `h` as an `f64`: finite, positive, and doubling back to `h`
+/// (so the subnormal range, where halving can round to zero or lose precision, is refused).
+pub(super) fn halvable(h: f64) -> bool {
+    let half = h * 0.5;
+    half > 0.0 && half.is_finite() && half * 2.0 == h
 }
 
 fn comparable(grids: &[&Measured]) -> Result<(), String> {
     let finest: Vec<f64> = grids.iter().map(|g| g.finest.or(g.res).expect("a grid's measurement")).collect();
+    // Richardson needs the grids' finest cells to grow by at least 2× each step; unevenly larger
+    // steps (r = 4, 8, ...) are kept and read by the generalized formula in `grid_error`, which
+    // solves for the observed order from both ratios. A ratio under 2 (a coarser grid's splitting
+    // outran a finer one's own cells, or a finer grid split where a coarser one did not) breaks
+    // the refinement sequence outright: those three stay refused here.
     if !finest.windows(2).all(|w| w[1] >= 2.0 * w[0] * (1.0 - 1e-9)) {
         let min_finest = finest.iter().copied().fold(f64::INFINITY, f64::min);
         return Err(format!(
@@ -117,7 +348,7 @@ pub struct Ladder {
 }
 
 impl Ladder {
-    fn of(grids: [&Measured; 3], order: f64, own: impl FnOnce() -> Option<(f64, &'static str)>) -> Result<Ladder, String> {
+    pub(super) fn of(grids: [&Measured; 3], order: f64, own: impl FnOnce() -> Option<(f64, &'static str)>) -> Result<Ladder, String> {
         comparable(&grids)?;
         let error = match own() {
             Some(own) => own,
@@ -157,7 +388,8 @@ impl Ladder {
         let side = counted.iter().zip(self.values).map(|(c, x)| c - x).find(|d| *d != 0.0).map_or(0.0, f64::signum);
         let share = grids.iter().zip(self.values).fold(LADDER_TOL, |m, (g, x)| if x != 0.0 { m.max(g.resolves / x.abs()) } else { m });
         let noise = share * counted.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let e = if counted.iter().all(|v| v.is_finite()) { grid_error(counted[0], counted[1], Some(counted[2]), noise).0 } else { 0.0 };
+        let (r1, r2) = ratios(&grids);
+        let e = if counted.iter().all(|v| v.is_finite()) { grid_error_at(counted[0], counted[1], Some(counted[2]), r1, r2, noise).0 } else { 0.0 };
         (e, side)
     }
 }
@@ -176,7 +408,23 @@ pub fn ladder(v: &mut ModelView, m: &FormMetric, accuracy: Option<f64>, base: &M
     };
     let of = |grids: [&Measured; 3]| Ladder::of(grids, order, || package.and_then(|p| p.metric_grid_error(m.metric, grids))).map_err(|why| (h, why));
     let up = match read(2.0).and_then(|x2| read(4.0).map(|x4| (x2, x4))) {
-        Ok((x2, x4)) => return of([base, &x2, &x4]),
+        // Only 4h's cells refuse the three (split to under twice 2h's): h and 2h stand in the three one grid finer.
+        // Any other refusal, and every judgement of the values, stays the three's own.
+        Ok((x2, x4)) => {
+            return match comparable(&[base, &x2, &x4]) {
+                Err(split) if comparable(&[base, &x2]).is_ok() => {
+                    if !halvable(h) {
+                        return Err((h, format!("{split}; cells of {h} mm cannot be halved without underflowing what f64 holds")));
+                    }
+                    if ink_kernel::stop::reached() {
+                        return Err((h, format!("{split}; the call's time limit passed before cells of {} mm could be read", h * 0.5)));
+                    }
+                    let f = read(0.5).map_err(|(why, _)| (h, format!("{split}; {why}")))?;
+                    of([&f, base, &x2])
+                }
+                _ => of([base, &x2, &x4]),
+            };
+        }
         Err((why, false)) => return Err((h, why)),
         Err((why, true)) => why,
     };

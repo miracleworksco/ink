@@ -22,26 +22,25 @@ reports one of:
   not settled  ink declines;
   refused      the study is refused, or no reading;
   no truth     read only.
-and the totals. The families: hs- the statics hunt's (closed forms), hd- the
-dynamics hunt's (buckling and modes: the solid's, by CalculiX, in place of
+and the totals. Case families include hs- for statics (closed forms), hd- for
+dynamics (buckling and modes from CalculiX solid models in place of
 Euler's with shear and Timoshenko's frequencies, which miss it by up to
-0.3%), rv- the holds reviews' (slabs, one-sided bars, corner blocks,
+0.3%), rv- support conditions (slabs, one-sided bars, corner blocks,
 vanishing holds, tilted planes), en- the entries' own (a turned cantilever
 against CalculiX, a held heat band), pl- a plate's buckling, kt- read only.
 
 Recorded (one run each, 337 cases, 408 claims):
-  main 2982806676:                right 236, wrong 69, not settled 96, refused 0, no truth 7
-  holds branch (with the peak read
+  Baseline:                       right 236, wrong 69, not settled 96, refused 0, no truth 7
+  With the peak read
   at surface points and the
-  lucky-grid rule's wide band):   right 178, wrong 11, not settled 168, refused 44, no truth 7
-  main, its dynamics truths the
-  solid's (CalculiX); hd-bsw-fp-r0.5
+  lucky-grid rule's wide band:   right 178, wrong 11, not settled 168, refused 44, no truth 7
+  With CalculiX solid references
+  for dynamics and hd-bsw-fp-r0.5
   read only (ink and CalculiX 0.02%
   apart, unknown):                  right 186, wrong 0, not settled 171, refused 43, no truth 8
-  (per row: main.json; its 40 pivot and slide cases' rows read at
-  ae7f021767, the rest at c6911fa42a, which no change since reaches)
-One run: 51 min on the Spark (arm64, 20 cores), one case at a time at 4
-threads; -j 3 here (32 threads) about a third of that.
+  See main.json for individual results, including 40 pivot and slide cases.
+One run took 51 min on 20 arm64 cores, one case at a time at 4
+threads. With 32 threads, -j 3 took about a third of that time.
 """
 import argparse, concurrent.futures, json, os, pathlib, re, subprocess, sys, tempfile
 

@@ -80,19 +80,37 @@ fn ask_in(
             return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact)));
         }
     }
-    if let Some(c) = validate(v, &claim, &roots, tol, opts.res, scope, span) {
-        return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact)));
-    }
-    let c = match motion {
-        Some(span) => crate::motion::over_span(v, claim.clone(), bound, span, opts, proven)?.then(v, |_, c| {
+    // The original roots still govern conditions, numeric validity, error
+    // reporting and scope. Only the spatial search needs the field at this t.
+    let claim = match claim {
+        _ if jump.is_some() => claim,
+        Claim::Disjoint(a, b) => Claim::Disjoint(crate::motion::at_moment(v, a), crate::motion::at_moment(v, b)),
+        Claim::Subset(a, b) => Claim::Subset(crate::motion::at_moment(v, a), crate::motion::at_moment(v, b)),
+        other => other,
+    };
+    let c = match (motion, validate(v, &claim, &roots, tol, opts.res, scope, span)) {
+        // A wide enclosure can exceed coordinate or precision limits even when
+        // every pose is valid. Ask only validated subintervals in that case.
+        (Some(s), Some(c))
+            if matches!(c.evidence, Evidence::Outside(_))
+                && matches!(claim, Claim::Clearance(_, _, d) if d > 0.0)
+                && real_bound.is_none()
+                && !v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t) =>
+        {
+            let found = crate::motion::between(v, &claim, &roots, None, s, ClaimOptions { beside: false, ..opts }, c, false, None);
+            v.set_moment(moment)?;
+            Asked::Done(found?)
+        }
+        (_, Some(c)) => return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact))),
+        (Some(span), None) => crate::motion::over_span(v, claim.clone(), bound, span, opts, proven)?.then(v, |_, c| {
             let ranged = c.motion.as_ref().is_some_and(|m| m.ranged);
             Ok(Asked::Done(Check { held: c.held.clone().filter(|_| ranged), ..c }))
         })?,
-        None => Asked::Done(decide(v, claim.clone(), opts)?),
+        (None, None) => Asked::Done(decide(v, claim.clone(), opts)?),
     };
     c.then(v, move |v, mut c| {
         if compared {
-            c.note = c.note.or(Some("the value checked is the expression minus its enclosed threshold, against zero"));
+            c.note = threshold_note(c.note);
         }
         let Some((unknown, narrowed)) = jump else {
             return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact)));
@@ -121,7 +139,7 @@ fn witness_moment(c: &Check, moment: f64) -> Option<f64> {
 
 fn planar(v: &ModelView, claim: &Claim, roots: &[u32]) -> bool {
     let same = match claim {
-        Claim::Empty(_) | Claim::Range(_) | Claim::Clearance(..) | Claim::Disjoint(..) | Claim::Subset(..) | Claim::Touches(..) | Claim::Overlaps(..) => true,
+        Claim::Empty(_) | Claim::Range(..) | Claim::Clearance(..) | Claim::Disjoint(..) | Claim::Subset(..) | Claim::Touches(..) | Claim::Overlaps(..) => true,
         Claim::Metric { metric, .. } => metric.shape.is_some() && v.doc.registry.plane_metric(metric.metric),
         _ => false,
     };
@@ -248,36 +266,8 @@ pub fn accuracy_by(v: &ModelView, c: &Claim, own: Option<f64>, run: Option<f64>)
     }
 }
 
-pub(super) fn stays_inside(tape: &Tape, ctx: &Ctx, p: V3, spans: &[(u32, (f64, f64))]) -> bool {
-    const STAYS: usize = 4096;
-    let width = |b: &[(u32, (f64, f64))], i: usize| (b[i].1.1 - b[i].1.0) / (spans[i].1.1 - spans[i].1.0).max(f64::MIN_POSITIVE);
-    let spans: Vec<(u32, (f64, f64))> = spans.iter().copied().filter(|&(k, _)| !ctx.p_spans.is_derived(k)).collect();
-    let (mut todo, mut read) = (vec![spans.clone()], 0);
-    while let Some(b) = todo.pop() {
-        read += 1;
-        if read > STAYS {
-            return false;
-        }
-        let mut c = ctx.clone();
-        for &(k, s) in &b {
-            c.params[k as usize] = ink_core::eval::span_mid(s);
-            c.p_spans.narrow(k, s);
-        }
-        c.derive();
-        if eval_interval(tape, &c, p.map(I::point), None).hi < 0.0 {
-            continue;
-        }
-        let Some(i) = (0..b.len()).max_by(|&i, &j| width(&b, i).total_cmp(&width(&b, j))) else { return false };
-        let (lo, hi) = b[i].1;
-        let mid = ink_core::eval::span_mid((lo, hi));
-        if !(lo < mid && mid < hi) {
-            return false;
-        }
-        for half in [(lo, mid), (mid, hi)] {
-            let mut next = b.clone();
-            next[i].1 = half;
-            todo.push(next);
-        }
-    }
-    true
+/// The note of a value asked against a threshold that is no fixed number. What the value shown is comes before why
+/// its bounds leave it open; any other note of the answer's own stands.
+pub(super) fn threshold_note(own: Option<&'static str>) -> Option<&'static str> {
+    own.filter(|n| *n != super::deciding::BOUNDS_ACROSS).or(Some("the value checked is the expression minus its enclosed threshold, against zero"))
 }

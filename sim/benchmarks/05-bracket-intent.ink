@@ -12,14 +12,21 @@
 ;   - each face reference selects material: over 100 mm^3 of the 1200 / 1500
 ;     expected (top-face-selects, wall-face-selects; proven);
 ;   - the bracket holds under the shelf load: safety factor > 2 (numerically).
-;     On cells of 4, 2 and 1 mm it reads 4.472, 4.140 and 4.115, converging
-;     faster than the elements can, so its grid error is three times that
-;     movement, 1.07, inside its margin of 2.12; on 2, 1 and 0.5 mm, 4.497,
-;     4.115 and 3.842, converging, 3.842 +- 0.86. (Not settled while the
-;     coarser grids read 5.002 and 4.282, and on the finer three moving
-;     apart: cells under 3% full were dropped, and a coarse grid split
-;     where material that was not there looked thin.)
-; expect-status: holds holds estimate
+;     On cells of 2, 1 and 0.5 mm it reads 4.428, 4.075 and 3.903. A naive
+;     uniform-ratio Richardson reads p = log2(2.05) ≈ 1.04 > 1, "converging
+;     faster than elements", and gives three times the whole movement, 1.58,
+;     inside its margin of 1.90. That is unsound here: the ladder's coarsest
+;     grid (2 mm) does not split in the ladder's split_as context, so the
+;     three grids' finest cells are not 2:2 but 2:r2 with r2 >= 4. The
+;     generalized ratio formula reads a much smaller observed order (p << 1)
+;     from the same values and so a much larger grid error, and the peak
+;     stress also keeps creeping up toward the fix 'wall' support-margin
+;     singularity on finer cells (3.687 on 0.25 mm, 3.903 on 0.5 mm). So the
+;     claim stays unknown here. Finer still the three grids are too close to
+;     order (0.25 mm cells, unknown). (Not settled while cells under 3% full
+;     were dropped, and a coarse grid split where material that was not
+;     there looked thin.)
+; expect-status: holds unknown
 
 (import "std")
 
@@ -105,7 +112,7 @@
   (elastic (E 2100MPa) (nu 0.38) (density 1270kg/m3) (yield 45MPa))
   (fix wall wall-face-region)
   (load top (force 0 0 -100N) (region top-face-region))
-  (res 1))
+  (res 0.5))
 
 ; Guard the references: each band must hold a plausible amount of material
 ; (at least 100 mm^3 of the 1200/1500 expected). There is no claim form for

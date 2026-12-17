@@ -108,7 +108,8 @@ impl Form for TopologyDef {
     }
 
     fn run(&self, doc: &mut Doc, ctx: &Ctx, opts: &RunOpts) -> R<Box<dyn Outcome>> {
-        Ok(Box::new(crate::run(doc, ctx, &self.name, opts.res, opts.tol)?))
+        let name = doc.kept_name(self)?.to_string();
+        Ok(Box::new(crate::run(doc, ctx, &name, opts.res, opts.tol)?))
     }
 }
 

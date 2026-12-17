@@ -25,11 +25,11 @@ pub(super) fn read(doc: &mut Doc, env: &mut Env, e: &Sexp, args: &[Sexp]) -> R<V
 }
 
 fn marker(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String) -> R<NodeId> {
-    if doc.g.depends_on(root, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
+    if doc.g.depends_on_spatial(root) {
         return Err(doc.err(site, "an estimate's condition must be independent of position"));
     }
     let k = doc.add_param(Param { name: "conditional estimate".into(), default: f64::NAN, tol: None });
-    let estimate = Estimate { owns: [k], root, condition: Tape::new(&doc.g, root), on_t: doc.g.depends_on(root, |v| v == Var::T), reason };
+    let estimate = Estimate { owns: [k], root, condition: Tape::new(&doc.g, root), on_t: doc.g.depends_on_t(root), reason };
     doc.solved_params.insert(k);
     doc.keep_form("std", "estimate-when", site, Arc::new(estimate), Reads { fields: vec![root], ..Reads::default() })?;
     Ok(doc.g.marker(k as u32))

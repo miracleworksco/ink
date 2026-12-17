@@ -2,9 +2,10 @@
 ; jumps, its units not known: where it may jump (a select or floor
 ; switching on t), the claim is unchecked there and unknown. So a def
 ; stepping by 30 is unknown at the step, through a diff of its diff and a
-; warp of t too, and so is a select chain whose branches meet in reals
-; (t1 = 1/3, its constants folded to floats a few ulps apart), its folded
-; error amplified, or not. None of them holds or fails on the jump.
+; warp of t too. None of them holds or fails on the jump. A select whose
+; branches meet at a folded fraction (t1 = 1/3) keeps the fraction exact,
+; so its branches meet and it holds, its error amplified or not; written
+; decimals a few ulps apart keep their floats, and that jump is unknown.
 (import "std")
 (t-span 0 0.75s)
 (def e (select (- t 0.5s) (* 10 (/ t 1s)) (+ 30 (* 10 (/ t 1s)))))
@@ -33,19 +34,28 @@
 ; A huge value cancelling to a small one, and a 0.25 step.
 (def c (+ (select (- (/ t 1s) 0.5) 0 0.25) (* 1e-15 (- (+ (/ t 1s) 1e15) 1e15))))
 (require cancel (value (diff c t) < 1))
-; Two foldings of 1/3 meeting at the switch, divided by 1e-6.
+; Two foldings of 1/3 meeting at the switch, divided by 1e-6, its branches
+; written apart (written alike, the select is one branch and reads no motion).
 (def u1 (/ 1 3))
 (def u2 (- 1 (/ 2 3)))
-(def h (select (- (/ t 1s) u1) (/ (- (/ t 1s) u1) 1e-6) (/ (- (/ t 1s) u2) 1e-6)))
+(def h (select (- (/ t 1s) u1) (/ (- (/ t 1s) u1) 1e-6) (/ (- (* 2 (/ t 1s)) (+ (/ t 1s) u2)) 1e-6)))
 (require amplified (value (diff h t) < 2e6))
+; The same with written decimals, which meet only to a few ulps.
+(def w1 0.3333333333333333)
+(def w2 (- 1 0.6666666666666666))
+(def k (select (- (/ t 1s) w1) (/ (- (/ t 1s) w1) 1e-6) (/ (- (/ t 1s) w2) 1e-6)))
+(require amplified-decimals (value (diff k t) < 2e6))
+(def tw 0.3333333333333333s)
+(def belt-w (select (- t tw) (* 0.5 acc t t) (+ (* 0.5 acc 0.33333333333333337s 0.33333333333333337s) (* v (- t tw)))))
+(require belt-decimals (value (diff belt-w t) < 510mm/s))
 ; expect-status: speed unknown
 ; expect-status: accel unknown
 ; expect-status: warped unknown
 ; expect-status: energy unknown
 ; expect-status: kick unknown
-; expect-status: belt-speed unknown
 ; expect-status: inf-branch unknown
 ; expect-status: ln-start unknown
 ; expect-status: big-cap unknown
 ; expect-status: cancel unknown
-; expect-status: amplified unknown
+; expect-status: amplified-decimals unknown
+; expect-status: belt-decimals unknown

@@ -139,16 +139,16 @@ fn set_up_as_solved(setup: &Value, solved: &Value) {
     let both = || format!("setup:\n{}\nsolved:\n{}", pretty(setup), pretty(solved));
     assert!(setup["setup_only"] == true && solved.get("setup_only").is_none(), "{}", both());
     assert_eq!(setup["loads"], solved["loads"], "{}", both());
-    // A study ink already holds solved is set up with that solve's reactions in its fixes' place.
+    // A study ink already holds solved is set up with that solve's reactions alongside its fixes.
     let held = setup.get("reactions").is_some();
     if held {
-        assert!(setup.get("fixes").is_none() && setup["reactions_from"].is_string() && solved["results"].get("modes").is_none(), "{}", both());
+        assert!(setup["fixes"].is_array() && setup["reactions_from"].is_string() && solved["results"].get("modes").is_none(), "{}", both());
         assert_eq!(setup["reactions"], solved["reactions"], "{}", both());
     }
-    let fixes = setup[if held { "reactions" } else { "fixes" }].as_array().unwrap();
+    let fixes = setup["fixes"].as_array().unwrap();
     let reactions = solved["reactions"].as_array().unwrap();
     assert_eq!(fixes.len(), reactions.len(), "{}", both());
-    for (f, r) in fixes.iter().zip(reactions).filter(|_| !held) {
+    for (f, r) in fixes.iter().zip(reactions) {
         let keys: Vec<&String> = f.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["name", "dofs", "holds", "landed"], "{}", both());
         assert!(keys.iter().all(|k| f[k.as_str()] == r[k.as_str()]), "{}", both());
@@ -187,7 +187,7 @@ fn a_setup_alone_lands_the_loads_and_fixes_the_solve_does_and_solves_nothing() {
             assert!(modes.get("reactions").is_none() && modes["fixes"].is_array(), "a mode shape's reactions are no forces: {}", pretty(&modes));
         } else {
             let held = ink(&["solve", &f, "--study", study, "--setup"]).ok();
-            assert!(held["setup_only"] == true && held.get("fixes").is_none() && held["reactions_from"].is_string(), "{study}: {}", pretty(&held));
+            assert!(held["setup_only"] == true && held["fixes"] == setup["fixes"] && held["reactions_from"].is_string(), "{study}: {}", pretty(&held));
             assert_eq!(held["reactions"], solved["reactions"], "{study}: a held solve's reactions, as it gives them");
             assert_eq!(held["loads"], setup["loads"], "{study}");
             let held_words = ink(&["solve", &f, "--study", study, "--setup", "--plain"]).text();
@@ -247,14 +247,14 @@ fn a_setup_alone_is_cached_by_what_it_reads_apart_from_the_solve() {
     assert!(solved["solver"]["cached"] == false && solved["solver"]["converged"] == true && solved["results"]["max_von_mises_mpa"]["value"].is_number(), "{}", pretty(&solved));
     set_up_as_solved(&first, &solved);
     let again = setup();
-    // The solve now held, its reactions take the fixes' place, as `ink solve` gives them.
+    // A held solve adds only its reactions and their source to the setup.
     let without = |v: &Value, keys: &[&str]| {
         let mut v = receipt(v);
         keys.iter().for_each(|k| _ = v.as_object_mut().unwrap().remove(*k));
         v
     };
     assert!(again["solver"]["cached"] == true && again["reactions"] == solved["reactions"], "again:\n{}", pretty(&again));
-    assert!(without(&again, &["reactions", "reactions_from"]) == without(&first, &["fixes"]), "again:\n{}\nfirst:\n{}", pretty(&again), pretty(&first));
+    assert!(without(&again, &["reactions", "reactions_from"]) == receipt(&first), "again:\n{}\nfirst:\n{}", pretty(&again), pretty(&first));
     let cached_solve = ink(&["solve", &f, "--study", "many"]);
     assert!(cached_solve["solver"]["cached"] == true && cached_solve["results"]["max_von_mises_mpa"] == solved["results"]["max_von_mises_mpa"], "{}", pretty(&cached_solve));
     let empty = sc.path("empty");

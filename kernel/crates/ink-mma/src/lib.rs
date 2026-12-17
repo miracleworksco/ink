@@ -29,21 +29,16 @@ impl Mma {
         } else {
             for j in 0..n {
                 let osc = (x[j] - self.x1[j]) * (self.x1[j] - self.x2[j]);
+                // Adaptive move limits (Wujek and Renaud 1998): asymptotes close in only to within 0.01, so an
+                // oscillating variable behind a steep projection would otherwise cycle for good.
                 let gamma = if osc < 0.0 {
+                    self.moves[j] *= decr;
                     decr
                 } else if osc > 0.0 {
+                    self.moves[j] = (incr * self.moves[j]).min(self.step);
                     incr
                 } else {
                     1.0
-                };
-                // Adaptive move limits (Wujek and Renaud 1998): asymptotes close in only to within 0.01, so an
-                // oscillating variable behind a steep projection would otherwise cycle for good.
-                self.moves[j] = if osc < 0.0 {
-                    decr * self.moves[j]
-                } else if osc > 0.0 {
-                    (incr * self.moves[j]).min(self.step)
-                } else {
-                    self.moves[j]
                 };
                 self.low[j] = (x[j] - gamma * (self.x1[j] - self.low[j])).clamp(x[j] - 10.0, x[j] - 0.01);
                 self.upp[j] = (x[j] + gamma * (self.upp[j] - self.x1[j])).clamp(x[j] + 0.01, x[j] + 10.0);
@@ -51,9 +46,8 @@ impl Mma {
         }
         let (low, upp) = (&self.low, &self.upp);
         let albefa = 0.1;
-        let mv = |j: usize| self.moves.get(j).copied().unwrap_or(self.step);
-        let alfa: Vec<f64> = (0..n).map(|j| (low[j] + albefa * (x[j] - low[j])).max(x[j] - mv(j)).max(0.0)).collect();
-        let beta: Vec<f64> = (0..n).map(|j| (upp[j] - albefa * (upp[j] - x[j])).min(x[j] + mv(j)).min(1.0)).collect();
+        let alfa: Vec<f64> = (0..n).map(|j| (low[j] + albefa * (x[j] - low[j])).max(x[j] - self.moves[j]).max(0.0)).collect();
+        let beta: Vec<f64> = (0..n).map(|j| (upp[j] - albefa * (upp[j] - x[j])).min(x[j] + self.moves[j]).min(1.0)).collect();
         let pq = |d: &[f64]| -> Vec<(f64, f64)> {
             (0..n)
                 .map(|j| {
@@ -65,17 +59,15 @@ impl Mma {
         };
         let obj = pq(df);
         let cons: Vec<Vec<(f64, f64)>> = constraints.iter().map(|(_, d)| pq(d)).collect();
-        let at = |lam: &[f64]| -> Vec<f64> {
-            (0..n)
-                .map(|j| {
-                    let (mut p, mut q) = obj[j];
-                    for (l, c) in lam.iter().zip(&cons) {
-                        (p, q) = (p + l * c[j].0, q + l * c[j].1);
-                    }
-                    let (sp, sq) = (p.max(1e-300).sqrt(), q.max(1e-300).sqrt());
-                    ((sp * low[j] + sq * upp[j]) / (sp + sq)).clamp(alfa[j], beta[j])
-                })
-                .collect()
+        let at = |lam: &[f64], y: &mut [f64]| {
+            for j in 0..n {
+                let (mut p, mut q) = obj[j];
+                for (l, c) in lam.iter().zip(&cons) {
+                    (p, q) = (p + l * c[j].0, q + l * c[j].1);
+                }
+                let (sp, sq) = (p.max(1e-300).sqrt(), q.max(1e-300).sqrt());
+                y[j] = ((sp * low[j] + sq * upp[j]) / (sp + sq)).clamp(alfa[j], beta[j]);
+            }
         };
         let approx = |i: usize, y: &[f64]| -> f64 {
             let c = &cons[i];
@@ -84,11 +76,12 @@ impl Mma {
         // Each multiplier is the least at which the minimiser meets its constraint, by bisection (the dual is concave).
         let m = constraints.len();
         let mut lam = vec![0.0; m];
+        let mut y = vec![0.0; n];
         for _ in 0..if m > 1 { 30 } else { 1 } {
             for i in 0..m {
                 let mut broken = |l: f64| {
                     lam[i] = l;
-                    let y = at(&lam);
+                    at(&lam, &mut y);
                     match meet {
                         Some(over) if m == 1 => over(&y),
                         _ => approx(i, &y) > 0.0,
@@ -115,10 +108,10 @@ impl Mma {
                 lam[i] = hi;
             }
         }
-        let next = at(&lam);
+        at(&lam, &mut y);
         self.x2 = std::mem::replace(&mut self.x1, x.to_vec());
         self.k += 1;
-        next
+        y
     }
 }
 

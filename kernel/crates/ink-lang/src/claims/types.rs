@@ -40,12 +40,15 @@ pub enum Evidence {
     },
     Integral {
         integrals: Vec<(f64, Status)>,
+        bounds: Option<Vec<(f64, f64)>>,
         res: f64,
         sampled: Option<Sampled>,
     },
     Mean {
         weight: f64,
+        weight_bounds: Option<(f64, f64)>,
         means: Vec<(f64, Status)>,
+        bounds: Option<Vec<(f64, f64)>>,
         res: f64,
         sampled: Option<Sampled>,
     },
@@ -77,6 +80,22 @@ pub enum Evidence {
     NotChecked(&'static str),
     Stopped,
     Outside(String),
+}
+
+impl Evidence {
+    pub fn stopped(&self) -> bool {
+        use ink_kernel::query::Ended;
+        match self {
+            Evidence::Stopped => true,
+            Evidence::Unsolved(e) => e.open == Some(crate::Open::Stopped),
+            Evidence::Empty(p) | Evidence::Overlaps(p, _) => matches!(p.verdict, ink_kernel::query::Verdict::Unknown { ended: Ended::Stopped, .. }),
+            Evidence::Print(p) => matches!(p.verdict, ink_kernel::query::Verdict::Unknown { ended: Ended::Stopped, .. }),
+            Evidence::ClearanceSearch { verdict, .. } => matches!(verdict, ink_kernel::query::Verdict::Unknown { ended: Ended::Stopped, .. }),
+            Evidence::ValueSpan(vs) => vs.ended == Some(Ended::Stopped),
+            Evidence::Touches { overlap, gap } => overlap.stopped() || gap.stopped(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -177,8 +196,12 @@ impl Check {
         self.status == Status::Holds && self.accuracy.is_some()
     }
 
+    pub fn stopped(&self) -> bool {
+        self.status == Status::Unknown && (self.evidence.stopped() || self.motion.as_ref().is_some_and(|m| m.motion.stopped > 0 && m.motion.stopped == m.motion.undecided.len()))
+    }
+
     pub(crate) fn settle(self, tol: f64) -> Check {
-        let asked = self.accuracy.map(|_| tol);
+        let asked = self.accuracy.map(|a| a.max(tol));
         Check { asked, accuracy: asked.filter(|_| self.status != Status::Unknown), ..self }
     }
 
@@ -198,6 +221,11 @@ pub struct ClaimOptions {
     pub accuracy: Option<f64>,
     pub beside: bool,
     pub in_pieces: bool,
+    /// When set (by `ink interfere` time-slice children), skip sampled-moment
+    /// stepping and run the ranged search directly over the slice.
+    pub ranged_only: bool,
+    /// A node every read of t passes through, to try as the drive before any found.
+    pub through: Option<u32>,
 }
 
 #[derive(Clone, Debug)]

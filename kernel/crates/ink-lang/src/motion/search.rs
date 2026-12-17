@@ -29,15 +29,70 @@ pub(super) fn decided(c: Check, k: u32, span: (f64, f64), own: bool) -> Ranged {
 }
 
 pub(crate) fn ranged(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Ranged, InkError> {
+    if bound.is_none()
+        && (matches!(claim, Claim::Disjoint(..)) || matches!(claim, Claim::Clearance(_, _, gap) if *gap > 0.0))
+        && let Some((folded, drive)) = folded_phase(v, claim, span)
+        && let Ranged::Decided(c) = ranged_as_read(v, &folded, None, span, ClaimOptions { beside: false, through: Some(drive), ..opts }, None)?
+        && c.status == Status::Holds
+    {
+        return Ok(Ranged::Decided(Check { held: c.held.map(|_| claims::Held::ToAccuracy { near: None }), ..c }));
+    }
+    // A field that reads t through several drives is asked first as read through one
+    // combination of them: whole, then in pieces of its period. Only its yes is the
+    // claim's.
+    if !opts.in_pieces
+        && bound.is_none()
+        && let Some((asked, through)) = {
+            let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+            combined(v, claim, span, tol)
+        }
+    {
+        for in_pieces in [false, true] {
+            if let Ranged::Decided(c) = ranged_as_read(v, &asked, None, span, ClaimOptions { beside: false, in_pieces, through, ..opts }, None)?
+                && c.status == Status::Holds
+            {
+                return Ok(Ranged::Decided(Check { held: c.held.map(|_| claims::Held::ToAccuracy { near: None }), note: Some(COMBINED), ..c }));
+            }
+            if ink_kernel::stop::reached() {
+                break;
+            }
+        }
+    }
+    ranged_as_read(v, claim, bound, span, opts, proven)
+}
+
+fn ranged_as_read(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Ranged, InkError> {
+    // A blended shape is asked member by member first, each search reading one
+    // member: all holding is it holding, and where one is left it is asked whole.
+    if !opts.in_pieces
+        && let Some(parts) = blend_members(v, claim)
+    {
+        let alone = ClaimOptions { beside: false, ..opts };
+        let outright = each_outright(claim, parts.len());
+        let mut held: Option<Check> = None;
+        for part in &parts {
+            match ranged_whole(v, part, bound, span, alone, None)? {
+                Ranged::Decided(c) if c.status == Status::Holds && (!outright || c.held == Some(claims::Held::Outright)) => held = Some(c),
+                _ => {
+                    held = None;
+                    break;
+                }
+            }
+        }
+        if let Some(c) = held {
+            return Ok(Ranged::Decided(Check { note: Some(BLEND_MEMBERS), ..c }));
+        }
+    }
     let whole = ranged_whole(v, claim, bound, span, opts, proven)?;
     if matches!(whole, Ranged::Decided(_)) || !opts.in_pieces {
         return Ok(whole);
     }
     let Some(parts) = repeating_parts(v, claim) else { return Ok(whole) };
+    let outright = each_outright(claim, parts.len());
     let mut held: Option<Check> = None;
     for part in &parts {
         match ranged_whole(v, part, bound, span, opts, None)? {
-            Ranged::Decided(c) if c.status == Status::Holds => held = Some(c),
+            Ranged::Decided(c) if c.status == Status::Holds && (!outright || c.held == Some(claims::Held::Outright)) => held = Some(c),
             _ => return Ok(whole),
         }
     }
@@ -45,6 +100,16 @@ pub(crate) fn ranged(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span:
         Some(c) => Ranged::Decided(Check { held: c.held.map(|_| claims::Held::ToAccuracy { near: None }), note: Some(PARTS), ..c }),
         None => whole,
     })
+}
+
+/// Whether a claim asked of several shapes that together contain one of its own
+/// is theirs only where each holds outright. Shapes are apart to an accuracy
+/// where they overlap no deeper than it, and two overlaps each under it can
+/// make one over it: so shapes apart, and a clearance of 0 or less, which is
+/// asked as they are (claims::decide). A clearance above 0 is the least of
+/// each shape's own, and one shape alone stands for itself.
+fn each_outright(claim: &Claim, parts: usize) -> bool {
+    parts > 1 && !matches!(claim, Claim::Clearance(_, _, d) if *d > 0.0)
 }
 
 const PARTS: &str = "asked of the part of a shape that repeats about its own axis (a wheel's teeth and flanges, without its bore's flat or its set screw's hole), and of what is added to it: the shape lies within them, so clear of them is clear of it";
@@ -92,7 +157,7 @@ enum FrameMode {
 
 enum Try {
     Done(Ranged),
-    Undecided(Ranged, bool, Option<([u32; 3], f64)>),
+    Undecided(Ranged, bool, Option<([u32; 3], f64)>, bool),
     RetryOverT,
     RetryWorld,
 }
@@ -113,6 +178,47 @@ pub(super) fn ranged_exact_only(v: &mut ModelView, claim: &Claim, span: (f64, f6
     }
 }
 
+pub(super) fn exact_still(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: ClaimOptions) -> Result<Option<Check>, InkError> {
+    let (Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) | Claim::Touches(a, b) | Claim::Overlaps(a, b)) = *claim else { return Ok(None) };
+    let roots = [a, b];
+    let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+    let id_world = [Var::X, Var::Y, Var::Z].map(|x| v.doc.g.var(x));
+    let kind = over_bands(v, &roots, |v, _| {
+        let m = exact_moving_frame(v, claim, span, Some(tol))?;
+        if m.2 != 0.0 {
+            return None;
+        }
+        let mapped = [v.doc.g.replace(a, &m.0), v.doc.g.replace(b, &m.0)];
+        if !v.doc.g.depends_on_t(mapped[0]) && !v.doc.g.depends_on_t(mapped[1]) {
+            Some(true)
+        } else if opts.beside && m.1 == id_world {
+            // World-frame axisymmetric split (e.g. a rotating bearing's static outer ring
+            // against a static plate): try a fast bounded exact ranged proof before falling
+            // back to 17-moment sampling.
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let Some(is_still) = kind else {
+        return Ok(None);
+    };
+    let alone = ClaimOptions { beside: false, ..opts };
+    let prev_boxes = if is_still { None } else { Some(std::mem::replace(&mut v.search_boxes, 1 << 16)) };
+    let res = ranged_in(v, claim, None, span, alone, FrameMode::Exact, false, None, None);
+    if let Some(prev) = prev_boxes {
+        v.search_boxes = prev;
+    }
+    match res? {
+        Try::Done(Ranged::Decided(c)) => Ok(Some(c)),
+        Try::Undecided(Ranged::Left(why, Some(c)), false, _, true) if is_still => {
+            let m = Motion::none(ink_kernel::ranged::Status::Unknown, span);
+            Ok(Some(Check { motion: Some(Stepped { ranged: true, left: Some(why), ..Stepped::of(m, true, None) }), ..c }))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn ranged_near(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions) -> Result<Ranged, InkError> {
     let mut through = true;
     loop {
@@ -125,14 +231,38 @@ pub(super) fn ranged_near(v: &mut ModelView, claim: &Claim, bound: Option<u32>, 
 }
 
 pub(super) fn ranged_whole(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Ranged, InkError> {
+    // A turning shape whose fold overruns the circle is asked first as its cover,
+    // which repeats by the fold (each blend member as its own): only its yes is
+    // the claim's. The search reads those placements, and no others, as covers.
+    if bound.is_none()
+        && let Some((asked, covers)) = covered(v, claim)
+    {
+        let kept = std::mem::replace(&mut v.covers, covers);
+        let (asked, _) = ink_kernel::stop::within(0.5, || ranged_as_is(v, &asked, None, span, ClaimOptions { beside: false, ..opts }, None));
+        v.covers = kept;
+        if let Ok(Ranged::Decided(c)) = asked
+            && c.status == Status::Holds
+        {
+            let held = c.held.map(|h| match h {
+                h @ claims::Held::SetAside { .. } => h,
+                _ => claims::Held::ToAccuracy { near: None },
+            });
+            return Ok(Ranged::Decided(Check { held, ..c }));
+        }
+    }
+    ranged_as_is(v, claim, bound, span, opts, proven)
+}
+
+fn ranged_as_is(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions, proven: Option<ProvenBox>) -> Result<Ranged, InkError> {
     let (mut mode, mut through) = (FrameMode::Exact, true);
     let mut tried_exact: Option<([u32; 3], f64)> = None;
     let mut exact_left: Option<Ranged> = None;
     loop {
         match ranged_in(v, claim, bound, span, opts, mode, through, tried_exact, proven)? {
             Try::Done(r) => return Ok(r),
-            Try::Undecided(left, own, sig) => {
-                if mode != FrameMode::NearRigid && !own && !ink_kernel::stop::reached() && !opts.in_pieces {
+            Try::Undecided(left, own, sig, still) => {
+                let try_near = !(mode == FrameMode::NearRigid || (mode == FrameMode::Exact && still) || own || opts.in_pieces);
+                if try_near && !ink_kernel::stop::reached() {
                     tried_exact = sig;
                     exact_left = Some(left);
                     mode = FrameMode::NearRigid;
@@ -188,6 +318,16 @@ pub(crate) fn scope_over(v: &mut ModelView, roots: &[u32], span: (f64, f64)) -> 
     Ok((c, k))
 }
 
+/// Bound the field's cancellations before narrowing the substituted drive to one period.
+pub(super) fn cancel_in_frame(v: &mut ModelView, read: &[u32], span: (f64, f64), k: u32, drive: Option<&Drive>) -> std::collections::HashMap<u32, u32> {
+    let mut over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
+    if let Some(d) = drive {
+        over.p_spans.narrow(k, d.range);
+        over.params[k as usize] = ink_core::eval::span_mid(d.range);
+    }
+    ink_kernel::rigid::cancelled(&mut v.doc.g, read, &over, &|x| x == Var::T || x == Var::Param(k))
+}
+
 // Internal scoped search driver taking the active scope, frame mode, and claim state.
 #[allow(clippy::too_many_arguments)]
 fn scoped(
@@ -205,18 +345,21 @@ fn scoped(
     if mode != FrameMode::NearRigid
         && let Some(why) = sweeps_far(v, roots, span)
     {
-        return Ok(Try::Undecided(Ranged::Left(why, None), false, None));
+        return Ok(Try::Undecided(Ranged::Left(why, None), false, None, false));
     }
     let t = v.doc.g.var(Var::Param(k));
     if opts.in_pieces && !through {
         return Ok(Try::Done(Ranged::Left("its motion shows no period to ask in pieces".into(), None)));
     }
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+    // A frame, what cancels in it and a period are each worked out with every band the
+    // claim has yet to range ranged (`over_bands`): none holds of the one number a
+    // param with an allowance is written as.
     let frame = match mode {
-        FrameMode::Exact => exact_moving_frame(v, claim, span, Some(tol)),
+        FrameMode::Exact => over_bands(v, roots, |v, _| exact_moving_frame(v, claim, span, Some(tol))),
         FrameMode::World => None,
         FrameMode::NearRigid => {
-            let Some(m) = moving_frame(v, claim, span, Some(tol)) else {
+            let Some(m) = over_bands(v, roots, |v, _| moving_frame(v, claim, span, Some(tol))) else {
                 return Ok(Try::RetryWorld);
             };
             if tried_exact == Some((m.1, m.2)) {
@@ -232,9 +375,9 @@ fn scoped(
         true => {
             let moves = roots.iter().any(|&n| {
                 let n = frame.as_ref().map_or(n, |m| v.doc.g.replace(n, &m.0));
-                v.doc.g.depends_on(n, |x| x == Var::T)
+                v.doc.g.depends_on_t(n)
             });
-            moves.then(|| drive(v, roots, span, k)).flatten()
+            moves.then(|| drive(v, claim, roots, span, k, opts.through)).flatten()
         }
         false => None,
     };
@@ -274,7 +417,7 @@ fn scoped(
         false => asked,
         true => {
             let read = v.doc.claim_roots(&asked);
-            let same = ink_kernel::rigid::cancelled(&mut v.doc.g, &read, &v.ctx, &|x| x == Var::T || x == Var::Param(k));
+            let same = over_bands(v, roots, |v, _| Some(cancel_in_frame(v, &read, span, k, drive.as_ref()))).unwrap_or_default();
             match same.is_empty() {
                 true => asked,
                 false => with_nodes(&asked, &mut |n| v.doc.g.replace_equal(n, &same)).expect("a claim of its kind"),
@@ -310,8 +453,21 @@ fn scoped(
         }
         None => {
             let tapes: Vec<Tape> = read.iter().map(|&n| Tape::new(&v.doc.g, n)).collect();
-            if let Some(one) = ink_core::period::quotient(&tapes.iter().collect::<Vec<_>>(), &v.ctx) {
-                v.ctx = one;
+            // The search keeps its own scope: only spans the period actually shortens are taken.
+            if let Some((changed, t_span)) = over_bands(v, roots, |v, _| {
+                let one = ink_core::period::quotient(&tapes.iter().collect::<Vec<_>>(), &v.ctx)?;
+                let changed: Vec<(u32, (f64, f64), f64)> =
+                    one.p_spans.iter().filter(|s| !s.derived && v.ctx.p_spans.get(s.k) != Some(s.span)).map(|s| (s.k, s.span, one.params[s.k as usize])).collect();
+                let t_span = (one.t_span != v.ctx.t_span).then_some((one.t_span, one.t));
+                Some((changed, t_span))
+            }) {
+                for (pk, pspan, pval) in changed {
+                    v.ctx.p_spans.narrow(pk, pspan);
+                    v.ctx.params[pk as usize] = pval;
+                }
+                if let Some((ts, tv)) = t_span {
+                    (v.ctx.t_span, v.ctx.t) = (ts, tv);
+                }
             }
         }
     }
@@ -343,7 +499,9 @@ fn scoped(
         Some((target, crate::Reach { lo: pb.region.0, hi: pb.region.1, whole: true, stopped: false }))
     });
     match (opts.beside, &asked) {
-        (true, Claim::Disjoint(a, b)) => {
+        // A detached search runs the kernel on the context as written.
+        // Outstanding shape and solve bands need claims::decide below.
+        (true, Claim::Disjoint(a, b)) if claims::banded_reads(v, roots).is_empty() => {
             let tol = claims::claim_accuracy(v, &asked, opts.accuracy);
             let f = v.doc.g.max(*a, *b);
             if let Some((target, r)) = world_reach
@@ -360,7 +518,7 @@ fn scoped(
             Ok(Try::Done(Ranged::Wait(Search(tape, v.ctx.clone(), (lo, hi), v.proof_options(opts.res, tol)), whole, at_span(v.ranged_reads(&read)), witness_scope, charged)))
         }
         _ => {
-            let (c, own) = ink_kernel::stop::within(if opts.beside { 1.0 } else { 0.5 }, || match (&drive, opts.in_pieces) {
+            let (c, own) = ink_kernel::stop::within(if opts.beside || opts.ranged_only { 1.0 } else { 0.5 }, || match (&drive, opts.in_pieces) {
                 (Some(d), true) => in_pieces(v, &asked, opts, k, d.window, world_reach),
                 _ => {
                     if let Some((target, r)) = world_reach {
@@ -408,9 +566,15 @@ fn scoped(
                     return Ok(Try::RetryWorld);
                 }
             }
+            let still = charged == 0.0
+                && !v.doc.g.reachable(&read).iter().any(|&n| match v.doc.g.nodes[n as usize] {
+                    Node::Var(Var::T) => true,
+                    Node::Var(Var::Param(pk)) => pk == k,
+                    _ => false,
+                });
             let r = decided(Check { ranged, ..c }, k, span, own);
             Ok(match r {
-                Ranged::Left(..) => Try::Undecided(r, own, frame_sig),
+                Ranged::Left(..) => Try::Undecided(r, own, frame_sig, still),
                 other => Try::Done(other),
             })
         }

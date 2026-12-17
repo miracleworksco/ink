@@ -25,6 +25,40 @@ fn uses_with(ssa: &[Ins], extra: &[u32], i: usize) -> ([u32; 6], usize) {
     (u, k)
 }
 
+/// Visit jumps backwards. The stack holds disjoint windows to the right,
+/// nearest first at the top. A candidate join must contain every window
+/// it enters. Simply taking the later endpoint could strand another live
+/// value, so keep walking the outer jump's users until they too rejoin.
+#[derive(Default)]
+struct Windows(Vec<(usize, usize)>);
+
+impl Windows {
+    fn plan(n: usize, jumps: &[u32], mut join: impl FnMut(usize, &mut Self) -> usize) -> Vec<u32> {
+        let mut windows = Self::default();
+        let mut rejoin = vec![0; n];
+        for &j in jumps.iter().rev() {
+            let j = j as usize;
+            let r = join(j, &mut windows);
+            windows.0.push((j, r));
+            rejoin[j] = r as u32;
+        }
+        rejoin
+    }
+
+    fn closed_at(&mut self, i: usize) -> bool {
+        while let Some(&(start, end)) = self.0.last() {
+            if start > i {
+                break;
+            }
+            if end > i {
+                return false;
+            }
+            self.0.pop();
+        }
+        true
+    }
+}
+
 fn join_of(
     ssa: &[Ins],
     extra: &[u32],
@@ -36,6 +70,7 @@ fn join_of(
     visited: &mut Vec<u32>,
     heap: &mut BinaryHeap<Reverse<u32>>,
     j: usize,
+    windows: &mut Windows,
 ) -> usize {
     let n = ssa.len();
     if monotone[j] {
@@ -64,7 +99,7 @@ fn join_of(
         dep[i] = true;
         visited.push(iu);
         live += 1;
-        if live == 1 && monotone[i] {
+        if live == 1 && monotone[i] && windows.closed_at(i) {
             at = i;
             break;
         }
@@ -78,7 +113,7 @@ fn join_of(
     at
 }
 
-fn join_of_scan(ssa: &[Ins], extra: &[u32], last: &[u32], monotone: &[bool], dep: &mut [bool], j: usize) -> usize {
+fn join_of_scan(ssa: &[Ins], extra: &[u32], last: &[u32], monotone: &[bool], dep: &mut [bool], j: usize, windows: &mut Windows) -> usize {
     let n = ssa.len();
     if monotone[j] {
         return j;
@@ -102,7 +137,7 @@ fn join_of_scan(ssa: &[Ins], extra: &[u32], last: &[u32], monotone: &[bool], dep
         }
         dep[i] = true;
         live += 1;
-        if live == 1 && monotone[i] {
+        if live == 1 && monotone[i] && windows.closed_at(i) {
             at = i;
             break;
         }
@@ -141,11 +176,8 @@ fn rejoins_with(ssa: &[Ins], jumps: &[u32], monotone: &[bool], extra: &[u32]) ->
             }
         }
         last[n - 1] = u32::MAX;
-        let (mut rejoin, mut dep) = (vec![0u32; n], vec![false; n]);
-        for &j in jumps {
-            rejoin[j as usize] = join_of_scan(ssa, extra, &last, monotone, &mut dep, j as usize) as u32;
-        }
-        return rejoin;
+        let mut dep = vec![false; n];
+        return Windows::plan(n, jumps, |j, windows| join_of_scan(ssa, extra, &last, monotone, &mut dep, j, windows));
     }
     let mut deg = vec![0u32; n];
     let mut total = 0usize;
@@ -176,12 +208,8 @@ fn rejoins_with(ssa: &[Ins], jumps: &[u32], monotone: &[bool], extra: &[u32]) ->
             }
         }
     }
-    let (mut rejoin, mut dep) = (vec![0u32; n], vec![false; n]);
-    let (mut visited, mut heap) = (Vec::new(), BinaryHeap::new());
-    for &j in jumps {
-        rejoin[j as usize] = join_of(ssa, extra, &last, monotone, &off, &users, &mut dep, &mut visited, &mut heap, j as usize) as u32;
-    }
-    rejoin
+    let (mut dep, mut visited, mut heap) = (vec![false; n], Vec::new(), BinaryHeap::new());
+    Windows::plan(n, jumps, |j, windows| join_of(ssa, extra, &last, monotone, &off, &users, &mut dep, &mut visited, &mut heap, j, windows))
 }
 
 fn forked_steps(jumps: &[u32], rejoin: &[u32], from: usize, to: usize) -> u64 {
@@ -354,10 +382,8 @@ mod tests {
             }
         }
         last[n - 1] = u32::MAX;
-        let (mut scan, mut dep) = (vec![0u32; n], vec![false; n]);
-        for &j in &tape.jumps {
-            scan[j as usize] = join_of_scan(&tape.ssa, &extra, &last, &monotone, &mut dep, j as usize) as u32;
-        }
+        let mut dep = vec![false; n];
+        let scan = Windows::plan(n, &tape.jumps, |j, windows| join_of_scan(&tape.ssa, &extra, &last, &monotone, &mut dep, j, windows));
         assert_eq!(sparse, scan);
         assert_eq!(rejoins(&tape.ssa, &tape.jumps, &monotone), sparse);
     }

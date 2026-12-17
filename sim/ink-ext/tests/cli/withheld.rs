@@ -1,18 +1,15 @@
 use crate::common::*;
 
 #[test]
-fn flow_is_refused_as_not_in_this_release() {
-    let s = Scratch::new("withheld-flow");
+fn flow_is_available_in_this_release() {
+    let s = Scratch::new("flow-graduated");
     let f = s.model(
         "pipe.ink",
         "(import \"std\")\n(def bore (max (- (len2 y z) 2) (- (abs x) 10)))\n\
          (flow feed (shape bore) (fluid oil) (inlet in (region (+ x 9)) (pressure 20Pa)) (outlet out (region (- 9 x))))\n",
     );
-    for args in [vec!["check", f.as_str()], vec!["flow", f.as_str()]] {
-        let e = s.ink(&args).err();
-        let says = e["error"]["message"].as_str().unwrap_or_default();
-        assert!(says.contains("is not in this release of ink") && says.contains("flow"), "ink {args:?}: {}", pretty(&e));
-    }
+    let ok = s.ink(["check", f.as_str()]).ok();
+    assert_eq!(ok["ok"], true, "{}", pretty(&ok));
 }
 
 #[test]

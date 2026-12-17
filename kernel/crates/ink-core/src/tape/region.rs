@@ -8,89 +8,32 @@ pub enum Sheet {
     Unknown,
 }
 
+/// A quotient has its numerator's zeros, and over a denominator above 0 its sign, where the denominator's
+/// bounds keep off 0 and end: anything over an infinity is 0, as is an infinity over one (docs/IR.md, Value
+/// rules), whatever the numerator.
+fn divides(b: crate::interval::I) -> bool {
+    (b.lo > 0.0 || b.hi < 0.0) && b.lo.is_finite() && b.hi.is_finite()
+}
+
 impl Tape {
-    /// x and y continuous (else the condition may jump past 0, never meeting x = y),
-    /// its branches g(x) and g(y): where the condition is 0 they are one value.
-    pub fn continuous_select(&self, i: usize, choices: &[u8]) -> bool {
-        let ssa = &self.ssa;
-        let strip = |j: usize| self.through(choices, j);
-        let c = strip(ssa[i].a as usize);
-        let (x, y) = match ssa[c].op {
-            Op::Bin(BinOp::Sub) => (strip(ssa[c].a as usize), strip(ssa[c].b as usize)),
-            _ => return false,
-        };
-        if !self.continuous(x, choices) || !self.continuous(y, choices) {
-            return false;
-        }
-        fn alike(ssa: &[Ins], strip: &dyn Fn(usize) -> usize, x: usize, y: usize, p: usize, q: usize, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
-            let (p, q) = (strip(p), strip(q));
-            if p == q || (p, q) == (x, y) || (p, q) == (y, x) {
-                return true;
-            }
-            if let Some(&r) = seen.get(&(p, q)) {
-                return r;
-            }
-            seen.insert((p, q), false);
-            let (a, b) = (&ssa[p], &ssa[q]);
-            let r = Tape::op_words(a.op) == Tape::op_words(b.op) && {
-                let ((pa, k), (qa, _)) = (a.args(), b.args());
-                let mut go = |i: usize, j: usize| alike(ssa, strip, x, y, pa[i] as usize, qa[j] as usize, seen);
-                let commutes = matches!(a.op, Op::Bin(BinOp::Add | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax));
-                (0..k).all(|j| go(j, j)) || commutes && go(0, 1) && go(1, 0)
-            };
-            seen.insert((p, q), r);
-            r
-        }
-        alike(ssa, &strip, x, y, ssa[i].b as usize, ssa[i].c as usize, &mut std::collections::HashMap::new())
-    }
-
-    pub fn continuous(&self, j: usize, choices: &[u8]) -> bool {
-        let n = self.ssa.len();
-        let mut seen = vec![false; n];
-        let mut stack = vec![j];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            if let Some(a) = self.pick(choices, i) {
-                stack.push(a as usize);
-                continue;
-            }
-            let ins = &self.ssa[i];
-            let next: &[u32] = match ins.op {
-                // A number known within bounds is one constant (its identity's), whatever its
-                // bounds' width.
-                Op::Var(_) | Op::Const(_) | Op::Frame | Op::Within(_) => &[],
-                Op::Tag(_) | Op::Lipschitz | Op::Real => &[ins.a],
-                Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg) => &[ins.a],
-                Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax) => &[ins.a, ins.b],
-                _ => return false,
-            };
-            stack.extend(next.iter().map(|&a| a as usize));
-        }
-        true
-    }
-
     pub fn switches(&self, choices: &[u8]) -> bool {
         self.has_seam(choices, &self.live(choices))
     }
 
     pub fn has_seam(&self, choices: &[u8], live: &[bool]) -> bool {
-        let strip = |j: usize| self.through(choices, j);
-        (0..self.ssa.len()).any(|i| {
-            let ins = &self.ssa[i];
-            live[i] && matches!((ins.op, choices[i]), (Op::Select, BOTH)) && strip(ins.b as usize) != strip(ins.c as usize) && !self.continuous_select(i, choices)
-        })
+        (0..self.ssa.len()).any(|i| self.seam_at(i, choices, live))
     }
 
     fn seams(&self, choices: &[u8], live: &[bool]) -> Vec<bool> {
-        let strip = |j: usize| self.through(choices, j);
-        (0..self.ssa.len())
-            .map(|i| {
-                let ins = &self.ssa[i];
-                live[i] && matches!((ins.op, choices[i]), (Op::Select, BOTH)) && strip(ins.b as usize) != strip(ins.c as usize) && !self.continuous_select(i, choices)
-            })
-            .collect()
+        (0..self.ssa.len()).map(|i| self.seam_at(i, choices, live)).collect()
+    }
+
+    fn seam_at(&self, i: usize, choices: &[u8], live: &[bool]) -> bool {
+        let ins = &self.ssa[i];
+        live[i]
+            && matches!((ins.op, choices[i]), (Op::Select, BOTH))
+            && self.through(choices, ins.b as usize) != self.through(choices, ins.c as usize)
+            && !self.continuous_select(i, choices)
     }
 
     /// Each such field is piecewise continuous: a 0 with no volume has measure 0, and
@@ -103,19 +46,7 @@ impl Tape {
         let n = self.ssa.len();
         let mut thin: Vec<bool> = Vec::with_capacity(n);
         for (i, ins) in self.ssa.iter().enumerate() {
-            let g = &grads[i];
-            let t = |j: u32| thin[j as usize];
-            let v = |j: u32| grads[j as usize].v;
-            let by_bounds = g.v.lo > 0.0 || g.v.hi < 0.0 || g.d.iter().any(|d| d.lo > 0.0 || d.hi < 0.0);
-            let by_args = match ins.op {
-                Op::Tag(_) | Op::Lipschitz | Op::Real | Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Square) => t(ins.a),
-                Op::Bin(BinOp::Mul) => t(ins.a) && t(ins.b),
-                Op::Bin(BinOp::Min) => (v(ins.a).lo > v(ins.b).hi || t(ins.a)) && (v(ins.b).lo > v(ins.a).hi || t(ins.b)),
-                Op::Bin(BinOp::Max | BinOp::Emax) => (v(ins.a).hi < v(ins.b).lo || t(ins.a)) && (v(ins.b).hi < v(ins.a).lo || t(ins.b)),
-                Op::Select => (v(ins.a).none_inside() || t(ins.b)) && (v(ins.a).all_inside() || t(ins.c)),
-                _ => false,
-            };
-            thin.push(by_bounds || by_args);
+            thin.push(thin_at(ins, &thin, grads, i));
         }
         thin
     }
@@ -183,19 +114,7 @@ impl Tape {
                 thin.push(thin[a as usize]);
                 continue;
             }
-            let g = &grads[i];
-            let t = |j: u32| thin[j as usize];
-            let v = |j: u32| grads[j as usize].v;
-            let by_bounds = g.v.lo > 0.0 || g.v.hi < 0.0 || g.d.iter().any(|d| d.lo > 0.0 || d.hi < 0.0);
-            let by_args = match ins.op {
-                Op::Tag(_) | Op::Lipschitz | Op::Real | Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Square) => t(ins.a),
-                Op::Bin(BinOp::Mul) => t(ins.a) && t(ins.b),
-                Op::Bin(BinOp::Min) => (v(ins.a).lo > v(ins.b).hi || t(ins.a)) && (v(ins.b).lo > v(ins.a).hi || t(ins.b)),
-                Op::Bin(BinOp::Max | BinOp::Emax) => (v(ins.a).hi < v(ins.b).lo || t(ins.a)) && (v(ins.b).hi < v(ins.a).lo || t(ins.b)),
-                Op::Select => (v(ins.a).none_inside() || t(ins.b)) && (v(ins.a).all_inside() || t(ins.c)),
-                _ => false,
-            };
-            thin.push(by_bounds || by_args);
+            thin.push(thin_at(ins, &thin, grads, i));
         }
         thin
     }
@@ -322,10 +241,6 @@ impl Sheets<'_> {
         &self.live
     }
 
-    pub fn sheet(&self, centre: Option<(&[crate::interval::G], crate::V3)>, d: crate::V3) -> Sheet {
-        self.way(centre, d).0
-    }
-
     pub fn way(&self, centre: Option<(&[crate::interval::G], crate::V3)>, d: crate::V3) -> (Sheet, i8) {
         let mut scratch = SheetScratch::default();
         let c = match centre {
@@ -337,6 +252,15 @@ impl Sheets<'_> {
 
     pub fn way_in(&self, d: crate::V3, scratch: &mut SheetScratch) -> (Sheet, i8) {
         self.way_core(CentreRef::None, d, scratch)
+    }
+
+    /// The field's rate along `d` over the box its gradients were read in: the chain rule on the values, met with
+    /// the gradients' (as `way` reads it). Tight where terms cancel along `d`, as along a turned barrel's axis,
+    /// where the partials' dot with `d` keeps each partial's whole width.
+    pub fn rate(&self, d: crate::V3) -> crate::interval::I {
+        let mut scratch = SheetScratch::default();
+        self.way_core(CentreRef::None, d, &mut scratch);
+        scratch.r[self.tape.ssa.len() - 1]
     }
 
     pub fn sheet_lazy(&self, pv: &mut PointValues<'_>, half: crate::V3, need_thin: bool, d: crate::V3, scratch: &mut SheetScratch) -> Sheet {
@@ -407,11 +331,13 @@ impl Sheets<'_> {
                 (Op::Bin(BinOp::Min | BinOp::Max | BinOp::Emax), SECOND) => at(ins.b),
                 (Op::Bin(BinOp::Min | BinOp::Max), BOTH) => hull(at(ins.a), at(ins.b)),
                 // Its sides' rates weighted by a / hypot and b / hypot (squares summing to 1):
-                // their hull, up to sqrt 2 times.
+                // their hull, up to sqrt 2 times. Scale with outward interval multiplication so
+                // subnormal endpoints widen to the next representable magnitude.
                 (Op::Bin(BinOp::Emax), BOTH) => {
                     let h = hull(at(ins.a), at(ins.b));
                     let s = std::f64::consts::SQRT_2 * (1.0 + 1e-15);
-                    I::new(h.lo.min(s * h.lo), h.hi.max(s * h.hi))
+                    let scaled = mul_o(I::point(s), h);
+                    I::new(h.lo.min(scaled.lo), h.hi.max(scaled.hi))
                 }
                 (Op::Select, FIRST) => at(ins.b),
                 (Op::Select, SECOND) => at(ins.c),
@@ -472,6 +398,7 @@ impl Sheets<'_> {
                 (Op::Bin(BinOp::Min), BOTH) if not_below(ins.b) => (w(ins.a), t(ins.a)),
                 (Op::Bin(BinOp::Min | BinOp::Max | BinOp::Emax), BOTH) => both(ins.a, ins.b),
                 (Op::Bin(BinOp::Mul), _) if v(ins.b).lo > 0.0 => (w(ins.a), t(ins.a)),
+                (Op::Bin(BinOp::Div), _) if v(ins.b).lo > 0.0 && divides(v(ins.b)) => (w(ins.a), t(ins.a)),
                 (Op::Bin(BinOp::Mul), _) if v(ins.a).lo > 0.0 => (w(ins.b), t(ins.b)),
                 // |x| - y is below 0 where both x - y and -x - y are: where one of them is below
                 // 0 throughout, as the other's rate shows.
@@ -551,6 +478,16 @@ impl Sheets<'_> {
             way.push(wi);
             thick.push(ti);
         }
+        // A live intermediate with a non-finite value enclosure (NaN or infinite bounds) means
+        // its subtape is not well-defined on `b`; chain-rule cancellation can still leave the
+        // final rate or gradient finite, so an unconditional override widens every output to
+        // an unknown sheet instead of letting a false monotonicity proof stand.
+        let any_nonfinite = (0..n).any(|i| self.live[i] && !(grads[i].v.lo.is_finite() && grads[i].v.hi.is_finite()));
+        if any_nonfinite {
+            r[n - 1] = I::ENTIRE;
+            way[n - 1] = 0;
+            thick[n - 1] = f64::NAN;
+        }
         let held = match (way[n - 1], thick[n - 1]) {
             (0, _) => Sheet::Unknown,
             (_, 0.0) => Sheet::One,
@@ -559,4 +496,23 @@ impl Sheets<'_> {
         };
         (held, way[n - 1])
     }
+}
+
+/// Instruction i's 0 has no volume: its value or a derivative keeps one sign, or
+/// the 0s of the arguments it can take its own from are thin.
+fn thin_at(ins: &Ins, thin: &[bool], grads: &[crate::interval::G], i: usize) -> bool {
+    let g = &grads[i];
+    let t = |j: u32| thin[j as usize];
+    let v = |j: u32| grads[j as usize].v;
+    let by_bounds = g.v.lo > 0.0 || g.v.hi < 0.0 || g.d.iter().any(|d| d.lo > 0.0 || d.hi < 0.0);
+    let by_args = match ins.op {
+        Op::Tag(_) | Op::Lipschitz | Op::Real | Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Square) => t(ins.a),
+        Op::Bin(BinOp::Mul) => t(ins.a) && t(ins.b),
+        Op::Bin(BinOp::Div) if divides(v(ins.b)) => t(ins.a),
+        Op::Bin(BinOp::Min) => (v(ins.a).lo > v(ins.b).hi || t(ins.a)) && (v(ins.b).lo > v(ins.a).hi || t(ins.b)),
+        Op::Bin(BinOp::Max | BinOp::Emax) => (v(ins.a).hi < v(ins.b).lo || t(ins.a)) && (v(ins.b).hi < v(ins.a).lo || t(ins.b)),
+        Op::Select => (v(ins.a).none_inside() || t(ins.b)) && (v(ins.a).all_inside() || t(ins.c)),
+        _ => false,
+    };
+    by_bounds || by_args
 }

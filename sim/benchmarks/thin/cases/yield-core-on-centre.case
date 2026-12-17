@@ -1,4 +1,4 @@
-; review-yield/inputs/strip-neutral-axis.ink with the 4 MPa strip thickened to
+; The 4 MPa strip spans
 ; z 0.05..0.95, so it holds the centre (z 0.5) of its cell z 0..1. The cell's least
 ; yield (4) is then its centre read's, so it is not flagged, and the strip is read
 ; only at the centre, on the neutral axis, where the stress is about 0.

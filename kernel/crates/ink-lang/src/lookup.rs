@@ -48,15 +48,11 @@ impl Doc {
     }
 
     pub fn body(&self, name: &str) -> Option<&Body> {
-        self.bodies.iter().find(|b| b.name == name)
+        self.body_index.get(name).map(|&i| &self.bodies[i])
     }
 
     pub fn body_record(&self, body: &Body) -> Option<&serde_json::Value> {
         self.record_of(body.scope)
-    }
-
-    pub fn assembly_record(&self, assembly: &Assembly) -> Option<&serde_json::Value> {
-        self.record_of(assembly.scope)
     }
 
     pub fn record_of(&self, scope: Scope) -> Option<&serde_json::Value> {
@@ -69,11 +65,17 @@ impl Doc {
     }
 
     pub fn assembly(&self, name: &str) -> Option<&Assembly> {
-        self.assemblies.iter().find(|a| a.name == name)
+        self.assembly_index.get(name).map(|&i| &self.assemblies[i])
     }
 
     pub fn def_index_of(&self, name: &str) -> Option<usize> {
         self.scoped(name)?.def()
+    }
+
+    /// Whether the standard library this document imported binds `name` (a fn or a def): a file's own of that
+    /// name replaces it in that file.
+    pub fn std_binds(&self, name: &str) -> bool {
+        self.files[0].bindings.contains_key(name)
     }
 
     pub fn std_def_index(&self, name: &str) -> Option<usize> {
@@ -160,20 +162,19 @@ impl Doc {
             return Err(self.err_hint(at, format!("'{name}' is already defined, at {at_}"), Some(hint)));
         }
         if self.scope.file != 0 && is_reserved(name) {
-            let file = &mut self.files[self.scope.file as usize];
-            if let Some(&line) = file.built_in_read.get(name) {
+            if let Some(&line) = self.files[self.scope.file as usize].built_in_read.get(name) {
                 return Err(self.err_hint(
                     at,
                     format!("this file read '{name}' as the built-in {name} at line {line}, before its own '{name}' here"),
                     Some(format!("one name has one meaning in a file: rename this one (my-{name}, say)")),
                 ));
             }
-            file.own.insert(name.to_string(), (at.line, at.col));
+            self.file_mut(self.scope.file).own.insert(name.to_string(), (at.line, at.col));
         }
         Ok(())
     }
 
-    pub(super) fn constant(&mut self, e: &Sexp, none: &str) -> R<(f64, Option<Rc<units::Said>>, Option<ink_core::exact::Ratio>)> {
+    pub(super) fn constant(&mut self, e: &Sexp, none: &str) -> R<(f64, Option<Arc<units::Said>>, Option<ink_core::exact::Ratio>)> {
         let v = self.eval(e, &mut Vec::new())?;
         let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
         let f = self.as_field(v, e)?;
@@ -319,7 +320,7 @@ impl Doc {
 
     pub(super) fn defined(&mut self, name: &str, line: u32, value: BoundName) {
         let file = self.scope.file;
-        self.files[file as usize].bindings.insert(name.to_string(), Binding { file, line, value });
+        self.file_mut(file).bindings.insert(name.to_string(), Binding { file, line, value });
         if file != 0 {
             let public = self.public(name);
             self.origin.insert(public.clone(), (file, line));
@@ -353,21 +354,28 @@ impl Doc {
         self.files[self.scope.file as usize].bindings.get(name).or_else(|| self.files[0].bindings.get(name))
     }
 
-    pub(super) fn function(&self, name: &str) -> Option<&Rc<FnDef>> {
+    pub(super) fn function(&self, name: &str) -> Option<&Arc<FnDef>> {
         match &self.scoped(name)?.value {
             BoundName::Function(f) => Some(f),
             _ => None,
         }
     }
 
+    /// Whether a call headed `name` calls something here: a built-in, a package's value, a fn, or a def holding one.
+    pub(super) fn calls(&self, name: &str) -> bool {
+        is_reserved(name) || self.registry.value(name).is_some() || self.function(name).is_some() || matches!(self.def(name), Some(Value::Fn(_)))
+    }
+
     pub(super) fn shadows(&mut self, name: &str, at: &Sexp) -> R<bool> {
-        if self.scope.file == 0 || !is_reserved(name) || CONSTANTS.contains(&name) {
+        if self.scope.file == 0 || !is_reserved(name) || is_constant(name) {
             return Ok(false);
         }
         let file = &self.files[self.scope.file as usize];
         let rename = |line| format!("rename the file's own at line {line} (my-{name}, say) to call the built-in {name} here");
         let before = |line| format!("'{name}' here is the built-in {name}, but this file defines its own '{name}' at line {line}");
-        if let Some(&(line, col)) = file.own.get(name) {
+        if !file.own.is_empty()
+            && let Some(&(line, col)) = file.own.get(name)
+        {
             let defined = file.bindings.get(name).is_some_and(|b| b.file == self.scope.file);
             if (at.line, at.col) > (line, col) && defined {
                 return Ok(true);
@@ -382,10 +390,16 @@ impl Doc {
                 Some(format!("import it under a namespace, (import \"...\" as p), and call its p.{name}")),
             ));
         }
-        if let Some(&line) = file.ahead.get(name) {
+        self.asked_ahead(name);
+        let file = &self.files[self.scope.file as usize];
+        if !file.ahead.is_empty()
+            && let Some(&line) = file.ahead.get(name)
+        {
             return Err(self.err_hint(at, before(line), Some(rename(line))));
         }
-        self.files[self.scope.file as usize].built_in_read.entry(name.to_string()).or_insert(at.line);
+        if !self.files[self.scope.file as usize].built_in_read.contains_key(name) {
+            self.file_mut(self.scope.file).built_in_read.insert(name.to_string(), at.line);
+        }
         Ok(false)
     }
 
@@ -395,6 +409,7 @@ impl Doc {
     }
 
     pub(super) fn later(&self, s: &str, at: &Sexp) -> Option<InkError> {
+        self.asked_ahead(s);
         let file = &self.files[self.scope.file as usize];
         let line = file.ahead.get(s).filter(|_| self.scope.file != 0 && self.scoped(s).is_none_or(|b| b.file != self.scope.file))?;
         Some(self.err_hint(at, format!("unknown name '{s}': it is defined at line {line}, after this"), Some("a file is read in order, so define a name before it is used".into())))

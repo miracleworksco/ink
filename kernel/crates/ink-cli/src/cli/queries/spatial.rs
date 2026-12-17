@@ -1,68 +1,165 @@
 use super::left_out;
 use super::mesh_output::regions_json;
-use super::target::whole_placed_field;
+use super::target::{bound_all, whole_placed_field};
 use crate::{
-    Arc, Args, CliView, InkError, J, Names, Reach, Records, Session, Tape, V3, Value, eval_dual, inexact_fields, json, json_arg, json_v3, max_extent, n, param_names, parse_points,
+    Arc, Args, CliView, InkError, J, Names, Reach, Records, Session, Tape, V3, Value, inexact_fields, json, json_arg, json_v3, max_extent, n, param_names, parse_points,
     proof_json, query, union_bounds, v3,
 };
 
+/// Each target's tape, points and table on a thread of its own (a robot's
+/// 1,155 at once), after what of its attributes reads the session, on this one.
+/// The keys a target asks for are noted in target order, as one thread at a
+/// time would: a refused key's hint lists those asked so far.
+///
+/// Its rates (`d_dparams`) are of the params it reads that are not 0 at one of
+/// the points, and those `--keys` names (`d_dparams.w`); `--all-params`, every
+/// param's. Only the params it reads are differentiated: the rest are 0. (A
+/// robot's 1,155 targets each read a few of its 2,492 params: every rate was
+/// 115 MB at one point.)
 pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
+    use rayon::prelude::*;
     let pts = parse_points(a)?;
     let items = s.items(a)?;
     let shape = Records::new(a);
     let fields: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
-    let mut out = Vec::new();
-    for (it, &f) in items.iter().zip(&fields) {
-        let tape = Tape::new(&s.doc.g, f);
-        let attrs = if shape.wants("attrs") { s.doc.placed_attrs(it) } else { Default::default() };
-        let res: Vec<J> = pts
+    let mut asked: Vec<Vec<String>> = vec![Vec::new(); items.len()];
+    let mut attrs: Vec<Vec<(String, Attr)>> = Vec::new();
+    for (it, asked) in items.iter().zip(&mut asked) {
+        if !shape.wants("attrs") {
+            continue;
+        }
+        let all = s.doc.placed_attrs(it);
+        let named: Vec<_> = all
             .iter()
-            .map(|&p| {
-                let d = eval_dual(&tape, &s.ctx, p);
-                let b = ink::eval::eval_interval(&tape, &s.ctx, p.map(ink::interval::I::point), None);
-                let band = (d[0] != 0.0 && b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b);
-                let inside = if band.is_some() { None } else { ink::sign::at(&tape, &s.ctx, p, d[0]) };
-                let mut r = json!({"point": v3(p), "value": n(d[0]), "inside": inside, "grad": v3([d[1], d[2], d[3]]), "d_dt": n(d[4])});
-                if let Some(b) = band {
-                    r["band"] = json!([b.lo, b.hi]);
+            .filter(|(k, v)| {
+                !matches!(v, Value::Data(_)) || {
+                    asked.push(format!("attrs.{k}"));
+                    shape.names_quietly(&format!("attrs.{k}"))
                 }
-                if shape.wants("d_dparams") {
-                    r["d_dparams"] = (0..s.doc.params.len()).map(|k| (s.doc.params[k].name.clone(), n(d[5 + k]))).collect::<serde_json::Map<_, _>>().into();
-                }
-                if shape.wants("attrs") {
-                    r["attrs"] = attrs
-                        .iter()
-                        .filter(|(k, v)| !matches!(v, Value::Data(_)) || shape.names(&format!("attrs.{k}")))
-                        .map(|(k, v)| (k.clone(), s.value_at(v, p)))
-                        .collect::<serde_json::Map<_, _>>()
-                        .into();
-                }
-                let undefined: Vec<J> = ink::eval::undefined_cases(&tape, &s.ctx, &[p])
-                    .iter()
-                    .map(|u| {
-                        json!(match u.name {
-                            Some(t) => format!("{} in '{}'", u.what, s.doc.g.tag_names[t as usize]),
-                            None => u.what.to_string(),
-                        })
-                    })
-                    .collect();
-                if !undefined.is_empty() {
-                    r["undefined"] = json!(undefined);
-                }
-                r
             })
             .collect();
-        out.push(json!({"target": it.label, "results": shape.shape(res, &["undefined"])?}));
+        let at = |v: &Value| match v {
+            Value::Field(f, _) if s.doc.g.as_const(*f).is_none() && s.doc.unmeasured(&[*f]).is_empty() => Attr::Field(*f),
+            _ => Attr::Each(pts.iter().map(|&p| s.value_at(v, p)).collect()),
+        };
+        attrs.push(named.iter().map(|(k, v)| (k.clone(), at(v))).collect());
     }
-    Ok(json!({"targets": out}))
+    let (g, ctx, tags) = (&s.doc.g, &s.ctx, &s.doc.g.tag_names);
+    let all_params = a.flag("all-params")?;
+    let declared = || s.doc.params.iter().map(|p| p.name.as_str());
+    let keys = a.opts.get("keys").into_iter().flatten().flat_map(|k| k.split(','));
+    if let Some(k) = keys.filter_map(|k| k.trim().strip_prefix("d_dparams.")).find(|k| !declared().any(|p| p == *k)) {
+        let all: Vec<&str> = declared().collect();
+        let hint = ink::lang::closest(k, declared()).unwrap_or_else(|| match all.len() {
+            0 => "it declares no params".into(),
+            1..=12 => format!("its params: {}", all.join(", ")),
+            n => format!("it declares {n} params: ink check lists them"),
+        });
+        return Err(InkError { hint: Some(hint), ..InkError::msg(format!("--keys d_dparams.{k}: no param '{k}'")) });
+    }
+    let params: Option<Vec<&String>> = shape.has("d_dparams").then(|| s.doc.params.iter().map(|p| &p.name).collect());
+    let named: Vec<u32> = params.iter().flatten().enumerate().filter(|(_, p)| shape.names_quietly(&format!("d_dparams.{p}"))).map(|(k, _)| k as u32).collect();
+    let tables: Vec<Result<J, Vec<J>>> = fields
+        .par_iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let tape = Tape::new(g, f);
+            let attrs: Option<Vec<(&String, &Attr, Option<Tape>)>> =
+                attrs.get(i).map(|a| a.iter().map(|(k, a)| (k, a, if let Attr::Field(f) = a { Some(Tape::new(g, *f)) } else { None })).collect());
+            let read = if params.is_some() { tape.params_read() } else { Vec::new() };
+            let duals: Vec<Vec<f64>> = pts.iter().map(|&p| ink::eval::eval_dual_params(&tape, ctx, p, &read)).collect();
+            // Each param answered and its rate's place in a dual, None where the tape does not read it.
+            let rated: Vec<(&String, Option<usize>)> = params
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(k, &name)| {
+                    let lane = read.binary_search(&(k as u32)).ok().map(|i| 5 + i);
+                    let moves = lane.is_some_and(|l| duals.iter().any(|d| d[l] != 0.0));
+                    (all_params || moves || named.contains(&(k as u32))).then_some((name, lane))
+                })
+                .collect();
+            let res: Vec<J> = pts
+                .iter()
+                .zip(&duals)
+                .enumerate()
+                .map(|(j, (&p, d))| {
+                    let b = ink::eval::eval_interval(&tape, ctx, p.map(ink::interval::I::point), None);
+                    let band = (d[0] != 0.0 && b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b);
+                    let inside = if band.is_some() { None } else { ink::sign::at(&tape, ctx, p, d[0]) };
+                    let mut r = json!({"point": v3(p), "value": n(d[0]), "inside": inside, "grad": v3([d[1], d[2], d[3]]), "d_dt": n(d[4])});
+                    if let Some(b) = band {
+                        r["band"] = json!([b.lo, b.hi]);
+                    }
+                    if params.is_some() {
+                        r["d_dparams"] = rated.iter().map(|&(name, lane)| (name.clone(), n(lane.map_or(0.0, |l| d[l])))).collect::<serde_json::Map<_, _>>().into();
+                    }
+                    if let Some(a) = &attrs {
+                        r["attrs"] = a
+                            .iter()
+                            .map(|(k, a, tape)| {
+                                let v = match (a, tape) {
+                                    (Attr::Each(v), _) => v[j].clone(),
+                                    (_, tape) => n(tape.as_ref().map_or(f64::NAN, |t| ink::eval::eval_point(t, ctx, p))),
+                                };
+                                ((*k).clone(), v)
+                            })
+                            .collect::<serde_json::Map<_, _>>()
+                            .into();
+                    }
+                    let undefined: Vec<J> = ink::eval::undefined_cases(&tape, ctx, &[p])
+                        .iter()
+                        .map(|u| {
+                            json!(match u.name {
+                                Some(t) => format!("{} in '{}'", u.what, tags[t as usize]),
+                                None => u.what.to_string(),
+                            })
+                        })
+                        .collect();
+                    if !undefined.is_empty() {
+                        r["undefined"] = json!(undefined);
+                    }
+                    r
+                })
+                .collect();
+            shape.table(&res, &["undefined"]).ok_or(res)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for ((it, asked), table) in items.iter().zip(asked).zip(tables) {
+        if !pts.is_empty() {
+            shape.ask("d_dparams");
+            shape.ask("attrs");
+        }
+        asked.iter().for_each(|k| shape.ask(k));
+        let results = match table {
+            Ok(t) => t,
+            Err(res) => shape.shape(res, &["undefined"])?,
+        };
+        // Built, not json!: that copies each value it is given, here all of the answer.
+        out.push(J::Object([("target".to_string(), J::String(it.label.clone())), ("results".to_string(), results)].into_iter().collect()));
+    }
+    Ok(J::Object([("targets".to_string(), J::Array(out))].into_iter().collect()))
+}
+
+/// An attribute at the points: a field's evaluated on its target's thread
+/// (as `value_at` would, its tape compiled once), the rest here.
+enum Attr {
+    Each(Vec<J>),
+    Field(u32),
 }
 
 pub(crate) fn cmd_bounds(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let items = s.items(a)?;
+    bounds_for_items(s, &items, a.cell("res")?.unwrap_or(f64::INFINITY))
+}
+
+pub(crate) fn bounds_for_items(s: &mut Session, items: &[crate::Item], res: f64) -> Result<J, InkError> {
+    bound_all(s, items);
     let enclosures: Vec<_> = items.iter().map(|it| s.item_bounds_checked(it).map_err(|_| InkError::bounds_stopped(&it.label))).collect::<Result<_, _>>()?;
     let boxes = enclosures.iter().filter_map(|(b, _)| b.map(|b| (b.0, b.1)));
-    let fields = s.doc.placed_reads(&items);
-    ink::validity::refuse(&s.doc, &s.ctx, &fields, boxes, a.cell("res")?.unwrap_or(f64::INFINITY))?;
+    let fields = s.doc.placed_reads(items);
+    ink::validity::refuse(&s.doc, &s.ctx, &fields, boxes, res)?;
     let mut out = Vec::new();
     let mut all = Vec::new();
     let mut open = false;
@@ -84,8 +181,13 @@ pub(crate) fn cmd_bounds(s: &mut Session, a: &Args) -> Result<J, InkError> {
         out.push(r);
     }
     let union = if open { None } else { union_bounds(&all).map(|(lo, hi)| json!({"min": v3(lo), "max": v3(hi)})) };
-    Ok(json!({"targets": out, "union": union}))
+    Ok(json!({"targets": out, "union": union, "envelope": ENVELOPE}))
 }
+
+/// What a bounds box is, said in its answer: read as a part's size, 31 x 31 x 5 was printed for a 30 x 30 x 4 plate.
+const ENVELOPE: &str = "outer: each box encloses its target (one marked unbounded, only what its search window held) and stands off it. \
+`cell` is the search's resolution, not the padding: a face may stand a cell or several off the part. \
+Not the part's dimensions: measure a face with ink ray, or read mesh_extents from ink mesh";
 
 pub(super) fn parse_v3(a: &Args, key: &str) -> Result<V3, InkError> {
     let v = json_arg(a, key)?.ok_or_else(|| InkError::msg(format!("needs --{key} '[x,y,z]'")))?;
@@ -94,6 +196,42 @@ pub(super) fn parse_v3(a: &Args, key: &str) -> Result<V3, InkError> {
 
 fn names_at(s: &Session, tape: &Tape, p: V3) -> Vec<String> {
     ink::eval::provenance(tape, &s.ctx, p).iter().map(|&t| s.doc.g.tag_names[t as usize].clone()).collect()
+}
+
+/// Validate hit fields, then reserve columns before Records infers their order from the first
+/// row. A bare nearest still expands as one object, or stays null if all miss.
+fn ray_columns(a: &Args, records: &Records, rows: &mut [J]) -> Result<(), InkError> {
+    const FIELDS: [&str; 8] = ["target", "t", "point", "normal", "name", "path", "starts_inside", "rounding"];
+    let keys = a.opts.get("keys").into_iter().flatten().flat_map(|k| k.split(',')).filter_map(|k| k.trim().strip_prefix("nearest."));
+    let mut selected = [false; FIELDS.len()];
+    for key in keys {
+        let Some(i) = FIELDS.iter().position(|&k| k == key) else {
+            let names = FIELDS.map(|k| format!("nearest.{k}"));
+            let hint = ink::lang::closest(&format!("nearest.{key}"), names.iter().map(String::as_str)).unwrap_or_else(|| format!("hit fields: {}", names.join(", ")));
+            return Err(InkError { hint: Some(hint), ..InkError::msg(format!("--keys: no record has 'nearest.{key}'")) });
+        };
+        selected[i] = true;
+    }
+    if a.get("rays").is_none() {
+        return Ok(());
+    }
+    if !a.opts.contains_key("keys") || records.names_exactly("nearest") {
+        if !rows.iter().any(|r| r["nearest"].is_object()) {
+            return Ok(());
+        }
+        for (i, key) in FIELDS.iter().enumerate() {
+            selected[i] |= rows.iter().any(|r| r["nearest"].get(key).is_some());
+        }
+    }
+    if let Some(first) = rows.first_mut() {
+        let mut hit = first["nearest"].take();
+        for (key, keep) in FIELDS.into_iter().zip(selected) {
+            if keep {
+                first["nearest"][key] = hit[key].take();
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
@@ -128,7 +266,7 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let (ctx, tag_names) = (&s.ctx, &s.doc.g.tag_names);
     let ext = max_extent(lo, hi);
     let locals: Vec<ink::octree::Local> = targets.iter().map(|(_, tape, _)| ink::octree::Local::new(tape, ctx, lo, ext / 256.0)).collect();
-    let out: Vec<J> = rays
+    let mut out: Vec<J> = rays
         .par_iter()
         .map(|&(o, dir)| {
             let exit = (0..3).filter(|&k| dir[k] != 0.0).map(|k| ((if dir[k] > 0.0 { hi[k] } else { lo[k] }) - o[k]) / dir[k]).fold(f64::INFINITY, f64::min).max(0.0);
@@ -160,6 +298,7 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
         })
         .collect();
     let records = Records::new(a);
+    ray_columns(a, &records, &mut out)?;
     let mut r = match a.get("rays") {
         None => records.picked(out, &[], &[])?.remove(0),
         Some(_) => json!({"rays": records.shape(out, &[])?}),

@@ -5,6 +5,9 @@ pub type ItemBox = (Option<(V3, V3, f64)>, bool, Vec<((f64, f64), (V3, V3))>);
 
 const SWEPT_PIECES: usize = 64;
 
+/// The pieces of a span a shape that reads t is boxed over, each a search of its own.
+const OWN_PIECES: usize = 16;
+
 // A derivative can look still on both sides of a jump without defining a placement at it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldMotion {
@@ -35,13 +38,95 @@ pub fn item_boxes(v: &mut ModelView, items: &[crate::Item]) -> Vec<ItemBox> {
     boxes_of(v, items, &motions)
 }
 
+// Sample a time-only expression once at this instant. Keep the point value
+// and its outward enclosure. Even a singleton must still do real arithmetic
+// next to a fixed parameter. Two expressions can round alike without being
+// equal, so identify the enclosed number by the expression and its input.
+fn sampled(v: &mut ModelView, n: u32) -> Option<u32> {
+    *v.per_body("moment-scalar", n, &[], None, |v| {
+        if v.doc.inexact(&[n], &[]).any() {
+            return None;
+        }
+        let (x, b) = v.placement_entry(n);
+        if !b.is_finite() || !b.contains(x) || [b.lo, b.hi, x].into_iter().any(ink_core::graph::wild) {
+            return None;
+        }
+        let mut fp = ink_core::graph::Fingerprint::default();
+        v.doc.g.fingerprint(&[n], &[], true, fp.str("time-only").f64(v.ctx.t));
+        let c = v.doc.g.within(b.lo, b.hi, x, fp.value() as u64);
+        Some(v.doc.g.real(c))
+    })
+}
+
+// Cut the curve where it first meets space or a parameter. Every cell of
+// the search and every value of a manufacturing allowance share this t.
+pub(crate) fn at_moment(v: &mut ModelView, f: u32) -> u32 {
+    // Rewritten nodes live as long as the graph. Specialize only the load
+    // instant so stepping through time cannot retain a graph per pose.
+    if v.motion.is_some() || v.ctx.t_span.is_some() || v.ctx.t.to_bits() != v.loaded_t.to_bits() {
+        return f;
+    }
+    if !v.doc.g.depends_on_t(f) || needs_speed(&v.doc, f) || ink_kernel::stop::reached() {
+        return f;
+    }
+    *v.per_body("moment-field", f, &[], None, |v| {
+        let g = &v.doc.g;
+        let scalar = |n| g.depends_on_t(n) && g.motion_reads(n).is_empty() && !g.depends_on(n, |w| w != Var::T);
+        let mut roots = Vec::new();
+        for i in g.reachable(&[f]) {
+            if g.depends_on_t(i) && !scalar(i) {
+                let (args, count) = g.nodes[i as usize].children();
+                roots.extend(args[..count].iter().copied().filter(|&n| scalar(n) && matches!(g.nodes[n as usize], Node::Un(..) | Node::Bin(..) | Node::Select(..))));
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let same: HashMap<_, _> = roots.into_iter().take_while(|_| !ink_kernel::stop::reached()).filter_map(|n| Some((n, sampled(v, n)?))).collect();
+        if same.is_empty() { f } else { v.doc.g.replace_equal(f, &same) }
+    })
+}
+
 pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[FieldMotion]) -> Vec<ItemBox> {
     use rayon::prelude::*;
     let mut out: Vec<Option<ItemBox>> = vec![None; items.len()];
     let over = v.motion.map(|span| Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() });
     let mut moving: Vec<(usize, u32, Option<(u32, Sweep)>)> = Vec::new();
+    let mut world = Vec::new();
     let mut turns: HashMap<Xf, Option<TurnBounds>> = HashMap::new();
     for (k, (it, &motion)) in items.iter().zip(motions).enumerate() {
+        // A nominal box can discard a pair before the claim sees its
+        // allowance. Bound affected fields in the world over the full band.
+        if !v.doc.allowances.is_empty() || !v.doc.solves.is_empty() {
+            let f = v.doc.placed_field(it);
+            let bands = claims::banded_reads(v, &[f]);
+            if !bands.is_empty() {
+                let at = at_moment(v, f);
+                // Independent allowances can share one context. A solve's
+                // error and guard still belong to its own set of inputs.
+                if motion == FieldMotion::Still && over.is_none() && bands.iter().all(|b| b.1.is_finite()) && v.doc.solves_read(&[f]).is_empty() {
+                    world.push((k, at));
+                    continue;
+                }
+                let b = over_bands(v, &[f], |v, _| {
+                    if motion == FieldMotion::UnboundedSpeed || v.doc.solves_read(&[f]).iter().any(|&i| v.doc.solves[i].on_t) {
+                        return None;
+                    }
+                    let ctx = Ctx { t_span: v.motion.or(v.ctx.t_span), ..v.ctx.clone() };
+                    // A rigid placement carries the shape's own box, bounded once over the band: the
+                    // world search below ranges every tooth of a turning wheel over the whole span.
+                    if motion == FieldMotion::Moving
+                        && let Some(pieces) = swept_over_band(v, it, f, &ctx)
+                    {
+                        let (lo, hi) = pieces.iter().map(|p| p.1).reduce(ink_core::v3::box_union).expect("pieces");
+                        return Some((true, Some((lo, hi, 0.0)), pieces));
+                    }
+                    v.at_point(ctx, |v| found(v, &[at]).pop()).map(|(whole, bounds)| (whole, bounds, Vec::new()))
+                });
+                let (whole, bounds, pieces) = b.unwrap_or((false, None, Vec::new()));
+                out[k] = Some((bounds, whole, pieces));
+                continue;
+            }
+        }
         out[k] = match motion {
             FieldMotion::Still => match v.item_bounds_checked(it) {
                 Ok((b, whole)) => Some((b, whole, Vec::new())),
@@ -61,17 +146,43 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
             }
         };
     }
-    if let Some(over) = over.filter(|_| !moving.is_empty()) {
+    if let Some(over) = over.as_ref().filter(|_| !moving.is_empty()) {
         let span = over.t_span.expect("over a span");
         let mut bodies: Vec<u32> = moving.iter().filter_map(|m| m.2.as_ref().map(|(s, _)| *s)).collect();
         bodies.sort_unstable();
         bodies.dedup();
-        let own: HashMap<u32, Option<(V3, V3)>> =
-            v.at_point(over.clone(), |v| bodies.iter().copied().zip(found(v, &bodies)).map(|(s, (w, b))| (s, b.filter(|_| w).map(|b| (b.0, b.1)))).collect());
+        // A shape that reads t itself (a belt whose route follows a carriage) has one box over the whole
+        // span only as wide as everywhere it goes, and its height found no closer than that width lets a
+        // search tell: it is boxed over each of a few pieces of the span instead, each its own search.
+        let spans = |reads_t: bool| -> Vec<(f64, f64)> {
+            // A span of one moment is one piece: none is left out, and none is empty.
+            let n = if reads_t && span.0 < span.1 { OWN_PIECES } else { 1 };
+            let at = |i: usize| if i == n { span.1 } else { span.0 + (span.1 - span.0) * i as f64 / n as f64 };
+            (0..n).map(|i| (at(i), at(i + 1))).filter(|s| s.0 < s.1 || n == 1).collect()
+        };
+        let mut own: HashMap<u32, Vec<((f64, f64), Option<(V3, V3)>)>> = HashMap::new();
+        for &s in &bodies {
+            let boxes = spans(v.doc.g.depends_on_t(s))
+                .into_iter()
+                .map(|piece| {
+                    let ctx = Ctx { t: ink_core::eval::span_mid(piece), t_span: Some(piece), ..over.clone() };
+                    (piece, v.at_point(ctx, |v| found(v, &[s]).pop().and_then(|(w, b)| b.filter(|_| w).map(|b| (b.0, b.1)))))
+                })
+                .collect();
+            own.insert(s, boxes);
+        }
         let (g, ctx) = (&v.doc.g, &v.ctx);
-        let pieces: Vec<Option<Vec<((f64, f64), (V3, V3))>>> =
-            moving.par_iter().map(|(_, _, sweep)| sweep.as_ref().and_then(|(s, sweep)| swept(g, ctx, sweep, own[s]?, span, true))).collect();
-        let mut world = Vec::new();
+        let pieces: Vec<Option<Vec<((f64, f64), (V3, V3))>>> = moving
+            .par_iter()
+            .map(|(_, _, sweep)| {
+                let (s, sweep) = sweep.as_ref()?;
+                let mut all = Vec::new();
+                for &(piece, b) in &own[s] {
+                    all.extend(swept(g, ctx, sweep, b?, piece, true)?);
+                }
+                Some(all)
+            })
+            .collect();
         for ((k, f, _), pieces) in moving.iter().zip(pieces) {
             match pieces {
                 Some(pieces) => {
@@ -81,13 +192,33 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 None => world.push((*k, *f)),
             }
         }
+    }
+    if !world.is_empty() {
         let fields: Vec<u32> = world.iter().map(|w| w.1).collect();
-        let boxes = v.at_point(over, |v| found(v, &fields));
+        let boxes = match over {
+            Some(over) => v.at_point(over, |v| found(v, &fields)),
+            None => over_bands(v, &fields, |v, _| Some(found(v, &fields))).unwrap_or_else(|| vec![(false, None); fields.len()]),
+        };
         for ((k, _), (w, b)) in world.into_iter().zip(boxes) {
             out[k] = Some((b, w, Vec::new()));
         }
     }
     out.into_iter().map(|b| b.expect("every item boxed")).collect()
+}
+
+/// A moving item's boxes over the pieces of its span, every banded param it reads ranged over its band
+/// (`over_bands`: `v.ctx` holds them): the shape's own box over the bands, carried by its placement.
+fn swept_over_band(v: &mut ModelView, it: &crate::Item, f: u32, over: &Ctx) -> Option<Vec<((f64, f64), (V3, V3))>> {
+    let span = over.t_span?;
+    let (shape, at) = v.doc.placed.get(&f).map(|p| (p.shape, p.at))?;
+    if v.doc.inexact(&[f], &[]).any() {
+        return None;
+    }
+    // Turn bounds read the bands this item ranges: none is another item's.
+    let sweep = sweep(v, it, &at, over, &mut HashMap::new())?;
+    let (whole, own) = v.at_point(over.clone(), |v| found(v, &[shape]).pop())?;
+    let own = own.filter(|_| whole)?;
+    swept(&v.doc.g, over, &sweep, (own.0, own.1), span, true)
 }
 
 // Placed field reads R^T(p - T), so its solid lies in T + R(q + d) with |d| <= slack * max|q|.

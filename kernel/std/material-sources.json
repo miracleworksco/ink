@@ -288,6 +288,159 @@
       "retrieved": "2026-11-12",
       "sha256": "93bf49f80542098953171c9fb72e4af72505aa8204ae39a4afb97102a69eec05",
       "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "armco-17-4ph": {
+      "title": "ARMCO 17-4 PH Stainless Steel Product Data Bulletin (Euro)",
+      "maker": "Cleveland-Cliffs",
+      "revision": "October 2022",
+      "url": "https://www.aksteel.nl/files/downloads/clf_datasheet_armco_17-4_ph_pdb_euro_102022_89.pdf",
+      "retrieved": "2026-12-09",
+      "sha256": "76f2f2bf15daf3f4c9a3d8a3b3d2037d338e0d0b51edfe87d6fae2ddc8e8be1f",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "concast-c932": {
+      "title": "C93200 continuous cast: Leaded tin bronze",
+      "maker": "Wieland Concast",
+      "revision": "Mechanical properties per ASTM B505/B505M-23",
+      "url": "https://www.concast.com/files/C93200.pdf",
+      "retrieved": "2026-12-09",
+      "sha256": "cf34d762f16c99a338aae60e93c2fbab970764729305f3486a0f057c9c8904e9",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "wood-handbook-ch5": {
+      "title": "Wood Handbook, Chapter 5: Mechanical properties of wood",
+      "maker": "USDA Forest Service, Forest Products Laboratory (C. A. Senalik and B. Farber)",
+      "revision": "FPL-GTR-282, 2021",
+      "url": "https://research.fs.usda.gov/download/treesearch/62244.pdf",
+      "retrieved": "2026-12-09",
+      "sha256": "724c99666ad364c4bd13022b5b1db09bb391166eace37bd920fee1f8d2d23204",
+      "terms": "US Government work; individual factual values with attribution."
+    },
+    "wacker-elastosil": {
+      "title": "Solid and liquid silicone rubber: product overview",
+      "maker": "Wacker Chemie",
+      "revision": "6858en/08.25",
+      "url": "https://www.wacker.com/h/medias/6858-EN.pdf",
+      "retrieved": "2026-12-09",
+      "sha256": "750ebcd50d8501c2f3adbd911249f96ef42c59a006e055c38644fa3a29846f73",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "nationalbronze-841": {
+      "title": "SAE 841 Bronze Bearings (ASTM B438 Grade 1 Type II / MPIF CT-1000-K26)",
+      "maker": "National Bronze Mfg.",
+      "revision": "Undated live maker page",
+      "url": "http://www.nationalbronze.com/sae-841-bronze-bearings.php",
+      "retrieved": "2026-12-10",
+      "sha256": "a7e73875185708d453647ce75f9b44ea048c21a640fc20ba8382c9eb4749a723",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "fst-nbr-nb704816": {
+      "title": "Material Datasheet: 70 NBR NB704816",
+      "maker": "Freudenberg Sealing Technologies",
+      "revision": "Version 03, 25.04.2025",
+      "url": "https://products.fst.com/medialibrary/materialdatasheets/70%20NBR%20NB704816_en.pdf",
+      "retrieved": "2026-12-10",
+      "sha256": "e0240d9f58c2953d7d9af768d563335d84329ce62faa0f84b0a7a150dffc1005",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "parker-v0747-75": {
+      "title": "Material Report KT2156: Evaluation of Parker Compounds V1164-75 and V0747-75",
+      "maker": "Parker O-Ring Division (mirrored by Global O-Ring)",
+      "revision": "11/22/91",
+      "url": "https://www.globaloring.com/wp-content/uploads/2025/07/Parker-V0747-75.pdf",
+      "retrieved": "2026-12-10",
+      "sha256": "73b17b1ffb639ef70a4d08787c5f85f4eb7226b2e42f71062ed8a9a659987521",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "aalco-440c": {
+      "title": "Stainless Steel 1.4125 / 440C Bar Datasheet",
+      "maker": "Aalco Metals",
+      "revision": "EN 10088-3:2005; undated live datasheet",
+      "url": "https://www.aalco.co.uk/datasheets/Stainless-Steel-14125-440C-Bar_312.ashx",
+      "retrieved": "2026-12-10",
+      "sha256": "5476a922ab29c3d7370f8235428d1c5ed3e6dcccdd9a52122eab8c9638a74dfe",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "aalco-420": {
+      "title": "Stainless Steel 1.4021 / 420 Bar Datasheet",
+      "maker": "Aalco Metals",
+      "revision": "EN 10088-3:2005; undated live datasheet",
+      "url": "https://www.aalco.co.uk/datasheets/Stainless-Steel-14021-420-Bar_311.ashx",
+      "retrieved": "2026-12-10",
+      "sha256": "fcda7a21d7b4fc834da31fad189bb5e4249bf8fc2f15489db0b474fae73aeb52",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "ensinger-uhmw": {
+      "title": "TECAFINE PE 1000 natural material data",
+      "maker": "Ensinger",
+      "revision": "Undated live maker page",
+      "url": "https://www.ensingerplastics.com/en-gb/shapes/polyethylene-tecafine-pe-1000-natural",
+      "retrieved": "2026-12-10",
+      "sha256": "819fb3640b34ad9a1bad512bce51fca73d9634d5d7b6888b75a489588d4ae261",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "gfps-pvcu": {
+      "title": "System Specification for PVC-U metric piping systems",
+      "maker": "Georg Fischer Piping Systems",
+      "revision": "April 2023",
+      "url": "https://www.gfps.com/content/dam/gfps/com/specifications/en/gfps-system-specification-pvcu-metric-en.pdf",
+      "retrieved": "2026-12-10",
+      "sha256": "5336230d85e0b2c194f606cfc7fd02bbf4388942882dc7d05d42effa57c6fa80",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "nadca-a383": {
+      "title": "Product Specification Standards for Die Castings, Sec. 3 Table A-3-2 (Aluminum Die Casting Alloys: 383.0 / ADC12)",
+      "maker": "NADCA (mirrored by Auto Cast Inc.)",
+      "revision": "1994",
+      "url": "https://autocastinc.com/wp-content/uploads/2017/05/Aluminum.pdf",
+      "retrieved": "2026-12-10",
+      "sha256": "7ff9c80265458dfa6f339976cc4ce7d975f5a5c12daef00a1a2d312cabff35e2",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "atlas-fr4": {
+      "title": "FR-4 MIL-I-24768/27 Type GEE-F Glass Epoxy Datasheet",
+      "maker": "Atlas Fibre",
+      "revision": "2024",
+      "url": "https://www.atlasfibre.com/wp-content/uploads/2024/07/fr4-datasheet-2024.pdf",
+      "retrieved": "2026-12-10",
+      "sha256": "fc97d11de6e887ce523da05aec45ea107cd0e263c0321ce8fb4b53555b8e0e74",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "ati-316-316l": {
+      "title": "ATI 316, ATI 316L, ATI 317, ATI 317L Technical Data Sheet",
+      "maker": "ATI",
+      "revision": "Version 1, 2014-02-18",
+      "url": "https://www.atimaterials.com/Products/Documents/datasheets/stainless-specialty-steel/austenitic/ati_316_316l_317_317l_tds_en2_v1.pdf",
+      "retrieved": "2026-12-11",
+      "sha256": "4a2045f2c7483c901119d72275fe40b1b40f67f9346369ee763df5c02945194f",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "ati-321": {
+      "title": "ATI 321, ATI 347, ATI 348 Technical Data Sheet",
+      "maker": "ATI",
+      "revision": "Version 1, 2014-02-18",
+      "url": "https://www.atimaterials.com/Products/Documents/datasheets/stainless-specialty-steel/austenitic/ati_321_347_348_tds_en2_v1.pdf",
+      "retrieved": "2026-12-11",
+      "sha256": "e8ca7d86b579200e3e4306a71f7682de7be42fbc8b64170970ae5004ee43b0ed",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "wieland-c510": {
+      "title": "C51000 Continuous cast and drawn",
+      "maker": "Wieland Concast",
+      "revision": "Undated datasheet; mechanical properties cite ASTM B139/B139M-12(2017)",
+      "url": "https://www.concast.com/files/C51000.pdf",
+      "retrieved": "2026-12-11",
+      "sha256": "86e8da4e6449aa5bf1434e9491f0d8f37a529d7aa9645419d39c21937a1f696c",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "ati-316l-product": {
+      "title": "ATI 316L Austenitic Stainless Steel",
+      "maker": "ATI",
+      "revision": "Undated manufacturer product data",
+      "url": "https://www.atimaterials.com/Products/ati-316l",
+      "retrieved": "2026-12-05",
+      "sha256": "c43d25ae41db923bd4af8a5e947c72bfe654de3f1c4f78742fe6c0d3d0500ffa",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
     }
   },
   "materials": {
@@ -635,7 +788,8 @@
     },
     "pom-c-tecaform-ah-stock": {
       "aliases": [
-        "pom"
+        "pom",
+        "acetal"
       ],
       "condition": "Ensinger TECAFORM AH natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.",
       "properties": {
@@ -1485,6 +1639,415 @@
           "kind": "unsourced",
           "source": null,
           "note": "Legacy physical reference value; no qualifying source located."
+        }
+      }
+    },
+    "stainless-17-4ph-h1025-bar": {
+      "aliases": [
+        "stainless-17-4ph",
+        "17-4ph"
+      ],
+      "condition": "Cleveland-Cliffs ARMCO 17-4 PH (UNS S17400) bar, Condition H1025, up to 200 mm (8 in). Yield is the bulletin's minimum acceptable for material specifications (Table 3). Density is the H900 value (H1025 is not tabulated; H1075 is 7.81 g/cm3); k is the lowest tabulated temperature, 149 C, H900.",
+      "properties": {
+        "E": {
+          "source": "armco-17-4ph",
+          "kind": "typical",
+          "note": "Table 7, H1025 modulus in tension, 201 GPa (29 Mpsi)."
+        },
+        "nu": {
+          "source": "armco-17-4ph",
+          "kind": "typical",
+          "note": "Poisson's ratio stated beside Table 8."
+        },
+        "density": {
+          "source": "armco-17-4ph",
+          "kind": "typical",
+          "note": "Table 17, H900 7.80 g/cm3; H1025 not tabulated, H1075 7.81 g/cm3."
+        },
+        "yield": {
+          "source": "armco-17-4ph",
+          "kind": "specification minimum",
+          "note": "Table 3, H1025 bar up to 200 mm, 0.2% YS 1000 MPa (145 ksi)."
+        },
+        "k": {
+          "source": "armco-17-4ph",
+          "kind": "typical",
+          "note": "Table 17, H900 at 149 C, the lowest tabulated temperature."
+        },
+        "capacity": {
+          "source": "armco-17-4ph",
+          "kind": "typical",
+          "note": "Table 17, 0-100 C, Conditions A and H900."
+        }
+      }
+    },
+    "bronze-c93200-continuous-cast": {
+      "aliases": [
+        "bronze",
+        "c932",
+        "bearing-bronze"
+      ],
+      "condition": "Wieland Concast C93200 (SAE 660) continuous-cast bearing bronze, ASTM B505/B505M-23. Yield is minimum at 0.5% extension under load, not 0.2% proof stress. Physical values are maker references at 20 C; nu remains absent: no qualifying source located.",
+      "properties": {
+        "E": {
+          "source": "concast-c932",
+          "kind": "typical",
+          "note": "Physical properties, modulus of elasticity in tension 100000 MPa (14500 ksi)."
+        },
+        "density": {
+          "source": "concast-c932",
+          "kind": "typical",
+          "note": "Physical properties, 8.91 g/cm3 at 20 C."
+        },
+        "yield": {
+          "source": "concast-c932",
+          "kind": "specification minimum",
+          "note": "Mechanical properties per ASTM B505/B505M-23, 138 MPa (20 ksi) at 0.5% extension under load."
+        },
+        "k": {
+          "source": "concast-c932",
+          "kind": "typical",
+          "note": "Physical properties, 20 C."
+        },
+        "capacity": {
+          "source": "concast-c932",
+          "kind": "typical",
+          "note": "Physical properties, 20 C (the source prints the unit as J/kg)."
+        }
+      }
+    },
+    "walnut-black-12pct-mc": {
+      "aliases": [
+        "walnut",
+        "black-walnut"
+      ],
+      "condition": "Black walnut (Juglans nigra), small clear specimens at 12% moisture content, USDA FPL Wood Handbook (FPL-GTR-282) Table 5-3a. Wood is orthotropic: E is the static-bending modulus along the grain. Density is specific gravity 0.55 (ovendry weight, volume at 12% MC) times 1.12 for the water held at 12% MC. No strength: clear-wood averages are not lumber allowables. nu, k and capacity are absent: not in the source.",
+      "properties": {
+        "E": {
+          "source": "wood-handbook-ch5",
+          "kind": "typical",
+          "note": "Table 5-3a, walnut black, 12%, modulus of elasticity 11600 MPa (static bending, along grain)."
+        },
+        "density": {
+          "source": "wood-handbook-ch5",
+          "kind": "typical",
+          "note": "Table 5-3a, walnut black, 12%, specific gravity 0.55 x 1.12 (moisture) x 1000 kg/m3."
+        }
+      }
+    },
+    "silicone-vmq-elastosil-r401-60s": {
+      "aliases": [
+        "silicone"
+      ],
+      "condition": "Wacker ELASTOSIL R 401/60 S solid silicone rubber (VMQ), 60 Shore A, cured with curing agent E; listed for BfR XV and FDA 21 CFR 177.2600 food contact. Density is the maker's guide value. E is UNSOURCED: estimated from the 60 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.",
+      "properties": {
+        "E": {
+          "kind": "unsourced",
+          "source": null,
+          "note": "Gent's Shore A relation at the source's 60 Shore A; no measured small-strain modulus located."
+        },
+        "density": {
+          "source": "wacker-elastosil",
+          "kind": "typical",
+          "note": "Solid silicone rubber table, R 401/60 S specific gravity 1.15 (ISO 1183-1A)."
+        }
+      }
+    },
+    "pa6-tecamid6-stock": {
+      "aliases": [
+        "nylon-pa6",
+        "pa6"
+      ],
+      "condition": "Ensinger TECAMID 6 natural, extruded PA 6 machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.",
+      "properties": {
+        "E": {
+          "source": "ensinger-manual",
+          "kind": "typical",
+          "note": "p90; tensile modulus DIN EN ISO 527-2."
+        },
+        "density": {
+          "source": "ensinger-manual",
+          "kind": "typical",
+          "note": "p90; density DIN EN ISO 1183."
+        },
+        "yield": {
+          "source": "ensinger-manual",
+          "kind": "datasheet typical",
+          "note": "p90; tensile strength at yield DIN EN ISO 527-2; maker explicitly says these are not minimum values."
+        },
+        "k": {
+          "source": "ensinger-manual",
+          "kind": "typical",
+          "note": "p90; ISO 22007-4:2008."
+        },
+        "capacity": {
+          "source": "ensinger-manual",
+          "kind": "typical",
+          "note": "p90; ISO 22007-4:2008; specific heat 1.6 J/g K converted to J/kg K."
+        }
+      }
+    },
+    "bronze-sae841-sintered": {
+      "aliases": [
+        "bronze-sae841",
+        "sae-841-bronze",
+        "sintered-bronze-841"
+      ],
+      "condition": "National Bronze SAE 841 (ASTM B438 Grade 1 Type II / MPIF CT-1000-K26) oil-impregnated sintered bronze, 19% min oil porosity by volume. Density is the midpoint of the 6.4-6.8 g/cm3 specification range. E is UNSOURCED: no primary elastic modulus in source. No tensile yield supplied.",
+      "properties": {
+        "E": {
+          "kind": "unsourced",
+          "source": null,
+          "note": "Typical porous sintered Cu-10Sn reference; no primary modulus in source."
+        },
+        "density": {
+          "source": "nationalbronze-841",
+          "kind": "typical",
+          "note": "Midpoint of 6.4-6.8 g/cm3 range for SAE 841 / ASTM B438 Grade 1 Type II."
+        }
+      }
+    },
+    "nbr-fst-nb704816": {
+      "aliases": [
+        "nbr",
+        "buna-n",
+        "nitrile-rubber"
+      ],
+      "condition": "Freudenberg Sealing Technologies 70 NBR NB704816 sulfur-cured black nitrile rubber (NBR), 70 +/- 5 Shore A, laboratory 2 mm sheet test pieces. Density is typical ISO 2781 A at 23 C (nominal range 1.23 +/- 0.03 g/cm3). E is UNSOURCED: estimated from 70 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.",
+      "properties": {
+        "E": {
+          "kind": "unsourced",
+          "source": null,
+          "note": "Gent's Shore A relation at the source's 70 Shore A; no measured small-strain modulus located."
+        },
+        "density": {
+          "source": "fst-nbr-nb704816",
+          "kind": "typical",
+          "note": "Physical properties table, ISO 2781 A at 23 C, 1.23 +/- 0.03 g/cm3."
+        }
+      }
+    },
+    "fkm-parker-v0747-75": {
+      "aliases": [
+        "fkm",
+        "viton",
+        "fluoroelastomer"
+      ],
+      "condition": "Parker O-Ring Division V0747-75 fluorocarbon elastomer (FKM / Viton), 75 +/- 5 Shore A, ASTM D2000 M2HK810 platens (Report KT2156). Density is specific gravity 1.83 +/- 0.02. E is UNSOURCED: estimated from 75 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.",
+      "properties": {
+        "E": {
+          "kind": "unsourced",
+          "source": null,
+          "note": "Gent's Shore A relation at the source's 75 Shore A; no measured small-strain modulus located."
+        },
+        "density": {
+          "source": "parker-v0747-75",
+          "kind": "typical",
+          "note": "Report KT2156 original physicals, 0747-75 platens, specific gravity 1.83 +/- 0.02."
+        }
+      }
+    },
+    "stainless-440c-bar": {
+      "aliases": [
+        "stainless-440c",
+        "ss440c"
+      ],
+      "condition": "Aalco EN 1.4125 / AISI 440C (UNS S44004) martensitic stainless steel bar, EN 10088-3:2005 up to 100 mm. Physical constants are typical reference values. No yield supplied: proof stress varies widely with heat treatment (448-1900 MPa).",
+      "properties": {
+        "E": {
+          "source": "aalco-440c",
+          "kind": "typical",
+          "note": "Physical properties table, modulus of elasticity 200 GPa."
+        },
+        "density": {
+          "source": "aalco-440c",
+          "kind": "typical",
+          "note": "Physical properties table, density 7.65 g/cm3."
+        },
+        "k": {
+          "source": "aalco-440c",
+          "kind": "typical",
+          "note": "Physical properties table, thermal conductivity 24.2 W/m K."
+        }
+      }
+    },
+    "stainless-420-bar": {
+      "aliases": [
+        "stainless-420",
+        "ss420"
+      ],
+      "condition": "Aalco EN 1.4021 / AISI 420 martensitic stainless steel bar, EN 10088-3:2005 up to 160 mm. Physical constants are typical reference values. No yield supplied: proof stress depends on heat-treated temper (500-600 MPa range).",
+      "properties": {
+        "E": {
+          "source": "aalco-420",
+          "kind": "typical",
+          "note": "Physical properties table, modulus of elasticity 200 GPa."
+        },
+        "density": {
+          "source": "aalco-420",
+          "kind": "typical",
+          "note": "Physical properties table, density 7.75 g/cm3."
+        },
+        "k": {
+          "source": "aalco-420",
+          "kind": "typical",
+          "note": "Physical properties table, thermal conductivity 24.9 W/m K."
+        }
+      }
+    },
+    "uhmw-pe-tecafine-pe1000-stock": {
+      "aliases": [
+        "uhmw-pe",
+        "uhmw"
+      ],
+      "condition": "Ensinger TECAFINE PE 1000 natural, unfilled ultra-high-molecular-weight polyethylene (PE-UHMW) machined stock shapes. Datasheet values, not valid for prints.",
+      "properties": {
+        "E": {
+          "source": "ensinger-uhmw",
+          "kind": "typical",
+          "note": "DIN EN ISO 527-1 tensile modulus."
+        },
+        "density": {
+          "source": "ensinger-uhmw",
+          "kind": "typical",
+          "note": "ISO 1183 density 0.93 g/cm3."
+        },
+        "yield": {
+          "source": "ensinger-uhmw",
+          "kind": "datasheet typical",
+          "note": "DIN EN ISO 527-1 tensile strength at yield; no guaranteed minimum."
+        }
+      }
+    },
+    "pvc-u-gfps-pipe": {
+      "aliases": [
+        "pvc",
+        "rigid-pvc",
+        "pvc-u"
+      ],
+      "condition": "Georg Fischer Piping Systems unplasticized polyvinyl chloride (PVC-U / rigid PVC) piping material per EN ISO 15493. E is the specification's >2400 N/mm2 threshold (EN ISO 527-1). No yield supplied.",
+      "properties": {
+        "E": {
+          "source": "gfps-pvcu",
+          "kind": "typical",
+          "note": "Section 2.2, tensile E-modulus >2400 N/mm2 (EN ISO 527-1)."
+        },
+        "density": {
+          "source": "gfps-pvcu",
+          "kind": "typical",
+          "note": "Section 2.2, density 1.38 g/cm3 (ISO 1183-1)."
+        }
+      }
+    },
+    "aluminum-adc12-die-cast": {
+      "aliases": [
+        "aluminum-adc12",
+        "adc12",
+        "aluminum-a383"
+      ],
+      "condition": "NADCA ANSI/AA 383.0 (JIS H 5302 ADC12 equivalent) aluminum die casting alloy, Table A-3-2 typical as-cast values for separately die-cast specimens, not cut from production castings.",
+      "properties": {
+        "E": {
+          "source": "nadca-a383",
+          "kind": "typical",
+          "note": "Table A-3-2, Young's modulus 71 GPa (10.3 Mpsi)."
+        },
+        "nu": {
+          "source": "nadca-a383",
+          "kind": "typical",
+          "note": "Table A-3-2, Poisson's ratio 0.33."
+        },
+        "density": {
+          "source": "nadca-a383",
+          "kind": "typical",
+          "note": "Table A-3-2, density 2.74 g/cm3 (0.099 lb/in3)."
+        },
+        "yield": {
+          "source": "nadca-a383",
+          "kind": "datasheet typical",
+          "note": "Table A-3-2, typical 0.2% offset yield strength 150 MPa (22 ksi) on separately die-cast bars."
+        },
+        "k": {
+          "source": "nadca-a383",
+          "kind": "typical",
+          "note": "Table A-3-2, thermal conductivity 96.2 W/m K."
+        },
+        "capacity": {
+          "source": "nadca-a383",
+          "kind": "typical",
+          "note": "Table A-3-2, specific heat 963 J/kg C."
+        }
+      }
+    },
+    "g10-fr4-atlas-laminate": {
+      "aliases": [
+        "g10-fr4",
+        "fr4",
+        "garolite-g10"
+      ],
+      "condition": "Atlas Fibre FR-4 (MIL-I-24768/27 Type GEE-F / NEMA G-10/FR-4) woven fiberglass epoxy laminate. Orthotropic thermoset composite: density is specific gravity 1.85; E is UNSOURCED typical laminate flexural modulus (~2.7 Mpsi); brittle fracture strengths are not isotropic yield.",
+      "properties": {
+        "E": {
+          "kind": "unsourced",
+          "source": null,
+          "note": "Typical NEMA G-10/FR-4 flexural modulus (~2.7 Mpsi); source does not tabulate E."
+        },
+        "density": {
+          "source": "atlas-fr4",
+          "kind": "typical",
+          "note": "Physical data table, specific gravity 1.85."
+        }
+      }
+    },
+    "stainless-316-ati": {
+      "aliases": [
+        "stainless-316"
+      ],
+      "condition": "ATI 316 (UNS S31600) austenitic stainless steel.",
+      "properties": {
+        "density": {
+          "source": "ati-316-316l",
+          "kind": "typical",
+          "note": "p7, Physical Properties, density 8.027 g/cm3."
+        }
+      }
+    },
+    "stainless-316l-ati": {
+      "aliases": [
+        "stainless-316l"
+      ],
+      "condition": "ATI 316L (UNS S31603) low-carbon austenitic stainless steel.",
+      "properties": {
+        "density": {
+          "source": "ati-316l-product",
+          "kind": "typical",
+          "note": "UNS S31603 product data, Density table, 8.03 g/cm3."
+        }
+      }
+    },
+    "stainless-321-ati": {
+      "aliases": [
+        "stainless-321"
+      ],
+      "condition": "ATI 321 (UNS S32100) titanium-stabilized austenitic stainless steel.",
+      "properties": {
+        "density": {
+          "source": "ati-321",
+          "kind": "typical",
+          "note": "p4, Density table, ATI 321 row, 7.92 g/cm3."
+        }
+      }
+    },
+    "bronze-c51000-wieland": {
+      "aliases": [
+        "bronze-c51000"
+      ],
+      "condition": "Wieland Concast C51000 phosphor bronze, continuous cast and drawn.",
+      "properties": {
+        "density": {
+          "source": "wieland-c510",
+          "kind": "typical",
+          "note": "p4, Physical Properties table, density 8.86 g/cm3 at 20 C."
         }
       }
     }

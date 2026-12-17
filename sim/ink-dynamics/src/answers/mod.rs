@@ -1,10 +1,15 @@
 mod bounded;
 mod bounded_couplings;
 mod bounded_drives;
+mod closed_loops;
 mod couplings;
 mod drive_balance;
 mod effort;
+mod loaded;
+mod parallel_meshes;
+mod parallel_share;
 mod reactions;
+mod shaft_coupling;
 mod simulation;
 mod spin_band;
 mod springs;

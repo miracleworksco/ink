@@ -4,11 +4,27 @@ use ink_core::V3;
 use ink_core::eval::Ctx;
 use ink_core::graph::{BinOp, UnOp};
 use ink_core::interval::{I, add_o, add_up, bin, mag, mul_o, mul_up, sqrt_up, sub_o};
-use ink_core::tape::Tape;
 use ink_kernel::query;
 use ink_kernel::rigid::Rigid;
 
-pub fn candidate_pairs(bounds: &[Option<(V3, V3, f64)>], whole: &[bool], over: &[Vec<((f64, f64), (V3, V3))>], kinds: &[&[bool]]) -> (Vec<(usize, usize)>, usize, Vec<usize>) {
+/// The pairs whose boxes meet (every pair with a part that has none), the pairs apart by box, and of those the pairs apart
+/// among each of `kinds`. None where the time limit passed first: the sweep looks every `STOP_EVERY` steps, so boxes
+/// that all meet stop it before it makes the square of the parts in pairs.
+pub fn candidate_pairs(
+    bounds: &[Option<(V3, V3, f64)>],
+    whole: &[bool],
+    over: &[Vec<((f64, f64), (V3, V3))>],
+    kinds: &[&[bool]],
+) -> Option<(Vec<(usize, usize)>, usize, Vec<usize>)> {
+    use ink_kernel::stop::reached;
+    let mut steps = 0usize;
+    let mut stopped = || {
+        steps += 1;
+        steps.is_multiple_of(STOP_EVERY) && reached()
+    };
+    if reached() {
+        return None;
+    }
     let throughout: Vec<[((f64, f64), (V3, V3)); 1]> = bounds.iter().map(|b| [((f64::NEG_INFINITY, f64::INFINITY), b.map_or(([0.0; 3], [0.0; 3]), |b| (b.0, b.1)))]).collect();
     let pieces = |i: usize| -> &[((f64, f64), (V3, V3))] { over.get(i).filter(|p| !p.is_empty()).map_or(&throughout[i], |p| p) };
     let moves = |i: usize| over.get(i).is_some_and(|p| !p.is_empty());
@@ -18,6 +34,9 @@ pub fn candidate_pairs(bounds: &[Option<(V3, V3, f64)>], whole: &[bool], over: &
     for (k, &i) in order.iter().enumerate() {
         let bi = bounds[i].unwrap();
         for &j in &order[k + 1..] {
+            if stopped() {
+                return None;
+            }
             let bj = bounds[j].unwrap();
             if bj.0[0] > bi.1[0] {
                 break;
@@ -33,13 +52,25 @@ pub fn candidate_pairs(bounds: &[Option<(V3, V3, f64)>], whole: &[bool], over: &
     let among = kinds.iter().map(|k| apart_among(k)).collect();
     for i in (0..bounds.len()).filter(|&i| !whole[i]) {
         for j in (0..bounds.len()).filter(|&j| j != i && !(whole[j] && bounds[j].is_none())) {
+            if stopped() {
+                return None;
+            }
             candidates.push((i.min(j), i.max(j)));
         }
     }
+    if reached() {
+        return None;
+    }
     candidates.sort();
     candidates.dedup();
-    (candidates, boxed_apart, among)
+    if reached() {
+        return None;
+    }
+    Some((candidates, boxed_apart, among))
 }
+
+/// Steps of the sweep between looks at the time limit: a look reads the clock, a step is a compare.
+const STOP_EVERY: usize = 1 << 12;
 
 pub const FRAME_SHARE: f64 = 1.0 / (1u64 << 20) as f64;
 
@@ -85,11 +116,34 @@ impl Framed {
     }
 }
 
+impl Xf {
+    pub(crate) fn entries(&self) -> [u32; 12] {
+        std::array::from_fn(|j| if j < 9 { self.r[j / 3][j % 3] } else { self.t[j - 9] })
+    }
+
+    pub(crate) fn motion_sensitive_fractions(&self, doc: &Doc) -> bool {
+        doc.g.motion_sensitive_fractions(self.r.as_flattened()) || doc.g.motion_sensitive_fractions(&self.t)
+    }
+}
+
+// Recomposition alone does not guarantee numerical equality. A folded
+// fraction beside a moving coefficient can regain its exact value.
+pub(crate) fn factors(doc: &mut Doc, f: u32, local: &Xf, parent: &Xf, world: Xf) -> bool {
+    doc.compose(local, parent) == world && !local.motion_sensitive_fractions(doc) && !doc.g.motion_sensitive_fractions(&[f])
+}
+
+pub(crate) fn factors_over(doc: &mut Doc, f: u32, local: &Xf, parent: &Xf, world: Xf, over: &Ctx) -> bool {
+    let composed = doc.compose(local, parent);
+    (composed == world || ink_kernel::rigid::same_entries_over(&doc.g, &composed.entries(), &world.entries(), over))
+        && !local.motion_sensitive_fractions(doc)
+        && !doc.g.motion_sensitive_fractions(&[f])
+}
+
 pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol: f64) -> Option<Framed> {
     if !(tol > 0.0) {
         return None;
     }
-    let mut k = a.links.iter().zip(&b.links).take_while(|(x, y)| x.path == y.path).count();
+    let mut k = a.links.iter().zip(&b.links).take_while(|(x, y)| x.path == y.path && x.at == y.at).count();
     let mut ends = Vec::with_capacity(zones.len());
     for &(f, end) in zones {
         let (it, m) = [a, b].into_iter().find_map(|it| it.links.iter().position(|l| l.path == end).map(|m| (it, m + 1)))?;
@@ -100,27 +154,76 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     let id = v.doc.identity();
     let mut s = fold(&mut v.doc, id, &a.links[..k]);
     let mut fields: Vec<(u32, Xf, Xf)> = Vec::with_capacity(2 + ends.len());
-    for it in [a, b] {
-        let (_, w) = it.instance.as_ref()?;
-        let q = fold(&mut v.doc, id, &it.links[k..]);
-        fields.push((it.shape, q, *w));
+    let mut sibling = false;
+    if v.motion.is_some()
+        && a.links.len() > k
+        && b.links.len() > k
+        && ends.iter().all(|(_, _, m)| *m > k)
+        && let Some(last) = crate::motion::riding::common_frame(&mut v.doc, &a.links[k], &b.links[k])
+        && crate::claims::reads_t(v, &last.entries())
+        && let (Some(off_a), Some(off_b)) = (v.doc.frame_offset(&last, &a.links[k].at), v.doc.frame_offset(&last, &b.links[k].at))
+    {
+        s = v.doc.compose(&last, &s);
+        for (it, off) in [(a, off_a), (b, off_b)] {
+            let (_, w) = it.instance.as_ref()?;
+            let q = fold(&mut v.doc, off, &it.links[k + 1..]);
+            fields.push((it.shape, q, *w));
+        }
+        for &(f, it, m) in &ends {
+            let off = if std::ptr::eq(it, a) { off_a } else { off_b };
+            let q = fold(&mut v.doc, off, &it.links[k + 1..m]);
+            let w = fold(&mut v.doc, id, &it.links[..m]);
+            fields.push((f, q, w));
+        }
+        sibling = true;
     }
-    for &(f, it, m) in &ends {
-        let q = fold(&mut v.doc, id, &it.links[k..m]);
-        let w = fold(&mut v.doc, id, &it.links[..m]);
-        fields.push((f, q, w));
+    if !sibling {
+        for it in [a, b] {
+            let (_, w) = it.instance.as_ref()?;
+            let q = fold(&mut v.doc, id, &it.links[k..]);
+            fields.push((it.shape, q, *w));
+        }
+        for &(f, it, m) in &ends {
+            let q = fold(&mut v.doc, id, &it.links[k..m]);
+            let w = fold(&mut v.doc, id, &it.links[..m]);
+            fields.push((f, q, w));
+        }
     }
+    // Cancel the carrier before rounding an anchor. For W = S Q, pulling the
+    // world field back through S gives Q^T(p - t_Q) exactly when S is an
+    // isometry. Check the actual composed graph for every operand, including
+    // contact zones. A common path alone says nothing about a joint below it.
+    let carrier = s.entries();
+    let scope = crate::validity::scope(v);
+    let varies = |v: &ModelView, roots: &[u32]| (v.motion.is_some() && crate::claims::reads_t(v, roots)) || !v.ranged_reads(roots).is_empty();
+    let shared = (k > 0 || sibling)
+        && varies(v, &carrier)
+        && !carrier.iter().any(|&n| v.doc.g.depends_on_spatial(n))
+        && !v.doc.solves_read(&carrier).iter().any(|&i| v.doc.solves[i].on_t)
+        && v.refusal(&carrier).is_none()
+        && !s.motion_sensitive_fractions(&v.doc)
+        && fields.iter().all(|&(f, q, w)| !varies(v, &[f]) && !varies(v, &q.entries()) && factors_over(&mut v.doc, f, &q, &s, w, &scope))
+        && v.doc.isometry_over(&s, &scope);
+    // Run the usual anchor selection and error accounting inside the carrier
+    // so repeated pairs still share a proof. Keep S to map witnesses back.
+    let outer = if shared {
+        for (_, q, w) in &mut fields {
+            *w = *q;
+        }
+        std::mem::replace(&mut s, id)
+    } else {
+        id
+    };
     if let Some((n, q)) = anchored(v, [a, b], &fields, tol) {
         s = v.doc.compose(&fields[n].1, &s);
         for (f, q) in fields.iter_mut().zip(q) {
             f.1 = q;
         }
     }
-    if s == id {
+    if s == id && outer == id {
         return None;
     }
-    let entries_of = |x: &Xf| -> [u32; 12] { std::array::from_fn(|j| if j < 9 { x.r[j / 3][j % 3] } else { x.t[j - 9] }) };
-    let moving = v.motion.filter(|&span| crate::claims::moves(v, &entries_of(&s), span));
+    let moving = v.motion.filter(|&span| crate::claims::moves(v, &s.entries(), span));
     let mut items = [(0, ([0.0; 3], [0.0; 3], 0.0)); 2];
     for (n, it) in [a, b].into_iter().enumerate() {
         let (body, _) = it.instance.as_ref()?;
@@ -139,14 +242,11 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
         let z = v.doc.warped(*f, q);
         zone = Some(zone.map_or(z, |u| v.doc.g.min(u, z)));
     }
-    let bound = |v: &ModelView, n: u32| -> Option<I> {
-        let e = match v.doc.g.as_const(n) {
-            Some(c) => I::point(c),
-            None => ink_core::eval::eval_interval(&Tape::new(&v.doc.g, n), &v.ctx, [I::ENTIRE; 3], None),
-        };
+    let bound = |v: &mut ModelView, n: u32| -> Option<I> {
+        let e = v.placement_entry(n).1;
         (e.lo.is_finite() && e.hi.is_finite()).then_some(e)
     };
-    let read = |v: &ModelView, x: &Xf| -> Option<([[I; 3]; 3], [I; 3])> {
+    let read = |v: &mut ModelView, x: &Xf| -> Option<([[I; 3]; 3], [I; 3])> {
         let mut r = [[I::point(0.0); 3]; 3];
         let mut t = [I::point(0.0); 3];
         for i in 0..3 {
@@ -158,19 +258,20 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
         Some((r, t))
     };
     let (rs, ts) = read(v, &s)?;
-    let scope = match moving {
-        Some(span) => Ctx { t_span: Some(span), ..v.ctx.clone() },
-        None => v.ctx.clone(),
+    // A carrier moving over a span needs its own bound, beyond this pose.
+    let scope = moving.map(|span| Ctx { t_span: Some(span), ..v.ctx.clone() });
+    let turn = match &scope {
+        Some(over) => ink_kernel::rigid::turn_bounds(&v.doc.g, &s.r, over)?,
+        None => v.placement_turn(&s)?,
     };
-    let turn = ink_kernel::rigid::turn_bounds(&v.doc.g, &s.r, &scope)?;
     let grow = 2.0 * tol;
     let far: V3 = std::array::from_fn(|d| sub_o(I::point(region.0[d]), I::point(grow)).lo.abs().max(add_o(I::point(region.1[d]), I::point(grow)).hi.abs()));
     let least = |skew: f64| sub_o(I::point(1.0), I::point(skew)).lo.max(0.0).sqrt().next_down();
     let mut error = 0.0f64;
     for (_, q, w) in &fields {
-        let skew = ink_kernel::rigid::turn_bounds(&v.doc.g, &q.r, &v.ctx)?.skew;
-        let (m, d): ([I; 9], [I; 3]) = match moving {
-            Some(_) => ink_kernel::rigid::frame_delta(&v.doc.g, &scope, &entries_of(&s), &entries_of(q), &entries_of(w))?,
+        let skew = v.placement_turn(q)?.skew;
+        let (m, d): ([I; 9], [I; 3]) = match &scope {
+            Some(over) => ink_kernel::rigid::frame_delta(&v.doc.g, over, &s.entries(), &q.entries(), &w.entries())?,
             None => {
                 let ((rq, tq), (rw, tw)) = (read(v, q)?, read(v, w)?);
                 let d = std::array::from_fn(|i| (0..3).fold(I::point(0.0), |d, k| add_o(add_o(d, mul_o(rw[k][i], sub_o(ts[k], tw[k]))), mul_o(rq[k][i], tq[k]))));
@@ -202,13 +303,14 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     if !(det.lo > 0.0 && stretch.0 > 0.0 && mul_up(stretch.1, add_up(Framed::asked(tol), error)) <= tol) {
         return None;
     }
+    let world = v.doc.compose(&s, &outer);
+    let (rs, ts) = if shared { read(v, &world)? } else { (rs, ts) };
     let mut entries = [I::point(0.0); 12];
     for i in 0..3 {
         entries[3 * i..3 * i + 3].copy_from_slice(&rs[i]);
         entries[9 + i] = ts[i];
     }
-    let num = |n: u32| v.doc.scalar(n, &v.ctx);
-    let at = Rigid::from_entries(std::array::from_fn(|j| if j < 9 { num(s.r[j / 3][j % 3]) } else { num(s.t[j - 9]) }));
+    let at = Rigid::from_entries(world.entries().map(|n| v.placement_entry(n).0));
     Some(Framed { items, zone, region, at, entries, error, stretch, det, exact_turn: turn.skew == 0.0 })
 }
 
@@ -223,7 +325,7 @@ fn anchored(v: &mut ModelView, ends: [&Item; 2], fields: &[(u32, Xf, Xf)], tol: 
     let extent = |(lo, hi): (V3, V3)| query::max_extent(lo, hi);
     let n = usize::from(extent(boxes[1]) < extent(boxes[0]));
     v.local_at(bodies[n], &fields[n].1)?;
-    let nums: Vec<Rigid> = fields.iter().map(|(_, q, _)| v.numbers(q)).collect::<Option<_>>()?;
+    let nums: Vec<Rigid> = fields.iter().map(|(_, q, _)| v.placement_numbers(q)).collect::<Option<_>>()?;
     let anchor = nums[n];
     let (lo, hi) = boxes[n];
     let reach = lo.iter().chain(&hi).fold(tol, |m, x| m.max(x.abs()));

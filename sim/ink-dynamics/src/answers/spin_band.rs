@@ -1,4 +1,4 @@
-use super::{claims_at_moment, every_claim_at, model, reacting};
+use super::{claims_at_moment, every_claim_at, model, near, reacting};
 use ink_lang::claims::Status;
 
 const BEARING: &str = r#"(import "../tests/fixtures/dynamics/bearing.ink" as brg)"#;
@@ -124,23 +124,26 @@ fn a_gear_meshs_tooth_forces_and_loss_carry_an_unround_wheels_band() {
     }
 }
 
+const HOLED_COLLAR: &str = "(subtract (move (cylinder-z 15 8) 0 0 150) (move (cylinder-z 4 10) 9 0 150))";
+
+fn unround_screw(eff: &str, motion: &str, push: f64, span: &str, collar: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 {span})
+        (body screw (shape (min (move (cylinder-z 4 200) 0 0 100) {collar})) (attr density 7.85g/cm3))
+        (body nut (shape (subtract (cylinder-z 11 15) (cylinder-z 4.2 20))) (attr density 7.85g/cm3))
+        (assembly (lift (s 0))
+          (instance screw screw (at) (turn z (* 45 s)))
+          (instance nut nut (at (move 0 0 60)) (slide z s) (effort-limits -500N 500N))
+          (relate screw nut (lead-screw 8{eff})))
+        (assembly root (instance z (lift {motion})))
+        (load push root/z/nut (force 0 0 {push}N))"#
+    )
+}
+
 #[test]
 fn a_lead_screws_thrust_and_loss_carry_an_unround_screws_band() {
-    let src = |motion: &str, push: f64| {
-        format!(
-            r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 0.2s)
-            (body screw (shape (min (move (cylinder-z 4 200) 0 0 100) (subtract (move (cylinder-z 15 8) 0 0 150) (move (cylinder-z 4 10) 9 0 150)))) (attr density 7.85g/cm3))
-            (body nut (shape (subtract (cylinder-z 11 15) (cylinder-z 4.2 20))) (attr density 7.85g/cm3))
-            (assembly (lift (s 0))
-              (instance screw screw (at) (turn z (* 45 s)))
-              (instance nut nut (at (move 0 0 60)) (slide z s) (effort-limits -500N 500N))
-              (relate screw nut (lead-screw 8 0.85 0.7)))
-            (assembly root (instance z (lift {motion})))
-            (load push root/z/nut (force 0 0 {push}N))"#
-        )
-    };
     for (motion, push) in [("(* 400 (/ t 1s) (/ t 1s))", -20.0), ("(* 400 (/ t 1s) (/ t 1s))", 20.0), ("(* 200 (/ t 1s))", 0.0)] {
-        let (used, used_t) = oracle(&src(motion, push), &["root/z/screw", "root/z/nut"], 4, 97);
+        let (used, used_t) = oracle(&unround_screw(" 0.85 0.7", motion, push, "0.2s", HOLED_COLLAR), &["root/z/screw", "root/z/nut"], 4, 97);
         assert!(used > 0.0 && used_t > 0.0, "a band that is used: {motion} {push}");
     }
 }
@@ -259,29 +262,15 @@ fn couplings_giving_no_efficiency_pass_power_over_the_whole_band_read_at_rest() 
             }
         }
     }
-    let screw = |motion: &str, push: f64, span: &str, collar: &str| {
-        format!(
-            r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 {span})
-            (body screw (shape (min (move (cylinder-z 4 200) 0 0 100) {collar})) (attr density 7.85g/cm3))
-            (body nut (shape (subtract (cylinder-z 11 15) (cylinder-z 4.2 20))) (attr density 7.85g/cm3))
-            (assembly (lift (s 0))
-              (instance screw screw (at) (turn z (* 45 s)))
-              (instance nut nut (at (move 0 0 60)) (slide z s) (effort-limits -500N 500N))
-              (relate screw nut (lead-screw 8)))
-            (assembly root (instance z (lift {motion})))
-            (load push root/z/nut (force 0 0 {push}N))"#
-        )
-    };
     for (motion, drag) in [(SPIN_UP, -2000.0), (SPIN_UP, 2000.0), (STEADY, 0.0)] {
         oracle(&unround_gear(motion, drag, None), &["root/g/s", "root/g/p"], 4, 31);
     }
-    let holed = "(subtract (move (cylinder-z 15 8) 0 0 150) (move (cylinder-z 4 10) 9 0 150))";
     let moved = "(move (cylinder-z 15 8) 3 0 150)";
     for (motion, push, span) in
         [("(* 400 (/ t 1s) (/ t 1s))", -20.0, "0.2s"), ("(* 400 (/ t 1s) (/ t 1s))", 20.0, "0.2s"), ("(* 200 (/ t 1s))", 0.0, "0.2s"), ("(* 2000 (/ t 1s))", 0.0, "1s")]
     {
-        for collar in [holed, moved] {
-            oracle(&screw(motion, push, span, collar), &["root/z/screw", "root/z/nut"], 4, 31);
+        for collar in [HOLED_COLLAR, moved] {
+            oracle(&unround_screw("", motion, push, span, collar), &["root/z/screw", "root/z/nut"], 4, 31);
         }
     }
     let series = belt("holed", "0.85", SPIN_UP, -500.0, "0.2s")
@@ -365,40 +354,35 @@ fn edges(src: &str, names: &[&str]) -> (f64, f64, f64, f64, f64) {
     (fails, holds, peak.0, peak.2, peak.3)
 }
 
-#[test]
-fn a_tension_claim_inside_its_measured_masses_band_is_not_settled_over_a_spin_band() {
-    let base = format!("{}\n(def spans (tension root/d/m/pulley root/d/s/pulley))", belt("small", "0.85", SPIN_UP, -1000.0, "1s"));
-    let (fails, holds, peak, band, mass) = edges(&base, &["tension:root/d/m/pulley~root/d/s/pulley.1", "tension:root/d/m/pulley~root/d/s/pulley.2"]);
-    assert!(band > 0.0 && mass > band && fails < peak - 0.2 * mass && holds > peak + 0.2 * mass, "{fails} {holds} {peak} {band} {mass}");
+fn check_band_edges(base: &str, names: &[&str], claim_name: &str, expr: &str, unit: &str, mass_gt_band: bool) {
+    let (fails, holds, peak, band, mass) = edges(base, names);
+    assert!(
+        band > 0.0 && mass > if mass_gt_band { band } else { 0.0 } && fails < peak - 0.2 * mass && holds > peak + 0.2 * mass,
+        "{claim_name}: {fails} {holds} {peak} {band} {mass}"
+    );
     let claim = |limit: f64| {
-        let src = format!("{base}\n(require tight (value (max (nth spans 0) (nth spans 1)) < {limit}N))");
-        every_claim_at(&src, &[]).into_iter().find(|x| x.0 == "tight").unwrap()
+        let src = format!("{base}\n(require {claim_name} (value {expr} < {limit}{unit}))");
+        every_claim_at(&src, &[]).into_iter().find(|x| x.0 == claim_name).unwrap()
     };
     let margin = 0.05 * mass;
     for limit in [peak - 0.2 * mass, peak + 0.2 * mass, fails + margin, holds - margin] {
         let c = claim(limit);
-        assert_eq!(c.1, Status::Unknown, "{limit} ({fails}, {holds}): {c:?}");
+        assert_eq!(c.1, Status::Unknown, "{claim_name} {limit} ({fails}, {holds}): {c:?}");
     }
-    assert_eq!(claim(holds + margin).1, Status::Holds);
-    assert_eq!(claim(fails - margin).1, Status::Fails);
+    assert_eq!(claim(holds + margin).1, Status::Holds, "{claim_name}");
+    assert_eq!(claim(fails - margin).1, Status::Fails, "{claim_name}");
+}
+
+#[test]
+fn a_tension_claim_inside_its_measured_masses_band_is_not_settled_over_a_spin_band() {
+    let base = format!("{}\n(def spans (tension root/d/m/pulley root/d/s/pulley))", belt("small", "0.85", SPIN_UP, -1000.0, "1s"));
+    check_band_edges(&base, &["tension:root/d/m/pulley~root/d/s/pulley.1", "tension:root/d/m/pulley~root/d/s/pulley.2"], "tight", "(max (nth spans 0) (nth spans 1))", "N", true);
 }
 
 #[test]
 fn a_reaction_claim_inside_its_measured_masses_band_is_not_settled_over_a_spin_band() {
     let base = format!("{}\n(def side (reaction root/d/s (at)))", belt("small", "0.85", SPIN_UP, -1000.0, "1s"));
-    let (fails, holds, peak, band, mass) = edges(&base, &["reaction:root/d/s.fx"]);
-    assert!(band > 0.0 && mass > 0.0 && fails < peak - 0.2 * mass && holds > peak + 0.2 * mass, "{fails} {holds} {peak} {band} {mass}");
-    let claim = |limit: f64| {
-        let src = format!("{base}\n(require pull (value (nth side 0) < {limit}N))");
-        every_claim_at(&src, &[]).into_iter().find(|x| x.0 == "pull").unwrap()
-    };
-    let margin = 0.05 * mass;
-    for limit in [peak - 0.2 * mass, peak + 0.2 * mass, fails + margin, holds - margin] {
-        let c = claim(limit);
-        assert_eq!(c.1, Status::Unknown, "{limit} ({fails}, {holds}): {c:?}");
-    }
-    assert_eq!(claim(holds + margin).1, Status::Holds);
-    assert_eq!(claim(fails - margin).1, Status::Fails);
+    check_band_edges(&base, &["reaction:root/d/s.fx"], "pull", "(nth side 0)", "N", false);
 }
 
 #[test]
@@ -575,15 +559,52 @@ const SLIDE_UP: &str = "(+ 100 (* 3000 (/ t 1s) (/ t 1s)))";
 const SLIDE_STEADY: &str = "(+ 100 (* 300 (/ t 1s)))";
 const SLIDE_DOWN: &str = "(+ 100 (* 600 (/ t 1s)) (* -1500 (/ t 1s) (/ t 1s)))";
 
-#[test]
-fn a_routed_belts_tensions_losses_and_reactions_carry_an_unround_idlers_and_carriages_band() {
+/// Whether a case of a sweep over rigs (`r`), efficiencies (`e`, of three) and slides (`m`) is read: every case, or
+/// (the everyday tests) a third of them, each rig with each slide and each efficiency, and each slide with each
+/// efficiency.
+fn swept(every: bool, r: usize, e: usize, m: usize) -> bool {
+    every || (r + e + m).is_multiple_of(3)
+}
+
+const SLIDES: [(&str, f64); 4] = [(SLIDE_UP, -20.0), (SLIDE_UP, 20.0), (SLIDE_STEADY, 0.0), (SLIDE_DOWN, 5.0)];
+
+fn routed_belts(every: bool) {
     let paths = ["root/a/idler", "root/a/cart", "root/a/rotor"];
     let (mut used, mut used_t) = (0.0f64, 0.0f64);
-    for (idler, fan) in [("holed", "disc"), ("disc", "fanned"), ("holed", "fanned")] {
-        for eff in ["0.95", "0.85", "0.7"] {
-            for (motion, drag) in [(SLIDE_UP, -20.0), (SLIDE_UP, 20.0), (SLIDE_STEADY, 0.0), (SLIDE_DOWN, 5.0)] {
-                let (u, ut) = oracle(&routed(idler, fan, eff, motion, drag), &paths, 4, 31);
-                (used, used_t) = (used.max(u), used_t.max(ut));
+    for (r, (idler, fan)) in [("holed", "disc"), ("disc", "fanned"), ("holed", "fanned")].into_iter().enumerate() {
+        for (e, eff) in ["0.95", "0.85", "0.7"].into_iter().enumerate() {
+            for (m, (motion, drag)) in SLIDES.into_iter().enumerate() {
+                if swept(every, r, e, m) {
+                    let (u, ut) = oracle(&routed(idler, fan, eff, motion, drag), &paths, 4, 31);
+                    (used, used_t) = (used.max(u), used_t.max(ut));
+                }
+            }
+        }
+    }
+    assert!(used > 0.0 && used_t > 0.0, "a band that is used: {used} {used_t}");
+}
+
+#[test]
+fn a_routed_belts_tensions_losses_and_reactions_carry_an_unround_idlers_and_carriages_band() {
+    routed_belts(false);
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
+fn a_routed_belts_tensions_losses_and_reactions_carry_an_unround_idlers_and_carriages_band_at_every_efficiency_and_slide() {
+    routed_belts(true);
+}
+
+fn pulley_blocks(every: bool) {
+    let paths = ["root/b/il", "root/b/ir", "root/b/cart", "root/b/end", "root/b/rotor"];
+    let (mut used, mut used_t) = (0.0f64, 0.0f64);
+    for (r, (left, right, k)) in [("disc", "holed", 1.0), ("holed", "disc", 1.0), ("holed", "holed", 1.0), ("holed", "holed", 3.0)].into_iter().enumerate() {
+        for (e, eff) in ["0.95", "0.85", "0.7"].into_iter().enumerate() {
+            for (m, (motion, drag)) in SLIDES.into_iter().enumerate() {
+                if swept(every, r, e, m) {
+                    let (u, ut) = oracle(&pulley_block(left, right, k, eff, motion, drag), &paths, 4, 31);
+                    (used, used_t) = (used.max(u), used_t.max(ut));
+                }
             }
         }
     }
@@ -592,17 +613,13 @@ fn a_routed_belts_tensions_losses_and_reactions_carry_an_unround_idlers_and_carr
 
 #[test]
 fn a_pulley_blocks_shared_loss_carries_its_idlers_band() {
-    let paths = ["root/b/il", "root/b/ir", "root/b/cart", "root/b/end", "root/b/rotor"];
-    let (mut used, mut used_t) = (0.0f64, 0.0f64);
-    for (left, right, k) in [("disc", "holed", 1.0), ("holed", "disc", 1.0), ("holed", "holed", 1.0), ("holed", "holed", 3.0)] {
-        for eff in ["0.95", "0.85", "0.7"] {
-            for (motion, drag) in [(SLIDE_UP, -20.0), (SLIDE_UP, 20.0), (SLIDE_STEADY, 0.0), (SLIDE_DOWN, 5.0)] {
-                let (u, ut) = oracle(&pulley_block(left, right, k, eff, motion, drag), &paths, 4, 31);
-                (used, used_t) = (used.max(u), used_t.max(ut));
-            }
-        }
-    }
-    assert!(used > 0.0 && used_t > 0.0, "a band that is used: {used} {used_t}");
+    pulley_blocks(false);
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
+fn a_pulley_blocks_shared_loss_carries_its_idlers_band_at_every_efficiency_and_slide() {
+    pulley_blocks(true);
 }
 
 fn beside_routed(alone: bool) -> String {
@@ -648,19 +665,7 @@ fn a_train_beside_a_routed_belt_keeps_its_own_band() {
 fn a_claim_inside_a_routed_belts_unround_idlers_band_is_not_settled() {
     let base = format!("{}\n(def spans (tension root/a/idler root/a/cart/body))\n(def side (reaction root/a/idler (at)))", routed("holed", "disc", "0.85", SLIDE_UP, -20.0));
     for (name, value, unit) in [("tension:root/a/idler~root/a/cart/body.1", "(nth spans 0)", "N"), ("reaction:root/a/idler.fy", "(nth side 1)", "N")] {
-        let (fails, holds, peak, band, mass) = edges(&base, &[name]);
-        assert!(band > 0.0 && mass > 0.0 && fails < peak - 0.2 * mass && holds > peak + 0.2 * mass, "{name}: {fails} {holds} {peak} {band} {mass}");
-        let claim = |limit: f64| {
-            let src = format!("{base}\n(require c (value {value} < {limit}{unit}))");
-            every_claim_at(&src, &[]).into_iter().find(|x| x.0 == "c").unwrap()
-        };
-        let margin = 0.05 * mass;
-        for limit in [peak - 0.2 * mass, peak + 0.2 * mass, fails + margin, holds - margin] {
-            let c = claim(limit);
-            assert_eq!(c.1, Status::Unknown, "{name} {limit} ({fails}, {holds}): {c:?}");
-        }
-        assert_eq!(claim(holds + margin).1, Status::Holds, "{name}");
-        assert_eq!(claim(fails - margin).1, Status::Fails, "{name}");
+        check_band_edges(&base, &[name], "c", value, unit, false);
     }
     let m = model(&base);
     let (mut peak, mut band) = (0.0f64, 0.0);
@@ -678,4 +683,55 @@ fn a_claim_inside_a_routed_belts_unround_idlers_band_is_not_settled() {
     let inside = limits(peak + 0.5 * band);
     assert_eq!(inside.1, Status::Unknown, "{peak} {band}: {inside:?}");
     assert_eq!(limits(1.5 * peak).1, Status::Holds);
+}
+
+/// A NEO's rotor, its keyway taking its centre 0.139 mm off its axis, spun up 300 mm and 200 mm from the
+/// world's origin: the books (ink-effort) summed its moments about the origin against a band said about its
+/// joint and found 0.018 N mm unaccounted at t = 0.504. The real reaction turns with the rotor; the one read
+/// round lies within its band about the joint, and past it about the origin.
+#[test]
+fn a_keyed_rotor_spun_off_the_origin_reacts_at_its_turned_angle_within_its_band_about_its_joint() {
+    use ink_core::v3::{cross, norm};
+    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+        (body rotor (shape (subtract (cylinder-z 15 60) (move (box 4 4 60) 0 14.5 0))) (attr density 7.85g/cm3))
+        (assembly (spin (a 0)) (instance r rotor (at (move 300 200 0)) (turn z a) (effort-limits -4000N*mm 4000N*mm)))
+        (assembly root (instance s (spin (* 9000deg/s2 t t))))"#;
+    let mut v = super::view(src, &[], 0.0);
+    let span = v.doc.t_span;
+    let mut run = crate::read(&mut v, "root", span).unwrap_or_else(|e| panic!("{}", e.message));
+    let span = span.expect("a span");
+    // g, mm (body frame), g mm^2 about the centre.
+    let (mass, c, (ix, iz)) = (330.0, [0.139, 0.0, 0.0], (117_000.0, 37_000.0));
+    run.model.set_mass("root/s/r", mass, c, [[ix, 0.0, 0.0], [0.0, ix, 0.0], [0.0, 0.0, iz]]);
+    let r = run.model.reactions.iter().position(|x| x.path == "root/s/r").expect("the rotor's reaction");
+    let (alpha, p, g) = (18_000f64.to_radians(), [300.0, 200.0, 0.0], [0.0, 0.0, -9810.0]);
+    let (mut read_round, mut past_about_origin) = (0, 0);
+    for t in (0..=200).map(|k| k as f64 / 200.0).chain([0.504]) {
+        // By hand: the centre turned to theta, its acceleration alpha z x rc - w^2 rc; the reaction is m (a - g)
+        // there and Iz alpha about the axis, its moment taken about the world's origin.
+        let (theta, w) = (0.5 * alpha * t * t, alpha * t);
+        let rc = [theta.cos() * c[0] - theta.sin() * c[1], theta.sin() * c[0] + theta.cos() * c[1], c[2]];
+        let a = [-alpha * rc[1] - w * w * rc[0], alpha * rc[0] - w * w * rc[1], 0.0];
+        let force: [f64; 3] = std::array::from_fn(|i| 1e-6 * mass * (a[i] - g[i]));
+        let lever = cross(std::array::from_fn(|i| p[i] + rc[i]), force);
+        let moment = [lever[0], lever[1], lever[2] + 1e-6 * iz * alpha];
+        let real = &run.model.at(t).reactions[r];
+        for k in 0..3 {
+            near(real.force[k], force[k], 1e-9 * norm(force) + 1e-12, &format!("force {k} at t {t} (theta {theta} rad)"));
+            near(real.moment[k], moment[k], 1e-9 * norm(moment) + 1e-12, &format!("moment {k} at t {t} (theta {theta} rad)"));
+        }
+        // The answer's reading (the rotor read round), against the real one about its frame's origin and the world's.
+        let read = &run.model.over(span, t).reactions[r];
+        let o = [read.frame[9], read.frame[10], read.frame[11]];
+        let df: [f64; 3] = std::array::from_fn(|k| real.force[k] - read.force[k]);
+        let dm: [f64; 3] = std::array::from_fn(|k| real.moment[k] - read.moment[k]);
+        let turned = cross(o, df);
+        let dm_joint = norm(std::array::from_fn(|k| dm[k] - turned[k]));
+        let (bf, bm) = crate::reaction_bound(&run, "root/s/r", t);
+        let tol = 1e-9 * (norm(moment) + norm(force) * norm(o));
+        assert!(norm(df) <= bf + 1e-9 * norm(force) && dm_joint <= bm + tol, "at t {t}: {} N off within {bf}, {dm_joint} N mm within {bm}", norm(df));
+        read_round += usize::from(norm(df) > 1e-6 * norm(force));
+        past_about_origin += usize::from(norm(dm) > bm + tol);
+    }
+    assert!(read_round > 100 && past_about_origin > 100, "the case asked: read round at {read_round} moments, past its band about the origin at {past_about_origin}");
 }

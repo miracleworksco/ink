@@ -43,8 +43,7 @@
   (attr material "aluminum-5052")
   ; the vertical leg's outside face at its hole, z out of the part (+x)
   (frame upright (sheet-frame l 48 20 -1)))
-(def lf (sheet-flat l))
-(body l-flat (shape lf) (mark bend (sheet-bend-lines l)))   ; the cut file, its bend line dashed
+(body l-flat (shape (sheet-flat l)) (mark bend (sheet-bend-lines l)))   ; the cut file, its bend line dashed
 (require l-outside-x-in (subset (probe 31.79 20 10) lb))
 (require l-outside-x-out (disjoint lb (probe 31.81 20 10)))
 (require l-inside-x-in (subset (probe 29.81 20 10) lb))
@@ -141,18 +140,20 @@
 
 ; A bend at an angle to the strip's edges: 100 x 30, up 90 along
 ; x = 40 + y / 3 (18.4 degrees off y), its ends squared to the bend 8
-; either side of its line and a to b between them. Its flange's flat
+; either side of its line. Run the bend past both square cuts so the
+; whole width rolls, from (49, 27) to (41, 3). Its flange's flat
 ; at the foot (45, 15) runs 47.43416 along n = (0.94868, -0.31623) to
 ; the edge y = 0; folded, the wall's inside face is r - BA / 2 = -0.19911
 ; along n from the line and its outside 1.80089, and the flat's end is
 ; th + r + 47.43416 - BA / 2 = 49.23505 up. The hole at (80, 15), 33.20392
 ; along n, is 35.00480 up, its centre on the outside face at
 ; (50.20847, 24.93051).
-(def skew (sheet (polygon (vec (vec 0 0) (vec 30 0) (vec 33.41053 5.52982) (vec 48.58947 0.47018) (vec 55 0) (vec 100 0)
-                               (vec 100 30) (vec 65 30) (vec 56.58947 24.47018) (vec 41.41053 29.52982) (vec 35 30) (vec 0 30)))
+(def skew (sheet (polygon (vec (vec 0 0) (vec 30 0) (vec 33.41054 5.52982) (vec 48.58946 0.47018) (vec 55 0) (vec 100 0)
+                               (vec 100 30) (vec 65 30) (vec 56.58946 24.47018) (vec 41.41054 29.52982) (vec 35 30) (vec 0 30)))
                  (vec (move (circle-2d 2.5) 80 15 0)) th k
-                 (vec (sheet-bend (vec 49 27) (vec 41 3) 90 r))))
+                 (vec (sheet-bend (vec 50 30) (vec 40 0) 90 r))))
 (def sb (sheet-folded skew))
+(body skew-flat (shape (sheet-flat skew)) (mark bend (sheet-bend-lines skew)))
 (body skewed (shape sb) (frame wall (sheet-frame skew 80 15 -1)))
 (require skew-outside-in (subset (probe 46.69814 14.43395 20) sb))
 (require skew-outside-out (disjoint sb (probe 46.71712 14.42763 20)))

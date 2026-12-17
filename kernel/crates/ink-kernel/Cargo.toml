@@ -10,9 +10,10 @@ description = "ink kernel services over the core: the one search, octree, querie
 [dependencies]
 ink-core.workspace = true
 libm = "0.2.16"
+num-rational = "0.4"
 rayon = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde = { version = "1", features = ["derive", "alloc", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "alloc", "raw_value"] }
 miniz_oxide = "0.8"
 
 [lints]

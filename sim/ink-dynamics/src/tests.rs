@@ -62,15 +62,39 @@ fn a_load_run_while_a_simulation_is_built_loads() {
 }
 
 #[test]
-fn check_does_not_step_an_effort_motion() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-            (body arm (shape (move (box 200 20 10) 100 0 0)) (attr density 2.7g/cm3))
-            (assembly (joint (angle 0)) (instance arm arm (at) (turn y angle) (effort-limits -150N*mm 150N*mm)))
-            (assembly root (instance j (joint (* 45 (sin (* 180deg/s t))))))"#;
-    let doc = Doc::load_str_in(&REGISTRY, src, "arm.ink", Path::new("."), &[]).unwrap();
-    let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
-    let mut v = ModelView::new(doc, ctx);
-    let before = model::CHOSEN.get();
-    assert!(v.mass_checks().is_empty());
-    assert_eq!(model::CHOSEN.get(), before, "ink check stepped the motion");
+fn check_does_not_step_an_effort_or_uncoupled_reaction_motion() {
+    for src in [ARM, &format!("{ARM}\n(require up (value (nth (reaction root) 2) > 0))")] {
+        let doc = Doc::load_str_in(&REGISTRY, src, "arm.ink", Path::new("."), &[]).unwrap();
+        let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
+        let mut v = ModelView::new(doc, ctx);
+        let before = model::CHOSEN.get();
+        assert!(v.mass_checks().is_empty());
+        assert_eq!(model::CHOSEN.get(), before, "ink check stepped the motion");
+    }
+}
+
+pub(crate) const ARM: &str = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
+    (body arm (shape (move (box 200 20 10) 100 0 0)) (attr density 2.7g/cm3))
+    (assembly (joint (angle 0)) (instance arm arm (at) (turn y angle) (effort-limits -150N*mm 150N*mm)))
+    (assembly root (instance j (joint (* 45 (sin (* 180deg/s t))))))"#;
+
+#[test]
+fn structural_effort_check_agrees_with_full_model_without_building_it() {
+    use ink_lang::ParamProvider;
+    for (src, refused) in [
+        (ARM.to_owned(), false),
+        (ARM.replace("(attr density 2.7g/cm3)", ""), true),
+        (ARM.replace("(box 200 20 10)", "x"), true),
+        (ARM.replace("(box 200 20 10)", "1"), true),
+        (ARM.replace("(attr density 2.7g/cm3)", "(attr mass 15g)"), false),
+    ] {
+        let d = Doc::load_str_in(&REGISTRY, &src, "arm.ink", Path::new("."), &[]).unwrap();
+        let (ctx, _) = d.ctx_at(&[], 0.0).unwrap();
+        let e = d.forms::<crate::effort::Effort>().next().unwrap();
+        let check = e.feasibility(&ctx.params, 0.0, None).err();
+        assert!(e.shared.model.get().is_none());
+        assert_eq!(check.is_some(), refused, "{src}: {check:?}");
+        assert_eq!(check, e.refusal(&ctx.params, 0.0), "{src}");
+        assert!(e.shared.model.get().is_some());
+    }
 }

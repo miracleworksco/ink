@@ -1,6 +1,7 @@
 //! A fix's hold by Nitsche's method: the held value imposed weakly and consistently on the held boundary.
 
 use crate::element::{shape_n, signs};
+use ink_core::interval::{add_dir, mul_dir};
 use ink_core::{V3, v3};
 
 #[derive(Clone, Copy, Debug)]
@@ -20,21 +21,43 @@ pub(crate) struct Terms {
     kuw: Vec<f64>,
     kww: Vec<f64>,
     pub gu: Vec<f64>,
+    /// Upper-rounded sum of `|term|` for every additive contribution into `gu`.
+    pub gu_abs: Vec<f64>,
     pub gw: Vec<f64>,
+    /// Upper-rounded sum of `|term|` for every additive contribution into `gw`.
+    pub gw_abs: Vec<f64>,
     pub mass: [f64; 64],
     pub lift: Vec<f64>,
+    /// Upper-rounded sum of `|term|` for every additive contribution into `lift`.
+    pub lift_abs: Vec<f64>,
+}
+
+#[inline]
+fn max_nonfinite(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::INFINITY } else { a.max(b) }
 }
 
 impl Terms {
     pub fn zero(ndof: usize) -> Terms {
         let ne = 8 * ndof;
-        Terms { kh: vec![0.0; ne * ne], kuw: vec![0.0; ne * ne], kww: vec![0.0; ne * ne], gu: vec![0.0; ne], gw: vec![0.0; ne], mass: [0.0; 64], lift: vec![0.0; ne] }
+        Terms {
+            kh: vec![0.0; ne * ne],
+            kuw: vec![0.0; ne * ne],
+            kww: vec![0.0; ne * ne],
+            gu: vec![0.0; ne],
+            gu_abs: vec![0.0; ne],
+            gw: vec![0.0; ne],
+            gw_abs: vec![0.0; ne],
+            mass: [0.0; 64],
+            lift: vec![0.0; ne],
+            lift_abs: vec![0.0; ne],
+        }
     }
 
     pub fn held_value_alone(self) -> Terms {
         let ne = self.kh.len().isqrt();
-        let (kww, gw, mass) = (self.kww().to_vec(), self.gw, self.mass);
-        Terms { kh: vec![0.0; ne * ne], kuw: vec![0.0; ne * ne], kww, gu: vec![0.0; ne], gw, mass, lift: vec![0.0; ne] }
+        let (kww, gw, gw_abs, mass) = (self.kww().to_vec(), self.gw, self.gw_abs, self.mass);
+        Terms { kh: vec![0.0; ne * ne], kuw: vec![0.0; ne * ne], kww, gu: vec![0.0; ne], gu_abs: vec![0.0; ne], gw, gw_abs, mass, lift: vec![0.0; ne], lift_abs: vec![0.0; ne] }
     }
 
     pub fn kuw(&self) -> std::borrow::Cow<'_, [f64]> {
@@ -79,6 +102,9 @@ impl Terms {
         {
             a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
         }
+        self.gu_abs.iter_mut().zip(&o.gu_abs).for_each(|(a, &b)| *a = add_dir(*a, b, true));
+        self.gw_abs.iter_mut().zip(&o.gw_abs).for_each(|(a, &b)| *a = add_dir(*a, b, true));
+        self.lift_abs.iter_mut().zip(&o.lift_abs).for_each(|(a, &b)| *a = add_dir(*a, b, true));
         self.mass.iter_mut().zip(&o.mass).for_each(|(a, b)| *a += b);
     }
 
@@ -88,8 +114,18 @@ impl Terms {
         for ((h, u), w) in self.kh.iter_mut().zip(self.kuw.iter_mut()).zip(self.kww.iter_mut()) {
             (*h, *u, *w) = (*h + more * *w, *u - more * *w, gamma * *w);
         }
-        for ((g, w), l) in self.gu.iter_mut().zip(self.gw.iter_mut()).zip(self.lift.iter_mut()) {
-            (*g, *w, *l) = (*g + more * *l, gamma * *w, gamma * *l);
+        for i in 0..self.gu.len() {
+            let add_term = more * self.lift[i];
+            let next_g = self.gu[i] + add_term;
+            let add_abs = max_nonfinite(mul_dir(more.abs(), self.lift_abs[i], true), add_term.abs());
+            self.gu_abs[i] = max_nonfinite(add_dir(self.gu_abs[i], add_abs, true), next_g.abs());
+            self.gu[i] = next_g;
+            let next_w = gamma * self.gw[i];
+            self.gw_abs[i] = max_nonfinite(mul_dir(gamma.abs(), self.gw_abs[i], true), next_w.abs());
+            self.gw[i] = next_w;
+            let next_l = gamma * self.lift[i];
+            self.lift_abs[i] = max_nonfinite(mul_dir(gamma.abs(), self.lift_abs[i], true), next_l.abs());
+            self.lift[i] = next_l;
         }
         self.mass.iter_mut().for_each(|m| *m *= gamma);
         self
@@ -97,6 +133,10 @@ impl Terms {
 }
 
 pub(crate) fn penalty(ndof: usize, dofs: &[bool], m: &[f64; 64], g: &[f64], beta: f64) -> Terms {
+    penalty_with_abs(ndof, dofs, m, g, None, beta)
+}
+
+pub(crate) fn penalty_with_abs(ndof: usize, dofs: &[bool], m: &[f64; 64], g: &[f64], g_abs: Option<&[f64]>, beta: f64) -> Terms {
     let ne = 8 * ndof;
     let mut t = Terms::zero(ndof);
     for ij in 0..64 {
@@ -105,8 +145,11 @@ pub(crate) fn penalty(ndof: usize, dofs: &[bool], m: &[f64; 64], g: &[f64], beta
             (t.kh[r * ne + c], t.kuw[r * ne + c], t.kww[r * ne + c]) = (v, -v, v);
         }
     }
-    for (i, v) in g.iter().enumerate() {
-        (t.gu[i], t.gw[i], t.lift[i]) = (beta * v, beta * v, beta * v);
+    for (i, &v) in g.iter().enumerate() {
+        let bv = beta * v;
+        let va = g_abs.map_or_else(|| v.abs(), |ga| max_nonfinite(ga[i], v.abs()));
+        let bva = max_nonfinite(mul_dir(beta.abs(), va, true), bv.abs());
+        (t.gu[i], t.gu_abs[i], t.gw[i], t.gw_abs[i], t.lift[i], t.lift_abs[i]) = (bv, bva, bv, bva, bv, bva);
     }
     t.mass = m.map(|v| beta * v);
     t
@@ -273,12 +316,24 @@ pub(crate) fn polygon_points(poly: &[V3]) -> Vec<(V3, f64)> {
 /// Each hold's Nitsche terms, and the traces' traction Gram matrix: a cell's gamma is twice its `largest`,
 /// so the system stays positive definite however the hold's edge cuts the cell.
 pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64]) -> (Vec<Option<Terms>>, Vec<f64>) {
+    match ndof {
+        1 => nitsche_of::<1>(traces, flux, holds, gammas),
+        3 => nitsche_of::<3>(traces, flux, holds, gammas),
+        _ => unreachable!("a field of 1 or 3 dofs"),
+    }
+}
+
+/// `nitsche` with the dofs known when compiled, so its loops unroll: the same operations in the same order.
+fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64]) -> (Vec<Option<Terms>>, Vec<f64>) {
+    let ndof = NDOF;
     let ne = 8 * ndof;
     let mut s = vec![0.0; ne * ne];
     let mut c = vec![vec![0.0; ne * ne]; holds];
     let mut m = vec![vec![0.0; ne * ne]; holds];
     let mut mv = vec![vec![0.0; ne]; holds];
+    let mut mv_abs = vec![vec![0.0; ne]; holds];
     let mut fv = vec![vec![0.0; ne]; holds];
+    let mut fv_abs = vec![vec![0.0; ne]; holds];
     let mut mass = vec![[0.0; 64]; holds];
     let mut seen = vec![false; holds];
     for (t, gamma) in traces.iter().zip(gammas) {
@@ -288,11 +343,24 @@ pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Ve
         let f = flux(t);
         let pf: Vec<f64> = (0..ndof * ne).map(|r| (0..ndof).map(|b| t.p[r / ne][b] * f[b * ne + r % ne]).sum()).collect();
         let pv: Vec<f64> = (0..ndof).map(|a| (0..ndof).map(|b| t.p[a][b] * t.v[b]).sum()).collect();
+        let pv_abs: Vec<f64> = (0..ndof)
+            .map(|a| {
+                let sum_abs = (0..ndof).fold(0.0_f64, |acc, b| {
+                    let prod = t.p[a][b] * t.v[b];
+                    let prod_abs = max_nonfinite(mul_dir(t.p[a][b].abs(), t.v[b].abs(), true), prod.abs());
+                    add_dir(acc, prod_abs, true)
+                });
+                max_nonfinite(sum_abs, pv[a].abs())
+            })
+            .collect();
+        // Upper triangle only: each entry's products and sum are its mirror's, to the bit (mirrored below).
         for i in 0..ne {
-            for j in 0..ne {
+            for j in i..ne {
                 s[i * ne + j] += t.wt * (0..ndof).map(|a| pf[a * ne + i] * pf[a * ne + j]).sum::<f64>();
             }
         }
+        // gamma w N_i N_j, multiplied in the order each term below always was.
+        let gnn: [[f64; 8]; 8] = std::array::from_fn(|i| std::array::from_fn(|j| gamma * t.w * nn[i] * nn[j]));
         for i in 0..8 {
             for a in 0..ndof {
                 let row = i * ndof + a;
@@ -301,17 +369,39 @@ pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Ve
                 }
                 for j in 0..8 {
                     for b in 0..ndof {
-                        m[k][row * ne + j * ndof + b] += gamma * t.w * nn[i] * nn[j] * t.p[a][b];
+                        m[k][row * ne + j * ndof + b] += gnn[i][j] * t.p[a][b];
                     }
                 }
-                mv[k][row] += gamma * t.w * nn[i] * pv[a];
+                let mv_term = gamma * t.w * nn[i] * pv[a];
+                let gw_scale = mul_dir(mul_dir(gamma.abs(), t.w.abs(), true), nn[i].abs(), true);
+                let mv_abs_term = max_nonfinite(mul_dir(gw_scale, pv_abs[a], true), mv_term.abs());
+                mv[k][row] += mv_term;
+                mv_abs[k][row] = max_nonfinite(add_dir(mv_abs[k][row], mv_abs_term, true), mv[k][row].abs());
             }
             for j in 0..8 {
-                mass[k][i * 8 + j] += gamma * t.w * nn[i] * nn[j];
+                mass[k][i * 8 + j] += gnn[i][j];
             }
         }
         for col in 0..ne {
-            fv[k][col] += t.wt * (0..ndof).map(|a| f[a * ne + col] * pv[a]).sum::<f64>();
+            // Evaluate `fv_abs` in the same multiplication order as `fv_term` so any
+            // intermediate overflow in `f * pv` before scaling by `t.wt` sets `gu_abs = +inf`.
+            let mut fv_inner = 0.0;
+            let mut fv_inner_abs = 0.0;
+            for a in 0..ndof {
+                let prod = f[a * ne + col] * pv[a];
+                fv_inner += prod;
+                let prod_abs = max_nonfinite(mul_dir(f[a * ne + col].abs(), pv_abs[a], true), prod.abs());
+                fv_inner_abs = max_nonfinite(add_dir(fv_inner_abs, prod_abs, true), fv_inner.abs());
+            }
+            let fv_term = t.wt * fv_inner;
+            let fv_abs_term = max_nonfinite(mul_dir(t.wt.abs(), fv_inner_abs, true), fv_term.abs());
+            fv[k][col] += fv_term;
+            fv_abs[k][col] = max_nonfinite(add_dir(fv_abs[k][col], fv_abs_term, true), fv[k][col].abs());
+        }
+    }
+    for i in 0..ne {
+        for j in 0..i {
+            s[i * ne + j] = s[j * ne + i];
         }
     }
     let terms = (0..holds)
@@ -322,8 +412,9 @@ pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Ve
             let (ck, mk) = (&c[k], &m[k]);
             let kh = (0..ne * ne).map(|ij| mk[ij] - ck[ij] - ck[(ij % ne) * ne + ij / ne]).collect();
             let kuw = (0..ne * ne).map(|ij| ck[(ij % ne) * ne + ij / ne] - mk[ij]).collect();
-            let gu = (0..ne).map(|i| mv[k][i] - fv[k][i]).collect();
-            Some(Terms { kh, kuw, kww: mk.clone(), gu, lift: mv[k].clone(), gw: mv[k].clone(), mass: mass[k] })
+            let gu: Vec<f64> = (0..ne).map(|i| mv[k][i] - fv[k][i]).collect();
+            let gu_abs = (0..ne).map(|i| max_nonfinite(add_dir(mv_abs[k][i], fv_abs[k][i], true), gu[i].abs())).collect();
+            Some(Terms { kh, kuw, kww: mk.clone(), gu, gu_abs, lift: mv[k].clone(), lift_abs: mv_abs[k].clone(), gw: mv[k].clone(), gw_abs: mv_abs[k].clone(), mass: mass[k] })
         })
         .collect();
     (terms, s)
@@ -383,8 +474,7 @@ pub(crate) fn largest(ndof: usize, k: &[f64], s: &[f64]) -> f64 {
             w[j * ne + i] = v;
         }
     }
-    let (vals, _) = crate::eigen::dense_sym_eigen(&w, ne);
-    vals.last().copied().unwrap_or(0.0).max(0.0)
+    crate::eigen::dense_sym_eigenvalues(&w, ne).last().copied().unwrap_or(0.0).max(0.0)
 }
 
 fn forward(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
@@ -595,5 +685,29 @@ mod tests {
         n.kuw_mut()[1] += 0.5;
         let n = n.tie();
         assert!(!n.kuw.is_empty() && n.kuw()[1] != 0.0 - n.kh[1]);
+    }
+
+    #[test]
+    fn nitsche_tracks_intermediate_overflow_and_projection_cancellation_in_gu_abs() {
+        // wt = 1/4, flux = 2^500, disp = 2^524: `f * pv` overflows to +inf before `* wt`,
+        // so `gu_abs` must match with +inf rather than staying finite via left-to-right scaling.
+        let trace = Trace { hold: 0, xi: [0.0; 3], w: 0.0, wt: 0.25, n: [1.0, 0.0, 0.0], v: [2.0f64.powi(524), 0.0, 0.0], p: [[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]] };
+        let flux = |_: &Trace| -> Vec<f64> {
+            let mut f = vec![0.0; 3 * 24];
+            f[0] = 2.0f64.powi(500);
+            f
+        };
+        let t = nitsche(3, &[trace], &flux, 1, &[1.0]).0.pop().flatten().unwrap();
+        assert!(!t.gu[0].is_finite(), "expected overflow in gu[0], got {}", t.gu[0]);
+        assert!(t.gu_abs[0].is_infinite(), "gu_abs[0] must record +inf on intermediate overflow, got {}", t.gu_abs[0]);
+
+        // Cancelling displacement components inside `P v`: `p * v` sums +H and -H to 0,
+        // yet `gu_abs` must still retain the uncancelled scale of the inner projection product.
+        let h = 2.0f64.powi(54);
+        let cancel_trace = Trace { hold: 0, xi: [0.0; 3], w: 1.0, wt: 1.0, n: [1.0, 0.0, 0.0], v: [h, -h, 0.0], p: [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.0; 3]] };
+        let unit_flux = |_: &Trace| -> Vec<f64> { vec![1.0; 3 * 24] };
+        let tc = nitsche(3, &[cancel_trace], &unit_flux, 1, &[1.0]).0.pop().flatten().unwrap();
+        assert_eq!(tc.gu[0], 0.0);
+        assert!(tc.gu_abs[0] >= h, "gu_abs must catch cancellation inside P * v, got {}", tc.gu_abs[0]);
     }
 }

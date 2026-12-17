@@ -54,6 +54,12 @@ impl ParamProvider for Tensing {
         }
         let m = model.at(t);
         let k = model.coupling_index(&self.a, &self.b).ok_or_else(|| format!("no coupling relates {} and {}", self.a, self.b))?;
+        if let Some(why) = m.unsolved.as_deref().or(m.invalid_motion.as_deref()) {
+            return Err(Refused::from(why));
+        }
+        if let Some(why) = model.missing_line_pretension(k) {
+            return Err(why);
+        }
         if let Some(why) = model.tension_refusal_strict(&m, k).or_else(|| model.tension_loss_unknown(&model.read(t), k)) {
             return Err(Refused::from(why));
         }

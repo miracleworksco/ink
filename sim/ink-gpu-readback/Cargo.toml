@@ -1,0 +1,18 @@
+[package]
+name = "ink-gpu-readback"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "The barrier before the host reads what the GPU wrote, which wgpu leaves out (src/lib.rs)"
+
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
+
+# Recorded through wgpu's Vulkan backend.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+ash = "0.38"
+
+[lints]
+workspace = true

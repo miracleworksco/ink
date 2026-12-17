@@ -1,4 +1,5 @@
 use super::mesh::MeshHow;
+use super::mesh_output::affected;
 use crate::{HashMap, V3, max_extent, measured};
 
 pub struct Budget {
@@ -10,15 +11,23 @@ pub struct Budget {
     pub floor: f64,
     pub boxes: Vec<(V3, V3, f64, Option<f64>)>,
     pub spent: f64,
+    /// Spent by the first meshes, before any was made finer.
+    pub first: f64,
+    /// Spent drawing blank meshes past the budget (`Rescue`).
+    pub rescued: f64,
 }
 
 impl Budget {
     pub fn warnings(&self) -> Vec<String> {
-        cost_warnings(&self.parts, &self.frames, self.floor, &self.boxes, &self.made, &self.names.iter().map(String::as_str).collect::<Vec<_>>())
+        let mut counts = vec![0usize; self.names.len()];
+        for &j in self.jobs.values() {
+            counts[j] += 1;
+        }
+        cost_warnings(&self.parts, &self.frames, self.floor, &self.boxes, &self.made, |j| affected(&self.names[j], counts[j].saturating_sub(1)))
     }
 }
 
-pub const SEEN: MeshHow = MeshHow { div: 128.0, tol_per_res: 0.25, measure: false, budget: VIEW_WORK / TRIANGLE_WORK, by_area: true, finest: 0.0, seen: true };
+pub const SEEN: MeshHow = MeshHow { div: 128.0, tol_per_res: 0.25, measure: false, budget: VIEW_WORK / TRIANGLE_WORK, by_area: true, finest: 0.0, seen: true, paint: true };
 
 /// Instructions: 30–70 CPU s of a Zen 5 core, which retires 0.7–1.5e10 a second meshing.
 const VIEW_WORK: f64 = 4.4e11;
@@ -58,7 +67,7 @@ pub(super) fn cost_warnings(
     floor: f64,
     boxes: &[(V3, V3, f64, Option<f64>)],
     made: &[(f64, f64)],
-    names: &[&str],
+    who: impl Fn(usize) -> String,
 ) -> Vec<String> {
     let planned: Vec<f64> = parts.iter().zip(boxes).map(|(p, b)| p.0 / (b.2 * b.2)).collect();
     let (planned_all, all) = (planned.iter().sum::<f64>(), made.iter().map(|m| m.1).sum::<f64>());
@@ -79,8 +88,8 @@ pub(super) fn cost_warnings(
                     },
                 };
                 let mut w = format!(
-                    "'{}': {what} at res {} over {} mm sampled {} of the {} triangles the GLB's meshes sampled ({:.0}%)",
-                    names[j],
+                    "{}: {what} at res {} over {} mm sampled {} of the {} triangles the GLB's meshes sampled ({:.0}%)",
+                    who(j),
                     measured(made[j].0),
                     measured(max_extent(boxes[j].0, boxes[j].1)),
                     mega(made[j].1),
@@ -111,6 +120,67 @@ pub(super) fn cost_warnings(
             })
         })
         .collect()
+}
+
+/// A finer mesh a view may make: of `job`, at `res`, costing `cost` (in triangles' work) to draw
+/// `drawn` mm² it left out; `blank`, its mesh so far drew nothing. `afford` sets `rescued` where the
+/// rescue pays for it, and `cap`, the most triangles the mesh may sample (`f64::INFINITY`: the view's own limit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Refine {
+    pub job: usize,
+    pub res: f64,
+    pub cost: f64,
+    pub drawn: f64,
+    pub blank: bool,
+    pub rescued: bool,
+    pub cap: f64,
+}
+
+/// What a view may still spend drawing blank meshes once its budget is spent: `left` of one more budget,
+/// less the work those meshes did (not what was predicted of them), so the rescues' work sums to one budget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rescue {
+    pub left: f64,
+    pub spent: f64,
+}
+
+impl Rescue {
+    pub fn new(budget: f64) -> Rescue {
+        Rescue { left: budget, spent: 0.0 }
+    }
+
+    /// A rescued mesh that cost `actual` where `afford` took `r.cost`.
+    pub fn settle(&mut self, r: &Refine, actual: f64) {
+        self.left += r.cost - actual;
+        self.spent += actual;
+    }
+}
+
+/// The refinements a view makes, cheapest per mm² drawn first, each paid from `room`. A blank mesh
+/// leaves its body off the picture, which no coarseness elsewhere does: if `room` cannot pay, a
+/// prediction above nothing is paid from `rescue`, so a thin plate is drawn though the rest of a big
+/// assembly spent the budget. Each rescued mesh may sample its cost and an even share of what the
+/// rescue has left over, which together are no more than it had.
+pub(super) fn afford(mut again: Vec<Refine>, room: &mut f64, rescue: &mut Rescue) -> Vec<Refine> {
+    again.sort_by(|a, b| (a.cost / a.drawn).total_cmp(&(b.cost / b.drawn)));
+    again.retain_mut(|r| {
+        if !(r.cost > 0.0 && r.cost.is_finite()) {
+            return false;
+        }
+        if r.cost <= *room {
+            *room -= r.cost;
+        } else if r.blank && r.cost <= rescue.left {
+            (rescue.left, r.rescued) = (rescue.left - r.cost, true);
+        } else {
+            return false;
+        }
+        true
+    });
+    let shares = again.iter().filter(|r| r.rescued).count() as f64;
+    for r in again.iter_mut().filter(|r| r.rescued) {
+        r.cap = r.cost + rescue.left / shares;
+    }
+    again
 }
 
 /// Rounded up to 2^(k/4) mm, so a part hits the same cached mesh across models.

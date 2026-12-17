@@ -31,24 +31,28 @@ pub fn run_asserts_with(
 ) -> Result<AssertReport, InkError> {
     v.scope_question()?;
     let mut not_checked = v.doc.unchecked_claims()?;
-    for n in only {
-        let source = v
-            .doc
-            .asserts
-            .iter()
-            .find(|x| &x.name == n)
-            .map(|x| (&x.file, x.line, v.doc.is_own(x)))
-            .or_else(|| not_checked.iter().find(|x| &x.name == n).map(|x| (&x.file, x.line, true)));
-        match source {
-            None => {
-                let names = v.doc.asserts.iter().map(|x| x.name.as_str()).chain(not_checked.iter().map(|x| x.name.as_str()));
-                let hint = crate::choices(n, "Its requirements", names);
-                return Err(InkError::msg(format!("no requirement named '{n}'. {hint}")));
+    // Resolve requested names once at the given inputs. A conditional
+    // declaration need not exist in every alternate case.
+    if case.is_none() {
+        for n in only {
+            let source = v
+                .doc
+                .asserts
+                .iter()
+                .find(|x| &x.name == n)
+                .map(|x| (&x.file, x.line, v.doc.is_own(x)))
+                .or_else(|| not_checked.iter().find(|x| &x.name == n).map(|x| (&x.file, x.line, true)));
+            match source {
+                None => {
+                    let names = v.doc.asserts.iter().map(|x| x.name.as_str()).chain(not_checked.iter().map(|x| x.name.as_str()));
+                    let hint = crate::choices(n, "Its requirements", names);
+                    return Err(InkError::msg(format!("no requirement named '{n}'. {hint}")));
+                }
+                Some((file, line, false)) if own => {
+                    return Err(InkError::msg(format!("requirement '{n}' is imported (from {file}:{line}): --imports asks its imports' too")));
+                }
+                Some(_) => {}
             }
-            Some((file, line, false)) if own => {
-                return Err(InkError::msg(format!("requirement '{n}' is imported (from {file}:{line}): --imports asks its imports' too")));
-            }
-            Some(_) => {}
         }
     }
     not_checked.retain(|x| picked(only, &x.name));
@@ -135,11 +139,10 @@ pub fn run_asserts_with(
         let previous = key.as_ref().and_then(|k| proofs.get(k)).map(|&i: &usize| &asserts[i]);
         let reused = previous.is_some();
         let operands = match &c {
-            Claim::Disjoint(p, q) | Claim::Subset(p, q) | Claim::Touches(p, q) => (vec![*p, *q], false),
-            Claim::Clearance(p, q, _) => (vec![*p, *q], true),
-            Claim::Empty(f) | Claim::Point { f, .. } => (vec![*f], false),
-            Claim::Print(p) => (vec![p.shape], false),
-            _ => (Vec::new(), false),
+            Claim::Disjoint(p, q) | Claim::Subset(p, q) | Claim::Touches(p, q) | Claim::Clearance(p, q, _) => vec![*p, *q],
+            Claim::Empty(f) | Claim::Point { f, .. } => vec![*f],
+            Claim::Print(p) => vec![p.shape],
+            _ => Vec::new(),
         };
         let (check, terms) = if let Some(a) = previous {
             (a.check.clone(), a.terms.clone())
@@ -157,7 +160,7 @@ pub fn run_asserts_with(
         let after = count();
         let cached = reused || (after.0 == before.0 && after.1 > before.1 && !matches!(check.evidence, Evidence::Stopped));
         let declared_at = v.doc.claim_declarations.get(&name).cloned();
-        let at_witness = bodies_at(v, &operands.0, operands.1, &check);
+        let at_witness = bodies_at(v, &operands, &check);
         let a = AssertResult { name, claim, source, declared_at, res, check, ms, cached, terms, accuracy_by, at_witness };
         report_done(&a);
         let one_moment = a.check.one_moment.is_some();

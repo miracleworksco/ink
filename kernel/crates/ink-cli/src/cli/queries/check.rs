@@ -1,8 +1,89 @@
-use super::target::EMPTY_CAUSE;
+use super::target::{EMPTY_CAUSE, bound_all};
 use crate::{Arc, Args, CliView, InkError, J, Session, Tape, Value, Xf, bounds, extend, inexact_fields, json, measured, n, param_names, sources_json, unchecked_fields};
 use ink::graph::Var;
 use ink::lang::Callable;
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn mass_warnings(s: &Session, refused: &[(Vec<usize>, bool, InkError)]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut affected = BTreeMap::new();
+    for (owns, impossible, error) in refused {
+        if !impossible {
+            continue;
+        }
+        let missing =
+            s.doc.solves.iter().find(|solve| solve.owns == *owns).and_then(|solve| s.doc.ext[solve.ext].form.provider(&s.doc)).and_then(|provider| provider.missing_mass(error));
+        let site = format!("{}:{}", error.file, error.line);
+        if let Some(m) = missing {
+            for def in m.definitions {
+                affected.entry((site.clone(), m.hint, def)).or_insert_with(BTreeSet::new).insert(m.actuator.clone());
+            }
+        } else {
+            warnings.push(format!("{site}: {}", error.message));
+        }
+    }
+    // Group definitions only when the same checks need them. A shared part can
+    // appear in several otherwise independent trains.
+    let mut groups = BTreeMap::new();
+    for ((site, hint, def), motors) in affected {
+        groups.entry((site, hint, motors)).or_insert_with(Vec::new).push(def);
+    }
+    for ((site, hint, motors), defs) in groups {
+        let paths = motors.into_iter().collect::<Vec<_>>().join(", ");
+        warnings.push(format!("{site}: these moving bodies have no mass: {} (effort checks: {paths}): {hint}", defs.join(", ")));
+    }
+    warnings
+}
+
+enum Carrier {
+    Assembly,
+    Joint(String),
+    Unknown,
+}
+
+// Children are built before their users and frame-of can only name earlier siblings.
+// Remember the carrier of each instance once, relative to its own assembly. Walking
+// a re-export's resolved path then costs only its depth, even for repeated assemblies.
+#[derive(Default)]
+struct Carriers<'a>(HashMap<(&'a str, &'a str), (&'a str, Carrier)>);
+
+impl<'a> Carriers<'a> {
+    fn parent(&self, mut assembly: &'a str, on: &[ink::lang::Rest]) -> Carrier {
+        let [rest] = on else { return if on.is_empty() { Carrier::Assembly } else { Carrier::Unknown } };
+        if rest.up != 0 {
+            return Carrier::Unknown;
+        }
+        let mut parent = Carrier::Assembly;
+        let mut prefix = String::new();
+        for name in rest.path.split('/') {
+            let Some((child, carrier)) = self.0.get(&(assembly, name)) else { return Carrier::Unknown };
+            match carrier {
+                Carrier::Assembly => {}
+                Carrier::Joint(path) => parent = Carrier::Joint(format!("{prefix}{path}")),
+                Carrier::Unknown => return Carrier::Unknown,
+            }
+            prefix.push_str(name);
+            prefix.push('/');
+            assembly = child;
+        }
+        parent
+    }
+
+    fn record(&mut self, asm: &'a ink::lang::Assembly, i: &'a ink::lang::Instance, out: &mut J) {
+        let parent = match self.parent(&asm.name, &i.on) {
+            Carrier::Joint(_) if asm.mixed_placements.contains(&i.name) => Carrier::Unknown,
+            parent => parent,
+        };
+        match &parent {
+            Carrier::Assembly => {}
+            Carrier::Joint(path) => out["parent_joint"] = json!(path),
+            Carrier::Unknown => out["parent_joint"] = J::Null,
+        }
+        let own = if i.joint.is_some() { Carrier::Joint(i.name.clone()) } else { parent };
+        self.0.insert((&asm.name, &i.name), (&i.child, own));
+    }
+}
 
 fn survey_warnings(s: &Session, body: &str, mut named: Vec<u32>, survey: &ink::feature::Survey, moments: usize) -> Vec<String> {
     named.retain(|t| !survey.formed.contains(t));
@@ -96,8 +177,8 @@ fn undefined_warnings(s: &Session, body: &str, cases: &[ink::feature::Case], poi
 fn at_one_moment(s: &mut Session, a: &Args, load: bool) -> Vec<String> {
     let claims = s.doc.asserts.iter().any(|x| s.doc.span_of(x.scope).is_none());
     let pairs = !load && s.doc.spans_hull().is_none();
-    let rated: Vec<String> = match s.doc.t_span.is_none() && a.get("t-span").is_none() {
-        true => s.doc.requires.iter().filter(|r| r.within.is_some() && s.doc.is_own_file(&r.file)).map(|r| format!("requirement {}", r.name)).collect(),
+    let rated: Vec<_> = match s.doc.t_span.is_none() && a.get("t-span").is_none() {
+        true => s.doc.requires.iter().filter(|r| s.doc.is_own_file(&r.file)).filter_map(|r| Some((r.name.clone(), r.within.clone()?))).collect(),
         false => Vec::new(),
     };
     if a.get("t").is_some() || !(claims || pairs || !rated.is_empty()) || !ink::claims::model_reads_t(s) {
@@ -111,7 +192,13 @@ fn at_one_moment(s: &mut Session, a: &Args, load: bool) -> Vec<String> {
     if claims {
         out.extend(ink::claims::claims_at_one_moment(s).unwrap_or_default());
     }
-    out.extend(rated);
+    let mut moving = HashMap::new();
+    for (name, path) in rated {
+        let top = path.split('/').next().unwrap();
+        if *moving.entry(top.to_owned()).or_insert_with(|| ink::claims::assembly_reads_t(s, top)) {
+            out.push(format!("requirement {name}"));
+        }
+    }
     if pairs {
         out.extend(ink::lang::interfere::at_one_moment(s));
     }
@@ -151,16 +238,41 @@ fn plain_corners(g: &ink::graph::Graph, f: u32) -> Vec<(&'static str, u32, u32)>
 pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let load = a.flag("load")?;
     let all = a.flag("imports")?;
+    use ink::lang::brake;
+    let profile = a.get("brake-profile").unwrap_or("standard");
+    let rules = brake::Rules::named(profile, a.f64("die-opening")?).map_err(InkError::msg)?;
+    let requested = a.get("brake-profile").is_some() || rules.opening_mm.is_some();
+    if requested && (load || a.get("name").is_some()) {
+        return Err(InkError::msg("press-brake options check bodies, omit --load and --name"));
+    }
+    let level = a.f64("polygon-level")?;
+    if level.is_some() && !a.opts.contains_key("name") {
+        return Err(InkError::msg("--polygon-level needs --name with a list of polygon vertices"));
+    }
     if let Some(names) = a.opts.get("name") {
         let mut values = Vec::new();
         for name in names {
             let Some(v) = s.doc.def(name).cloned() else {
-                let defs = s.doc.defs.iter().map(|(k, _)| k.as_str()).filter(|k| !k.contains(':'));
-                return Err(InkError { hint: Some(ink::lang::choices(name, "its defs", defs)), ..InkError::msg(format!("no def named '{name}'")) });
+                let d = &s.doc;
+                let defs = d.defs.iter().enumerate().filter(|(i, (k, _))| !k.contains(':') && d.std_def_index(k) != Some(*i)).map(|(_, (k, _))| k.as_str());
+                let hint = match d.param_index(name) {
+                    Some(_) => format!("'{name}' is a param, not a def: ink check without --name lists each param's value"),
+                    None => ink::lang::choices(name, "its defs and params", defs.chain(d.params.iter().map(|p| p.name.as_str()))),
+                };
+                return Err(InkError { hint: Some(hint), ..InkError::msg(format!("no def named '{name}'")) });
             };
             let mut roots = Vec::new();
             v.fields_into(&mut roots, false);
             let mut out = json!({"name": name, "value": s.describe(&v)});
+            if let Some(level) = level {
+                if roots.iter().any(|&f| s.doc.g.depends_on_spatial_or_t(f)) {
+                    return Err(InkError::msg("a polygon's points must be known at load time"));
+                }
+                let vertices: Vec<[f64; 3]> =
+                    serde_json::from_value(out["value"].clone()).map_err(|_| InkError::msg(format!("'{name}' must list polygon vertices as (vec x y bulge)")))?;
+                let (bounds, region) = ink::lang::arc_polygon_level(&vertices, level).map_err(InkError::msg)?;
+                out["polygon_level"] = json!({"level": level, "bounds": bounds, "region": region});
+            }
             inexact_fields(&mut out, &s.doc.inexact(&roots, &s.certified()), &param_names(s));
             values.push(out);
         }
@@ -181,9 +293,17 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         let Ok(b) = s.bounds_checked(shape) else { continue };
         let whole = reach.whole;
         let named = if whole && b.is_some() { s.doc.named_parts(&name, shape) } else { Vec::new() };
-        looks.push((name, whole, b, Arc::new(Tape::new(&s.doc.g, shape)), named, shape));
+        looks.push((name, whole, b, named, shape));
     }
-    let ctx = &s.ctx;
+    let g = &s.doc.g;
+    let looks: Vec<_> = looks.into_par_iter().map(|(name, whole, b, named, shape)| (name, whole, b, Arc::new(Tape::new(g, shape)), named, shape)).collect();
+    let corners: Vec<_> = shapes.iter().map(|(_, shape)| plain_corners(&s.doc.g, *shape)).collect();
+    let mut operands: Vec<_> = corners.iter().flatten().flat_map(|&(_, a, b)| [a, b]).collect();
+    s.reach_all(&operands);
+    operands.retain(|&f| s.whole(f));
+    s.bounds_all(&operands);
+    let before = s.ctx.clone();
+    let ctx = &before;
     let asks: Vec<_> = looks.iter().filter_map(|(_, whole, b, tape, named, _)| b.filter(|_| *whole).map(|(lo, hi, _)| (tape, lo, hi, !named.is_empty()))).collect();
     let g = &s.doc.g;
     let zero_operand: Vec<_> = shapes
@@ -197,15 +317,32 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .collect();
     let zero_tapes: Vec<_> = zero_operand.iter().map(|(_, shape)| Arc::new(Tape::new(g, *shape))).collect();
     let (lo, hi) = ink::lang::DEFAULT_DOMAIN;
-    let ((surveys, unbounded), zero): ((Vec<_>, Vec<_>), _) = rayon::join(
-        || {
-            rayon::join(
-                || ink::feature::surveys(&asks, ctx, 128.0),
-                || looks.par_iter().map(|(_, whole, b, tape, _, _)| b.filter(|_| !whole).map(|(lo, hi, _)| ink::feature::undefined(tape, ctx, &[], lo, hi))).collect(),
-            )
-        },
-        || ink::feature::zero_volumes(&zero_tapes, ctx, lo, hi, 2_000_000),
-    );
+    let inspect = || {
+        rayon::join(
+            || {
+                rayon::join(
+                    || ink::feature::surveys(&asks, ctx, 128.0),
+                    || looks.par_iter().map(|(_, whole, b, tape, _, _)| b.filter(|_| !whole).map(|(lo, hi, _)| ink::feature::undefined(tape, ctx, &[], lo, hi))).collect(),
+                )
+            },
+            || ink::feature::zero_volumes(&zero_tapes, ctx, lo, hi, 2_000_000),
+        )
+    };
+    // With no motion span, every survey reads only the original fields and
+    // parameter snapshot. The mass providers can solve while the surveys run;
+    // the warning passes below still use `before`, then restore the post-mass context.
+    let (reports, early) = if !load && s.doc.t_span.is_none() && s.doc.solves.iter().any(|p| p.on_demand) {
+        let mut reports = None;
+        let masses = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| reports = Some(inspect()));
+            s.mass_checks()
+        });
+        (reports.expect("survey completed"), Some(masses))
+    } else {
+        (inspect(), None)
+    };
+    let after = early.is_some().then(|| std::mem::replace(&mut s.ctx, before));
+    let ((surveys, unbounded), zero): ((Vec<_>, Vec<_>), _) = reports;
     let mut surveys = surveys.into_iter();
     let found: Vec<_> = looks.iter().zip(unbounded).map(|((_, whole, b, ..), u)| b.map(|_| if *whole { Ok(surveys.next().unwrap()) } else { Err(u.unwrap()) })).collect();
     for ((name, _), p) in zero_operand.iter().zip(zero) {
@@ -218,8 +355,8 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
             ));
         }
     }
-    for (name, shape) in &shapes {
-        for (kind, a, b) in plain_corners(&s.doc.g, *shape) {
+    for ((name, _), corners) in shapes.iter().zip(corners) {
+        for (kind, a, b) in corners {
             let (Some((alo, ahi, ca)), Some((blo, bhi, cb))) = (s.whole(a).then(|| s.bounds(a)).flatten(), s.whole(b).then(|| s.bounds(b)).flatten()) else {
                 continue;
             };
@@ -258,8 +395,11 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
             None => {}
         }
     }
-    let refused_masses = if load { Vec::new() } else { s.mass_checks() };
-    warnings.extend(refused_masses.iter().filter(|(_, impossible, _)| *impossible).map(|(_, _, e)| format!("{}:{}: {}", e.file, e.line, e.message)));
+    if let Some(after) = after {
+        s.ctx = after;
+    }
+    let refused_masses = if load { Vec::new() } else { early.unwrap_or_else(|| s.mass_checks()) };
+    warnings.extend(mass_warnings(s, &refused_masses));
     let refused = warnings.len();
     for (k, p) in s.doc.params.iter().enumerate().filter(|&(k, _)| s.doc.has_range(k)) {
         if let Some(e) = s.cannot_range(k) {
@@ -375,6 +515,14 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     }
     fns.extend(d.fns.iter().filter(|(_, f)| f.scope != ink::lang::Scope::STD && own(Some(&f.file), "fns", None)).map(|(k, f)| (k, signature(&f.params, f.rest))));
     fns.sort();
+    // The file may give a std name its own meaning, and reads its own from there: listed, since one written by accident
+    // answers quietly. Its own alone, whatever --imports lists beside them.
+    let in_file = |k: &str| d.written_in(k).is_none_or(|f| !d.imported_files().contains(&f));
+    let defined = d.defs.iter().enumerate().filter(|(i, (k, _))| d.std_def_index(k) != Some(*i)).map(|(_, (k, _))| k);
+    let named = defined.chain(d.fns.iter().filter(|(_, f)| f.scope != ink::lang::Scope::STD).map(|(k, _)| k));
+    let mut replaces_std: Vec<&String> = named.filter(|k| d.std_binds(k) && in_file(k)).collect();
+    replaces_std.sort();
+    replaces_std.dedup();
     let fns: Vec<J> = fns.into_iter().map(|(k, p)| json!(format!("({k} {p})").replace(" )", ")"))).collect();
     let frames = |fs: &[(String, Xf)]| -> J { J::Array(fs.iter().map(|(n, xf)| json!({"name": n, "frame": s.frame_json(xf)})).collect()) };
     let bodies: Vec<J> = d
@@ -400,6 +548,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
             j
         })
         .collect();
+    let mut carriers = Carriers::default();
     let assemblies: Vec<J> = d
         .assemblies
         .iter()
@@ -413,6 +562,9 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
                     let kind = if d.body(&i.child).is_some() { "body" } else { "assembly" };
                     let mut j = json!({"name": i.name, "child": i.child, "kind": kind,
                            "rotation": r, "translation": json!(i.at.t.map(|e| n(d.scalar(e, &s.ctx))))});
+                    if load && all {
+                        carriers.record(asm, i, &mut j);
+                    }
                     if let Some(jt) = &i.joint {
                         let mut params: Vec<&str> = d.params_read(&[jt.drive]).into_iter().map(|k| d.params[k].name.as_str()).collect();
                         params.sort_unstable();
@@ -494,7 +646,14 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .map(|(r, within)| json!({"name": r.name, "claim": format!("(within-ratings {within})"), "source": format!("{}:{}", r.file, r.line), "own": d.is_own_file(&r.file)}))
         .collect::<Vec<J>>();
     let asserts = d.asserts.iter().zip(&costs).filter(|(x, _)| d.is_own(x) || own(Some(&x.file), "requirements", None)).map(|(x, c)| {
+        use ink::lang::Claim;
         let mut j = json!({"name": x.name, "claim": x.text, "source": format!("{}:{}", x.file, x.line), "own": d.is_own(x)});
+        // Viewers can ask for scalar and pair checks without parsing the displayed expression.
+        match &x.claim {
+            Claim::Value(..) => j["kind"] = json!("value"),
+            Claim::Disjoint(..) | Claim::Touches(..) | Claim::Overlaps(..) | Claim::Clearance(..) => j["kind"] = json!("pair"),
+            _ => {}
+        }
         if let Some(c) = c {
             j["cost_estimate"] = c.json();
         }
@@ -515,7 +674,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     for (_, e) in &s.unsolved {
         warnings.push(format!("{} (at {}:{}), so claims using it are refused at this moment. Check them at another with --t", e.message, e.file, e.line));
     }
-    let default_target = if d.body("root").is_some() || d.assembly("root").is_some() { json!("root") } else { json!("all bodies") };
+    let default_target = d.default_target_name().map_or_else(|| json!("all bodies"), |name| json!(name));
     let mut out = json!({
         "file": s.file(),
         "sources": format!("{:032x}", d.sources()),
@@ -526,6 +685,9 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         "samples": sources_json(&samples),
         "warnings": warnings,
     });
+    if !replaces_std.is_empty() {
+        out["replaces_std"] = json!(replaces_std);
+    }
     let mut spans = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (file, ns, span) in d.import_spans() {
         spans.entry(file).or_default().push((ns, span));
@@ -580,7 +742,65 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     {
         w.push(json!(format!("the file reads t but states no t-span, so require and interfere check only t = 0 ({}). Add (t-span a b)", few(&unspanned))));
     }
+    if !load {
+        let plans = brake::plans(&s.doc, &s.ctx, &rules, all);
+        if !plans.is_empty() || requested {
+            for (part, report) in &plans {
+                if requested && let Some(issue) = report.issues.first() {
+                    out["warnings"].as_array_mut().unwrap().push(json!(format!("{part} press brake ({profile}): {issue}")));
+                }
+            }
+            out["press_brake"] = json!({
+                "profile": profile,
+                "tooling": brake::TOOLING,
+                "scope": "Nominal forming sweep. Segmented punch spans the marked line. Flanges numbered from 1 in strip or polygon face order. Step L/R is relief looking from bend start to end. Excludes springback, handling, backgauge and extraction.",
+                "parts": plans,
+            });
+        }
+    }
+    if !load && let Some(dp) = disconnected_parts(s) {
+        out["disconnected_parts"] = dp;
+    }
     Ok(out)
+}
+
+fn disconnected_parts(s: &mut Session) -> Option<J> {
+    let target: String = if s.doc.assembly("root").is_some() {
+        "root".into()
+    } else {
+        let tops = s.doc.top_assemblies();
+        if tops.len() == 1 { tops[0].to_string() } else { return None }
+    };
+    let items = s.doc.items(&target).ok()?;
+    if items.len() < 2 {
+        return None;
+    }
+    let rels: Vec<(String, String)> = s.doc.relations_under(&target).into_iter().map(|r| (r.a, r.b)).collect();
+    bound_all(s, &items);
+    let groups = ink::lang::loose::box_disconnected(s, &items, &rels, ink::lang::loose::GAP);
+    if groups.is_empty() {
+        return None;
+    }
+    let count: usize = groups.iter().map(Vec::len).sum();
+    let s_pl = if count == 1 { "" } else { "s" };
+    let is_are = if count == 1 { "is" } else { "are" };
+    Some(json!({
+        "groups": groups,
+        "note": format!(
+            "{count} part{s_pl} {is_are} >{} mm away from the rest of the assembly by bounding box (possible floating/unattached part{s_pl}). \
+             {}",
+            ink::lang::loose::GAP,
+            attachment(crate::plugin::runs("verify"))
+        ),
+    }))
+}
+
+/// What `disconnected_parts` says to run: `ink verify draft-sequence` only where it runs.
+fn attachment(verify: bool) -> &'static str {
+    match verify {
+        true => "Run `ink interfere` or `ink verify draft-sequence` to verify attachment and build order.",
+        false => "Run `ink interfere` to verify attachment.",
+    }
 }
 
 fn brief(v: J) -> J {

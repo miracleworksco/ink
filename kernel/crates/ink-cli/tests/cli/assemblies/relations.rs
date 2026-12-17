@@ -1,0 +1,405 @@
+use super::*;
+
+fn failed(s: &Scratch, args: &[&str]) -> Vec<String> {
+    short(s, args).into_iter().filter(|(_, v)| v != "holds").map(|(k, _)| k).collect()
+}
+
+const GEARS: &str = "(import \"std\")\n(param gap 0)\n(param lift 0)\n(param tilt 0)\n(param hub 4)\n(param turn 0)\n(param phase 0)\n\
+    (fn gear (n mo h) (subtract (extrude-z (involute-gear-2d n mo 20 0.1) 0 h) (cylinder-z 2 20)))\n\
+    (body pinion (shape (min (gear 15 1 8) (cylinder-z hub 30))))\n(body wheel (shape (gear 45 1 8)))\n\
+    (assembly root (instance p pinion (at (rot-z turn)))\n\
+    \x20 (instance w wheel (at (rot-z (+ phase (mesh-turn 15 45 0 turn))) (rot-y tilt) (move (+ gap (mesh-distance 15 45 1)) 0 lift)))";
+
+fn related() -> String {
+    format!("{GEARS}\n  (relate p w (gear-mesh 15 45 1 20 0.2)))\n")
+}
+
+#[test]
+fn a_related_gear_pairs_teeth_are_checked_not_zoned() {
+    let s = sc("mesh");
+    let m = s.model("mesh.ink", &related());
+    let d = run(&s, &["interfere", &m, "--param", "turn=7"]);
+    let p = &d["pairs"][0];
+    let rel = &p["relations"][0];
+    assert!(
+        d["overlapping_pairs"] == 0
+            && rel["kind"] == "gear-mesh"
+            && rel.get("skipped").is_none()
+            && nums(&rel["data"]["teeth"]) == [15.0, 45.0]
+            && p.get("contact_zones").is_none(),
+        "{}",
+        pretty(&d["pairs"])
+    );
+    for extra in [&["--param", "phase=4"][..], &["--param", "hub=9"]] {
+        let mut a = vec!["interfere", m.as_str(), "--param", "turn=7"];
+        a.extend_from_slice(extra);
+        let d = run(&s, &a);
+        assert!(d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails", "{extra:?}: {}", pretty(&d["pairs"]));
+    }
+    let free = s.model("mesh-free.ink", &format!("{GEARS})\n"));
+    let d: Vec<Value> = [&[][..], &["--param", "phase=4"]]
+        .iter()
+        .map(|p| {
+            let mut a = vec!["interfere", free.as_str(), "--param", "turn=7"];
+            a.extend_from_slice(p);
+            run(&s, &a)["overlapping_pairs"].clone()
+        })
+        .collect();
+    assert_eq!(d, [0, 1]);
+}
+
+#[test]
+fn gear_mesh_claims_fail_too_close_tilted_or_past_tip_clearance() {
+    let s = sc("mesh-claims");
+    let m = s.model("mesh-claims.ink", &related());
+    let r = short(&s, &[&m]);
+    assert!(r.len() == 3 && r.values().all(|v| v == "holds"), "{r:?}");
+    assert_eq!(failed(&s, &[&m, "--param", "gap=-0.6"]), ["centre-distance"], "0.6 mm too close");
+    assert_eq!(failed(&s, &[&m, "--param", "tilt=1"]), ["parallel-axes"], "tilted 1 degree, past what the backlash allows");
+    let plain = s.model("mesh-plain.ink", &format!("{GEARS}\n  (relate p w (gear-mesh 15 45 1)))\n"));
+    let r: Vec<String> = ["0", "0.2", "-0.2", "0.3"].iter().map(|g| short(&s, &[&plain, "--param", &format!("gap={g}")])["centre-distance"].clone()).collect();
+    assert_eq!(r, ["holds", "holds", "holds", "fails"]);
+}
+
+#[test]
+fn a_planetary_stage_is_related_by_gear_mesh_over_the_motion_ring_included() {
+    let s = sc("planetary");
+    let m = s.model(
+        "planetary.ink",
+        "(import \"std\")\n(param fall 0)\n(t-span 0 1s)\n\
+         (fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
+         (body sun (shape (gear 12)))\n(body planet (shape (gear 12)))\n(body carrier (shape (extrude-z (circle-2d 16) -4 -1)))\n\
+         (body ring (shape (max (extrude-z (involute-gear-2d -36 1 20 0.1) 0 8) (cylinder-z 22 20))))\n\
+         (def c (* 360 (/ t 1s)))\n(def s (* 4 c))\n(def rp (* (mesh-distance 12 12 1) (- 1 (* fall (/ t 1s)))))\n\
+         (assembly root (instance carrier carrier (at (rot-z c))) (instance sun sun (at (rot-z s))) (instance ring ring)\n\
+         \x20 (for i (range 3)\n\
+         \x20   (instance p$i planet (at (rot-z (- (mesh-turn 12 12 (+ c (* 120 i)) s) (+ c (* 120 i)))) (move rp 0 0) (rot-z (+ c (* 120 i)))))\n\
+         \x20   (relate sun p$i (gear-mesh 12 12 1 20 0.1))\n\
+         \x20   (relate p$i ring (gear-mesh 12 -36 1 20 0.1))))\n",
+    );
+    let d = run(&s, &["require", &m]);
+    let held = d["requirements"].as_array().unwrap().iter().filter(|a| a["status"] == "holds" && a["name"].as_str().unwrap().starts_with("relate:root/")).count();
+    assert!(d["all_proven"] == true && held == 18, "{}", pretty(&d));
+    let e = refused(&s, &["require", &m, "--param", "fall=2"]);
+    assert!(msg(&e).contains("(unit across)") && msg(&e).contains("zero length at t = 0.5"), "{}", pretty(&e));
+    let pr = s.model(
+        "planet-ring.ink",
+        "(import \"std\")\n(param a 0)\n(param off 0)\n\
+         (body ring (shape (max (extrude-z (involute-gear-2d -36 1 20 0.1) 0 8) (cylinder-z 22 20))))\n\
+         (body planet (shape (extrude-z (involute-gear-2d 12 1 20 0.1) 0 8)))\n\
+         (assembly root (instance p planet (at (rot-z a)))\n\
+         \x20 (instance r ring (at (rot-z (+ off (mesh-turn 12 -36 30 a))) (move (mesh-distance 12 -36 1) 0 0) (rot-z 30))))\n",
+    );
+    let o: Vec<Value> = [["a=0", "off=0"], ["a=7", "off=0"], ["a=7", "off=5"]]
+        .iter()
+        .map(|p| run(&s, &["interfere", &pr, "--param", p[0], "--param", p[1]])["overlapping_pairs"].clone())
+        .collect();
+    assert_eq!(o, [0, 0, 1]);
+}
+
+#[test]
+fn assemblies_built_with_different_relations_are_built_apart() {
+    let s = sc("relation-cache");
+    let m = s.model(
+        "relation-cache.ink",
+        "(import \"std\")\n(body block (shape (box 1 1 1)))\n(fn rule (v) (relation check (claim c v 0 0)))\n\
+         (assembly (pair (r (rule 0))) (instance a block) (instance b block) (relate a b (lambda (fa fb sa sb) r)))\n\
+         (assembly root (instance good (pair (rule 0))) (instance bad (pair (rule 1))))\n",
+    );
+    let d = run(&s, &["require", &m]);
+    let bad = d["requirements"].as_array().unwrap().iter().find(|a| a["name"].as_str().unwrap().ends_with("bad/a~b/c"));
+    assert!(bad.is_some_and(|a| a["status"] == "fails"), "{}", pretty(&d["requirements"]));
+}
+
+#[test]
+fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
+    let s = sc("mesh-declared");
+    let m = |attrs: (&str, &str), kind: &str| {
+        format!(
+            "(import \"std\")\n(param mb 1)\n(fn gear (n) (extrude-z (involute-gear-2d n 1 20 0.1) 0 8))\n\
+             (body a (shape (gear 20)){})\n(body b (shape (gear 40)){})\n\
+             (assembly root (instance a a) (instance b b (at (rot-z (mesh-turn 20 40 0 0)) (move 30 0 0))) (relate a b {kind}))\n",
+            attrs.0, attrs.1
+        )
+    };
+    let claim = |d: &Value, n: &str| d["requirements"].as_array().unwrap().iter().find(|a| a["name"] == format!("relate:root/a~b/{n}")).cloned();
+    let declared = (" (attr gear (vec 20 1 20))", " (attr gear (vec 40 mb 20))");
+    let wrong = s.model("wrong.ink", &m(declared, "(gear-mesh 10 20 2 20 0.2)"));
+    let d = run(&s, &["require", &wrong]);
+    assert_eq!(failed(&s, &[&wrong]), ["a-module", "a-teeth", "b-module", "b-teeth"]);
+    let at = claim(&d, "a-teeth").unwrap();
+    assert!(f(&at["terms"]["a-teeth"]) == 20.0 && f(&at["terms"]["lo"]) == 10.0, "{}", pretty(&at));
+    let right = s.model("right.ink", &m(declared, "(gear-mesh 20 40 1 20 0.2)"));
+    assert_eq!(failed(&s, &[&right]), Vec::<String>::new());
+    assert_eq!(failed(&s, &[&right, "--param", "mb=1.5"]), ["b-module"]);
+    for (attr, says) in [
+        (" (attr gears (vec (vec 27 1 20) (vec 40 1 20)))", "'gears' is not how this end declares"),
+        (" (attr centre-teeth 30)", "'centre-teeth' is not how this end declares"),
+        (" (attr gear (vec 40 1 20)) (attr teeth 40)", "'teeth' is not how this end declares"),
+        (" (attr gear (vec (vec 40 999 20) 1 20))", "a gear declares (vec teeth module pressure-angle)"),
+        (" (attr gear (vec 40 1))", "a gear declares (vec teeth module pressure-angle)"),
+        (" (attr gear (vec))", "a gear declares (vec teeth module pressure-angle)"),
+        (" (attr gear (vec (vec 40) 1 20))", "expected a field (number expression), got a vec"),
+        (" (attr rack (vec 1 20))", "'rack' is not how this end declares"),
+    ] {
+        let e = refused(&s, &["require", &s.model("odd.ink", &m((" (attr gear (vec 20 1 20))", attr), "(gear-mesh 20 40 1 20 0.2)"))]);
+        assert!(msg(&e).contains(says), "{attr}: {}", pretty(&e));
+    }
+    for (kind, says) in [("(gear-mesh -36 -12 1 20 0.2)", "two rings do not mesh"), ("(gear-mesh 40 -20 1 20 0.2)", "a ring meshes only a pinion of fewer teeth")] {
+        let e = refused(&s, &["require", &s.model("rings.ink", &m(("", ""), kind))]);
+        assert!(msg(&e).contains(says), "{kind}: {}", pretty(&e));
+    }
+    let compound = |end: &str| {
+        format!(
+            "(import \"std\")\n(fn gear (n z0) (extrude-z (involute-gear-2d n 1 20 0.1) z0 (+ z0 8)))\n\
+             (body a (shape (gear 40 0)) (attr gear (vec 40 1 20)))\n\
+             (body small (shape (gear 20 0)) (attr gear (vec 20 1 20)))\n(body big (shape (gear 40 10)) (attr gear (vec (vec 40 42) 1 20)))\n\
+             (assembly compound (instance s small) (instance g big))\n\
+             (assembly root (instance a a) (instance b compound (at (rot-z (mesh-turn 40 20 0 0)) (move 30 0 0))) (relate a {end} (gear-mesh 40 20 1 20 0.2)))\n"
+        )
+    };
+    let e = refused(&s, &["require", &s.model("compound.ink", &compound("b"))]);
+    assert!(msg(&e).contains("'b' is an assembly, and a relation reading its ends' attributes relates bodies: relate the one meshing by its path"), "{}", pretty(&e));
+    assert_eq!(failed(&s, &[&s.model("compound-s.ink", &compound("b/s"))]), Vec::<String>::new());
+    let bare = s.model("bare.ink", &m(("", ""), "(gear-mesh 10 20 2 20 0.2)"));
+    let r = short(&s, &[&bare]);
+    assert!(r.len() == 3 && r.values().all(|v| v == "holds"), "nothing declared, nothing checked of the teeth: {r:?}");
+    let ranged = s.model("ranged.ink", &m(declared, "(gear-mesh 20 40 1 20 0.2)").replace("(param mb 1)", "(param mb 1 (tol -0.1 0.1))"));
+    let d = run(&s, &["require", &ranged]);
+    let bm = claim(&d, "b-module").unwrap();
+    assert!(bm["status"] == "unknown" && bm.to_string().contains("ranged mb as one number"), "{}", pretty(&bm));
+    let e = refused(&s, &["require", &s.model("field.ink", &m((" (attr module (+ x 1))", ""), "(gear-mesh 20 40 1 20 0.2)"))]);
+    assert!(msg(&e).contains("attribute 'module' is no number a relation's kind can read: a field of x y z"), "{}", pretty(&e));
+    let painted = s.model("painted.ink", &m((" (attr color (vec (+ 0.5 (* 0.001 x)) 0.5 0.5))", ""), "(gear-mesh 20 40 1 20 0.2)"));
+    let r = short(&s, &[&painted]);
+    assert!(r.len() == 3 && r.values().all(|v| v == "holds"), "{r:?}");
+}
+
+#[test]
+fn a_gear_on_a_datum_turned_half_round_has_exactly_parallel_axes() {
+    let s = sc("mesh-flipped");
+    let m = s.model(
+        "mesh-flipped.ink",
+        "(import \"std\")\n(fn gear (n h) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 h) (cylinder-z 2 20)))\n\
+        (body pinion (shape (gear 15 8)) (frame top (at (move 0 0 8))))\n(body wheel (shape (gear 45 8)))\n\
+        (body datum (shape (box 4 4 2)) (frame under (at (rot-x 180) (move 0 0 -1))))\n\
+        (assembly root (instance d datum (at (move 0 0 9))) (instance p pinion (frame-of d under) top)\n\
+        \x20 (instance w wheel (at (rot-z (mesh-turn 15 45 0 0)) (move (mesh-distance 15 45 1) 0 0)))\n\
+        \x20 (relate p w (gear-mesh 15 45 1 20 0)))\n",
+    );
+    let r = short(&s, &[&m]);
+    assert_eq!(r.get("parallel-axes").map(String::as_str), Some("holds"), "{r:?}");
+}
+
+#[test]
+fn check_lists_a_relation_and_refuses_clauses_and_zones_it_cannot_take() {
+    let s = sc("relate");
+    let a = &run(&s, &["check", &s.model("mesh-check.ink", &related())])["assemblies"][0]["relations"][0];
+    assert!(
+        strs(&a["pair"]) == ["p", "w"]
+            && a["kind"] == "gear-mesh"
+            && f(&a["data"]["module"]) == 1.0
+            && strs(&a["claims"]) == ["relate:root/p~w/centre-distance", "relate:root/p~w/parallel-axes", "relate:root/p~w/faces-meet"],
+        "{}",
+        pretty(a)
+    );
+    let e = refused(
+        &s,
+        &[
+            "check",
+            &s.model(
+                "relate-probe.ink",
+                "(import \"std\")\n(body cube (shape (box 2 2 2)))\n(assembly root (instance a cube) (instance b cube (at (move 5 0 0)))\n\
+        \x20 (relate a b (lambda (fa fb sa sb) (relation probed (material inside a 0 0 0)))))\n",
+            ),
+        ],
+    );
+    assert!(msg(&e).contains("bad relation clause") && !e["error"].to_string().contains("(material"), "{}", pretty(&e));
+    let e = refused(
+        &s,
+        &[
+            "interfere",
+            &s.model(
+                "relate-open.ink",
+                "(import \"std\")\n(body b (shape (box 1 1 1)))\n(assembly root (instance a b) (instance b b)\n\
+        \x20 (relate a b (lambda (fa fb sa sb) (relation open (zone \"all\" -1 -1)))))\n",
+            ),
+        ],
+    );
+    assert!(msg(&e).contains("not proven bounded"), "a relation's zone, as a contact's: {}", pretty(&e));
+    let d = run(
+        &s,
+        &[
+            "check",
+            &s.model(
+                "relate-empty.ink",
+                "(import \"std\")\n(assembly empty)\n(body cube (shape (box 1 1 1)))\n\
+        (assembly root (instance e empty) (instance c cube) (relate e c (lambda (fa fb sa sb) (relation empty))))\n",
+            ),
+        ],
+    );
+    assert!(d["assemblies"][1]["relations"][0]["kind"] == "empty", "{}", pretty(&d["assemblies"]));
+}
+
+const APART: &str = "(import \"std\")\n\
+    (fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.0851) 0 8) (cylinder-z 2 20)))\n\
+    (body pinion (shape (gear 15)))\n(body wheel (shape (gear 45)))\n\
+    (assembly root (instance p pinion)\n  (instance w wheel (at (rot-z (mesh-turn 15 45 0 0)) (move (mesh-distance 15 45 1) 0 0)))";
+
+#[test]
+fn a_mesh_holds_its_gears_whatever_their_backlash() {
+    let s = sc("mesh-apart");
+    let held = s.model("mesh-held.ink", &format!("{APART}\n  (relate p w (gear-mesh 15 45 1 20 0.1702)))\n"));
+    let r = short(&s, &[&held]);
+    assert!(!r.is_empty() && r.values().all(|v| v == "holds"), "{r:?}");
+}
+
+const TURNED: &str = "(import \"std\")\n(fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
+    (body pinion (shape (gear 15)))\n(body wheel (shape (place (gear 45) (at (rot-y 90)))))\n\
+    (assembly root (instance p pinion)\n\
+    \x20 (instance w wheel (at (rot-y -90) (rot-z (mesh-turn 15 45 0 0)) (move (mesh-distance 15 45 1) 0 0)))\n";
+
+fn all_hold() -> BTreeMap<String, String> {
+    map([("centre-distance", "holds"), ("faces-meet", "holds"), ("parallel-axes", "holds")])
+}
+
+#[test]
+fn a_gear_whose_axis_is_not_its_z_is_related_at_a_frame_on_its_axis() {
+    let s = sc("mesh-framed");
+    let r = short(&s, &[&s.model("mesh-framed.ink", &format!("{TURNED}  (relate p (w (at (rot-y 90))) (gear-mesh 15 45 1 20 0.2)))\n"))]);
+    assert_eq!(r, all_hold(), "at (PATH FRAME)");
+    let r = short(&s, &[&s.model("mesh-unframed.ink", &format!("{TURNED}  (relate p w (gear-mesh 15 45 1 20 0.2)))\n"))]);
+    assert_eq!(r["parallel-axes"], "fails", "at its own frame its z is not its axis: {r:?}");
+    let e = refused(&s, &["check", &s.model("mesh-end.ink", &format!("{TURNED}  (relate p (w (at) 2) (gear-mesh 15 45 1)))\n"))]);
+    assert!(msg(&e).contains("(PATH FRAME)"), "an end neither a path nor (PATH FRAME): {}", pretty(&e));
+}
+
+#[test]
+fn a_bevel_pairs_claims_fail_pushed_aside_tilted_or_slid_and_its_teeth_are_checked() {
+    let s = sc("bevel");
+    let bevel = "(import \"std\")\n(param push 0)\n(param side 0)\n(param tilt 0)\n(param slide 0)\n\
+        (fn bevel (n d) (max (straight-bevel-gear n 1.5 20 0 (rad->deg d) 25.576 35.576) (- (len3 x y z) 40)))\n\
+        (body pinion (shape (bevel 15 (atan2 15 45))))\n(body wheel (shape (bevel 45 (atan2 45 15))))\n\
+        (assembly root (instance p pinion (at (move (* slide (sin (atan2 15 45))) 0 (+ push (* slide (cos (atan2 15 45)))))))\n\
+        \x20 (instance w wheel (at (rot-y (+ 90 tilt)) (move 0 side 0)))\n\
+        \x20 (relate p w (bevel-mesh 15 45 1.5 10 20 0.1)))\n";
+    let b = s.model("bevel.ink", bevel);
+    let r: Vec<Vec<String>> = [&[][..], &["--param", "push=0.1"], &["--param", "push=1"], &["--param", "side=0.5"], &["--param", "tilt=1"], &["--param", "slide=30"]]
+        .iter()
+        .map(|p| failed(&s, &[&[b.as_str()][..], *p].concat()))
+        .collect();
+    let want: [&[&str]; 6] = [&[], &[], &["apexes", "pitch-cones"], &["apexes"], &["pitch-cones", "square-axes"], &["apexes"]];
+    assert!(r.iter().zip(want).all(|(x, y)| x == y), "{r:?}");
+    let e = refused(&s, &["check", &s.model("bevel-centre.ink", &bevel.replace("(bevel-mesh 15 45", "(bevel-mesh (vec 15 16) 45"))]);
+    assert!(msg(&e).contains("plain tooth counts"), "(vec teeth centre-teeth): {}", pretty(&e));
+    let d = run(&s, &["interfere", &b]);
+    assert!(verdict(&d["pairs"][0]) == "holds" && d["pairs"][0]["relations"][0].get("skipped").is_none(), "teeth checked, no zone: {}", pretty(&d["pairs"]));
+    let a = &run(&s, &["check", &b])["assemblies"][0]["relations"][0];
+    assert!(a["kind"] == "bevel-mesh" && f(&a["data"]["ratio"]) == 3.0 && (f(&a["data"]["pitch-angles"][0]) - 18.43494882).abs() < 1e-6, "{}", pretty(a));
+}
+
+#[test]
+fn a_pinion_on_std_s_rack_meshes_and_fails_lifted_past_the_end_or_beside() {
+    let s = sc("rack");
+    let rk = s.model(
+        "rack.ink",
+        "(import \"std\")\n(param lift 0)\n(param slide 0)\n(param across 0)\n\
+        (body pinion (shape (subtract (extrude-z (involute-gear-2d 20 1 20 0.05) 0 8) (cylinder-z 2 20))))\n\
+        (body rack (shape (max (extrude-z (involute-rack-2d 1 20 0.05) 0 8) (slab-x -40 40) (- -4 y))))\n\
+        (assembly root (instance p pinion (at (rot-z 9) (move slide (+ 10 lift) across))) (instance r rack)\n\
+        \x20 (relate p r (rack-mesh 20 1 20 0.1)))\n",
+    );
+    let r: Vec<Vec<String>> =
+        [&[][..], &["--param", "lift=0.3"], &["--param", "slide=200"], &["--param", "across=10"]].iter().map(|p| failed(&s, &[&[rk.as_str()][..], *p].concat())).collect();
+    let want: [&[&str]; 4] = [&[], &["pitch-line"], &["faces-meet"], &["faces-meet"]];
+    assert!(r.iter().zip(want).all(|(x, y)| x == y), "{r:?}");
+    let d = run(&s, &["interfere", &rk]);
+    let a = &run(&s, &["check", &rk])["assemblies"][0]["relations"][0];
+    assert!(verdict(&d["pairs"][0]) == "holds" && (f(&a["data"]["lead"]) - std::f64::consts::PI * 20.0).abs() < 1e-6, "{}\n{}", pretty(&d["pairs"]), pretty(a));
+    let text = std::fs::read_to_string(&rk).unwrap();
+    let declared = |pa: &str| text.replace("(- -4 y))))", &format!("(- -4 y))) (attr rack (vec 1 {pa})))"));
+    assert_eq!(failed(&s, &[&s.model("rack-20.ink", &declared("20"))]), Vec::<String>::new());
+    assert_eq!(failed(&s, &[&s.model("rack-25.ink", &declared("25"))]), ["b-pressure-angle"]);
+    let racks = "(body rack (shape (shape-of rack1)) (attr rack (vec 1 20)))\n(assembly racks (instance a rack) (instance b rack (at (move 0 -20 0))))\n(assembly root";
+    let two = text.replace("(body rack ", "(body rack1 ").replace("(instance r rack)", "(instance r racks)").replace("(assembly root", racks);
+    let e = refused(&s, &["require", &s.model("rack-two.ink", &two)]);
+    assert!(msg(&e).contains("'r' is an assembly"), "{}", pretty(&e));
+    let e = refused(&s, &["require", &s.model("rack-gear.ink", &text.replace("(- -4 y))))", "(- -4 y))) (attr gear (vec 20 1 20)))"))]);
+    assert!(msg(&e).contains("'gear' is not how this end declares"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_mesh_whose_pinion_is_built_with_its_assemblys_argument_loads_and_holds() {
+    let s = sc("mesh-swapped");
+    let m = s.model(
+        "mesh-swapped.ink",
+        "(import \"std\")\n(fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
+        (body (pinion (n 15)) (shape (gear n)))\n(body wheel (shape (gear 45)))\n\
+        (assembly (pair (k 15)) (instance p (pinion k))\n\
+        \x20 (instance w wheel (at (rot-z (mesh-turn k 45 0 0)) (move (mesh-distance k 45 1) 0 0)))\n\
+        \x20 (relate p w (gear-mesh k 45 1 20 0.2)))\n(assembly root (instance g (pair 16)))\n",
+    );
+    assert_eq!(short(&s, &[&m]), all_hold());
+}
+
+#[test]
+fn a_backlash_written_where_the_pressure_angle_goes_is_an_error_naming_the_order() {
+    let s = sc("mesh-old");
+    let e = refused(&s, &["check", &s.model("mesh-old.ink", &format!("{APART}\n  (relate p w (gear-mesh 15 45 1 0.1702 20)))\n"))]);
+    assert!(msg(&e).contains("pa [backlash [efficiency]]"), "{}", pretty(&e));
+}
+
+const LIFTED: &str = "(import \"std\")\n(param lift 0)\n(fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
+    (body pinion (shape (gear 15)))\n(body wheel (shape (gear 45)))\n\
+    (assembly root (instance p pinion)\n  (instance w wheel (at (rot-z (mesh-turn 15 45 0 0)) (move (mesh-distance 15 45 1) 0 lift)))\n\
+    \x20 (relate p w (gear-mesh 15 45 1)))\n";
+
+#[test]
+fn faces_meet_is_read_off_both_shapes_where_the_mates_teeth_work() {
+    let s = sc("mesh-faces");
+    let m = s.model("mesh-lift.ink", LIFTED);
+    let d = run(&s, &["require", &m]);
+    assert_eq!(statuses(&d).into_iter().map(|(k, v)| (k.rsplit('/').next().unwrap().to_string(), v)).collect::<BTreeMap<_, _>>(), all_hold());
+    let fm = d["requirements"].as_array().unwrap().iter().find(|x| x["name"].as_str().unwrap().ends_with("faces-meet")).unwrap();
+    let (v, hi) = (f(&fm["terms"]["faces-meet"]), f(&fm["terms"]["hi"]));
+    assert!(7.9 < v && v < 8.4 && hi > 2.0 * v - 1e-6, "{}", pretty(fm));
+    assert_eq!(short(&s, &[&m, "--param", "lift=100"]), map([("centre-distance", "holds"), ("faces-meet", "fails"), ("parallel-axes", "holds")]));
+    let disc = s.model("mesh-disc.ink", &LIFTED.replace("(body pinion (shape (gear 15)))", "(body pinion (shape (extrude-z (circle-2d 5) 0 8)))"));
+    let e = refused(&s, &["check", &disc]);
+    assert!(msg(&e).contains("where its mate's teeth work"), "{}", pretty(&e));
+    let shafted = s.model("mesh-shaft.ink", &LIFTED.replace("(body pinion (shape (gear 15)))", "(body pinion (shape (min (gear 15) (move (cylinder-z 6.2 30) 0 0 23))))"));
+    assert_eq!(short(&s, &[&shafted, "--param", "lift=20"])["faces-meet"], "fails");
+}
+
+#[test]
+fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_over_its_range() {
+    let s = sc("mesh-params");
+    let pmod = LIFTED
+        .replace("(import \"std\")", "(import \"std\")\n(param module 1)")
+        .replace("(involute-gear-2d n 1 20 0.1)", "(involute-gear-2d n module 20 0.1)")
+        .replace("(mesh-distance 15 45 1)", "(mesh-distance 15 45 module)")
+        .replace("(gear-mesh 15 45 1)", "(gear-mesh 15 45 module)");
+    let pm = s.model("mesh-pmod.ink", &pmod);
+    assert_eq!(short(&s, &[&pm]), all_hold());
+    assert_eq!(short(&s, &[&pm, "--param", "module=1.5"]), all_hold(), "at module 1.5");
+    let tol = LIFTED
+        .replace("(param lift 0)", "(param lift 0)\n(param w 8 (tol -0.1 0.1))")
+        .replace("(body wheel (shape (gear 45)))", "(fn wide (n h) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 h) (cylinder-z 2 20)))\n(body wheel (shape (wide 45 w)))")
+        + "(require wide (value w > 7))\n";
+    let t = s.model("mesh-tol.ink", &tol);
+    let d = run(&s, &["require", &t]);
+    let a: BTreeMap<&str, &Value> = d["requirements"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap().rsplit('/').next().unwrap(), x)).collect();
+    assert!(
+        a["wide"]["status"] == "holds"
+            && ["centre-distance", "faces-meet"].iter().all(|n| a[n]["status"] == "unknown" && a[n]["unavailable"].as_str().unwrap_or("").contains("ranged w")),
+        "{}",
+        pretty(&d["requirements"])
+    );
+    let r = short(&s, &[&t, "--nominal"]);
+    assert!(r.len() == 4 && r.values().all(|v| v == "holds"), "at its values: {r:?}");
+    let moving = LIFTED
+        .replace("(param lift 0)", "(param lift 0)\n(t-span 0 1s)")
+        .replace("(body wheel (shape (gear 45)))", "(body wheel (shape (subtract (extrude-z (involute-gear-2d 45 1 20 0.1) 0 (+ 8 (/ t 1s))) (cylinder-z 2 20))))");
+    let e = refused(&s, &["check", &s.model("mesh-moving.ink", &moving)]);
+    assert!(msg(&e).contains("KIND read a box of a part that moves"), "{}", pretty(&e));
+}

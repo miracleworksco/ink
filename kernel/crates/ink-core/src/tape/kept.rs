@@ -1,16 +1,18 @@
 //! Tapes derived from tapes, kept while they fit: a query reaches the same few
 //! again and again, and building one costs more than evaluating it. Keyed by the
 //! source tape's allocation, held weakly so the address is not reused while the
-//! entry lives. A clock evicts past `BYTES`. Entries are split among `SHARDS`
-//! locks (store lock, then shard, always in that order): one lock for all, on 32
-//! threads, spent 15 s of an 8 s wall in the system; 4 s split.
+//! entry lives. A clock evicts past `BYTES`. Entries, eviction queues, and
+//! content deduplication are all sharded across `SHARDS` independent locks so
+//! parallel queries never serialize on a single global store lock.
 
 use super::Tape;
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-pub const BYTES: usize = 16 << 20;
+const BYTES: usize = 16 << 20;
 
 const SHARDS: usize = 64;
 
@@ -26,13 +28,14 @@ struct Entry {
     args: Box<[u8]>,
     content: u64,
     tape: Arc<Tape>,
-    reached: bool,
+    charged: usize,
+    reached: AtomicBool,
     id: u64,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
-        std::mem::size_of::<Entry>() + std::mem::size_of::<Tape>() + self.args.len()
+        size_of::<Entry>() + size_of::<Tape>() + self.args.len()
     }
 }
 
@@ -41,80 +44,51 @@ struct Held {
     entries: usize,
 }
 
-type Entries = HashMap<u64, Vec<Entry>>;
+type Entries = FxHashMap<u64, Vec<Entry>>;
 
-fn find<'a>(entries: &'a mut Entries, h: u64, from: &Arc<Tape>, ask: Ask, args: &[u8]) -> Option<&'a mut Entry> {
-    entries.get_mut(&h)?.iter_mut().find(|e| e.from.as_ptr() == Arc::as_ptr(from) && e.ask == ask && *e.args == *args)
+fn find<'a>(entries: &'a Entries, h: u64, from: &Arc<Tape>, ask: Ask, args: &[u8]) -> Option<&'a Entry> {
+    entries.get(&h)?.iter().find(|e| e.from.as_ptr() == Arc::as_ptr(from) && e.ask == ask && *e.args == *args)
 }
 
 #[derive(Default)]
-struct Store {
-    tapes: HashMap<u64, Vec<Held>>,
+struct ShardQueue {
     order: VecDeque<(u64, u64)>,
-    bytes: usize,
     next: u64,
+    bytes: usize,
 }
 
-impl Store {
-    fn hold(&mut self, c: u64, tape: Arc<Tape>) -> Arc<Tape> {
-        let list = self.tapes.entry(c).or_default();
-        if let Some(h) = list.iter_mut().find(|h| h.tape.same(&tape)) {
-            h.entries += 1;
-            return h.tape.clone();
-        }
-        self.bytes += tape.bytes();
-        list.push(Held { tape: tape.clone(), entries: 1 });
-        tape
-    }
+#[derive(Default)]
+struct EntryShard {
+    entries: RwLock<Entries>,
+    queue: Mutex<ShardQueue>,
+}
 
-    fn release(&mut self, c: u64, tape: &Arc<Tape>, gone: &mut Vec<Arc<Tape>>) {
-        let Some(list) = self.tapes.get_mut(&c) else { return };
-        let Some(at) = list.iter().position(|h| Arc::ptr_eq(&h.tape, tape)) else { return };
-        list[at].entries -= 1;
-        if list[at].entries == 0 {
-            self.bytes -= list[at].tape.bytes();
-            gone.push(list.swap_remove(at).tape);
-            if list.is_empty() {
-                self.tapes.remove(&c);
-            }
-        }
-    }
-
-    fn trim(&mut self, cap: usize, kept: &Kept) -> Vec<Arc<Tape>> {
-        let mut gone = Vec::new();
-        while self.bytes > cap {
-            let Some((h, id)) = self.order.pop_front() else { break };
-            let mut entries = kept.shard(h);
-            let Some(list) = entries.get_mut(&h) else { continue };
-            let Some(at) = list.iter().position(|e| e.id == id) else { continue };
-            let e = &mut list[at];
-            if e.reached && e.from.strong_count() > 0 {
-                e.reached = false;
-                self.order.push_back((h, id));
-                continue;
-            }
-            let e = list.swap_remove(at);
-            if list.is_empty() {
-                entries.remove(&h);
-            }
-            drop(entries);
-            self.bytes -= e.bytes();
-            self.release(e.content, &e.tape, &mut gone);
-            gone.push(e.tape);
-        }
-        gone
-    }
+#[derive(Default)]
+struct ContentShard {
+    tapes: FxHashMap<u64, Vec<Held>>,
 }
 
 pub(super) struct Kept {
-    shards: Box<[Mutex<Entries>]>,
-    store: Mutex<Store>,
+    shards: Box<[EntryShard]>,
+    contents: Box<[Mutex<ContentShard>]>,
+    total_bytes: AtomicUsize,
     cap: usize,
+    shard_cap: usize,
+    shift: u32,
 }
 
 impl Kept {
     pub(super) fn new(cap: usize) -> Kept {
-        Kept { shards: (0..SHARDS).map(|_| Mutex::default()).collect(), store: Mutex::default(), cap }
+        let n = if cap >= 1 << 20 { SHARDS } else { 1 };
+        let shift = if n == 1 { 0 } else { 64 - n.trailing_zeros() };
+        Kept {
+            shards: (0..n).map(|_| EntryShard::default()).collect(),
+            contents: (0..n).map(|_| Mutex::default()).collect(),
+            total_bytes: AtomicUsize::new(0),
+            cap,
+            shard_cap: cap / n,
+            shift,
+        }
     }
 
     pub(super) fn global() -> &'static Kept {
@@ -122,16 +96,51 @@ impl Kept {
         KEPT.get_or_init(|| Kept::new(BYTES))
     }
 
-    fn shard(&self, h: u64) -> MutexGuard<'_, Entries> {
-        self.shards[(h >> (64 - SHARDS.trailing_zeros())) as usize].lock().unwrap()
+    #[inline]
+    fn idx(&self, h: u64) -> usize {
+        if self.shards.len() == 1 { 0 } else { (h >> self.shift) as usize }
+    }
+
+    fn hold(&self, c: u64, tape: Arc<Tape>) -> (Arc<Tape>, usize) {
+        let mut cs = self.contents[self.idx(c)].lock().unwrap();
+        let list = cs.tapes.entry(c).or_default();
+        if let Some(h) = list.iter_mut().find(|h| h.tape.same(&tape)) {
+            h.entries += 1;
+            return (h.tape.clone(), 0);
+        }
+        let added = tape.bytes();
+        if self.shards.len() == 1 {
+            self.total_bytes.fetch_add(added, Relaxed);
+        }
+        list.push(Held { tape: tape.clone(), entries: 1 });
+        (tape, added)
+    }
+
+    fn release(&self, c: u64, tape: &Arc<Tape>, gone: &mut Vec<Arc<Tape>>) {
+        let mut cs = self.contents[self.idx(c)].lock().unwrap();
+        let Some(list) = cs.tapes.get_mut(&c) else { return };
+        let Some(at) = list.iter().position(|h| Arc::ptr_eq(&h.tape, tape)) else { return };
+        list[at].entries -= 1;
+        if list[at].entries == 0 {
+            if self.shards.len() == 1 {
+                self.total_bytes.fetch_sub(list[at].tape.bytes(), Relaxed);
+            }
+            gone.push(list.swap_remove(at).tape);
+            if list.is_empty() {
+                cs.tapes.remove(&c);
+            }
+        }
     }
 
     pub(super) fn get(&self, from: &Arc<Tape>, ask: Ask, args: &[u8], build: impl FnOnce() -> Tape) -> Arc<Tape> {
         let mut hasher = rustc_hash::FxHasher::default();
         (Arc::as_ptr(from) as usize, ask, args).hash(&mut hasher);
         let h = hasher.finish();
-        if let Some(e) = find(&mut self.shard(h), h, from, ask, args) {
-            e.reached = true;
+        let shard = &self.shards[self.idx(h)];
+        if let Some(e) = find(&shard.entries.read().unwrap(), h, from, ask, args) {
+            if !e.reached.load(Relaxed) {
+                e.reached.store(true, Relaxed);
+            }
             return e.tape.clone();
         }
         let tape = Arc::new(build());
@@ -140,28 +149,96 @@ impl Kept {
             return tape;
         }
         let c = tape.content();
-        let mut s = self.store.lock().unwrap();
-        let mut entries = self.shard(h);
-        if let Some(e) = find(&mut entries, h, from, ask, args) {
-            return e.tape.clone();
+        let (tape, added_tape) = self.hold(c, tape);
+        let single = self.shards.len() == 1;
+        let mut released: Vec<(u64, Arc<Tape>)> = Vec::new();
+        {
+            let mut q = shard.queue.lock().unwrap();
+            let mut entries = shard.entries.write().unwrap();
+            if let Some(e) = find(&entries, h, from, ask, args) {
+                let existing = e.tape.clone();
+                drop(entries);
+                drop(q);
+                let mut gone = Vec::new();
+                self.release(c, &tape, &mut gone);
+                drop(gone);
+                return existing;
+            }
+            let id = q.next;
+            q.next += 1;
+            let mut e = Entry { from: Arc::downgrade(from), ask, args: args.into(), content: c, tape: tape.clone(), charged: 0, reached: AtomicBool::new(false), id };
+            let eb = e.bytes();
+            e.charged = eb + added_tape;
+            q.bytes += e.charged;
+            if single {
+                self.total_bytes.fetch_add(eb, Relaxed);
+            }
+            entries.entry(h).or_default().push(e);
+            q.order.push_back((h, id));
+            if !single {
+                while q.bytes > self.shard_cap {
+                    let Some((eh, eid)) = q.order.pop_front() else { break };
+                    let Some(list) = entries.get_mut(&eh) else { continue };
+                    let Some(at) = list.iter().position(|e| e.id == eid) else { continue };
+                    if list[at].reached.swap(false, Relaxed) && list[at].from.strong_count() > 0 {
+                        q.order.push_back((eh, eid));
+                        continue;
+                    }
+                    let e = list.swap_remove(at);
+                    if list.is_empty() {
+                        entries.remove(&eh);
+                    }
+                    q.bytes = q.bytes.saturating_sub(e.charged);
+                    released.push((e.content, e.tape));
+                }
+            }
         }
-        let tape = s.hold(c, tape);
-        let id = s.next;
-        s.next += 1;
-        let e = Entry { from: Arc::downgrade(from), ask, args: args.into(), content: c, tape: tape.clone(), reached: false, id };
-        s.bytes += e.bytes();
-        entries.entry(h).or_default().push(e);
-        drop(entries);
-        s.order.push_back((h, id));
-        let gone = s.trim(self.cap, self);
-        drop(s);
-        drop(gone);
+        if !released.is_empty() {
+            let mut gone = Vec::new();
+            for (ec, etape) in released {
+                self.release(ec, &etape, &mut gone);
+                drop(etape);
+            }
+            drop(gone);
+        }
+        if single {
+            while self.total_bytes.load(Relaxed) > self.cap {
+                let popped = {
+                    let mut q = shard.queue.lock().unwrap();
+                    let mut entries = shard.entries.write().unwrap();
+                    let mut found = None;
+                    while let Some((eh, eid)) = q.order.pop_front() {
+                        let Some(list) = entries.get_mut(&eh) else { continue };
+                        let Some(at) = list.iter().position(|e| e.id == eid) else { continue };
+                        if list[at].reached.swap(false, Relaxed) && list[at].from.strong_count() > 0 {
+                            q.order.push_back((eh, eid));
+                            continue;
+                        }
+                        let e = list.swap_remove(at);
+                        if list.is_empty() {
+                            entries.remove(&eh);
+                        }
+                        let eb = e.bytes();
+                        q.bytes = q.bytes.saturating_sub(e.charged);
+                        self.total_bytes.fetch_sub(eb, Relaxed);
+                        found = Some((e.content, e.tape));
+                        break;
+                    }
+                    found
+                };
+                let Some((ec, etape)) = popped else { break };
+                let mut gone = Vec::new();
+                self.release(ec, &etape, &mut gone);
+                drop(etape);
+                drop(gone);
+            }
+        }
         tape
     }
 
     #[cfg(test)]
     fn bytes(&self) -> usize {
-        self.store.lock().unwrap().bytes
+        self.total_bytes.load(Relaxed)
     }
 }
 

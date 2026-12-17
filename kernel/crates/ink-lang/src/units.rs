@@ -232,15 +232,18 @@ pub fn unit(name: &str) -> Option<&'static Unit> {
     UNITS.iter().find(|u| u.name == name)
 }
 
-pub fn listing() -> String {
-    let mut out: Vec<(Quantity, Vec<&str>)> = Vec::new();
-    for u in UNITS {
-        match out.iter_mut().find(|(q, _)| *q == u.quantity) {
-            Some((_, v)) => v.push(u.name),
-            None => out.push((u.quantity, vec![u.name])),
-        }
+pub fn names() -> impl Iterator<Item = &'static str> {
+    UNITS.iter().map(|u| u.name)
+}
+
+/// Three of `q`'s units on a number: `5s, 5ms or 5min`.
+pub fn examples(q: Quantity) -> String {
+    let u: Vec<String> = UNITS.iter().filter(|u| u.quantity == q).take(3).map(|u| format!("5{}", u.name)).collect();
+    match u.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => "5".to_string(),
     }
-    out.iter().map(|(q, v)| format!("{} {}", q.name().split_once(' ').unwrap().1, v.join(" "))).collect::<Vec<_>>().join("; ")
 }
 
 pub fn units_of(q: Quantity) -> String {

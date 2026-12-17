@@ -6,7 +6,7 @@ use ink_core::eval::{Ctx, eval_interval, eval_interval_cases, eval_interval_scop
 use ink_core::graph::Fingerprint;
 use ink_core::interval::I;
 use ink_core::tape::Tape;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProofOptions {
@@ -68,6 +68,23 @@ pub fn prove_except(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx,
     let (key, projected) = crate::cache::ask_region(crate::code(), "prove", &tapes, ctx, (lo, hi), |fp| opts.fingerprint(fp));
     let p = crate::cache::answer_if(key, || prove_now(tape, except, &projected, lo, hi, opts), |p| !p.stopped());
     Proof { verdict: query::at_moment(p.verdict, ctx, &[tape]), ..p }
+}
+
+/// The answer `prove` gives (with `opts.boxes`), when a search of at most `probe` boxes reaches it: `None` where
+/// the probe's budget, not the search's own course, would end it. A budget only ever ends a search sooner, so a
+/// probe that ends on its own has run the rounds `opts.boxes` runs, to the same answer. That answer is read from
+/// and kept in `prove`'s own cache (a kept `Proof` reads back as `Some`).
+pub fn prove_unlimited_within(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions, probe: usize) -> Option<Proof> {
+    let (key, projected) = crate::cache::ask_region(crate::code(), "prove", &asked(tape, None), ctx, (lo, hi), |fp| opts.fingerprint(fp));
+    let p = crate::cache::answer_if(
+        key,
+        || {
+            let tape = &query::focus(tape, &projected, lo, hi);
+            query::prove_empty_unlimited_within(tape, &projected, lo, hi, opts.res, opts.floor(), opts.tol, probe.min(opts.boxes))
+        },
+        |p: &Option<Proof>| p.as_ref().is_some_and(|p| !p.stopped()),
+    );
+    p.map(|p| Proof { verdict: query::at_moment(p.verdict, ctx, &[tape]), ..p })
 }
 
 fn asked<'a>(tape: &'a Tape, except: Option<&'a query::Except>) -> Vec<&'a Tape> {
@@ -164,11 +181,60 @@ pub struct ValueSpan {
     pub ended: Option<query::Ended>,
     pub hunt: Option<search::Hunt>,
     pub halvings: u32,
+    /// Where its floats miss the bound and its numbers as written meet it, and the value those floats give: the
+    /// claim sits on its limit there, no violation and no proof. Set by who reads the numbers as written.
+    pub on_limit: Option<(At, f64)>,
 }
 
+/// A proof over a scope, as it is kept: what `value_span` reports of one, and no more. Only a proof is
+/// kept: a failure is found again at its witness, and an answer the time limit cut short is no answer.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptSpan {
+    range: (f64, f64),
+    pieces: usize,
+    halvings: u32,
+}
+
+impl ValueSpan {
+    /// A proof over the whole scope: no witness, nothing left undecided.
+    pub fn proven(range: (f64, f64), pieces: usize, halvings: u32) -> ValueSpan {
+        ValueSpan { status: Status::Proven, range, witness: None, witness_bounds: None, pieces, ended: None, hunt: None, halvings, on_limit: None }
+    }
+}
+
+/// Whether the comparison holds of the tape's value at `at` over every moment and ranged param of the
+/// scope. A proof is kept by what it was asked of: the tape (the value as it is written, its drives and
+/// constants), the scope it reads (t's span, each ranged param's span and band, each fixed param's
+/// number), the comparison with its bound and tolerance, the search's options, and the program. A change
+/// to any is another question, searched again; so is an answer that was no proof. The key is of the
+/// scope the tape reads (`Ctx::project`); the search runs in the scope as given, which differs from it
+/// only in params the tape does not read.
 pub fn value_span(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOptions) -> ValueSpan {
+    let (key, _) = crate::cache::ask_region(crate::code(), "value span", &[tape], ctx, (at, at), |fp| {
+        fp.word(c.cmp as u64).f64(c.bound).f64(c.tol);
+        opts.fingerprint(fp);
+    });
+    let mut searched = None;
+    let kept = crate::cache::answer_if(
+        key,
+        || {
+            let r = value_span_now(tape, ctx, at, c, opts);
+            let kept = (r.status == Status::Proven).then_some(KeptSpan { range: r.range, pieces: r.pieces, halvings: r.halvings });
+            searched = Some(r);
+            kept
+        },
+        Option::is_some,
+    );
+    match (searched, kept) {
+        (Some(r), _) => r,
+        (None, Some(k)) => ValueSpan::proven(k.range, k.pieces, k.halvings),
+        (None, None) => value_span_now(tape, ctx, at, c, opts),
+    }
+}
+
+fn value_span_now(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOptions) -> ValueSpan {
     assert!(!ctx.p_spans.is_empty() || ctx.t_span.is_some(), "a scope beyond space");
-    let q = ValueOver { tape, at, c, splits: 4 * opts.depth };
+    let q = ValueOver { tape, at, c, splits: 4 * opts.depth, proven: Mutex::new(None) };
     let p = search::Precision { finest: 0.0, splits: q.splits, maps: false, closing: false };
     let mut s = search::Search::new(&q, vec![search::Node { b: at.map(I::point), ctx: Arc::new(ctx.clone()), state: () }], p);
     let mut outcome = s.finish(&q, usize::MAX);
@@ -176,7 +242,13 @@ pub fn value_span(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOpt
         s.hunt();
         outcome = s.finish(&q, opts.boxes);
     }
-    let iv = eval_interval_scope(tape, ctx, at.map(I::point), None);
+    // Only a complete proof covers the scope with settled pieces. A witness
+    // or an unfinished search still needs the enclosure of the whole scope.
+    let iv = if matches!(outcome, search::Outcome::Proven) {
+        q.proven.into_inner().unwrap().expect("a proof settled at least one piece")
+    } else {
+        eval_interval_scope(tape, ctx, at.map(I::point), None)
+    };
     let (range, pieces) = ((iv.lo, iv.hi), s.tested());
     let (status, witness, ended, hunt) = match outcome {
         search::Outcome::Proven => (Status::Proven, None, None, None),
@@ -185,7 +257,7 @@ pub fn value_span(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOpt
     };
     let witness_bounds = witness.as_ref().map(|w| w.2);
     let witness = witness.map(|(at, v, _)| (at, v));
-    ValueSpan { status, range, witness, witness_bounds, pieces, ended, hunt, halvings: q.splits }
+    ValueSpan { status, range, witness, witness_bounds, pieces, ended, hunt, halvings: q.splits, on_limit: None }
 }
 
 struct ValueOver<'a> {
@@ -193,6 +265,7 @@ struct ValueOver<'a> {
     at: V3,
     c: Comparison,
     splits: u32,
+    proven: Mutex<Option<I>>,
 }
 
 impl search::Question for ValueOver<'_> {
@@ -202,7 +275,10 @@ impl search::Question for ValueOver<'_> {
     fn test(&self, n: &search::Node<()>) -> search::Test<(), (At, f64, I)> {
         let (piece, origin) = (&*n.ctx, n.b);
         let iv = eval_interval_scope(self.tape, piece, origin, None);
-        if self.c.holds_on(iv) || self.c.holds_on(eval_interval_cases(self.tape, piece, origin)) {
+        let bound = if self.c.holds_on(iv) { iv } else { eval_interval_cases(self.tape, piece, origin) };
+        if self.c.holds_on(bound) {
+            let mut proven = self.proven.lock().unwrap();
+            *proven = Some(proven.map_or(bound, |prev| ink_core::interval::hull(prev, bound)));
             return search::Test::Settled;
         }
         let spans_t = scope::spans_t(self.tape, piece);
@@ -227,7 +303,11 @@ impl search::Question for ValueOver<'_> {
                 (k, ((iv.hi - iv.lo) - (v.hi - v.lo)).max(f64::MIN_POSITIVE))
             })
             .collect();
-        search::Test::Open { bound: 0.0, smear: search::Smear { t, params, ..Default::default() }, state: () }
+        // Follow an unbounded piece to the pole before subdividing finite
+        // neighbours. At machine precision the proof can stop and the
+        // witness hunt still visits the other pieces.
+        let bound = if iv.is_finite() { 0.0 } else { f64::NEG_INFINITY };
+        search::Test::Open { bound, smear: search::Smear { t, params, ..Default::default() }, state: () }
     }
 
     fn seek(&self, _: &search::Node<()>) -> Option<(At, f64, I)> {

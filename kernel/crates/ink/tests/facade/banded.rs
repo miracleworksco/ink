@@ -1,13 +1,14 @@
 use ink::claims::Status::{self, *};
 use ink::claims::{AssertReport, ClaimOptions, Evidence, run_asserts};
 use ink::eval::Ctx;
-use ink::lang::view::ModelView;
 use ink::lang::{Band, Doc, Excluded, Form, Measured, Outcome, Package, Reader, Registry, RunOpts};
 use ink::sexp::Sexp;
 use std::path::Path;
 use std::sync::Arc;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+pub(super) static GRID_GAUGE: Registry = Registry::new(&[&Gauge { grid: true, peak: false }]);
 
 struct Gauge {
     grid: bool,
@@ -64,9 +65,7 @@ impl Outcome for Reading {
 }
 
 fn run(src: &str, registry: &'static Registry) -> AssertReport {
-    let d = Doc::load_str_in(registry, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
+    let mut v = crate::default_view(Doc::load_str_in(registry, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}")));
     run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap()
 }
 
@@ -232,12 +231,18 @@ fn a_part_left_out_is_counted_within_the_read_s_error() {
     assert_eq!(got, [("near".into(), Unknown, true), ("far".into(), Holds, false)]);
 }
 
+/// A dial on a feature `thick` mm thick, which cells over half of that split to half of it; cells under `least` mm read nothing.
 struct Dial {
     own: bool,
-    finest: Option<f64>,
+    thick: Option<f64>,
+    least: f64,
 }
-struct DialForm(String, u32, Option<f64>);
-struct DialReading(f64, f64, Option<f64>);
+struct DialForm(String, u32, Option<f64>, f64);
+struct DialReading(Result<f64, String>, f64, Option<f64>);
+
+thread_local! {
+    static DIAL_RUNS: std::cell::RefCell<Vec<(f64, Option<f64>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl Package for Dial {
     fn name(&self) -> &'static str {
@@ -250,13 +255,14 @@ impl Package for Dial {
         &[("level", "the value a dial reads")]
     }
     fn metric_grid_error(&self, _metric: &str, grids: [&Measured; 3]) -> Option<(f64, &'static str)> {
-        assert!(self.finest.is_none(), "metric_grid_error called on incomparable grids");
+        let cells = grids.map(|g| g.finest.or(g.res).expect("a grid's cells"));
+        assert!(cells[1] >= 2.0 * cells[0] && cells[2] >= 2.0 * cells[1], "metric_grid_error called on incomparable grids: {cells:?}");
         let [x, x2, _] = grids.map(|g| g.value.clone().expect("a grid's value"));
         self.own.then(|| (1.25 * (x - x2).abs(), "a dial's own rule"))
     }
     fn read(&self, r: &mut Reader, form: &Sexp, _head: &str, args: &[Sexp]) -> Result<Arc<dyn Form>, ink::InkError> {
         let [name, e] = args else { return Err(r.err(form, "usage: (dial name expr)")) };
-        Ok(Arc::new(DialForm(r.name(name)?, r.field(e)?, self.finest)))
+        Ok(Arc::new(DialForm(r.name(name)?, r.field(e)?, self.thick, self.least)))
     }
 }
 
@@ -269,13 +275,15 @@ impl Form for DialForm {
     }
     fn run(&self, doc: &mut Doc, ctx: &Ctx, opts: &RunOpts) -> Result<Box<dyn Outcome>, ink::InkError> {
         let h = opts.res.unwrap_or(1.0);
-        Ok(Box::new(DialReading(doc.scalar(self.1, ctx) + (h.powi(3) - 1.0) / 7.0, h, self.2)))
+        DIAL_RUNS.with(|r| r.borrow_mut().push((h, opts.split_as)));
+        let value = if h < self.3 { Err("its cells are over their budget".to_string()) } else { Ok(doc.scalar(self.1, ctx) + (h.powi(3) - 1.0) / 7.0) };
+        Ok(Box::new(DialReading(value, h, self.2.map(|t| t / 2.0).filter(|&f| f < h))))
     }
 }
 
 impl Outcome for DialReading {
     fn metric(&self, m: &str) -> Option<Measured> {
-        (m == "level").then(|| Measured { value: Ok(self.0), res: Some(self.1), finest: self.2, unbounded: None, ..Measured::none(String::new()) })
+        (m == "level").then(|| Measured { value: self.0.clone(), res: Some(self.1), finest: self.2, unbounded: None, ..Measured::none(String::new()) })
     }
 }
 
@@ -292,13 +300,39 @@ fn grid_errors(src: &str, registry: &'static Registry) -> Vec<(Status, Option<(f
 
 #[test]
 fn a_package_reads_its_grids_by_its_own_rule_only_where_it_says_so() {
-    static KERNELS: Registry = Registry::new(&[&Dial { own: false, finest: None }]);
-    static OWN: Registry = Registry::new(&[&Dial { own: true, finest: None }]);
-    static FLAT: Registry = Registry::new(&[&Dial { own: true, finest: Some(0.5) }]);
+    static KERNELS: Registry = Registry::new(&[&Dial { own: false, thick: None, least: 0.0 }]);
+    static OWN: Registry = Registry::new(&[&Dial { own: true, thick: None, least: 0.0 }]);
+    static FLAT: Registry = Registry::new(&[&Dial { own: true, thick: Some(1.0), least: 0.0 }]);
     let src = "(param p 3)\n(dial d p)\n(require under (level d < 6))";
     assert_eq!(grid_errors(src, &KERNELS), [(Unknown, Some((27.0, "three grids converging faster than their elements can")))]);
     assert_eq!(grid_errors(src, &OWN), [(Holds, Some((1.25, "a dial's own rule")))]);
     assert_eq!(grid_errors(src, &FLAT), [(Unknown, None)]);
     let got = reasons(src, &FLAT);
     assert!(got[0].2.contains("not each at least twice the last"), "{got:?}");
+}
+
+#[test]
+fn a_three_whose_coarsest_grid_alone_splits_to_the_next_s_cells_is_read_one_grid_finer() {
+    // At res 1, a 4 mm feature is read on cells of 1, 2 and 2 mm (4 split to 2): no three. On 0.5, 1 and 2 none splits.
+    static SPLIT: Registry = Registry::new(&[&Dial { own: true, thick: Some(4.0), least: 0.0 }]);
+    static KERNELS: Registry = Registry::new(&[&Dial { own: false, thick: Some(4.0), least: 0.0 }]);
+    static THINNER: Registry = Registry::new(&[&Dial { own: true, thick: Some(2.0), least: 0.0 }]);
+    static SHORT: Registry = Registry::new(&[&Dial { own: true, thick: Some(4.0), least: 1.0 }]);
+    let src = "(param p 3)\n(dial d p)\n(require under (level d < 6))";
+    let ran = |registry: &'static Registry| {
+        let before = DIAL_RUNS.with(|r| r.borrow().len());
+        let got = grid_errors(src, registry);
+        (got, DIAL_RUNS.with(|r| r.borrow()[before..].to_vec()))
+    };
+    let finer = [(1.0, None), (2.0, Some(1.0)), (4.0, Some(1.0)), (0.5, Some(1.0))];
+    assert_eq!(ran(&SPLIT), (vec![(Holds, Some((0.15625, "a dial's own rule")))], finer.to_vec()), "the grids it has are not run again");
+    // The finer three's values are judged as any three's: these move too fast to trust, and reach the bound.
+    assert_eq!(ran(&KERNELS).0, [(Unknown, Some((3.375, "three grids converging faster than their elements can")))]);
+    // A 2 mm feature: cells of 1, 1 and 1 mm. No grid finer makes a three of the two it would keep, so none is run.
+    assert_eq!(ran(&THINNER), (vec![(Unknown, None)], finer[..3].to_vec()));
+    assert!(reasons(src, &THINNER)[0].2.contains("cells of 1, 1, 1 mm"), "{:?}", reasons(src, &THINNER));
+    // The finer grid reads nothing (a budget, a time limit): unknown, saying both.
+    assert_eq!(ran(&SHORT), (vec![(Unknown, None)], finer.to_vec()));
+    let why = &reasons(src, &SHORT)[0].2;
+    assert!(why.contains("cells of 1, 2, 2 mm") && why.contains("cells of 0.5 mm read nothing (its cells are over their budget)"), "{why}");
 }

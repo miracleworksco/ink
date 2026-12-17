@@ -5,6 +5,8 @@
 # its placement and advance -100) and alef gimel by 70 (gimel's advance
 # -70); bet alef is not kerned. kern-legacy kerns a b by -60 and alef bet
 # by -80 in a `kern` table, which the shaper splits across the pair.
+# kern-gpos also draws U+0600 (ARABIC NUMBER SIGN, a format character
+# that draws) as b, so a U+0600 kerns by -50 too.
 # Written to testdata/.
 # test: not rerun (needs fontTools)
 #   uv run --with fonttools python3 make-fonts-5.py
@@ -28,6 +30,7 @@ def build(name):
  return fb.font
 
 f=build('kern-gpos')
+for t in f['cmap'].tables: t.cmap[0x600]='b'
 addOpenTypeFeaturesFromString(f,'languagesystem DFLT dflt; languagesystem latn dflt; languagesystem hebr dflt; feature kern { pos a b -50; pos alef <-100 0 -100 0> bet <0 0 0 0>; pos alef <0 0 0 0> gimel <0 0 -70 0>; } kern;')
 f.save(out/'kern-gpos.ttf')
 

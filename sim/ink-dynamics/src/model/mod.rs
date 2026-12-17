@@ -8,35 +8,40 @@ mod couplings;
 mod drives;
 mod inverse;
 mod kinematics;
+mod line;
+mod moves;
 mod refusal;
 mod sampling;
 mod spin;
 
-#[path = "../modes.rs"]
 pub mod modes;
-
-#[path = "../springs.rs"]
 pub mod springs;
 
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use self::bounded::Plan;
 pub use self::build::riding;
 pub(crate) use self::build::{carried, joint_axis};
-pub(crate) use self::couplings::times_up;
+pub(crate) use self::couplings::{CLOSES, times_up};
 pub use self::couplings::{Friction, Reach, Site, enters, losses, times, unfed_need};
 pub use self::drives::shares;
 pub(crate) use self::drives::{eigen, pinv};
+pub use self::moves::MassMoves;
 pub use self::refusal::PointEffort;
 pub(crate) use self::refusal::{arm, eased};
 #[cfg(test)]
 pub(crate) use self::sampling::CHOSEN;
 pub use self::sampling::{OFF_LINE, REACTION_STEPS, STEPS, Serve};
+#[cfg(test)]
+pub(crate) use self::spin::{known_round as spin_known_round, project_measure as spin_project_measure, radial_shift_error as spin_radial_shift_error};
 
 use self::build::{path_frame, rides};
 use self::drives::dot_n;
 use self::kinematics::nums;
+pub(crate) use self::line::Line;
 use self::sampling::{Chosen, Tracked};
 use ink_core::eval::{Ctx, eval_point};
 use ink_core::graph::{Graph, NodeId, Var};
@@ -136,6 +141,9 @@ fn joint_partial(r: &M3, p: &[f64], axis: V3, origin: V3, turn: bool) -> (M3, V3
 }
 
 struct Placement {
+    pose: std::sync::OnceLock<Option<Tape>>,
+    /// A solve supplies some of the pose at each instant. Its values have no bound between samples.
+    reads_time_solve: bool,
     r: [Num; 9],
     dr: [Num; 9],
     p: [Num; 3],
@@ -155,6 +163,7 @@ struct Body {
     spin: Option<(usize, (V3, V3))>,
     rest: Option<(Arc<Turn>, M3, V3)>,
     unknown: [f64; 2],
+    measure_pivot: Option<V3>,
     measure: Vec<(f64, V3, M3)>,
     of: Vec<usize>,
     apart: bool,
@@ -177,10 +186,18 @@ struct Applied {
 struct Coupled {
     name: String,
     lines: Vec<([Num; 3], [Num; 3], Num, Num)>,
+    /// Its lines pass a moment about U alone (a shaft coupling): no force, H = 1 mm, so a tension is its torque in N mm.
+    torque: bool,
+    /// Its lines push as they pull (a pinned link, a pin: a loop's closure): a tension is a force of either sign, and it loses nothing.
+    link: bool,
+    /// Its lines' rates over t where the model closes a loop, each (dP/dt, dU/dt, dH/dt): a link's closure's acceleration
+    /// reads its own (`link_dt_error`), and the closure's rate over t every line's.
+    line_rates: Vec<([Num; 3], [Num; 3], Num)>,
     first: usize,
-    pretension: Num,
+    pretension: Option<Num>,
     held: bool,
     efficiency: Option<(Num, Num)>,
+    share: Option<Num>,
     side: Vec<i8>,
     carries: Vec<[bool; 2]>,
     ends: [End; 2],
@@ -195,9 +212,25 @@ impl Coupled {
         self.ends.iter().flat_map(End::chain).any(|i| i.along.iter().any(|(k, _)| coords.contains(k)))
     }
 
+    /// Line `i` at this moment: a link's as the line alone (`Line::link`), another's at its own point. `Line::NONE` where a
+    /// link's direction is none or its point not finite.
+    pub(crate) fn line_at(&self, i: usize, ctx: &Ctx) -> Line {
+        let v3 = |n: &[Num; 3]| -> V3 { n.each_ref().map(|e| e.at(ctx)) };
+        let (p, raw) = (v3(&self.lines[i].0), v3(&self.lines[i].1));
+        let (dp, draw) = self.line_rates.get(i).map_or(([0.0; 3], [0.0; 3]), |(dp, du, _)| (v3(dp), v3(du)));
+        if self.link { Line::link(p, raw, dp, draw).unwrap_or(Line::NONE) } else { Line::at(p, raw, dp, draw) }
+    }
+
+    /// A joint, not a transmission: a shaft coupling or a loop's closure, which passes its load whole and states no efficiency.
+    fn joint(&self) -> bool {
+        self.torque || self.link
+    }
+
     pub(crate) fn unsound(&self, ctx: &Ctx) -> Option<String> {
-        let (t0, eff) = (self.pretension.at(ctx), self.efficiency.as_ref().map(|(e, b)| (e.at(ctx), b.at(ctx))));
-        if !(t0 >= 0.0 && t0.is_finite()) {
+        let eff = self.efficiency.as_ref().map(|(e, b)| (e.at(ctx), b.at(ctx)));
+        if let Some(t0) = self.pretension.as_ref().map(|n| n.at(ctx))
+            && !(t0 >= 0.0 && t0.is_finite())
+        {
             return Some(format!("the pretension of {} is {t0}: it is a tension, at least 0 and finite", self.name));
         }
         let (e, b) = eff.filter(|&(e, b)| !(e > 0.0 && e <= 1.0 && b <= 1.0 && b.is_finite()))?;
@@ -208,8 +241,13 @@ impl Coupled {
 struct End {
     path: String,
     on: [Num; 12],
+    dt: [Num; 12],
+    /// A link's end's second rate over t (`link_dt_error`).
+    dt2: Option<[Num; 12]>,
     dq: Vec<(usize, [Num; 12])>,
     input: Option<Input>,
+    /// Frames above and below `input`'s joint motion (for proving no extra placement spin in bounded steps).
+    outside: Option<([Num; 12], [Num; 12], bool)>,
     carriers: Vec<Input>,
 }
 
@@ -226,6 +264,8 @@ struct Input {
     axis: usize,
     turn: bool,
     rate: Num,
+    /// Explicit partial derivative d(drive)/dt holding coordinates fixed (rate - sum_k along[k] * dq[k]).
+    partial_t: Num,
     along: Vec<(usize, Num)>,
 }
 
@@ -233,6 +273,8 @@ struct Balancing {
     reaction: usize,
     axis: usize,
     turn: bool,
+    /// Its joint's frame's rate over t, where the model closes a loop (the closure's rate over t reads it).
+    rate: Option<[Num; 12]>,
 }
 
 pub struct Reaction {
@@ -347,12 +389,14 @@ pub struct Coordinate {
 }
 
 pub struct Actuator {
+    pub(crate) accuracy: Option<f64>,
     pub path: String,
     pub turn: bool,
     along: Vec<Num>,
     rate: Num,
     lo: Num,
     hi: Num,
+    gap: Num,
     coupled: Vec<usize>,
     pub leaves_out: Vec<String>,
     pub source: String,
@@ -443,6 +487,7 @@ pub struct Model {
     moments: Mutex<HashMap<(u64, Vec<bool>), Arc<Moment>>>,
     chosen: Mutex<HashMap<(u64, u64, Option<usize>, Option<(usize, u64)>), Arc<Chosen>>>,
     swept: Mutex<HashMap<(u64, u64), Option<Arc<bounded::Swept>>>>,
+    static_bodies: std::sync::OnceLock<Vec<Option<inverse::StaticBody>>>,
     reads_moment: bool,
     pub twin: Option<(ink_lang::Reload, String, Arc<std::sync::OnceLock<Option<Model>>>)>,
 }
@@ -464,7 +509,7 @@ pub struct Moment {
     pub bound_f: Vec<f64>,
     pub bound: Vec<f64>,
     pub mass: Vec<f64>,
-    pub mass_w: Vec<Vec<(V3, V3)>>,
+    pub mass_w: MassMoves,
     pub mass_t: Vec<f64>,
     pub loss_bound: Vec<f64>,
     uncovered: Vec<Vec<f64>>,
@@ -475,10 +520,28 @@ pub struct Moment {
     pub tension_scale: Vec<f64>,
     pub reach: Vec<couplings::Reach>,
     pub fixed: Vec<bool>,
-    pub(super) tension_modes: usize,
+    pub(super) tension_modes: Vec<Option<usize>>,
+    /// Geometry or virtual work failed before the tension solve. Keep this even if a static load forces rollback.
+    pub invalid_motion: Option<String>,
     pub rounding_reach: couplings::Reach,
     pub frictions: Vec<Friction>,
     pub coupling: Option<String>,
+    /// A refusal reason per coupling for component-scoped failures: set when the coupling's component failed
+    /// but other components are healthy, so queries about an independent train stay answerable. A coupling
+    /// whose train runs alongside a refused one reads its slot as `None` and settles as if solved on its own.
+    pub(crate) coupling_refusals: Vec<Option<String>>,
+    /// Per coupling: its refusal (scoped, or `coupling` where every one is) is only how lines in parallel share a tension
+    /// every one-way line can take. What its train carries is found all the same, so a train passing power whole
+    /// (`Model::passes_whole`) answers its efforts; its tensions and reactions stay refused.
+    pub(crate) shared: Vec<bool>,
+    pub(crate) joint_errors: Vec<(usize, String)>,
+    /// The first dead-point reason seen by any component, preserved across all-refused rollback: a belt
+    /// that refuses before a dead-point link is reached would otherwise bury the dead-point diagnostic
+    /// behind `m.coupling`'s first-refused reason once `joint_errors` is restored. `modes()` reads this
+    /// to ensure the dead point is surfaced regardless of component order.
+    pub(crate) dead_point: Option<String>,
+    /// Its loops' closure (`couple::Basis::closure`): a simulation's step compares its evaluations' to see a dead point between them.
+    pub(crate) closure: crate::couple::Closure,
     pub lossless: Vec<usize>,
     pub(crate) idle: Vec<(usize, Vec<(usize, f64)>, f64)>,
     pub f_ideal: Vec<f64>,
@@ -515,7 +578,7 @@ impl Moment {
     pub fn mass_reach(&self, r: usize, frame: &[f64; 12]) -> [f64; 6] {
         let (rot, o) = split(frame);
         let rt = tr(&rot);
-        self.mass_w[r].iter().fold([0.0; 6], |mut out, (df, dm)| {
+        self.mass_w.of(r).fold([0.0; 6], |mut out, (ref df, ref dm)| {
             // 0 times an unknown change is not 0.
             if !known_change(df, dm) {
                 return [f64::INFINITY; 6];
@@ -534,9 +597,9 @@ impl Moment {
         let o = [self.reactions[r].frame[9], self.reactions[r].frame[10], self.reactions[r].frame[11]];
         rows.iter()
             .map(|row| {
-                self.mass_w[r]
-                    .iter()
-                    .map(|(df, dm)| {
+                self.mass_w
+                    .of(r)
+                    .map(|(ref df, ref dm)| {
                         if !known_change(df, dm) {
                             return f64::INFINITY;
                         }
@@ -576,6 +639,14 @@ pub(crate) fn known_change(df: &V3, dm: &V3) -> bool {
 }
 
 pub(crate) const ROUNDING: f64 = 1e-9;
+
+/// Zero apart from its own rounding at a moment (`point`, its t_span that moment alone): its enclosure there,
+/// widened by its width, holds zero. Unit-free: a value cancelling to 5e-17 is this however small its neighbours.
+pub(super) fn rounds_to_zero(tape: &ink_core::tape::Tape, point: &ink_core::eval::Ctx) -> bool {
+    let r = ink_core::eval::eval_interval(tape, point, [ink_core::interval::I::point(0.0); 3], None);
+    let width = r.hi - r.lo;
+    r.is_finite() && r.lo - width <= 0.0 && 0.0 <= r.hi + width
+}
 
 /// f64's epsilon over the few thousand operations a reaction and a solve on it pass through.
 pub(crate) const FLOAT: f64 = 4096.0 * f64::EPSILON;

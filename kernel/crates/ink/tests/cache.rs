@@ -53,6 +53,11 @@ fn answers(dir: &Path, cache: &Path, src: &str, scan: f32) -> Vec<(String, Strin
     let span = v.doc.t_span;
     v.set_motion(span).unwrap();
     let rep = run_asserts(&mut v, None, true, ClaimOptions::default()).unwrap_or_else(|e| panic!("{e:?}"));
+    // A failing motion can leave later poses in flight. Let them finish
+    // before the next call changes the process's cache directory.
+    while ink::runners::busy() {
+        std::thread::yield_now();
+    }
     rep.asserts.iter().map(|a| (a.name.clone(), format!("{:?} {:?} {:?} {:?}", a.check, a.terms, a.res, a.claim), a.cached)).collect()
 }
 
@@ -158,6 +163,29 @@ fn a_claim_is_cached_exactly_when_its_question_is_unchanged() {
     let (after, again) = (misses(), ink::query::measured(&tape, &[None, None], true, &v.ctx, lo, hi, ink::query::Until::Accuracy(ink::query::ACCURACY)));
     assert_eq!((after - before, misses() - after), (1, 0), "measured once, then read");
     assert_eq!(format!("{first:?}"), format!("{again:?}"));
+}
+
+#[test]
+fn only_the_proofs_taken_from_a_search_ahead_count_towards_a_claim() {
+    if ran_alone("only_the_proofs_taken_from_a_search_ahead_count_towards_a_claim") {
+        return;
+    }
+    let counts = || {
+        use std::sync::atomic::Ordering::Relaxed;
+        (ink::cache::MISSES.load(Relaxed), ink::cache::HITS.load(Relaxed), ink::cache::here().0)
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    ink::runners::spawn(move || {
+        let (_, found) = ink::cache::ahead(|| {
+            ink::cache::computed();
+            ink::cache::served();
+        });
+        send.send(found).unwrap();
+    });
+    let found = receive.recv().unwrap();
+    assert_eq!(counts(), (0, 0, 0), "an unused moment may finish during another claim");
+    found.accept();
+    assert_eq!(counts(), (1, 1, 1), "taking the answer charges its work to this claim");
 }
 
 #[test]
@@ -395,4 +423,55 @@ fn the_cache_keeps_to_ink_cache_mb() {
     assert!(entries.iter().all(|m| m.len() > 150_000), "each answer takes about 200 KB");
     assert!(on_disk <= 1 << 20, "{} entries, {on_disk} bytes on disk, over INK_CACHE_MB=1", entries.len());
     assert!(dir.join(format!("{:032x}.json.z", 19u128)).exists(), "the newest is kept");
+}
+
+#[test]
+fn an_answer_the_kernel_keeps_is_the_one_it_computes() {
+    if ran_alone("an_answer_the_kernel_keeps_is_the_one_it_computes") {
+        return;
+    }
+    use ink::graph::{Graph, UnOp, Var};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = common::Scratch::new("kept-test");
+    // SAFETY: alone in its process (`ran_alone`), and no ink work runs meanwhile.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", root.join("cache")) };
+    let mut g = Graph::new();
+    let sides: Vec<_> = [(Var::X, 4.0), (Var::Y, 3.0), (Var::Z, 1.0)]
+        .into_iter()
+        .map(|(v, half)| {
+            let a = g.var(v);
+            let a = g.un(UnOp::Abs, a);
+            let half = g.constant(half);
+            g.sub(a, half)
+        })
+        .collect();
+    let f = g.max(sides[0], sides[1]);
+    let f = g.max(f, sides[2]);
+    let tape = std::sync::Arc::new(ink::tape::Tape::new(&g, f));
+    let ctx = ink::eval::Ctx::new(0.0, vec![]);
+    let (lo, hi) = ([-5.0, -4.0, -2.0], [5.0, 4.0, 2.0]);
+    let thin = ink::feature::thickness(&tape, &ctx, lo, hi, 64.0).unwrap().expect("a wall");
+    let area: f64 = ink::feature::surface(&tape, &ctx, lo, hi, 64.0).0.iter().map(|p| p.2).sum();
+    assert!((thin.1 - 2.0).abs() < 1e-6 && (area - 2.0 * (48.0 + 12.0 + 16.0)).abs() < 1.0, "{thin:?} {area}");
+    let count = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+    for served in [false, true] {
+        let (hits, misses) = (count(&ink::cache::HITS), count(&ink::cache::MISSES));
+        let kept = ink::feature::thickness_kept(&tape, &ctx, lo, hi, 64.0).unwrap().expect("a wall");
+        assert_eq!((kept.0.map(f64::to_bits), kept.1.to_bits()), (thin.0.map(f64::to_bits), thin.1.to_bits()));
+        assert_eq!(ink::feature::surface_area(&tape, &ctx, lo, hi, 64.0).to_bits(), area.to_bits());
+        let (hits, misses) = (count(&ink::cache::HITS) - hits, count(&ink::cache::MISSES) - misses);
+        assert!(if served { (hits, misses) == (2, 0) } else { hits == 0 && misses >= 2 }, "served {served}: {hits} read, {misses} computed");
+    }
+    // Another resolution is another question: neither is answered by what the first kept.
+    let (hits, misses) = (count(&ink::cache::HITS), count(&ink::cache::MISSES));
+    assert_eq!(ink::feature::surface_area(&tape, &ctx, lo, hi, 32.0).to_bits(), ink::feature::surface(&tape, &ctx, lo, hi, 32.0).0.iter().map(|p| p.2).sum::<f64>().to_bits());
+    assert_ne!(ink::feature::surface_area(&tape, &ctx, lo, hi, 32.0).to_bits(), area.to_bits());
+    ink::feature::thickness_kept(&tape, &ctx, lo, hi, 32.0).unwrap().expect("a wall");
+    let (hits, misses) = (count(&ink::cache::HITS) - hits, count(&ink::cache::MISSES) - misses);
+    assert!(hits == 1 && misses >= 2, "each computed, the area's then read: {hits} read, {misses} computed");
+    // Each is kept under the kernel's code, by its own name.
+    for (kind, kept) in [("thickness", true), ("surface area", true), ("drawing surface samples", false)] {
+        let key = ink::cache::region_key(ink_kernel::code(), kind, &[&tape], &ctx, (lo, hi), |fp| _ = fp.f64(64.0)).0;
+        assert_eq!(ink::cache::stored_answer::<serde_json::Value>(key).is_some(), kept, "{kind}");
+    }
 }

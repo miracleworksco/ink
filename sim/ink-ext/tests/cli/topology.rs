@@ -2,6 +2,25 @@ use crate::any_has;
 use crate::common::*;
 use serde_json::Value;
 
+/// A study and a topology imported under a namespace once asked the document for themselves by the names
+/// they were written with: "no study named 'working' (the document's study names: dut.working)".
+#[test]
+fn a_study_and_a_topology_imported_under_a_namespace_run_by_their_kept_names() {
+    let s = Scratch::new("topology-namespace");
+    let own = s.model(
+        "design.ink",
+        "(import \"std\")\n(def bar (move (box 60 10 10) 30 0 0))\n\
+         (study working (shape bar) (elastic (material \"aluminum-6061\")) (fix wall (- x 1)) (load tip (force 0 0 -50N) (region (- 59 x))) (res 2.5))\n\
+         (topology lighter (study working) (volume-fraction 0.5) (iterations 8))\n\
+         (def kept (study-field lighter density))\n(require strong (min-safety-factor working > 2.2))\n",
+    );
+    let direct = s.ink(["require", &own]).ok();
+    let wrapper = s.model("wrapper.ink", "(import \"std\")\n(import \"design.ink\" as dut)\n(require margin (min-safety-factor dut.working > 2.2))\n");
+    let d = s.ink(["require", &wrapper]).ok();
+    let (own, imported) = (&direct["requirements"][0], &d["requirements"][0]);
+    assert!(own["verdict"] == "yes" && imported["verdict"] == "yes" && own["value"] == imported["value"], "{}\n{}", pretty(&direct), pretty(&d));
+}
+
 #[test]
 fn a_topology_out_of_iterations_says_it_had_not_settled_unless_keep_fills_its_budget() {
     let s = Scratch::new("topology-layout");

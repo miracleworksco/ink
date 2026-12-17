@@ -1,6 +1,6 @@
-# ext's benchmarks
+# Simulation benchmarks
 
-Simulation (strength, stiffness, vibration, heat), sizing by it, and
+Simulation (strength, stiffness, vibration, heat, incompressible flow), sizing by it, and
 topology optimization against hand calculations and reference data,
 as the kernel's benchmarks/ are. Each file's claims are checked by the
 model rule (ink-ext/tests/cli/models.rs: the quick ones by `cargo
@@ -8,8 +8,8 @@ test`), its key answers that are not claims by its test (`bNN_...` in
 ink-ext/tests/cli/benchmarks.rs). `tools/` holds independent references (truss.py,
 blade_beam.py, top88_mbb.py).
 
-`holds/` holds claims on parts held by fixes (337 cases, 408 claims: the
-statics and dynamics hunts', the holds reviews', a plate), each against its
+`holds/` holds claims on parts held by fixes (337 cases, 408 claims: statics,
+dynamics and holds regression cases, plus a plate), each against its
 exact answer: `python3 benchmarks/holds/run.py INK -j 3` counts right, wrong,
 not settled and refused, against the totals its header records for main and
 the holds branch (about 50 minutes at one case at a time).
@@ -49,6 +49,9 @@ with its own Heaviside filter (ink-ext/tests/topology.rs checks 3%).
 | 23 | two-material bar | series stiffness, mass and COM |
 | 24 | cantilever snap-fit hook | strain, seated clearance, retaining gap, insertion with controls |
 | 25 | modal: cantilever plate and a bracket | bending 1 within 3% of Euler-Bernoulli; torsion found; frequency floors |
+| 27 | cooling channel: straight, U-bend and 10 W conjugate heat | pressure drop within 10% of Hagen-Poiseuille, U-bend/straight ratio within 3%, mass & 10 W energy balance |
 | 28 | stepped shaft with keyway and hub | bending, torsion and von Mises within 5% of M c / I and T r / J; shoulder peaks within 25% of Peterson; deflection within 10%; fits proven; tight hub disproven |
 | 30 | PETG two-leaf flexure guide | stiffness, surface stress and first mode vs beam theory |
 | 36 | pin, roller and bearing supports | deflections and reactions vs beam theory; mechanisms reported |
+| 38 | turbulent pipe flow (Re 5300) | inlet flow and mass conservation within 0.5% / 0.1%; wall friction velocity ratio within 20% of El Khoury DNS |
+| 39 | pressure-driven 3-branch oil manifold | total flow and branch split against OpenFOAM icoFoam reference |

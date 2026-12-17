@@ -102,94 +102,138 @@ pub struct ParseError {
 pub const MAX_NESTING: usize = 512;
 
 pub fn parse(src: &str) -> Result<Vec<Sexp>, ParseError> {
-    let mut p = Reader { c: src.chars().collect(), i: 0, line: 1, col: 1, depth: 0 };
+    let mut p = Reader { src, i: 0, line: 1, col: 1, depth: 0 };
     let mut out = Vec::new();
-    loop {
-        p.skip_ws();
-        if p.i >= p.c.len() {
-            return Ok(out);
-        }
-        out.push(p.expr()?);
+    while let Some(first) = p.skip_ws() {
+        out.push(p.expr(first)?);
     }
+    Ok(out)
 }
 
-struct Reader {
-    c: Vec<char>,
+struct Reader<'a> {
+    src: &'a str,
     i: usize,
     line: u32,
     col: u32,
     depth: usize,
 }
 
-impl Reader {
-    fn peek(&self) -> Option<char> {
-        self.c.get(self.i).copied()
-    }
-
+impl<'a> Reader<'a> {
+    #[inline(always)]
     fn bump(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.i += 1;
-        if ch == '\n' {
-            self.line += 1;
-            self.col = 1;
+        let b = *self.src.as_bytes().get(self.i)?;
+        if b < 0x80 {
+            self.i += 1;
+            if b == b'\n' {
+                self.line += 1;
+                self.col = 1;
+            } else {
+                self.col += 1;
+            }
+            Some(b as char)
         } else {
+            let ch = self.src[self.i..].chars().next()?;
+            self.i += ch.len_utf8();
             self.col += 1;
+            Some(ch)
         }
-        Some(ch)
     }
 
-    fn skip_ws(&mut self) {
-        while let Some(ch) = self.peek() {
-            if ch == ';' {
-                while let Some(c) = self.peek() {
-                    if c == '\n' {
-                        break;
-                    }
-                    self.bump();
+    #[inline]
+    fn skip_ws(&mut self) -> Option<u8> {
+        let bytes = self.src.as_bytes();
+        while self.i < bytes.len() {
+            let b = bytes[self.i];
+            if b == b';' {
+                // The newline resets the column. At EOF there is no next token.
+                let rest = &self.src[self.i..];
+                self.i += rest.find('\n').unwrap_or(rest.len());
+            } else if b == b'\n' {
+                self.i += 1;
+                self.line += 1;
+                self.col = 1;
+            } else if matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+                self.i += 1;
+                self.col += 1;
+            } else if b >= 0x80 {
+                let ch = self.src[self.i..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    self.i += ch.len_utf8();
+                    self.col += 1;
+                } else {
+                    return Some(b);
                 }
-            } else if ch.is_whitespace() {
-                self.bump();
             } else {
-                break;
+                return Some(b);
             }
         }
+        None
     }
 
     fn err(&self, msg: impl Into<String>, line: u32, col: u32) -> ParseError {
         ParseError { msg: msg.into(), line, col }
     }
 
-    fn expr(&mut self) -> Result<Sexp, ParseError> {
-        self.skip_ws();
+    fn expr(&mut self, first: u8) -> Result<Sexp, ParseError> {
         let (line, col) = (self.line, self.col);
-        match self.peek() {
-            None => Err(self.err("unexpected end of input", line, col)),
-            Some('(') => {
+        match first {
+            b'(' => {
                 if self.depth >= MAX_NESTING {
                     return Err(self.err(format!("forms nest more than {MAX_NESTING} deep"), line, col));
                 }
-                self.bump();
+                self.i += 1;
+                self.col += 1;
                 self.depth += 1;
                 let mut items = Vec::new();
                 loop {
-                    self.skip_ws();
-                    match self.peek() {
+                    match self.skip_ws() {
                         None => {
                             return Err(self.err(format!("unclosed '(' opened at {line}:{col}"), line, col));
                         }
-                        Some(')') => {
-                            self.bump();
+                        Some(b')') => {
+                            self.i += 1;
+                            self.col += 1;
                             self.depth -= 1;
                             return Ok(Sexp { k: SK::List(items.into()), line, col });
                         }
-                        _ => items.push(self.expr()?),
+                        Some(b) => items.push(self.expr(b)?),
                     }
                 }
             }
-            Some(')') => Err(self.err("unexpected ')'", line, col)),
-            Some('"') => {
-                self.bump();
-                let mut s = String::new();
+            b')' => Err(self.err("unexpected ')'", line, col)),
+            b'"' => {
+                self.i += 1;
+                self.col += 1;
+                let start = self.i;
+                let bytes = self.src.as_bytes();
+                let mut scan = self.i;
+                while scan < bytes.len() {
+                    let b = bytes[scan];
+                    if matches!(b, b'"' | b'\\') {
+                        break;
+                    }
+                    if b == b'\n' {
+                        self.line += 1;
+                        self.col = 1;
+                        scan += 1;
+                    } else if b < 0x80 {
+                        self.col += 1;
+                        scan += 1;
+                    } else {
+                        let ch = self.src[scan..].chars().next().unwrap();
+                        self.col += 1;
+                        scan += ch.len_utf8();
+                    }
+                }
+                if bytes.get(scan) == Some(&b'"') {
+                    let s = self.src[start..scan].to_string();
+                    self.i = scan + 1;
+                    self.col += 1;
+                    return Ok(Sexp { k: SK::Str(s), line, col });
+                }
+                // Fallback when string has escape sequences or is unterminated.
+                let mut s = String::from(&self.src[start..scan]);
+                self.i = scan;
                 loop {
                     match self.bump() {
                         None => return Err(self.err("unterminated string", line, col)),
@@ -206,17 +250,29 @@ impl Reader {
                 }
                 Ok(Sexp { k: SK::Str(s), line, col })
             }
-            Some(_) => {
-                let mut s = String::new();
-                while let Some(c) = self.peek() {
-                    if c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';') {
-                        break;
+            _ => {
+                let start = self.i;
+                let bytes = self.src.as_bytes();
+                while self.i < bytes.len() {
+                    let b = bytes[self.i];
+                    if b < 0x80 {
+                        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b'(' | b')' | b'"' | b';') {
+                            break;
+                        }
+                        self.i += 1;
+                        self.col += 1;
+                    } else {
+                        let ch = self.src[self.i..].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        self.i += ch.len_utf8();
+                        self.col += 1;
                     }
-                    s.push(c);
-                    self.bump();
                 }
-                let k = if looks_numeric(&s) {
-                    let (v, u) = number(&s).map_err(|m| self.err(m, line, col))?;
+                let s = &self.src[start..self.i];
+                let k = if looks_numeric(s) {
+                    let (v, u) = number(s).map_err(|m| self.err(m, line, col))?;
                     let digits = &s[..s.len() - u.map_or(0, |u| u.name.len())];
                     let exact = Some(
                         match ink_core::exact::Ratio::of_decimal(digits).and_then(|r| match u {
@@ -231,7 +287,7 @@ impl Reader {
                     );
                     SK::Num(v, u.map(|u| Written::Here(u, digits.parse().unwrap_or(v))), exact)
                 } else {
-                    SK::Sym(s)
+                    SK::Sym(s.to_string())
                 };
                 Ok(Sexp { k, line, col })
             }
@@ -240,6 +296,11 @@ impl Reader {
 }
 
 pub fn number(s: &str) -> Result<(f64, Option<&'static Unit>), String> {
+    number_as(s, None)
+}
+
+/// `s`'s value and unit, its error saying how to write `q` (or any number), not every unit.
+fn number_as(s: &str, q: Option<Quantity>) -> Result<(f64, Option<&'static Unit>), String> {
     let b = s.as_bytes();
     let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
     while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
@@ -259,7 +320,30 @@ pub fn number(s: &str) -> Result<(f64, Option<&'static Unit>), String> {
     let u = match rest {
         "" => None,
         r if r.starts_with(['e', 'E', '.', '+', '-']) || r.starts_with(|c: char| c.is_ascii_digit()) => return Err(malformed()),
-        r => Some(units::unit(r).ok_or_else(|| format!("unknown unit '{r}' in '{s}'. A bare number is a length in mm or a pure number; the units: {}", units::listing()))?),
+        r => Some(units::unit(r).ok_or_else(|| {
+            let like = match q {
+                Some(q) => format!("{} like {}", q.name(), units::examples(q)),
+                None => "a number like 10, 10mm, 45deg or 2.5in".to_string(),
+            };
+            let all = "(`ink spec --section units` lists every unit)";
+            if r.contains(['[', ']', '{', '}', ',']) {
+                return format!("'{s}' is not a number: ink has no [ ] {{ }} or commas, a list is (vec 1 2 3)");
+            }
+            if digits.is_empty() {
+                return format!("'{s}' is not a number: write {like}");
+            }
+            // 1/mm means a reciprocal, not N/mm.
+            if let Some(u) = r.strip_prefix('/').filter(|u| units::unit(u).is_some()) {
+                return format!("unknown unit '{r}' in '{s}': a reciprocal is (/ {digits} 1{u})");
+            }
+            // A unit spelled without its '*' or in another case ('Nm', 'Kg'), then the common units: 'degs' is 'deg', not 'degC'.
+            let respelt = units::names().find(|u| u.replace('*', "") == r).or_else(|| units::names().find(|u| u.replace('*', "").eq_ignore_ascii_case(&r.replace('*', ""))));
+            let near = respelt.map(|u| format!("did you mean '{u}'?"));
+            match near.or_else(|| crate::words::closest(r, ["mm", "deg", "in", "N", "s", "g", "kg", "MPa"].into_iter())).or_else(|| crate::words::closest(r, units::names())) {
+                Some(m) => format!("unknown unit '{r}' in '{s}': {m}"),
+                None => format!("unknown unit '{r}' in '{s}': write {like} {all}"),
+            }
+        })?),
     };
     let v = match u {
         Some(u) => units::read(digits, u),
@@ -275,7 +359,7 @@ pub fn number(s: &str) -> Result<(f64, Option<&'static Unit>), String> {
 }
 
 pub fn number_of(s: &str, q: Quantity, what: &str) -> Result<f64, String> {
-    let (v, u) = number(s)?;
+    let (v, u) = number_as(s, Some(q))?;
     match u {
         Some(u) if u.quantity != q => Err(units::wrong(u, q, what)),
         _ => Ok(v),
@@ -326,6 +410,17 @@ mod tests {
         assert!(number("5").unwrap().1.is_none());
         assert_eq!(v("1e3"), 1000.0);
         assert!(number("1x2").unwrap_err().contains("unknown unit 'x2'"));
+        assert_eq!(number("5degs").unwrap_err(), "unknown unit 'degs' in '5degs': did you mean 'deg'?");
+        assert_eq!(number("3mn").unwrap_err(), "unknown unit 'mn' in '3mn': did you mean 'mm'?", "a typo keeps its first letter");
+        for (s, u) in [("5Nm", "N*m"), ("5Nmm", "N*mm"), ("5Kg", "kg"), ("5mpa", "MPa"), ("5n*m", "N*m")] {
+            assert_eq!(number(s).unwrap_err(), format!("unknown unit '{}' in '{s}': did you mean '{u}'?", &s[1..]), "a unit without its * or in another case");
+        }
+        assert_eq!(number("inf").unwrap_err(), "'inf' is not a number: write a number like 10, 10mm, 45deg or 2.5in");
+        assert_eq!(number("2/mm").unwrap_err(), "unknown unit '/mm' in '2/mm': a reciprocal is (/ 2 1mm)");
+        assert!(number("3furlong").unwrap_err().ends_with("write a number like 10, 10mm, 45deg or 2.5in (`ink spec --section units` lists every unit)"));
+        assert_eq!(number_of("abc", Quantity::Time, "--t").unwrap_err(), "'abc' is not a number: write a time like 5s, 5ms or 5min");
+        assert_eq!(number("3]").unwrap_err(), "'3]' is not a number: ink has no [ ] { } or commas, a list is (vec 1 2 3)");
+        assert!(number("1x2").unwrap_err().len() < 120, "one line, not the unit table");
         assert!(number("1e").unwrap_err().contains("malformed"));
         assert!(number("1.2.3").unwrap_err().contains("malformed"));
         assert!(number("1e999in").unwrap_err().contains("outside the range"));

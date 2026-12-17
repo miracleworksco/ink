@@ -3,7 +3,7 @@ use crate::element::{M3, m3_det};
 use crate::eval::Ctx;
 use crate::memory;
 use crate::multigrid::Multigrid;
-use crate::numerics::dot;
+use crate::numerics::{dot, expansion_sum, worse_rhs_pair};
 use crate::report::{Footprint, Incomplete, NamedMessage, Report, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning};
 use crate::solution::{Landing, NO_FIX, Solution};
 use crate::surface::Facet;
@@ -32,7 +32,7 @@ use assemble::{Mesh, Model, assemble};
 use classify::{classify, key, refine};
 use connect::{Pieces, connect};
 use freeing::free_supports;
-use held::held_cells;
+use held::held_cells_setup;
 use holds::{Surfaces, hold_fixes};
 use loads::{Loads, loads};
 use over_time::{set_up_transient, transient};
@@ -40,7 +40,7 @@ use readout::{Buckled, Reactions, Supports, buckling, field_of, fix_footprints, 
 use redesign::run_redesign;
 use rigid::{node_reliable, rigid};
 use run::{Modes, Rhs, Run, lift, modal, solve_static};
-use settle::{Cells, Unresolved, settle};
+use settle::{Cells, Unresolved, keep, kept, settle};
 use study::Study;
 
 /// Clamp penalty, relative to the material coefficient / h^2.
@@ -83,7 +83,26 @@ fn solve3(j: &M3, b: V3) -> V3 {
 pub enum SolveError {
     InvalidMirror(String),
     Failed(String),
-    Named { message: String, template: NamedMessage, invalid_mirror: bool },
+    Named {
+        message: String,
+        template: NamedMessage,
+        invalid_mirror: bool,
+    },
+    /// The call's time limit passed (`ink_kernel::stop`) before the solve finished.
+    Stopped,
+}
+
+/// Past the call's time limit (`ink require --timeout`) a solve stops at its next phase or solver
+/// iteration: what it built is dropped and nothing of it is cached. With no limit set this is one
+/// atomic load.
+pub(crate) fn halt() -> Result<(), SolveError> {
+    if ink_kernel::stop::reached() { Err(SolveError::Stopped) } else { Ok(()) }
+}
+
+/// `halt` for what a solve hands on (a landing kept, the solution): also stopped where the limit
+/// was reset since `limit` (`ink mcp`'s next call), so a phase a stop cut short is never kept.
+fn ended(limit: ink_kernel::stop::Limit) -> Result<(), SolveError> {
+    if limit.reached() { Err(SolveError::Stopped) } else { halt() }
 }
 
 impl SolveError {
@@ -101,6 +120,10 @@ impl SolveError {
 
     pub fn is_invalid_mirror(&self) -> bool {
         matches!(self, Self::InvalidMirror(_) | Self::Named { invalid_mirror: true, .. })
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
     }
 
     pub fn into_named(self) -> Option<NamedMessage> {
@@ -127,6 +150,7 @@ impl std::fmt::Display for SolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidMirror(s) | Self::Failed(s) | Self::Named { message: s, .. } => f.write_str(s),
+            Self::Stopped => f.write_str("the solve was stopped by the time limit"),
         }
     }
 }
@@ -136,19 +160,24 @@ pub fn solve<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Solution, Stri
 }
 
 pub fn solve_checked<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Solution, SolveError> {
-    let s = s.into();
-    sized(s.setup, || solve_with(s, ctx, None, Land::No)).map(Done::solved)
+    solve_from(s.into(), ctx, None, None)
 }
 
-/// `solve_checked`, handing `keep` what `set_up` would give (timings apart), so a cached solve keeps its setup's entry too.
-pub(crate) fn solve_keeping(s: SetupRef<'_>, ctx: &Ctx, keep: &mut (dyn FnMut(Landing) + Send)) -> Result<Solution, SolveError> {
-    sized(s.setup, || solve_with(s, ctx, None, Land::Keep(keep))).map(Done::solved)
+/// `solve_checked`, handing `keep` (where given) what `set_up` would give (timings apart), so a cached
+/// solve keeps its setup's entry too; with `cells`, starting from the cells the cache keeps under that
+/// key (`settle::kept`) in place of sampling them, and keeping there the cells it samples.
+pub(crate) fn solve_from(s: SetupRef<'_>, ctx: &Ctx, keep: Option<&mut (dyn FnMut(Landing) + Send)>, cells: Option<u128>) -> Result<Solution, SolveError> {
+    sized(s.setup, || solve_with(s, ctx, None, keep.map_or(Land::No, Land::Keep), cells)).map(Done::solved)
 }
 
 /// A study set up and stopped where its solve would start; its report's loads are the solve's, to the bit.
 pub fn set_up<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Landing, SolveError> {
-    let s = s.into();
-    sized(s.setup, || solve_with(s, ctx, None, Land::Only)).map(|done| match done {
+    set_up_from(s.into(), ctx, None)
+}
+
+/// `set_up`, its cells kept under `cells` as `solve_from`'s are.
+pub(crate) fn set_up_from(s: SetupRef<'_>, ctx: &Ctx, cells: Option<u128>) -> Result<Landing, SolveError> {
+    sized(s.setup, || solve_with(s, ctx, None, Land::Only, cells)).map(|done| match done {
         Done::Landed(l) => *l,
         Done::Solved(_) => unreachable!("a setup asked alone is not solved"),
     })
@@ -208,79 +237,208 @@ pub trait Assembly {
 /// A static elastic solve whose cells' stiffness `redesign` sets; the solution is its last solve's.
 pub fn solve_redesigned<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx, redesign: &mut (dyn FnMut(&mut dyn Assembly) -> Result<(), String> + Send)) -> Result<Solution, String> {
     let s = s.into();
-    sized(s.setup, || solve_with(s, ctx, Some(redesign), Land::No)).map(Done::solved).map_err(|e| e.to_string())
+    sized(s.setup, || solve_with(s, ctx, Some(redesign), Land::No, None)).map(Done::solved).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
-static LAST_SOLVE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn solve_checked_threads(s: &Setup, ctx: &Ctx) -> Result<(Solution, usize), SolveError> {
+    sized(s, || {
+        let threads = rayon::current_num_threads();
+        solve_with(s.into(), ctx, None, Land::No, None).map(|done| (done.solved(), threads))
+    })
+}
+
+/// For the tests of what the cache keeps of the cells, each alone in its process.
+#[cfg(test)]
+pub(crate) mod sampling {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    /// How often a solve or setup here sampled its cells.
+    pub(crate) static TIMES: AtomicUsize = AtomicUsize::new(0);
+    /// Run where the cells are sampled, before they are kept: a time limit passing mid-setup.
+    pub(crate) static THEN: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+    pub(super) fn done() {
+        TIMES.fetch_add(1, Relaxed);
+        if let Some(then) = *THEN.lock().unwrap() {
+            then();
+        }
+    }
+}
+
+/// The cells sampled, split and settled, and where material was missed (by the walk, the cells or
+/// their count): all a solve reads of the shape's and materials' fields before its holds, and what
+/// `settle::keep` keeps.
+fn sampled(st: &Study, refinements: &[crate::Refinement]) -> Result<(Cells, Option<(V3, String)>), SolveError> {
+    let (classified, said, missed_at, mut missed) = classify(st);
+    halt()?;
+    let (split, short, lost, uncounted, apart) = refine(st, classified, refinements, missed.branches)?;
+    if missed_at.is_none() {
+        missed.taken.extend(lost);
+    }
+    missed.apart.extend(apart);
+    let cells = settle(st, split, short, said, &missed.taken, &missed.apart)?;
+    halt()?;
+    let missed_at = missed_at.or_else(|| cells.missed.clone()).or(uncounted);
+    Ok((cells, missed_at))
+}
 
 fn solve_with(
     SetupRef { setup: s, refinements }: SetupRef<'_>,
     ctx: &Ctx,
     redesign: Option<&mut dyn FnMut(&mut dyn Assembly) -> Result<(), String>>,
     land: Land<'_>,
+    cells_at: Option<u128>,
 ) -> Result<Done, SolveError> {
-    #[cfg(test)]
-    LAST_SOLVE_THREADS.store(rayon::current_num_threads(), std::sync::atomic::Ordering::Relaxed);
     let t0 = Instant::now();
+    let limit = ink_kernel::stop::Limit::current();
     let redesigned = redesign.is_some();
+    halt()?;
     let st = Study::new(s, ctx)?;
     let (ndof, h) = (st.ndof, st.h);
 
-    let (classified, said, missed_at, mut missed) = classify(&st);
-    let (split, short, lost, uncounted) = refine(&st, classified, refinements, missed.branches)?;
-    if missed_at.is_none() {
-        missed.taken.extend(lost);
-    }
-    let cells = settle(&st, split, short, said, &missed.taken)?;
-    let missed_at = missed_at.or_else(|| cells.missed.clone()).or(uncounted);
+    halt()?;
+    // Written while the setup goes on; waited for where this returns.
+    let mut _keeping = None;
+    let (mut cells, missed_at) = match cells_at.and_then(|k| kept(k, &st)) {
+        Some((cells, missed_at)) => {
+            // Said as `settle` says it.
+            memory::warn(s, h, cells.counted, false);
+            (cells, missed_at)
+        }
+        None => {
+            let (cells, missed_at) = sampled(&st, refinements)?;
+            #[cfg(test)]
+            sampling::done();
+            if let Some(k) = cells_at {
+                // Cells a stop cut short are never kept, nor any where the limit was reset since.
+                ended(limit)?;
+                _keeping = Some(keep(k, &st, &cells, &missed_at));
+            }
+            (cells, missed_at)
+        }
+    };
+    halt()?;
 
     let mut surf = Surfaces::new(&st, &cells);
     let mut holds = hold_fixes(&st, &cells, &mut surf)?;
-    let mut held = held_cells(&st, &cells, &mut holds)?;
+    halt()?;
+    let mut held = held_cells_setup(&st, &mut cells, &mut holds)?;
+    halt()?;
     let mut joined = connect(&st, &cells, &holds, &held, missed_at);
-    let (mut sys, mut f, mesh) = assemble(&st, &cells, &holds, &mut held, &joined.keep);
+    let build_stiffness = !matches!(land, Land::Only);
+    halt()?;
+    let (mut sys, mut f, mut f_held_abs, mesh) = assemble(&st, &cells, &holds, &mut held, &joined.keep, build_stiffness)?;
+    halt()?;
     let model = Model { st: &st, cells: &cells, holds: &holds, lent: &held.lent, mesh: &mesh };
-    let mut freed = free_supports(&model, &mut sys, &mut f)?;
+    let mut freed = free_supports(&model, &mut sys, &mut f, &mut f_held_abs)?;
 
     // The fixes' penalty RHS, kept apart so compliance is the loads' work alone (a rigidly moved part read 1.9e8 N mm).
-    let mut f_held = f.clone();
-    let mut loads = loads(&model, &mut sys, &mut f, &mut surf, &mut joined.incomplete, (joined.dropped_cells, joined.dropped_volume))?;
+    sys.fold(&mut f, ndof);
+    sys.fold_abs(&mut f_held_abs, ndof);
+    let f_held = f.clone();
+    // The loads summed apart too: added to a far larger `f_held` first, a load rounds to its ulp.
+    let (mut f_loads, mut f_loads_abs) = (vec![0.0; f.len()], vec![0.0; f.len()]);
+    let (mut loads, mut rhs_exact) =
+        loads(&model, &mut sys, &mut f, &mut f_loads, &f_held_abs, &mut f_loads_abs, &mut surf, &mut joined.incomplete, (joined.dropped_cells, joined.dropped_volume))?;
+    halt()?;
     // Held material's samples served the loads alone; free them (often the study's largest allocation).
     holds.tables.values_mut().for_each(|t| t.held = Vec::new());
     let model = Model { st: &st, cells: &cells, holds: &holds, lent: &held.lent, mesh: &mesh };
-    sys.fold(&mut f, ndof);
-    sys.fold(&mut f_held, ndof);
-    let f_loads: Vec<f64> = f.iter().zip(&f_held).map(|(a, b)| a - b).collect();
+    let max_nonfinite = |acc: f64, v: f64| if v.is_nan() { f64::INFINITY } else { acc.max(v) };
+    for i in 0..f.len() {
+        let d = i % ndof;
+        loads.rhs_stats.held_abs_max[d] = max_nonfinite(loads.rhs_stats.held_abs_max[d], f_held_abs[i]);
+        loads.rhs_stats.abs_max[d] = max_nonfinite(loads.rhs_stats.abs_max[d], ink_core::interval::add_dir(f_held_abs[i], f_loads_abs[i], true));
+        loads.rhs_stats.net_max[d] = max_nonfinite(loads.rhs_stats.net_max[d], f[i].abs());
+    }
+    let mut src_pair = (0.0_f64, 0.0_f64);
+    for supp in &rhs_exact.source_supports {
+        let mut a_axis = [0.0_f64; 3];
+        let mut n_axis = [0.0_f64; 3];
+        for &dof in supp {
+            let i = dof as usize;
+            let d = i % ndof;
+            a_axis[d] = max_nonfinite(a_axis[d], rhs_exact.src_abs[i]);
+            n_axis[d] = max_nonfinite(n_axis[d], f[i].abs());
+        }
+        for d in 0..ndof {
+            src_pair = worse_rhs_pair(src_pair, (a_axis[d], n_axis[d]));
+        }
+    }
+    (loads.rhs_stats.source_abs, loads.rhs_stats.source_net) = src_pair;
+    rhs_exact.source_supports = Vec::new();
+    let mut dof_pair = (0.0_f64, 0.0_f64);
+    for i in 0..f.len() {
+        if rhs_exact.src_count[i] < 2 {
+            continue;
+        }
+        let abs_i = rhs_exact.src_abs[i];
+        let fi = f[i];
+        let exp = &mut rhs_exact.exps[rhs_exact.exp_idx[i] as usize];
+        let exact_net = if exp.first().is_some_and(|x| x.is_nan()) { None } else { expansion_sum(exp) };
+        match exact_net {
+            None => dof_pair = (f64::INFINITY, 0.0),
+            Some(_) if !fi.is_finite() || !abs_i.is_finite() => dof_pair = (f64::INFINITY, 0.0),
+            // An exact zero here is no proof of cancellation: each source was already rounded when
+            // its total was spread over its own region, so a multi-source zero is refused too.
+            Some(en) => dof_pair = worse_rhs_pair(dof_pair, (abs_i, en.abs().min(fi.abs()))),
+        }
+    }
+    (loads.rhs_stats.dof_abs, loads.rhs_stats.dof_net) = dof_pair;
+    let rhs_source = if s.modes == 0 && s.transient.is_none() { std::mem::take(&mut rhs_exact.rhs_source) } else { Vec::new() };
+    rhs_exact.rhs_source = Vec::new();
     let mut rhs = Rhs { f, f_held, f_loads };
-    let (rigid, rigid_warnings) = rigid(&model, &mut sys, &rhs.f, &mut joined.parent)?;
+    let (rigid, rigid_warnings) = rigid(&model, &mut sys, &rhs.f, &mut joined.parent, build_stiffness)?;
+    halt()?;
     let mut warnings: Vec<Warning> = rigid_warnings.into_iter().map(Warning::Plain).collect();
     warnings.extend(holds.notes.iter().cloned());
     let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if matches!(land, Land::Only) {
+        surf.only_near_fixes(&st);
+    }
     let fix_footprints = fix_footprints(&model, &sys, &mut surf);
     let landing = |report, cells, cell_at| Landing { physics: s.physics, h, bounds: (s.lo, s.hi), report, origin: st.grid.origin, dims: st.dims, cells, cell_at };
     match land {
         Land::Only => {
             let report = landed(&model, &sys, held.held_edge, joined, loads, &mut surf, warnings, fix_footprints, t0)?;
+            ended(limit)?;
             return Ok(Done::Landed(Box::new(landing(report, sys.cells, mesh.cell_at))));
         }
         Land::Keep(keep) => {
+            ended(limit)?;
             if let Ok(report) = landed(&model, &sys, held.held_edge, joined.clone(), loads.clone(), &mut surf, warnings.clone(), fix_footprints.clone(), t0) {
                 keep(landing(report, sys.cells.clone(), mesh.cell_at.clone()));
             }
         }
         Land::No => {}
     }
+    halt()?;
     let node_reliable = node_reliable(&model, &sys);
 
     let t1 = Instant::now();
     let mg = Multigrid::build(&sys, &mesh.final_idx);
+    halt()?;
     let Modes { modes_out, rigid_modes, mass_kg, modal_u, mut mode_shapes, modal_iters, modal_ok } = modal(&model, &sys, &mg, &rigid)?;
+    // Its eigensolver, and the static or transient CG below, break off at the limit: stopped, not failed.
+    halt()?;
     let lift = lift(&model, &sys);
     let mut run = Run::new(sys.ndofs);
+    let (mut rhs_lifted, mut rhs_lifted_source, mut rhs_lifted_held_abs) = (Vec::new(), Vec::new(), Vec::new());
     if s.modes == 0 && s.transient.is_none() && redesign.is_none() {
-        solve_static(&sys, &mg, &rhs.f, &lift, s.tol, &mut run);
+        let lifted = solve_static(&sys, &mg, &rhs, &f_held_abs, &f_loads_abs, rhs_exact, &lift, s.tol, &mut run);
+        (rhs_lifted, rhs_lifted_source, rhs_lifted_held_abs) = (lifted.rhs, lifted.rhs_source, lifted.held_abs);
+        for d in 0..ndof {
+            loads.rhs_stats.held_abs_max[d] = max_nonfinite(loads.rhs_stats.held_abs_max[d], lifted.held_abs_max[d]);
+            loads.rhs_stats.lifted_abs_max[d] = max_nonfinite(loads.rhs_stats.lifted_abs_max[d], lifted.lifted_abs_max[d]);
+            loads.rhs_stats.lifted_net_max[d] = max_nonfinite(loads.rhs_stats.lifted_net_max[d], lifted.lifted_net_max[d]);
+        }
+        loads.rhs_stats.lifted_dof_abs = lifted.lifted_dof_abs;
+        loads.rhs_stats.lifted_dof_net = lifted.lifted_dof_net;
+    } else {
+        drop(rhs_exact);
     }
+    halt()?;
     if let Some(redesign) = redesign {
         run_redesign(&model, &mut sys, &mut run, &rhs, &rigid.holds, &mut freed, redesign)?;
     }
@@ -288,6 +446,7 @@ fn solve_with(
     if let (Some(tr), 0) = (s.transient, s.modes) {
         transient(&model, tr, &mut sys, &mut rhs, &mut loads, &mut joined, &mut warnings, &node_reliable, &lift, &reads, &surf, &mut run)?;
     }
+    halt()?;
     let levels = mg.levels.len() + 1;
     let mut u = modal_u.unwrap_or(std::mem::take(&mut run.x));
     sys.expand(&mut u, ndof);
@@ -301,9 +460,11 @@ fn solve_with(
     let Supports { near_support, possible_cuts, unstated_holds, cuts, planes } = supports(&model, &sys, &mut surf);
     let near: Vec<bool> = near_support.iter().map(|&f| f != NO_FIX).collect();
     warnings.extend(setup_warnings(&model, &sys, &mut joined, &loads, &surf, &near, true));
-    let Run { iters, res, history, peak_time, peak, time_levels, .. } = run;
+    let Run { iters, res, history, breaks: history_breaks, peak_time, peak, time_levels, .. } = run;
+    halt()?;
     let Buckled { buckle_out, buckle_reversed, modeled_buckle, parity_sectors } =
         buckling(&model, &mut sys, mg, &u, res, redesigned, &cell_field, &rigid, &freed, &cuts, &joined.incomplete, &surf.measures, &mut mode_shapes)?;
+    halt()?;
     if let Some(b) = &buckle_out {
         match b.answer() {
             Some((low, f)) if low <= 1.0 => warnings.push(Warning::Plain(buckled_warning(low, f, b.at, h))),
@@ -338,6 +499,7 @@ fn solve_with(
         converged,
         failure,
         history,
+        history_breaks,
         peak_time,
         peak,
         time_levels,
@@ -370,6 +532,11 @@ fn solve_with(
         depth: cells.depth,
         node_reliable,
         u,
+        rhs: if s.modes == 0 && s.transient.is_none() { rhs.f } else { Vec::new() },
+        rhs_source,
+        rhs_lifted,
+        rhs_lifted_source,
+        rhs_lifted_held_abs,
         held,
         cell_field,
         near_support,
@@ -385,10 +552,12 @@ fn solve_with(
         climbed: std::sync::OnceLock::new(),
         peaks: std::sync::OnceLock::new(),
         reads: std::sync::OnceLock::new(),
+        spr_adj: std::sync::OnceLock::new(),
         report,
         mode_shapes,
     };
     own_corners(&mut sol, s, ctx);
+    ended(limit)?;
     Ok(Done::Solved(Box::new(sol)))
 }
 
@@ -514,7 +683,7 @@ fn setup_warnings(model: &Model, sys: &System, joined: &mut Pieces, loads: &Load
         .collect();
     warnings.append(&mut joined.idle);
     warnings.extend(load_warnings(s, &loads.landed, &fully_held(model, sys), near));
-    warnings.extend(unresolved.glued.map(|(n, at, w)| Warning::Plain(glued_warning_with(n, at, w, of, solved))));
+    warnings.extend(unresolved.glued.map(|(n, at, w)| Warning::Plain(glued_warning_with(n, at, w, model.st.h, of, solved))));
     warnings.extend(unresolved.thin_left.map(|(n, at)| Warning::Plain(thin_left_warning(n, at, of))));
     warnings.extend(unresolved.material_left.map(|(n, at)| Warning::Plain(material_left_warning(n, at, of))));
     warnings.extend(surf.measures.iter().enumerate().filter(|(_, m)| m.unseen().is_some()).map(|(measure, _)| Warning::UnseenMeasure { measure }));
@@ -537,7 +706,7 @@ fn setup_report(
     let s = st.s;
     let Unresolved { stepped, glued, thin_left, material_left, interface_shared } = cells.unresolved;
     let load_spread = s.loads.iter().zip(&loads.landed).map(|(l, cells)| (l.name.clone(), spread_of(cells.iter().map(|&(c, w)| (place(&st.grid, &sys.cells[c]).0, w))))).collect();
-    let Loads { applied, applied_moments, pressure_error, footprints: load_footprints, .. } = loads;
+    let Loads { applied, applied_moments, pressure_error, footprints: load_footprints, rhs_stats, .. } = loads;
     Report {
         memory_estimate: memory::needed(s, cells.counted),
         cells_full: mesh.n_full,
@@ -546,7 +715,8 @@ fn setup_report(
         refine_depth: cells.depth,
         nodes: mesh.nn,
         dofs: sys.ndofs,
-        clamped_volume: mesh.clamp_cells.iter().map(|&(_, k)| holds.clamps[k].vol).sum(),
+        // Not a film's clamps: theirs weigh by the area they cool.
+        clamped_volume: mesh.clamp_cells.iter().map(|&(_, k)| &holds.clamps[k]).filter(|cl| s.fixes[cl.fix].film.is_none()).map(|cl| cl.vol).sum(),
         held_edge,
         dropped_cells: joined.dropped_cells,
         dropped_volume: joined.dropped_volume,
@@ -570,20 +740,28 @@ fn setup_report(
         load_footprints,
         fix_footprints,
         centroid: centroid(st, sys),
+        rhs_held_abs_max: rhs_stats.held_abs_max,
+        rhs_abs_max: rhs_stats.abs_max,
+        rhs_net_max: rhs_stats.net_max,
+        rhs_lifted_abs_max: rhs_stats.lifted_abs_max,
+        rhs_lifted_net_max: rhs_stats.lifted_net_max,
+        rhs_source_abs: rhs_stats.source_abs,
+        rhs_source_net: rhs_stats.source_net,
+        rhs_dof_abs: rhs_stats.dof_abs,
+        rhs_dof_net: rhs_stats.dof_net,
+        rhs_lifted_dof_abs: rhs_stats.lifted_dof_abs,
+        rhs_lifted_dof_net: rhs_stats.lifted_dof_net,
         ..Report::default()
     }
 }
 
 fn unresolved_volume(st: &Study, sys: &System, cells: &Cells, mesh: &Mesh) -> f64 {
-    sys.cells
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.frac < 0.5)
-        .map(|(i, c)| {
-            let k = key(&cells.classified[mesh.classified_of[i]]);
-            (c.frac + cells.slivers.gained.get(&k).map_or(0.0, |g| g.1)) * place(&st.grid, c).1.powi(3)
-        })
-        .sum()
+    // A taken sliver is resolved as its taker is.
+    let frac = |c: &crate::occupancy::Classified| match cells.slivers.taken.get(&key(c)) {
+        Some(&(idx, level, sub)) => cells.classified_at(st, idx).map(|i| &cells.classified[i]).find(|t| t.level == level && t.sub == sub).map_or(0.0, |t| t.frac),
+        None => c.frac,
+    };
+    sys.cells.iter().enumerate().filter(|(i, _)| frac(&cells.classified[mesh.classified_of[*i]]) < 0.5).map(|(_, c)| c.frac * place(&st.grid, c).1.powi(3)).sum()
 }
 
 fn centroid(st: &Study, sys: &System) -> V3 {
@@ -636,102 +814,4 @@ fn names<T>(items: &[T], name: impl Fn(&T) -> &String) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Boundary, Load};
-    use ink_core::graph::{BinOp, Graph, NodeId, UnOp, Var};
-    use ink_core::tape::Tape;
-    use std::sync::Arc;
-
-    /// Heat in a 4 x 2 x 2 box, held at 0 in region `fix` and heated by 1 in region `heat`.
-    fn box_study(h: f64, fix: impl FnOnce(&mut Graph, [NodeId; 3]) -> NodeId, load: &str, heat: impl FnOnce(&mut Graph, [NodeId; 3]) -> NodeId) -> Setup {
-        let mut g = Graph::new();
-        let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
-        let (ax, ay, az) = (g.un(UnOp::Abs, x), g.un(UnOp::Abs, y), g.un(UnOp::Abs, z));
-        let (c2, c1) = (g.constant(2.0), g.constant(1.0));
-        let (dx, dy, dz) = (g.bin(BinOp::Sub, ax, c2), g.bin(BinOp::Sub, ay, c1), g.bin(BinOp::Sub, az, c1));
-        let dxy = g.bin(BinOp::Max, dx, dy);
-        let root = g.bin(BinOp::Max, dxy, dz);
-        let shape = Arc::new(Tape::new(&g, root));
-        let one = Arc::new(Tape::new(&g, c1));
-        let fix = fix(&mut g, [x, y, z]);
-        let heat = heat(&mut g, [x, y, z]);
-        Setup {
-            physics: Physics::Heat,
-            shape,
-            coef: one,
-            coef_const: Some(1.0),
-            nu: None,
-            strength: None,
-            body: None,
-            fixes: vec![Fix {
-                boundary: Boundary::Support,
-                name: "cold".into(),
-                region: RegionSel::Field(Arc::new(Tape::new(&g, fix))),
-                dofs: [true, false, false],
-                value: [Held::Number(0.0), Held::Number(0.0), Held::Number(0.0)],
-                film: None,
-                normal: false,
-                free: vec![],
-                rigid: false,
-            }],
-            loads: vec![Load { name: load.into(), region: RegionSel::Field(Arc::new(Tape::new(&g, heat))), total: [1.0, 0.0, 0.0], total_t: None, pressure: None, torque: None }],
-            lo: [-2.0, -1.0, -1.0],
-            hi: [2.0, 1.0, 1.0],
-            h,
-            pressure_grid: h,
-            tol: 1e-9,
-            support_margin: 0.0,
-            modes: 0,
-            density: None,
-            transient: None,
-            split_as: None,
-            both_ways: false,
-        }
-    }
-
-    #[test]
-    fn solve_checked_caps_threads_on_a_small_grid() {
-        let plus_one = |g: &mut Graph, [x, ..]: [NodeId; 3]| {
-            let c1 = g.constant(1.0);
-            g.bin(BinOp::Add, x, c1)
-        };
-        let one_less = |g: &mut Graph, [x, ..]: [NodeId; 3]| {
-            let c1 = g.constant(1.0);
-            g.bin(BinOp::Sub, c1, x)
-        };
-        let setup = box_study(1.0, plus_one, "hot", one_less);
-        let ctx = Ctx::new(0.0, vec![]);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        let sol = pool.install(|| solve_checked(&setup, &ctx)).unwrap();
-        assert!(sol.report.converged, "{:?}", sol.report);
-        assert_eq!(LAST_SOLVE_THREADS.load(std::sync::atomic::Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn perpendicular_clamp_and_load_edges_share_by_product() {
-        let past = |a: usize, at: f64| {
-            move |g: &mut Graph, v: [NodeId; 3]| {
-                let c = g.constant(at);
-                g.bin(BinOp::Sub, v[a], c)
-            }
-        };
-        let setup = box_study(0.5, past(2, -0.6), "q", past(0, -1.43));
-        let ctx = Ctx::new(0.0, vec![]);
-        let st = Study::new(&setup, &ctx).unwrap();
-        let (classified, said, missed_at, missed) = classify(&st);
-        let (split, short, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
-        let cells = settle(&st, split, short, said, &missed.taken).unwrap();
-        let mut surf = Surfaces::new(&st, &cells);
-        let mut holds = hold_fixes(&st, &cells, &mut surf).unwrap();
-        let mut held = held_cells(&st, &cells, &mut holds).unwrap();
-        let mut joined = connect(&st, &cells, &holds, &held, missed_at);
-        let (mut sys, mut f, mesh) = assemble(&st, &cells, &holds, &mut held, &joined.keep);
-        let model = Model { st: &st, cells: &cells, holds: &holds, lent: &held.lent, mesh: &mesh };
-        let l = loads(&model, &mut sys, &mut f, &mut surf, &mut joined.incomplete, (joined.dropped_cells, joined.dropped_volume)).unwrap();
-        // z < -0.6 is exactly 0.4 / 2.0 = 0.2 of the bar's cross-section.
-        assert!((l.held_load[0][0] - 0.2).abs() < 1e-12, "held_load = {}", l.held_load[0][0]);
-        let free_sum: f64 = f.iter().sum();
-        assert!((free_sum - 0.8).abs() < 1e-12, "free_sum = {free_sum}");
-    }
-}
+mod tests;

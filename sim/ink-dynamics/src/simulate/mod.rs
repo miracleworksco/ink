@@ -7,7 +7,11 @@ mod integrators;
 pub(crate) mod linalg;
 mod masses;
 mod simulation;
+mod slope;
 mod stepping;
+#[cfg(test)]
+mod stick_tests;
+mod sticking;
 mod trajectory;
 mod types;
 
@@ -31,7 +35,8 @@ pub const PER_STEP: f64 = 0.06;
 
 pub const EQUATIONS: &str = "simulated forward from each (simulate X0 V0) at the span's start: the equations of motion in the mechanism's \
     coordinates (its inverse dynamics and generalized inertia at each state), each actuator moving a simulated coordinate supplying its (command \
-    PATH EFFORT) clamped to its effort limits, or none";
+    PATH EFFORT) clamped to its effort limits, or none; a coordinate at rest whose couplings' friction holds what drives it stays where it stopped, \
+    its speed and acceleration zero, until its drive passes what they hold";
 pub const INTEGRATOR: &str = "Dormand and Prince's 5(4) pair with error control, switching to Radau IIA of order 5 (implicit) where its \
     stiffness test finds the motion stiff, and back once it is not";
 

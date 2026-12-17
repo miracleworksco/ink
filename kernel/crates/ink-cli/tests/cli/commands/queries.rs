@@ -40,11 +40,16 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
     let sphere = sphere();
     let d = ink(["require", &moving, "--t-span", "0:1"]);
     assert_eq!(verdict(&d["requirements"][0]), "fails", "--t-span is read: {}", pretty(&d));
+    // Comma syntax (`0,1` and `0s,1s`) works identically to colon syntax (`0s:1s`).
+    for span in ["0,1", "0s,1s", "0s:1s"] {
+        let d = ink(["require", &moving, "--t-span", span]);
+        assert_eq!(verdict(&d["requirements"][0]), "fails", "--t-span {span} is read: {}", pretty(&d));
+    }
     let jpg = s.path("x.jpg");
     let cases: &[(&[&str], &str, Option<&str>)] = &[
         (&["require", &moving, "--tspan", "0:1"], "unknown option --tspan for 'require'", Some("did you mean '--t-span'?")),
         (&["require", &moving, "--params", "r=2"], "unknown option --params for 'require'", Some("did you mean '--param'?")),
-        (&["std", "extra"], "unexpected argument 'extra'", None),
+        (&["std", "extra"], "unexpected argument 'extra'", Some("ink std --section NAME")),
         (&["spec", "model.ink"], "unexpected argument 'model.ink'", Some("ink spec --section NAME; use ink check FILE")),
         (&["help", "--typo"], "unknown option --typo for 'help'", Some("'help' takes no options")),
         (&["help", "requir"], "no command 'requir'", Some("did you mean 'require'?")),
@@ -55,10 +60,13 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
         (&["mesh", &sphere, "--fromat", "stl"], "unknown option --fromat for 'mesh'", Some("'mesh' takes --compact --timeout --param --t --nominal --target --out --res")),
         (&["require", &moving, "--timeout", "0"], "--timeout expects seconds above 0", None),
         (&["require", &moving, "--timeout", "-2"], "--timeout expects seconds above 0", None),
-        (&["require", &moving, "--timeout", "nope"], "unknown unit 'nope'", None),
+        (&["require", &moving, "--timeout", "nope"], "--timeout nope: 'nope' is not a number: write a time like 5s, 5ms or 5min", None),
         (&["require", &moving, "--timeout", "5mm"], "--timeout takes a time", None),
         (&["spec", "--section", "nosuch"], "no section of the reference is called 'nosuch'", Some("ink spec --contents")),
         (&["check", &moving, "--res", "1"], "unknown option --res for 'check'", Some("--res is an option of")),
+        (&["require", &moving, "--json"], "unknown option --json for 'require'", Some("'require' returns JSON by default. Omit --json")),
+        (&["interfere", &sphere, "--json"], "unknown option --json for 'interfere'", Some("'interfere' returns JSON by default. Omit --json")),
+        (&["spec", "--json"], "unknown option --json for 'spec'", Some("--json is an option of doctor, not of 'spec'")),
         (&["require", &moving, &sphere], &format!("unexpected argument '{sphere}'"), Some("usage: ink require")),
         (&["render", &sphere, "--out", &jpg], "render writes a PNG", None),
         (&["mesh", &sphere, "--accuracy", "nan"], "--accuracy must be 0 (uniform) or positive", None),
@@ -81,6 +89,40 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
 }
 
 #[test]
+fn a_bad_option_value_or_name_says_which_and_how_to_fix_it() {
+    let s = Scratch::new("bad-input");
+    let m =
+        s.model("parts/m.ink", "(import \"std\")\n(param width 40)\n(param label \"default\")\n(body plate (shape (box width width 5)))\n(body pin (shape (cylinder-z 2 10)))\n");
+    std::fs::create_dir_all(s.path("parts/sub.ink")).unwrap();
+    let (dir, png) = (s.path("parts"), s.path("x.png"));
+    let ok = ink(["check", &m, "--param", "label=12:30:00"]);
+    assert_eq!(ok["params"][1]["value"], "12:30:00", "{}", pretty(&ok));
+    let cases: &[(&[&str], &str, Option<&str>)] = &[
+        (&["check", &m, "--t", "abc"], "--t abc: 'abc' is not a number: write a", None),
+        (&["check", &m, "--timeout", "5mmm"], "--timeout 5mmm: unknown unit 'mmm' in '5mmm': did you mean 'mm'?", None),
+        (&["render", &m, "--cut", "z=abc", "-o", &png], "--cut z=abc: 'abc' is not a number", None),
+        (&["check", &m, "--param", "=3"], "--param expects name=value or name=lo:hi, got '=3'", None),
+        (&["check", &m, "--param", "width=1:2:3"], "--param width=1:2:3: a range is lo:hi, with one ':'", None),
+        (&["check", &m, "--param", "depth=3"], "unknown param 'depth'. Its params: width, label", None),
+        (&["bounds", &m, "--target", "rod"], "no body, assembly, or field def named 'rod'. Its bodies and assemblies: plate, pin", None),
+        (&["check", &m, "--name", "widht"], "no def named 'widht'", Some("did you mean 'width'?")),
+        (&["check", &m, "--name", "width"], "no def named 'width'", Some("'width' is a param, not a def")),
+        (&["eval", &m, "--points", "[[0,0,0],[1,2]]"], "--points must be [x,y,z]", Some("point 1 (from 0) is [1,2]")),
+        (&["eval", &m, "--points", "[1,\"bad\",3]"], "--points must be [x,y,z]", Some("coordinate 1 (from 0) is \"bad\"")),
+        (&["eval", &m, "--points", "[1,2]"], "--points must be [x,y,z]", Some("got 2 elements ([1,2])")),
+        (&["check", &dir], "cannot read", Some(&format!("{dir} is a directory: name a model file in it (1 .ink: \"{dir}/m.ink\")"))),
+        (&["check", "/"], "cannot read", Some("/ is a directory, with no .ink file in it: name a model file")),
+        // Finer than this ran on without end: the quadtree's side doubled past i64.
+        (&["slice", &m, "--target", "plate", "--res", "1e-300"], "--res 1e-300 gives 4e301 cells across 'plate'; the limit is 4.61e18", Some("give --res 8.69e-18 or coarser")),
+        (&["components", &m, "--target", "plate", "--res", "1e-300"], "res 1e-300 gives 4e301 cells across the shape; the limit is 20000", Some("give res 0.00201 or coarser")),
+        (&["std", "--section", "boxx"], "std has no section or definition called 'boxx'", Some("did you mean 'box'?")),
+    ];
+    for (args, says, hint) in cases {
+        refused(args, says, *hint);
+    }
+}
+
+#[test]
 fn a_mesh_of_empty_targets_names_them_and_why() {
     let s = Scratch::new("empty-mesh");
     let m = s.model("apart.ink", "(import \"std\")\n(body set (shape (max (box 2 2 2) (move (box 2 2 2) 10 0 0))))\n");
@@ -94,6 +136,19 @@ fn assert_keys_pick_each_claims_fields() {
     let d = ink(["require", &m, "--keys", "status"]);
     assert!(d["requirements"] == json!([{"name": "wide", "status": "holds"}, {"name": "solid", "status": "holds"}]) && d["all_yes"] == true, "{}", pretty(&d));
     refused(&["require", &m, "--keys", "statu"], "--keys: no record has 'statu'", Some("keys here: name, verdict"));
+}
+
+#[test]
+fn check_polygon_level_keeps_the_chord_and_disc() {
+    let s = Scratch::new("check-polygon-level");
+    let m = s.model("arc.ink", "(def path (vec (vec -2 0 .25) (vec 2 0 0) (vec 0 4 0)))\n(def flat (vec (vec 0 0 0) (vec 1 0 0) (vec 0 1 0)))\n");
+    let d = ink(["check", &m, "--name", "path", "--polygon-level", "0.5"]);
+    let terms = d["polygon_level"]["region"]["all"].as_array().unwrap();
+    assert!(terms.iter().any(|a| a["any"][0]["half_plane"]["offset"] == 0.5 && a["any"][1]["disc"]["radius"] == 4.75), "{}", pretty(&d));
+    refused(&["check", &m, "--polygon-level", "0.5"], "--polygon-level needs --name", None);
+    refused(&["check", &m, "--name", "flat", "--polygon-level", "0.5"], "expected a polygon with circular arcs", None);
+    let moving = s.model("moving.ink", "(def path (vec (vec -2 0 (+ .25 (/ t 1s))) (vec 2 0 0) (vec 0 4 0)))\n");
+    refused(&["check", &moving, "--name", "path", "--polygon-level", "0.5"], "a polygon's points must be known at load time", None);
 }
 
 #[test]
@@ -158,7 +213,75 @@ fn eval_keys_pick_nested_fields_and_compact_makes_a_table() {
     let d = ink([&base[..], &["value,d_dparams.r"][..]].concat());
     assert!(d["targets"][0]["results"] == want, "the same table without --compact: {}", pretty(&d["targets"][0]["results"]));
     let e = &ink_err(["eval", &sphere, "--points", "[[0,0,0]]", "--keys", "value,d_dparams.q"])["error"];
-    assert!(e["message"].as_str().unwrap().contains("d_dparams.q") && e["hint"].as_str().unwrap_or("").contains("attrs"), "an unknown key lists the keys: {}", pretty(e));
+    assert!(*e == json!({"message": "--keys d_dparams.q: no param 'q'", "hint": "its params: r"}), "a rate of no param lists the params: {}", pretty(e));
+    let e = &ink_err(["eval", &sphere, "--points", "[[0,0,0]]", "--keys", "valeu"])["error"];
+    assert!(
+        e["hint"].as_str().unwrap_or("").starts_with("did you mean 'value'? keys here: point, value, inside"),
+        "an unknown key names the nearest, then the keys: {}",
+        pretty(e)
+    );
+}
+
+/// A target's rates are of the params that move it at one of the points (r
+/// here, k there), and those --keys names (w, read nowhere); --all-params,
+/// every param's.
+#[test]
+fn eval_rates_are_of_the_params_that_move_it() {
+    let s = Scratch::new("eval-rates");
+    let m = s.model("rates.ink", "(import \"std\")\n(param r 10)\n(param w 4)\n(param k 2)\n(body ball (shape (max (sphere r) (- 0 (+ x k)))))\n");
+    let table = |pts: &str, extra: &[&str]| ink([&["eval", &m, "--points", pts, "--keys", "value,d_dparams"][..], extra].concat())["targets"][0]["results"].clone();
+    let (one, two) = ("[[0,0,9]]", "[[0,0,9],[0,0,0]]");
+    assert_eq!(table(one, &[]), json!({"columns": ["value", "d_dparams.r"], "rows": [[-1.0, -1.0]]}), "k is read but does not move it here, w is not read");
+    assert_eq!(table(two, &[]), json!({"columns": ["value", "d_dparams.r", "d_dparams.k"], "rows": [[-1.0, -1.0, 0.0], [-2.0, 0.0, -1.0]]}));
+    let all = json!({"columns": ["value", "d_dparams.r", "d_dparams.w", "d_dparams.k"], "rows": [[-1.0, -1.0, 0.0, 0.0], [-2.0, 0.0, 0.0, -1.0]]});
+    assert_eq!(table(two, &["--all-params"]), all);
+    let w = ink(["eval", &m, "--points", one, "--keys", "value,d_dparams.w"])["targets"][0]["results"].clone();
+    assert_eq!(w, json!({"columns": ["value", "d_dparams.w"], "rows": [[-1.0, 0.0]]}), "a rate --keys names is answered, 0 or not");
+}
+
+/// Eval's targets are evaluated and tabled at once: each as it is alone, in
+/// order, and a key no record has refused naming the keys asked before it.
+#[test]
+fn eval_of_every_target_is_each_target_evaluated_alone() {
+    let s = Scratch::new("eval-targets");
+    let m = s.model(
+        "many.ink",
+        "(import \"std\")\n(param r 10)\n(param w 4)\n\
+         (body ball (shape (sphere r)) (attr guess (* r 2)) (attr label \"ball\") (attr spec (data name \"M3\" len 12)) (attr reach (- x r)))\n\
+         (body cut (shape (subtract (box 20 20 20) (cylinder-z 4 30))) (attr info (data kind \"plate\")))\n\
+         (body joined (shape (min (sphere 5) (move (box w w w) 6 0 0))))\n(body common (shape (max (sphere 8) (box 10 10 10))))\n\
+         (body bent (shape (let ((k (* 0.1 w))) (warp (box 6 6 6) (+ x (* k y)) y z))))\n(body row (shape (repeat-x (box 2 2 2) 5)))\n\
+         (body moving (shape (move (sphere 2) (* 10 (/ t 1s)) 0 0)))\n\
+         (body odd (shape (max (box 12 12 12) (+ (box 10 10 10) (tag ratio (/ y (max x 0)))))))\n",
+    );
+    let pts = "[[0,0,0],[3,4,0],[12,0,0],[-7,1,2.5],[2,0,0],[5,0.5,0.25],[0,1,0]]";
+    let names = ["ball", "cut", "joined", "common", "bent", "row", "moving", "odd"];
+    for extra in [&[][..], &["--t", "0.3", "--param", "w=3"][..], &["--keys", "value,grad,attrs,d_dparams.w"][..]] {
+        let all = ink([&["eval", &m, "--points", pts][..], extra].concat());
+        let targets = all["targets"].as_array().unwrap();
+        assert_eq!(targets.iter().map(|t| t["target"].as_str().unwrap()).collect::<Vec<_>>(), names, "{extra:?}");
+        for (t, name) in targets.iter().zip(names) {
+            let one = ink([&["eval", &m, "--points", pts, "--target", name][..], extra].concat());
+            assert!(one["targets"][0] == *t, "{name} {extra:?}: alone\n{}\namong all\n{}", pretty(&one["targets"][0]), pretty(t));
+        }
+    }
+    let d = ink(["eval", &m, "--points", pts, "--t", "0.3"]);
+    let row = |target: usize, point: usize| d["targets"][target]["results"]["rows"][point].clone();
+    let cols = &d["targets"][0]["results"]["columns"];
+    assert!(
+        *cols == json!(["point", "value", "inside", "grad", "d_dt", "d_dparams.r", "attrs.guess", "attrs.label", "attrs.reach"])
+            && row(0, 1) == json!([[3.0, 4.0, 0.0], -5.0, true, [0.6000000000000001, 0.8, 0.0], 0.0, -1.0, 20.0, "ball", -7.0]),
+        "a sphere's value, gradient, rates and attributes at (3, 4, 0), its data attribute left out unnamed: {}",
+        pretty(&d["targets"][0]["results"])
+    );
+    assert!(num(&row(6, 5)[4]) < -9.0 && num(&row(6, 5)[4]) > -10.0, "moving at 10 mm/s, read from beside it: {}", pretty(&row(6, 5)));
+    let undefined = &d["targets"][7]["results"]["undefined"];
+    assert!(*undefined == json!([[0, ["division by zero in 'ratio'"]], [3, ["division by zero in 'ratio'"]], [6, ["division by zero in 'ratio'"]]]), "{}", pretty(undefined));
+    refused(
+        &["eval", &m, "--points", pts, "--keys", "value,attrs.spec"],
+        "--keys: no record has 'attrs.spec'",
+        Some("keys here: point, value, inside, grad, d_dt, attrs, d_dparams, attrs.spec, attrs.info. A dot"),
+    );
 }
 
 #[test]
@@ -301,7 +424,9 @@ fn a_published_remainder_encloses_the_mass_left_by_a_ball_and_its_fasteners() {
 #[test]
 fn an_outer_mass_reports_an_undecided_inner_mass_through_a_deforming_share() {
     let dir = Scratch::new("nested-mass-feasibility");
-    for (total, met) in [("5.855g", Value::Null), ("5.900g", json!(true))] {
+    // The known body weighs 5.8553394 g (a 20 mm cube less a ball of radius 8 at 0.001 g/mm3): 5.855 g is proven
+    // outweighed, 5.85534 g straddles the boundary and propagates unresolved, and 5.900 g is met.
+    for (total, inner_met, root_met) in [("5.855g", json!(false), Value::Null), ("5.85534g", Value::Null, Value::Null), ("5.900g", json!(true), json!(true))] {
         let model = dir.model(
             "nested.ink",
             &format!(
@@ -319,10 +444,15 @@ fn an_outer_mass_reports_an_undecided_inner_mass_through_a_deforming_share() {
         let check = ink(["check", &model]);
         let assemblies = check["assemblies"].as_array().unwrap();
         let mass = |name| &assemblies.iter().find(|a| a["name"] == name).unwrap()["mass"];
-        assert_eq!(mass("inner")["met"], met, "{check}");
-        assert_eq!(mass("root")["met"], met, "{check}");
-        if met.is_null() {
+        assert_eq!(mass("inner")["met"], inner_met, "{check}");
+        assert_eq!(mass("root")["met"], root_met, "{check}");
+        if inner_met == json!(false) {
+            assert!(mass("inner")["why"].as_str().unwrap().contains("more than its published 5.855 g"), "{check}");
+        }
+        if inner_met.is_null() {
             assert!(mass("inner")["why"].as_str().unwrap().contains("straddle"), "{check}");
+        }
+        if root_met.is_null() {
             assert!(mass("root")["why"].as_str().unwrap().contains("unresolved inner mass (inner.mass-density)"), "{check}");
         }
     }
@@ -394,6 +524,19 @@ fn a_slice_gives_its_loops_areas_and_bounds_and_points_only_when_asked() {
         "{}",
         pretty(t)
     );
+    // --accuracy 0 keeps the points as sampled. Its fit's searches took their resolution from the accuracy, and
+    // at 0 never ended: the command hung, past any --timeout.
+    let u = arm(&["--keys", "kind,points", "--accuracy", "0", "--compact"]);
+    let (sampled, simplified) = (u["loops"]["rows"].as_array().unwrap(), t["rows"].as_array().unwrap());
+    assert_eq!(sampled.len(), 3, "{}", pretty(&u["loops"]));
+    for (a, b) in sampled.iter().zip(simplified) {
+        assert!(
+            a[0] == b[0] && a[1].as_array().unwrap().len() >= b[1].as_array().unwrap().len(),
+            "kept as sampled: {} points, simplified {}",
+            a[1].as_array().unwrap().len(),
+            b[1].as_array().unwrap().len()
+        );
+    }
 }
 
 #[test]
@@ -550,6 +693,17 @@ fn a_sheets_dxf_has_its_bend_lines_dashed_on_a_layer_of_their_own() {
     );
     let marks: Vec<_> = records(&d["loops"]).into_iter().filter(|l| l["kind"] == "mark").collect();
     assert!(marks.len() == 2 && marks.iter().all(|l| l["mark"] == "bend" && l["closed"] == false), "{}", pretty(&d));
+
+    let cut = s.path("cut.dxf");
+    let clean = ink(["slice", &m, "--target", "flat", "--cut-only", "--out", &cut]);
+    assert_eq!(clean["loop_count"], 2);
+    assert!((num(&clean["area"]) - (2100.0 - 4.0 * std::f64::consts::PI)).abs() < 0.01, "{}", pretty(&clean));
+    let entities = dxf_entities(&cut);
+    assert_eq!(entities.iter().filter(|(t, e)| t == "POLYLINE" && e["8"] == "flat").count(), 2);
+    assert!(!entities.iter().any(|(t, e)| t == "LINE" || e.get("2").is_some_and(|v| v == "bend")));
+    let empty = s.path("empty.dxf");
+    ink_err(["slice", &m, "--cut-only", "--at", "100", "--out", &empty]);
+    assert!(!std::path::Path::new(&empty).exists());
 }
 
 #[test]
@@ -596,6 +750,29 @@ fn a_name_whose_only_zero_is_inside_the_metal_is_not_seen() {
 }
 
 #[test]
+fn missing_commands_point_to_the_build_that_provides_them() {
+    let s = Scratch::new("plugin-commands");
+    for cmd in ["verify", "draw", "drawing", "step", "bom", "buy", "hw", "export"] {
+        let d = s.ink([cmd]).err();
+        assert_eq!(d["error"]["message"], format!("unknown command '{cmd}'"));
+        let hint = d["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("https://ink.build") && !hint.contains("plugins install"), "{hint}");
+        if cmd != "export" {
+            let plugin = if matches!(cmd, "draw" | "drawing") { "drawings" } else { cmd };
+            assert_eq!(hint, format!("`ink {cmd}` requires the {plugin} plugin, available at https://ink.build."));
+        }
+    }
+    for cmd in ["solve", "flow", "effort", "topology"] {
+        let d = s.ink([cmd]).err();
+        assert!(d["error"]["hint"].as_str().unwrap().contains("cargo build --release` in sim/"), "{d}");
+    }
+    for topic in ["cnc", "staged-access"] {
+        let help = s.ink(["help", topic]).text();
+        assert!(help.contains("Requires the verify plugin, available at https://ink.build."), "{help}");
+    }
+}
+
+#[test]
 fn what_left_since_0_1_says_what_to_write_now() {
     let s = Scratch::new("left-since-0-1");
     let m = s.model("m.ink", "(body b (shape (- x 1)))\n");
@@ -607,6 +784,45 @@ fn what_left_since_0_1_says_what_to_write_now() {
         let d = s.ink(["check", &s.model("f.ink", &format!("(body b (shape (- x 1)))\n({form} s (minimize 1))\n"))]).err();
         assert!(d["error"]["hint"].as_str().unwrap().starts_with(&format!("({form} ...) left in 0.2")), "{}", pretty(&d));
     }
+}
+
+#[test]
+fn every_command_s_help_flag_prints_its_usage() {
+    for (cmd, section, result) in [("spec", "Tour", "## Tour"), ("std", "box", "(fn box ")] {
+        let args = [cmd, "--section", section];
+        let example = format!("ink {}", args.join(" "));
+        assert!(Ink::new(["help", cmd]).text().contains(&example), "missing {example}");
+        assert!(Ink::new(args).text().contains(result), "{example}");
+    }
+    let eval = Ink::new(["help", "eval"]).text();
+    for flag in ["--all-params", "--target", "--points", "--keys", "--t ", "--param"] {
+        assert!(eval.starts_with("usage: ink eval <file.ink> [options]") && eval.contains(&format!("  {flag}")), "{flag}: {eval}");
+    }
+    let model = sphere();
+    for args in [&["eval", "--help"][..], &["eval", "-h"], &["eval", &model, "--help"], &["eval", &model, "--points", "[[0,0,0]]", "-h"]] {
+        assert_eq!(Ink::new(args).text(), eval, "ink {}", args.join(" "));
+    }
+    // The kernel binary has no package commands.
+    let help = Ink::new(["help"]).text();
+    assert!(help.ends_with("ink spec --section Tour\n"));
+    let listed = |heading: &str| -> Vec<String> {
+        // A section's lines are indented (a name at 2, its options' line further), to its end.
+        let section = help.split(&format!("\n{heading}:\n")).nth(1).unwrap_or_else(|| panic!("{heading} in help"));
+        let lines = section.lines().take_while(|l| l.starts_with("  "));
+        lines.filter(|l| l.as_bytes().get(2).is_some_and(|c| *c != b' ')).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect()
+    };
+    assert!(!help.contains("package commands:"));
+    let own = listed("commands");
+    assert!(own.len() > 15 && ["eval", "require", "render", "mcp"].iter().all(|c| own.iter().any(|o| o == c)), "{own:?}");
+    for name in own.iter().map(String::as_str).filter(|n| !matches!(*n, "help" | "parts")) {
+        let usage = Ink::new(["help", name]).text();
+        for flag in ["--help", "-h"] {
+            assert_eq!(Ink::new([name, flag]).text(), usage, "ink {name} {flag}");
+        }
+    }
+    assert_eq!(Ink::new(["help", "--help"]).text(), help);
+    assert_eq!(Ink::new(["help", "-h"]).text(), help);
+    assert_eq!(Ink::new(["--help", "eval"]).text(), eval);
 }
 
 #[test]
@@ -637,6 +853,84 @@ fn a_ray_from_inside_says_so_at_its_origin() {
 }
 
 #[test]
+fn ray_batch_all_miss_and_mixed_keep_requested_columns() {
+    let s = Scratch::new("ray-batch-miss");
+    let m = s.model("box.ink", "(import \"std\")\n(body b (shape (box 4 6 8)))\n");
+    let keys = "nearest.t,nearest.point,nearest.normal,nearest.name,nearest.path";
+    let want_cols = json!(["nearest.t", "nearest.point", "nearest.normal", "nearest.name", "nearest.path"]);
+
+    // All-miss batch (multiple and single ray) keeps every requested dotted column.
+    let miss_two = ink(["ray", &m, "--rays", "[[[0,0,50],[0,0,1]],[[10,0,50],[0,0,1]]]", "--keys", keys, "--compact"]);
+    assert_eq!(miss_two["rays"], json!({"columns": want_cols, "rows": [[null, null, null, null, null], [null, null, null, null, null]]}));
+    let miss_one = ink(["ray", &m, "--rays", "[[[0,0,50],[0,0,1]]]", "--keys", keys]);
+    assert_eq!(miss_one["rays"], json!({"columns": want_cols, "rows": [[null, null, null, null, null]]}));
+
+    // Miss-before-hit keeps the requested column order even with interleaved non-dotted keys.
+    let miss_first = ink(["ray", &m, "--rays", "[[[0,0,50],[0,0,1]],[[-10,0,0],[1,0,0]]]", "--keys", "nearest.t,from,nearest.point"]);
+    let t = &miss_first["rays"];
+    assert_eq!(t["columns"], json!(["nearest.t", "from", "nearest.point"]), "{}", pretty(t));
+    assert_eq!(t["rows"][0], json!([null, [0.0, 0.0, 50.0], null]), "{}", pretty(t));
+    assert!((num(&t["rows"][1][0]) - 8.0).abs() < 1e-6 && t["rows"][1][1] == json!([-10.0, 0.0, 0.0]), "{}", pretty(t));
+
+    // Optional hit fields have a position even when the first ray starts outside.
+    let optional = ink(["ray", &m, "--rays", "[[[-10,0,0],[1,0,0]],[[0,0,0],[1,0,0]],[[0,0,50],[0,0,1]]]", "--keys", "nearest.starts_inside,from,nearest.t,nearest.rounding"]);
+    assert_eq!(optional["rays"]["columns"], json!(["nearest.starts_inside", "from", "nearest.t", "nearest.rounding"]));
+    let rows = &optional["rays"]["rows"];
+    assert!(rows[0][0].is_null() && (num(&rows[0][2]) - 8.0).abs() < 1e-6);
+    assert_eq!(rows[1][0], true);
+    assert_eq!(rows[2], json!([null, [0.0, 0.0, 50.0], null, null]));
+
+    // Unqualified `--keys nearest` and no `--keys` on all-miss keep `nearest` as null.
+    let parent = ink(["ray", &m, "--rays", "[[[0,0,50],[0,0,1]]]", "--keys", "nearest"]);
+    assert_eq!(parent["rays"], json!({"columns":["nearest"],"rows":[[null]]}));
+    let no_keys = ink(["ray", &m, "--rays", "[[[0,0,50],[0,0,1]]]"]);
+    assert_eq!(no_keys["rays"]["columns"], json!(["from", "dir", "max", "nearest", "hits"]));
+    assert!(no_keys["rays"]["rows"][0][3].is_null() && no_keys["rays"]["rows"][0][4] == json!([]));
+
+    // Single ray (`--from`/`--dir`) keeps `"nearest": null` on miss with or without `--keys`.
+    let single_miss = ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,1]", "--keys", keys]);
+    assert!(single_miss["nearest"].is_null() && single_miss.get("from").is_none(), "{}", pretty(&single_miss));
+    let single_miss_all = ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,1]"]);
+    assert!(single_miss_all["nearest"].is_null() && single_miss_all["hits"] == json!([]), "{}", pretty(&single_miss_all));
+}
+
+#[test]
+fn ray_hit_columns_do_not_depend_on_which_ray_missed() {
+    let s = Scratch::new("ray-hit-keys");
+    let m = s.model("box.ink", "(import \"std\") (body b (shape (box 4 6 8)))");
+    let miss = "[[[0,0,50],[0,0,1]]]";
+    let first = "[[[0,0,50],[0,0,1]],[[-10,0,0],[1,0,0]]]";
+    let last = "[[[-10,0,0],[1,0,0]],[[0,0,50],[0,0,1]]]";
+    let table = |rays: &str, keys: &str| ink(["ray", &m, "--rays", rays, "--keys", keys])["rays"].take();
+    let default = |rays: &str| ink(["ray", &m, "--rays", rays])["rays"].take();
+    assert_eq!(default(first)["columns"], default(last)["columns"]);
+    let keys = "nearest,from,nearest.t";
+    assert_eq!(table(miss, keys), table(miss, "nearest,from"));
+    for keys in [keys, "nearest,nearest.starts_inside", "nearest.t,from,nearest"] {
+        let a = table(first, keys);
+        let b = table(last, keys);
+        assert_eq!(a["columns"], b["columns"]);
+        assert_eq!(a["rows"][0], b["rows"][1]);
+        assert_eq!(a["rows"][1], b["rows"][0]);
+    }
+    assert_eq!(table(first, keys)["columns"], table(last, "nearest,from")["columns"]);
+}
+
+#[test]
+fn ray_misses_never_hide_a_typo_in_a_hit_column() {
+    let s = Scratch::new("ray-hit-typo");
+    let m = s.model("box.ink", "(import \"std\") (body b (shape (box 4 6 8)))");
+    let typo = s.ink(["ray", &m, "--from", "[0,0,50]", "--dir", "[0,0,1]", "--keys", "nearest.tt"]).err();
+    assert!(typo["error"]["hint"].as_str().is_some_and(|h| h.contains("nearest.t")), "{}", pretty(&typo));
+    for rays in ["[]", "[[[0,0,50],[0,0,1]]]", "[[[0,0,50],[0,0,1]],[[10,0,50],[0,0,1]]]", "[[[-10,0,0],[1,0,0]],[[0,0,50],[0,0,1]]]"] {
+        for key in ["nearest.bogus", "nearest.t,nearest.bogus", "nearest.t,nearest.t.sub", "nearest.normal.x", "nearest."] {
+            let d = s.ink(["ray", &m, "--rays", rays, "--keys", key]).err();
+            assert!(d["error"]["message"].as_str().is_some_and(|msg| msg.contains("nearest.")), "{}", pretty(&d));
+        }
+    }
+}
+
+#[test]
 fn an_error_follows_compact_as_an_answer_does() {
     let s = Scratch::new("compact-error");
     let bad = s.model("bad.ink", "(body b (shape (sphre 2)))\n");
@@ -662,15 +956,28 @@ fn the_window_cannot_prove_a_remote_sealed_cavity_absent() {
         r#"(import "std")
         (def cavity (move (sphere 100) 1000 0 0))
         (body control (shape (subtract (sphere 1800) cavity)))
-        (body part (shape (subtract (twist-z (sphere 1800) 1) cavity)))"#,
+        (body part (shape (subtract (twist-z (sphere 1800) 0.1) cavity)))
+        (body steep (shape (subtract (twist-z (sphere 1800) 1) cavity)))
+        (body runaway (shape (subtract (twist-z (sphere 1800) (* 1e100 1e100 1e100 1e5)) cavity)))"#,
     );
     let count = |body| s.ink(["components", &model, "--target", body, "--res", "50"]);
-    let d = count("control").ok();
-    let proof = &d["targets"][0]["proven"]["cavities"];
-    assert!(proof["at_least"] == 1 && proof["at_most"] == 1, "{d}");
-    let d = count("part").err();
+    // A twist keeps the ball within its own radius, so its cavity past the window is counted as the plain ball's is.
+    // The cos/sin squared sum folds to the untwisted norm on the tape, so a
+    // steep twist (`steep`, 10× the shallow one) reads the cavity as the shallow
+    // one does.
+    for body in ["control", "part", "steep"] {
+        let d = count(body).ok();
+        let proof = &d["targets"][0]["proven"]["cavities"];
+        assert!(proof["at_least"] == 1 && proof["at_most"] == 1, "{body}: {d}");
+    }
+    let b = s.ink(["bounds", &model, "--target", "steep"]).ok();
+    let (lo, hi) = (&b["targets"][0]["min"], &b["targets"][0]["max"]);
+    assert!((0..3).all(|k| (num(&lo[k]) + 1800.0).abs() < 1e-3 && (num(&hi[k]) - 1800.0).abs() < 1e-3), "{b}");
+    // Its angle overflows above z = 1797.7: the ball's axis fills those planes, and no window holds it.
+    assert!(value_at(&model, "runaway", &json!([30000, -9000, 1799]), &[]) < 0.0);
+    let d = count("runaway").err();
     let why = d["error"]["message"].as_str().unwrap();
-    assert!(why.contains("part") && why.contains("not proven bounded") && why.contains("window"), "{d}");
+    assert!(why.contains("runaway") && why.contains("not proven bounded") && why.contains("window"), "{d}");
     assert!(d.get("targets").is_none(), "{d}");
 }
 
@@ -694,4 +1001,54 @@ fn components_use_a_placed_bodys_bound_in_world_coordinates() {
     let out = s.path("cut.png");
     let image = s.ink(["render", &model, "--cut", "x=895", "--res", "2", "--size", "96", "--out", &out]).ok();
     assert_eq!(image["legend"][0]["target"], "root/mounted", "{image}");
+}
+
+#[test]
+fn check_press_brake_reports_the_native_sheet_once() {
+    let s = Scratch::new("check-brake");
+    let m = s.model(
+        "bracket.ink",
+        r#"(import "std")
+        (def S (sheet (rect-2d 80 40) (vec) 1.6002 0.4 (vec (sheet-bend (vec 0 20) (vec 0 -20) -90 0.9906))))
+        (body bracket (shape (sheet-folded S)))
+        (body flat (shape (sheet-flat S)) (mark bend (sheet-bend-lines S)))"#,
+    );
+    let d = ink(["check", &m, "--brake-profile", "oshcut-5052", "--die-opening", "10"]);
+    let parts = &d["press_brake"]["parts"];
+    assert_eq!(parts.as_object().unwrap().len(), 1);
+    let report = &parts["bracket"];
+    assert_eq!(report["issues"], json!([]), "{report}");
+    assert_eq!(report["opening_mm"], 10.0);
+    assert_eq!(report["bends"][0]["direction"], "DOWN");
+    assert_eq!(report["bends"][0]["angle_deg"], 90.0);
+    assert_eq!(report["bends"][0]["inside_radius_mm"], 0.9906);
+    assert_eq!(report["steps"], json!([{"bend":1,"tool":"straight_left"}]));
+    assert!(ink(["check", &m, "--load"])["press_brake"].is_null());
+    refused(&["check", &m, "--brake-profile", "unknown"], "--brake-profile expects", None);
+}
+
+#[test]
+fn check_press_brake_names_the_segmented_punch_for_a_perpendicular_wall() {
+    let s = Scratch::new("check-brake-corner");
+    let m = s.model(
+        "corner.ink",
+        r#"(import "std")
+        (def S (sheet (polygon (vec (vec 0 -25) (vec 50 -25) (vec 50 10)
+          (vec 85 10) (vec 85 60) (vec 0 60))) (vec) 2 0.4 (vec
+          (sheet-bend (vec 50 0) (vec 0 0) 90 2)
+          (sheet-bend (vec 60 60) (vec 60 10) 90 2))))
+        (body corner (shape (sheet-folded S)))"#,
+    );
+    let d = ink(["check", &m]);
+    let p = &d["press_brake"]["parts"]["corner"];
+    assert_eq!(p["issues"], json!([]), "{p}");
+    assert_eq!(p["steps"].as_array().unwrap().len(), 2);
+    assert!(p["steps"][0]["segmented"].is_null());
+    assert_eq!(p["steps"][1]["segmented"], true, "{p}");
+    for step in p["steps"].as_array().unwrap() {
+        let mark = &p["bends"][step["bend"].as_u64().unwrap() as usize - 1];
+        assert_eq!(mark["direction"], "UP");
+        assert_eq!(mark["angle_deg"], 90.);
+        assert_eq!(mark["inside_radius_mm"], 2.);
+    }
 }

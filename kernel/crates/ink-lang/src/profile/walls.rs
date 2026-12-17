@@ -2,6 +2,13 @@ use super::*;
 use curve::{Ex, Sl, Tape, X, XP};
 use ink_core::interval::I;
 
+mod events;
+mod ghost;
+mod moving;
+
+use ghost::{Ghost, branch};
+pub(crate) use moving::Moving;
+
 #[derive(Clone, Copy, Debug)]
 enum Wall {
     Line(P, f64),
@@ -65,6 +72,224 @@ fn meet(a: Wall, b: Wall, near: P, eps: f64) -> Option<P> {
     }
 }
 
+/// Where walls a and b meet over t, each given at t = 0 and 1 (as `meet` reads
+/// them at each height: the same branch, nearer `near`), and what is >= 0 where
+/// they meet at all.
+fn meet_x(a: (Wall, Wall), b: (Wall, Wall), near: P, eps: f64) -> (XP, Option<X>) {
+    use curve::{kx, padd, pk, pscale, psub, xadd, xdiv, xlin, xmul, xsqrt, xsub};
+    let band = |d: &X| Some(xsub(&kx(eps * eps), &xmul(d, d)));
+    let lc = |(n, k0, k1): (P, f64, f64), (c, r0, r1): (P, f64, f64)| {
+        let (h, r) = (xlin(k0 - dot(n, c), k1 - dot(n, c)), xlin(r0, r1));
+        let q = xmul(&xsub(&r, &h), &xadd(&r, &h));
+        let t = [-n[1], n[0]];
+        let s = if dot(t, sub(c, near)) <= 0.0 { 1.0 } else { -1.0 };
+        let foot = padd(&pk(c), &pscale(&pk(n), &h));
+        (padd(&foot, &pscale(&pk(mul(t, s)), &xsqrt(&q))), Some(xadd(&q, &xmul(&kx(2.0 * eps), &r))))
+    };
+    match (a, b) {
+        ((Wall::Line(n1, k10), Wall::Line(_, k11)), (Wall::Line(n2, k20), Wall::Line(_, k21))) => {
+            let (k1, k2) = (xlin(k10, k11), xlin(k20, k21));
+            let det = cross(n1, n2);
+            if det.abs() <= 1e-12 {
+                let foot = psub(&pk(near), &pscale(&pk(n1), &xsub(&kx(dot(n1, near)), &k1)));
+                return (foot, if dot(n1, n2) > 0.0 { band(&xsub(&k1, &k2)) } else { Some(kx(-1.0)) });
+            }
+            let x = xdiv(&xsub(&xmul(&k1, &kx(n2[1])), &xmul(&k2, &kx(n1[1]))), &kx(det));
+            let y = xdiv(&xsub(&xmul(&kx(n1[0]), &k2), &xmul(&kx(n2[0]), &k1)), &kx(det));
+            ([x, y], None)
+        }
+        ((Wall::Line(n, k0), Wall::Line(_, k1)), (Wall::Circle(c, r0, _), Wall::Circle(_, r1, _)))
+        | ((Wall::Circle(c, r0, _), Wall::Circle(_, r1, _)), (Wall::Line(n, k0), Wall::Line(_, k1))) => lc((n, k0, k1), (c, r0, r1)),
+        ((Wall::Circle(c1, r10, _), Wall::Circle(_, r11, _)), (Wall::Circle(c2, r20, _), Wall::Circle(_, r21, _))) => {
+            let (e, (r1, r2)) = (sub(c2, c1), (xlin(r10, r11), xlin(r20, r21)));
+            let d = norm(e);
+            if d <= eps {
+                return (padd(&pk(c1), &pscale(&pk(unit(sub(near, c1))), &r1)), band(&xsub(&r1, &r2)));
+            }
+            let u = mul(e, 1.0 / d);
+            let t = [-u[1], u[0]];
+            let s = if dot(t, sub(c1, near)) <= 0.0 { 1.0 } else { -1.0 };
+            let (sum, dif, kd) = (xadd(&r1, &r2), xsub(&r1, &r2), kx(d));
+            let along = xdiv(&xadd(&kx(d * d), &xmul(&dif, &sum)), &kx(2.0 * d));
+            let q4 = xmul(&xmul(&xsub(&sum, &kd), &xadd(&sum, &kd)), &xmul(&xsub(&kd, &dif), &xadd(&kd, &dif)));
+            let q = xdiv(&q4, &kx(4.0 * d * d));
+            let p = padd(&padd(&pk(c1), &pscale(&pk(u), &along)), &pscale(&pk(mul(t, s)), &xsqrt(&q)));
+            (p, Some(xadd(&q, &xmul(&kx(2.0 * eps), &r1))))
+        }
+        _ => unreachable!("a wall is a line or a circle at both ends"),
+    }
+}
+
+/// The nearest point of wall w (given at t = 0 and 1) to p, over t.
+fn foot_x(w: (Wall, Wall), p: &XP) -> XP {
+    use curve::{padd, pdot, pk, pnorm, pscale, psub, xdiv, xlin, xsub};
+    match w {
+        (Wall::Line(n, k0), Wall::Line(_, k1)) => psub(p, &pscale(&pk(n), &xsub(&pdot(&pk(n), p), &xlin(k0, k1)))),
+        (Wall::Circle(c, r0, _), Wall::Circle(_, r1, _)) => {
+            let u = psub(p, &pk(c));
+            padd(&pk(c), &pscale(&u, &xdiv(&xlin(r0, r1), &pnorm(&u))))
+        }
+        _ => unreachable!("a wall is a line or a circle at both ends"),
+    }
+}
+
+/// Whether a section (as `solve` gives it) lies within `by` of one segment: it
+/// has closed on a point or a ridge. Its arcs count by how far they bow.
+fn thin(q: &[[f64; 3]], by: f64) -> bool {
+    let m = q.len();
+    let p = |i: usize| [q[i % m][0], q[i % m][1]];
+    let (mut a, mut b, mut far) = (p(0), p(0), -1.0);
+    for i in 0..m {
+        for j in i + 1..m {
+            let d = norm(sub(p(i), p(j)));
+            if d > far {
+                (a, b, far) = (p(i), p(j), d);
+            }
+        }
+    }
+    let e = sub(b, a);
+    let off = |x: P| {
+        let s = if far > 0.0 { (dot(sub(x, a), e) / dot(e, e)).clamp(0.0, 1.0) } else { 0.0 };
+        norm(sub(x, add(a, mul(e, s))))
+    };
+    (0..m).all(|i| {
+        let (u, v, bl) = (p(i), p(i + 1), q[i][2].abs());
+        let l = norm(sub(v, u));
+        let bow = if bl <= 1.0 { bl * l / 2.0 } else { l * (1.0 + bl * bl) / (2.0 * bl) };
+        off(u).max(off(v)) + bow <= by
+    })
+}
+
+/// O(64) bisection in IEEE 754 float order between a passing `ok_z` and a failing `no_z`,
+/// returning the furthest representable float from `ok_z` toward `no_z` where `holds` passes.
+fn retreat_height(ok_z: f64, no_z: f64, mut holds: impl FnMut(f64) -> bool) -> f64 {
+    let ord = |x: f64| {
+        let b = x.to_bits();
+        if b >> 63 != 0 { !b } else { b ^ (1 << 63) }
+    };
+    let unord = |u: u64| f64::from_bits(if u >> 63 != 0 { u ^ (1 << 63) } else { !u });
+    let (mut ok, mut no) = (ord(ok_z), ord(no_z));
+    while ok.abs_diff(no) > 1 {
+        let mid = ok.min(no) + ok.abs_diff(no) / 2;
+        if holds(unord(mid)) { ok = mid } else { no = mid }
+    }
+    unord(ok)
+}
+
+/// The first t from t0 toward t1 past which a condition is not certain to hold,
+/// the t found failing (or the next float), and which condition.
+fn reach(conds: &[Cond], t0: f64, t1: f64) -> (f64, f64, Option<usize>) {
+    let (mut upto, mut fail, mut which) = (t1, t1, None);
+    let (mut ibuf, mut iout) = (Vec::new(), Vec::new());
+    let (mut sbuf, mut sout) = (Vec::new(), Vec::new());
+    for (k, c) in conds.iter().enumerate() {
+        let (u, f) = curve::reach(|t| c.over_in(t, &mut ibuf, &mut iout, &mut sbuf, &mut sout), t0, fail);
+        if u != fail {
+            (upto, fail, which) = (u, f, Some(k));
+        }
+    }
+    (upto, fail, which)
+}
+
+/// Interval condition keeping corner `k` of a moving loop unfolded.
+pub(super) fn corner_cond(pts: &[XP], eps: f64, at_t: f64, k: usize) -> (Vec<X>, Box<dyn Fn(&[I]) -> bool>) {
+    use curve::exact::{kx, pcross, pdot, psub, xmul};
+    let n = pts.len();
+    let (u, v) = (psub(&pts[k % n], &pts[(k + n - 1) % n]), psub(&pts[(k + 1) % n], &pts[k % n]));
+    let (uf, vf) = (curve::at(&u, at_t), curve::at(&v, at_t));
+    let q0 = cross(uf, vf);
+    let class = if q0.abs() > eps * (norm(uf) + norm(vf)) { q0.signum() } else { 0.0 };
+    (vec![pdot(&u, &v), xmul(&kx(class), &pcross(&u, &v))], Box::new(move |b| b[0].lo > 0.0 || (class != 0.0 && b[1].lo > 0.0)))
+}
+
+/// Shared interval conditions keeping a moving loop's non-adjacent edges uncrossed.
+pub(super) fn crossing_conds(pts: &[XP], eps: f64, lo: f64, hi: f64, mut push: impl FnMut(Vec<X>, Box<dyn Fn(&[I]) -> bool>, &'static str, usize)) {
+    use curve::exact::{pcross, psub};
+    let n = pts.len();
+    let p = |k: usize| pts[k % n].clone();
+    let boxes: Vec<[I; 2]> = (0..n).map(|i| curve::bounds(&pts[i], lo, hi)).collect();
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (boxes[i], boxes[(i + 1) % n], boxes[j], boxes[(j + 1) % n]);
+            if (0..2).any(|k| a[k].hi.max(b[k].hi) + eps < c[k].lo.min(d[k].lo) || c[k].hi.max(d[k].hi) + eps < a[k].lo.min(b[k].lo)) {
+                continue;
+            }
+            let (a, b, c, d) = (p(i), p(i + 1), p(j), p(j + 1));
+            let (s, o) = (psub(&b, &a), psub(&d, &c));
+            let mut qs = vec![pcross(&s, &psub(&c, &a)), pcross(&s, &psub(&d, &a)), pcross(&o, &psub(&a, &c)), pcross(&o, &psub(&b, &c))];
+            qs.extend([a, b, c, d].into_iter().flatten());
+            push(
+                qs,
+                Box::new(move |q| {
+                    let same = |x: I, y: I| (x.lo > 0.0 && y.lo > 0.0) || (x.hi < 0.0 && y.hi < 0.0);
+                    let (a, b, c, d) = ([q[4], q[5]], [q[6], q[7]], [q[8], q[9]], [q[10], q[11]]);
+                    let boxed = (0..2).any(|k| a[k].hi.max(b[k].hi) + eps < c[k].lo.min(d[k].lo) || c[k].hi.max(d[k].hi) + eps < a[k].lo.min(b[k].lo));
+                    boxed || same(q[0], q[1]) || same(q[2], q[3])
+                }),
+                "the profile does not cross itself",
+                i,
+            );
+        }
+    }
+}
+
+pub(super) fn side_cond(pts: &[XP], a: usize, b: usize, p: usize, on: bool, slack: f64) -> (Vec<X>, Box<dyn Fn(&[I]) -> bool>, &'static str) {
+    use curve::exact::{pcross, pnorm, psub, xdiv};
+    let n = pts.len();
+    let e = psub(&pts[b % n], &pts[a % n]);
+    let d = xdiv(&pcross(&e, &psub(&pts[p % n], &pts[a % n])), &pnorm(&e));
+    let what = if on { "a point on a hull edge stays on it" } else { "a point stays inside the convex hull of its piece" };
+    (vec![d], Box::new(move |b| b[0].lo >= -slack && (!on || b[0].hi <= slack)), what)
+}
+
+pub(super) fn along_cond(pts: &[XP], p: usize, q: usize, a: usize, b: usize) -> (Vec<X>, Box<dyn Fn(&[I]) -> bool>, &'static str) {
+    use curve::exact::{pdot, psub};
+    let n = pts.len();
+    let d = pdot(&psub(&pts[q % n], &pts[p % n]), &psub(&pts[b % n], &pts[a % n]));
+    (vec![d], Box::new(|b| b[0].lo > 0.0), "a run of edges along a hull edge stays in order")
+}
+
+/// An angle th (-pi..pi) read as the sweep nearest `sweep0`, an arc's sweep when
+/// drawn: within a construction an arc turns less than a quarter turn from it, so a
+/// major arc's sweep stays major, never wrapped round to its ends' other side.
+fn drawn(th: f64, sweep0: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    sweep0 + (th - sweep0 + PI).rem_euclid(TAU) - PI
+}
+
+/// Why the walls left past a trim are no construction: they have collapsed (too
+/// few to close, or opposite walls meeting: the section has closed there, if it is
+/// thin and not growing), or the trim is one ink refuses. Each says why.
+enum Cut {
+    Collapsed(String),
+    Refused(String),
+}
+
+const PART: &str = "its two walls no longer meet (tangent walls that lean differently part: round the corner, or give them one draft)";
+const MISFIT: &str = "its round does not fit between its walls";
+
+/// A wall's direction at x, the way its profile runs.
+fn tangent(w: Wall, x: P) -> P {
+    match w {
+        Wall::Line(n, _) => [-n[1], n[0]],
+        Wall::Circle(c, _, s) => {
+            let u = unit(sub(x, c));
+            [-s * u[1], s * u[0]]
+        }
+    }
+}
+
+/// The constructions a drafted profile takes from z = 0 toward one end of its
+/// span, each with the heights it holds over, and where its section closes.
+#[derive(Default)]
+struct Course {
+    stages: Vec<(Walls, [f64; 2])>,
+    closed: Option<f64>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Walls {
     pts: Vec<P>,
@@ -75,6 +300,7 @@ pub(crate) struct Walls {
     turn: Vec<f64>,
     given: Vec<usize>,
     eps: f64,
+    ghosts: Vec<Ghost>,
 }
 
 fn segment(a: P, q: P, b: f64) -> f64 {
@@ -132,7 +358,7 @@ impl Walls {
                 if s.abs() <= 1e-6 { 0.0 } else { s.signum() }
             })
             .collect();
-        let w = Walls { pts, bs, slopes: ss, rounds, walls, turn, given, eps };
+        let w = Walls { pts, bs, slopes: ss, rounds, walls, turn, given, eps, ghosts: Vec::new() };
         for i in 0..n {
             if w.rounds[i] < 0.0 {
                 return Err(format!("the polygon's corner at {} has a negative round", w.at(i)));
@@ -155,28 +381,7 @@ impl Walls {
 
     pub(crate) fn solve(&self, z: f64) -> Result<(Vec<[f64; 3]>, Vec<Src>), String> {
         let n = self.pts.len();
-        let w: Vec<Wall> = (0..n).map(|i| self.wall_at(i, z)).collect();
-        let lost = |i: usize, what: &str| format!("the polygon's corner at {}: {what} at z = {z}", self.at(i));
-        let mut ends: Vec<(P, P, f64)> = Vec::with_capacity(n);
-        for i in 0..n {
-            let (a, b) = (w[(i + n - 1) % n], w[i]);
-            let corner = meet(a, b, self.pts[i], self.eps)
-                .ok_or_else(|| lost(i, "its two walls no longer meet (tangent walls that lean differently part: round the corner, or give them one draft)"))?;
-            let r = self.rounds[i];
-            if r == 0.0 {
-                ends.push((corner, corner, 0.0));
-                continue;
-            }
-            let s = self.turn[i];
-            let c = meet(a.moved(-s * r), b.moved(-s * r), corner, self.eps).ok_or_else(|| lost(i, "its round does not fit between its walls"))?;
-            let (t0, t1) = (a.foot(c), b.foot(c));
-            let (u0, u1) = (sub(t0, c), sub(t1, c));
-            let sweep = cross(u0, u1).atan2(dot(u0, u1));
-            if sweep * s <= 0.0 {
-                return Err(lost(i, "its round does not fit between its walls"));
-            }
-            ends.push((t0, t1, (sweep / 4.0).tan()));
-        }
+        let (w, ends) = self.ends(z)?;
         let (mut out, mut of) = (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n));
         for i in 0..n {
             let (t0, t1, rb) = ends[i];
@@ -189,20 +394,7 @@ impl Walls {
                     }
                     0.0
                 }
-                Wall::Circle(c, _, _) => {
-                    let sweep0 = 4.0 * self.bs[i].atan();
-                    let (u, v) = (sub(t1, c), sub(next, c));
-                    let mut sweep = cross(u, v).atan2(dot(u, v));
-                    if sweep0 > 0.0 && sweep <= 0.0 {
-                        sweep += std::f64::consts::TAU;
-                    } else if sweep0 < 0.0 && sweep >= 0.0 {
-                        sweep -= std::f64::consts::TAU;
-                    }
-                    if (sweep - sweep0).abs() >= std::f64::consts::FRAC_PI_2 {
-                        return Err(short());
-                    }
-                    (sweep / 4.0).tan()
-                }
+                Wall::Circle(c, _, _) => self.sweep(i, c, t1, next).ok_or_else(short)?,
             };
             if rb != 0.0 {
                 out.push([t0[0], t0[1], rb]);
@@ -214,7 +406,96 @@ impl Walls {
         Ok((out, of))
     }
 
+    /// The bulge of arc wall i from u to v about its centre c, on the branch its
+    /// drawn arc turns: None where it has turned back (by a quarter turn or more).
+    fn sweep(&self, i: usize, c: P, u: P, v: P) -> Option<f64> {
+        let sweep0 = 4.0 * self.bs[i].atan();
+        let (u, v) = (sub(u, c), sub(v, c));
+        let mut sweep = cross(u, v).atan2(dot(u, v));
+        if sweep0 > 0.0 && sweep <= 0.0 {
+            sweep += std::f64::consts::TAU;
+        } else if sweep0 < 0.0 && sweep >= 0.0 {
+            sweep -= std::f64::consts::TAU;
+        }
+        (!((sweep - sweep0).abs() >= std::f64::consts::FRAC_PI_2)).then(|| (sweep / 4.0).tan())
+    }
+
+    /// Each wall at height z, and each corner's ends there: where its round
+    /// leaves the wall before it and joins the wall after (one point if sharp),
+    /// and the round's bulge.
+    fn ends(&self, z: f64) -> Result<(Vec<Wall>, Vec<(P, P, f64)>), String> {
+        let n = self.pts.len();
+        let w: Vec<Wall> = (0..n).map(|i| self.wall_at(i, z)).collect();
+        let lost = |i: usize, what: &str| format!("the polygon's corner at {}: {what} at z = {z}", self.at(i));
+        let mut ends: Vec<(P, P, f64)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (w[(i + n - 1) % n], w[i]);
+            let corner = meet(a, b, self.pts[i], self.eps).ok_or_else(|| lost(i, PART))?;
+            let r = self.rounds[i];
+            if r == 0.0 {
+                ends.push((corner, corner, 0.0));
+                continue;
+            }
+            let s = self.turn[i];
+            let c = meet(a.moved(-s * r), b.moved(-s * r), corner, self.eps).ok_or_else(|| lost(i, MISFIT))?;
+            let (t0, t1) = (a.foot(c), b.foot(c));
+            let (u0, u1) = (sub(t0, c), sub(t1, c));
+            let sweep = cross(u0, u1).atan2(dot(u0, u1));
+            if sweep * s <= 0.0 {
+                return Err(lost(i, MISFIT));
+            }
+            ends.push((t0, t1, (sweep / 4.0).tan()));
+        }
+        Ok((w, ends))
+    }
+
     pub(crate) fn drafted(&self, z0: f64, z1: f64) -> Result<Drafted, String> {
+        // A span's ends read on from where its pieces were last built (everything
+        // moving under the allowance there) hold that section only where it does not
+        // change on the way: a spur pinched shut there is no sliver to carry on, but a
+        // change, trimmed or refused as any other.
+        let changes = |p: &[Piece]| {
+            let last = p.len() - 1;
+            [(p[0].held[0], z0), (p[last].held[1], z1)].into_iter().any(|(h, end)| h != end && !matches!(self.event(h, end), Ok(None)))
+        };
+        let (pieces, mut closed) = match self.pieces(z0, z1) {
+            Ok(p) if !changes(&p) => (p, [None, None]),
+            Ok(p) => match self.staged(z0, z1) {
+                Ok(s) => s,
+                Err(None) => (p, [None, None]),
+                Err(Some(e)) => return Err(e),
+            },
+            Err(e) => self.staged(z0, z1).map_err(|s| s.unwrap_or(e))?,
+        };
+        let last = pieces.len() - 1;
+        // A section closing on the span's very end (a ridge at z1) ends the polygon
+        // there: its pieces stop just short of it, and are not read on straight
+        // beyond, however narrow it was to start with. A profile drawn collapsed
+        // (within its allowance of a segment at the span's other end too) closes
+        // nowhere.
+        let wide = |k: usize, e: usize| pieces[k].mv.w.solve(pieces[k].held[e]).is_ok_and(|(q, _)| !thin(&q, pieces[k].mv.w.eps));
+        for (e, k) in [(0, 0), (1, last)] {
+            if closed[e].is_none() && wide(last - k, 1 - e) {
+                closed[e] = pieces[k].mv.w.shut(pieces[k].held[e], [z0, z1][e]);
+            }
+        }
+        let cap = |k: usize, h: f64, shut: Option<f64>| shut.is_none().then(|| pieces[k].mv.w.solve(h).ok().map(|s| s.0)).flatten();
+        let caps = [cap(0, pieces[0].held[0], closed[0]), cap(last, pieces[last].held[1], closed[1])];
+        let mut box_ = ([f64::MAX; 2], [f64::MIN; 2]);
+        for p in &pieces {
+            let (lo, hi) = p.mv.extent(p.held);
+            for k in 0..2 {
+                box_.0[k] = box_.0[k].min(lo[k]);
+                box_.1[k] = box_.1[k].max(hi[k]);
+            }
+        }
+        let pieces = pieces.into_iter().map(|p| Part { t: p.t, range: p.range, held: p.held, mv: p.mv.path() }).collect();
+        Ok(Drafted { pieces, lo: box_.0, hi: box_.1, caps, closed })
+    }
+
+    /// One construction's pieces over z0..z1: each built where the one below
+    /// stops holding, a degenerate end read within the allowance.
+    fn pieces(&self, z0: f64, z1: f64) -> Result<Vec<Piece>, String> {
         let eps = [z0, z1].into_iter().filter_map(|z| self.solve(z).ok()).map(|(q, _)| allowance(&q)).reduce(f64::max).unwrap_or(self.eps);
         let slack = 100.0 * eps;
         let mut pieces: Vec<Piece> = Vec::new();
@@ -244,8 +525,8 @@ impl Walls {
                 }
             };
             let mut hi = mv.height(up);
-            while mv.t_at(hi).hi > up {
-                hi = hi.next_down();
+            if hi > from && mv.t_at(hi).hi > up {
+                hi = retreat_height(from, hi, |m| mv.t_at(m).hi <= up);
             }
             let done = up >= mv.t_at(z1).hi;
             if let Some(w) = which {
@@ -259,15 +540,7 @@ impl Walls {
             }
             (from, at) = (h, fail);
         }
-        let mut box_ = ([f64::MAX; 2], [f64::MIN; 2]);
-        for p in &pieces {
-            let (lo, hi) = p.mv.extent(p.held);
-            for k in 0..2 {
-                box_.0[k] = box_.0[k].min(lo[k]);
-                box_.1[k] = box_.1[k].max(hi[k]);
-            }
-        }
-        Ok(Drafted { pieces, lo: box_.0, hi: box_.1 })
+        Ok(pieces)
     }
 
     fn next(&self, last: Option<&Piece>, window: [f64; 2], at: f64, eps: f64) -> Result<Try, Option<String>> {
@@ -325,10 +598,13 @@ impl Walls {
         };
         let below = last.map_or(window[0], |p| p.range[1]);
         let lo = if tb > 0.0 {
-            let (back, _, which) = mv.reach(&conds, tb, 0.0);
+            let (back, _, which) = reach(&conds, tb, 0.0);
             let mut lo = mv.height(back);
-            while mv.t_at(lo).lo < back {
-                lo = lo.next_up();
+            if mv.t_at(lo).lo < back {
+                let Some(ok_hi) = [h, window[1]].into_iter().find(|&z| mv.t_at(z).lo >= back) else {
+                    return Err(Not::Held(String::new()));
+                };
+                lo = if lo < ok_hi { retreat_height(ok_hi, lo, |m| mv.t_at(m).lo >= back) } else { ok_hi };
             }
             if lo >= below
                 && let Some(e) = uncertified(which, back)
@@ -343,7 +619,7 @@ impl Walls {
             return Err(if last.is_none() { Not::Short(lo) } else { Not::Held(String::new()) });
         }
         let end = mv.t_at(window[1]).hi;
-        let (up, fail, which) = mv.reach(&conds, tb, end);
+        let (up, fail, which) = reach(&conds, tb, end);
         if let Some(e) = uncertified(which, up) {
             return Err(e);
         }
@@ -383,23 +659,61 @@ fn same(a: &T, b: &T) -> bool {
     match (a, b) {
         (T::Lin(.., x), T::Lin(.., y)) => x == y,
         (T::Disc(.., x), T::Disc(.., y)) => x == y,
+        (T::Round { drafted: a, .. }, T::Round { drafted: b, .. }) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
         (T::Neg(a), T::Neg(b)) => same(a, b),
         (T::Max(a), T::Max(b)) | (T::Min(a), T::Min(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
         _ => false,
     }
 }
 
+/// A drafted polygon as lowering reads it: its pieces' sections and how each moves,
+/// without what solved them (so it is kept on disk, `cache::drafted`).
 pub(crate) struct Drafted {
-    pub(crate) pieces: Vec<Piece>,
+    pub(crate) pieces: Vec<Part>,
     pub(crate) lo: P,
     pub(crate) hi: P,
+    /// The section at each end of the pieces, read straight beyond (None where it
+    /// is not built, or where the section closes).
+    pub(crate) caps: [Option<Vec<[f64; 3]>>; 2],
+    /// Where the section closes below and above: the polygon is empty past there.
+    pub(crate) closed: [Option<f64>; 2],
 }
 
-pub(crate) struct Piece {
+struct Piece {
+    t: T,
+    range: [f64; 2],
+    held: [f64; 2],
+    mv: Moving,
+}
+
+/// A `Piece` as lowering reads it.
+pub(crate) struct Part {
     pub(crate) t: T,
     pub(crate) range: [f64; 2],
     pub(crate) held: [f64; 2],
-    pub(crate) mv: Moving,
+    pub(crate) mv: Path,
+}
+
+/// What lowering reads of a `Moving`: its span, its points and edge circles over
+/// it, the walls each point lies on, and which edges are arcs.
+pub(crate) struct Path {
+    pub(crate) z: [f64; 2],
+    pub(crate) pts: Vec<XP>,
+    pub(crate) circles: Vec<(XP, X)>,
+    pub(crate) on_walls: Vec<Vec<usize>>,
+    pub(crate) planes: Vec<Option<(P, f64, f64)>>,
+    pub(crate) arcs: Vec<bool>,
+    pub(crate) eps: f64,
+}
+
+impl Path {
+    pub(crate) fn arc(&self, e: usize) -> bool {
+        self.arcs[e]
+    }
+
+    pub(crate) fn eps(&self) -> f64 {
+        self.eps
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -435,529 +749,24 @@ struct Cond {
 
 impl Cond {
     fn over(&self, t: I) -> bool {
-        let b: Vec<I> = self.qs.at(Sl::of(t)).into_iter().map(|q| q.e).collect();
-        (self.holds)(&b)
+        let (mut ibuf, mut iout, mut sbuf, mut sout) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.over_in(t, &mut ibuf, &mut iout, &mut sbuf, &mut sout)
     }
-}
 
-pub(crate) struct Moving {
-    w: Walls,
-    tb: f64,
-    l: Loop,
-    pub(crate) z: [f64; 2],
-    src: Vec<Src>,
-    edges: Vec<On>,
-    pub(crate) pts: Vec<XP>,
-    pub(crate) circles: Vec<(XP, X)>,
-    pub(crate) on_walls: Vec<Vec<usize>>,
-    pub(crate) planes: Vec<Option<(P, f64, f64)>>,
-    touched: Vec<Option<(usize, bool, f64)>>,
-}
-
-impl Moving {
-    fn new(w: &Walls, l: Loop, src: Vec<Src>, z: [f64; 2], h: f64) -> Result<Moving, String> {
-        let n = l.n();
-        let edges = src
-            .iter()
-            .map(|s| match *s {
-                Src::Corner(_) | Src::RoundOut(_) => On::Wall,
-                Src::RoundIn(i) => On::Round(i),
-            })
-            .collect();
-        let planes = w.walls.iter().zip(&w.slopes).map(|(wl, &s)| if let Wall::Line(n, k) = *wl { Some((n, k, s)) } else { None }).collect();
-        let tb = (h - z[0]) / (z[1] - z[0]);
-        let mut m = Moving { w: w.clone(), tb, l, z, src, edges, pts: Vec::new(), circles: Vec::new(), on_walls: Vec::new(), planes, touched: vec![None; n] };
-        m.circles = (0..n).map(|e| m.edge_circle(e, tb)).collect();
-        let mut pts: Vec<Option<XP>> = vec![None; n];
-        let mut touched = vec![None; n];
-        for i in 0..n {
-            m.point(i, tb, &mut pts, &mut touched)?;
+    fn over_in(&self, t: I, ibuf: &mut Vec<I>, iout: &mut Vec<I>, sbuf: &mut Vec<Sl>, sout: &mut Vec<Sl>) -> bool {
+        // Every `holds` predicate is monotone in interval width, and `Sl.e = meet(plain, form) ⊆ plain`.
+        // Plain interval arithmetic proves most sub-intervals ~15x faster than second-order slopes,
+        // and at a point interval (`lo == hi`) `Sl.e == plain` identically.
+        self.qs.eval_into(t, ibuf, iout);
+        if (self.holds)(iout) {
+            return true;
         }
-        m.touched = touched;
-        m.pts = pts.into_iter().map(|p| p.expect("every point moves")).collect();
-        m.on_walls = (0..n)
-            .map(|i| match m.l.defs[i] {
-                Def::Given(k) => m.src[k].walls(m.w.walls.len()).into_iter().filter(|&w| matches!(m.w.walls[w], Wall::Line(..))).collect(),
-                _ => vec![],
-            })
-            .collect();
-        Ok(m)
-    }
-
-    pub(crate) fn arc(&self, e: usize) -> bool {
-        self.l.bs[e] != 0.0
-    }
-
-    pub(crate) fn eps(&self) -> f64 {
-        self.l.eps
-    }
-
-    pub(crate) fn height(&self, t: f64) -> f64 {
-        self.z[0] + t * (self.z[1] - self.z[0])
-    }
-
-    fn wall(&self, i: usize, by: f64) -> (Wall, Wall) {
-        let at = |z: f64| self.w.wall_at(i, z).moved(by);
-        (at(self.z[0]), at(self.z[1]))
-    }
-
-    fn meet_curve(a: (Wall, Wall), b: (Wall, Wall), p: P, t: f64) -> Option<XP> {
-        let side = |s: f64| match (a, b) {
-            ((Wall::Line(n, k0), Wall::Line(_, k1)), (Wall::Circle(cc, r0, _), Wall::Circle(_, r1, _)))
-            | ((Wall::Circle(cc, r0, _), Wall::Circle(_, r1, _)), (Wall::Line(n, k0), Wall::Line(_, k1))) => Some(curve::line_circle(n, [k0, k1], cc, [r0, r1], s)),
-            ((Wall::Circle(c1, r10, _), Wall::Circle(_, r11, _)), (Wall::Circle(c2, r20, _), Wall::Circle(_, r21, _))) => {
-                Some(curve::circle_circle(c1, [r10, r11], c2, [r20, r21], s))
-            }
-            _ => None,
-        };
-        side(1.0)?;
-        Some(curve::nearer(|s| side(s).unwrap(), p, t).0)
-    }
-
-    fn tangent_walls(a: (Wall, Wall), b: (Wall, Wall), eps: f64) -> bool {
-        let gap = |(a, b): (Wall, Wall)| match (a, b) {
-            (Wall::Line(n, k), Wall::Circle(c, r, _)) | (Wall::Circle(c, r, _), Wall::Line(n, k)) => (r * r - (k - dot(n, c)).powi(2), r),
-            (Wall::Circle(c1, r1, _), Wall::Circle(c2, r2, _)) => {
-                let d = norm(sub(c2, c1));
-                if d <= eps {
-                    return (0.0, 1.0);
-                }
-                let along = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
-                (r1 * r1 - along * along, r1.max(r2))
-            }
-            _ => (1.0, 0.0),
-        };
-        [(a.0, b.0), (a.1, b.1)].iter().all(|&w| {
-            let (q, r) = gap(w);
-            q.abs() <= 2.0 * r * 100.0 * eps
-        })
-    }
-
-    fn corner_at(&self, i: usize, z: f64, by: f64) -> Option<P> {
-        let nw = self.w.walls.len();
-        let w = |k: usize| self.w.wall_at(k, z);
-        let corner = meet(w((i + nw - 1) % nw), w(i), self.w.pts[i], self.w.eps)?;
-        if by == 0.0 {
-            return Some(corner);
+        if t.lo == t.hi {
+            return false;
         }
-        meet(w((i + nw - 1) % nw).moved(by), w(i).moved(by), corner, self.w.eps)
-    }
-
-    fn round_centre(&self, i: usize, t: f64) -> XP {
-        let nw = self.w.walls.len();
-        let (r, s) = (self.w.rounds[i], self.w.turn[i]);
-        let (a, b) = (self.wall((i + nw - 1) % nw, -s * r), self.wall(i, -s * r));
-        let (c0, c1) = (self.corner_at(i, self.z[0], -s * r).unwrap_or(self.w.pts[i]), self.corner_at(i, self.z[1], -s * r).unwrap_or(self.w.pts[i]));
-        let at_t = add(c0, mul(sub(c1, c0), t));
-        let line = curve::plin(c0, c1);
-        match Moving::meet_curve(a, b, at_t, t) {
-            Some(x) if !(Moving::tangent_walls(a, b, self.w.eps) && self.stays_on(&line, &[((i + nw - 1) % nw, -s * r), (i, -s * r)])) => x,
-            _ => line,
-        }
-    }
-
-    fn off(&self, i: usize, by: f64, p: &XP) -> X {
-        use curve::exact::{kx, pdot, pk, pnorm, psub, xadd, xmul, xsub};
-        let z = self.z_of_t();
-        let s = self.w.slopes[i];
-        match self.w.walls[i] {
-            Wall::Line(nv, k) => xsub(&pdot(&pk(nv), p), &xadd(&xadd(&kx(k), &xmul(&kx(s), &z)), &kx(by))),
-            Wall::Circle(c, r, sg) => xsub(&pnorm(&psub(p, &pk(c))), &xadd(&xadd(&kx(r), &xmul(&kx(sg * s), &z)), &kx(sg * by))),
-        }
-    }
-
-    // Matches Doc::t_of outward bounds for height z.
-    pub(crate) fn t_at(&self, z: f64) -> I {
-        ib(BinOp::Div, ib(BinOp::Sub, I::point(z), I::point(self.z[0])), I::point(self.z[1] - self.z[0]))
-    }
-
-    fn z_of_t(&self) -> X {
-        curve::xlin(self.z[0], self.z[1])
-    }
-
-    fn stays_on(&self, p: &XP, walls: &[(usize, f64)]) -> bool {
-        let slack = 100.0 * self.l.eps;
-        let tape = Tape::new(&walls.iter().map(|&(i, by)| self.off(i, by, p)).collect::<Vec<_>>());
-        curve::reach(|t| tape.at(Sl::of(t)).iter().all(|q| q.e.lo >= -slack && q.e.hi <= slack), 0.0, 1.0).0 >= 1.0
-    }
-
-    fn round_foot(&self, i: usize, k: usize, t: f64) -> XP {
-        let c = self.round_centre(i, t);
-        let (w0, w1) = self.wall(k, 0.0);
-        match (w0, w1) {
-            (Wall::Line(n, k0), Wall::Line(_, k1)) => {
-                let off = curve::xsub(&curve::pdot(&curve::pk(n), &c), &curve::xlin(k0, k1));
-                curve::psub(&c, &curve::pscale(&curve::pk(n), &off))
-            }
-            (Wall::Circle(cc, r0, sg), Wall::Circle(_, r1, _)) => {
-                let (r, s) = (self.w.rounds[i], self.w.turn[i]);
-                let big = curve::xlin(r0, r1);
-                let far = curve::xlin(r0 - sg * s * r, r1 - sg * s * r);
-                curve::padd(&curve::pk(cc), &curve::pscale(&curve::psub(&c, &curve::pk(cc)), &curve::xdiv(&big, &far)))
-            }
-            _ => unreachable!("a wall is a line or a circle at both ends"),
-        }
-    }
-
-    fn given(&self, e: usize) -> usize {
-        let n = self.l.n();
-        let mut k = e % n;
-        loop {
-            if let Def::Given(g) = self.l.defs[k] {
-                return g;
-            }
-            k = (k + n - 1) % n;
-        }
-    }
-
-    fn edge_circle(&self, e: usize, t: f64) -> (XP, X) {
-        let g = self.given(e);
-        if let On::Round(i) = self.edges[g] {
-            return (self.round_centre(i, t), curve::kx(self.w.rounds[i]));
-        }
-        let (Src::Corner(w) | Src::RoundOut(w)) = self.src[g] else { unreachable!("a round's edge reads its round") };
-        if let (Wall::Circle(c, r0, _), Wall::Circle(_, r1, _)) = self.wall(w, 0.0) {
-            return (curve::pk(c), curve::xlin(r0, r1));
-        }
-        (curve::pk([0.0, 0.0]), curve::kx(0.0))
-    }
-
-    fn point(&self, i: usize, t: f64, pts: &mut Vec<Option<XP>>, touched: &mut Vec<Option<(usize, bool, f64)>>) -> Result<(), String> {
-        if pts[i].is_some() {
-            return Ok(());
-        }
-        let nw = self.w.walls.len();
-        let at = self.l.pts[i];
-        let x = match self.l.defs[i] {
-            Def::Given(k) => match self.src[k] {
-                Src::Corner(c) => {
-                    let (a, b) = (self.wall((c + nw - 1) % nw, 0.0), self.wall(c, 0.0));
-                    let ends = (self.corner_at(c, self.z[0], 0.0), self.corner_at(c, self.z[1], 0.0));
-                    let line = if let (Some(p0), Some(p1)) = ends { Some(curve::plin(p0, p1)) } else { None };
-                    match (Moving::meet_curve(a, b, at, t), line) {
-                        (None, Some(l)) => l,
-                        (Some(_), Some(l)) if Moving::tangent_walls(a, b, self.w.eps) && self.stays_on(&l, &[((c + nw - 1) % nw, 0.0), (c, 0.0)]) => l,
-                        (Some(x), _) => x,
-                        _ => {
-                            return Err(format!(
-                                "the drafted polygon near its corner at {}: its walls do not meet at both ends of z = {}..{}",
-                                self.corner(i),
-                                self.z[0],
-                                self.z[1]
-                            ));
-                        }
-                    }
-                }
-                Src::RoundIn(c) => self.round_foot(c, (c + nw - 1) % nw, t),
-                Src::RoundOut(c) => self.round_foot(c, c, t),
-            },
-            Def::Half => {
-                let (c, r) = &self.circles[i];
-                let u = unit(sub(at, curve::at(c, t)));
-                curve::padd(c, &curve::pscale(&curve::pk(u), r))
-            }
-            Def::Touch(to) => {
-                let j = self.l.ids.iter().position(|&d| d == to).ok_or("a drafted polygon's contact has lost its line")?;
-                let (c, r) = self.circles[i].clone();
-                let mutual = self.l.defs[j] == Def::Touch(self.l.ids[i]);
-                let (c2, r2) = if mutual {
-                    self.circles[j].clone()
-                } else {
-                    self.point(j, t, pts, touched)?;
-                    (pts[j].clone().expect("found"), curve::kx(0.0))
-                };
-                let (x, side) = curve::nearer(|s| curve::touch(&c, &r, &c2, &r2, s).0, at, t);
-                let rounded = curve::touch(&c, &r, &c2, &r2, side).1;
-                let linear = |p: &XP, r: &X| p.iter().all(curve::linear) && curve::linear(r);
-                let normal = |s: f64| unit(sub(curve::at(&x, s), curve::at(&c, s)));
-                if linear(&c, &r) && linear(&c2, &r2) && norm(sub(normal(0.0), normal(1.0))) <= 1e-12 {
-                    curve::plin(curve::at(&x, 0.0), curve::at(&x, 1.0))
-                } else {
-                    if !rounded {
-                        touched[i] = Some((j, mutual, side));
-                    }
-                    x
-                }
-            }
-        };
-        // Guards against selecting the wrong curve branch (half-chord sagitta at profile scale 1e9*eps).
-        if !(norm(sub(curve::at(&x, t), at)) <= (200.0 * self.l.eps * 1e9 * self.l.eps).sqrt()) {
-            return Err(format!("the drafted polygon near its corner at {}: a point moving on its path is not where the profile has it at z = {}", self.corner(i), self.height(t)));
-        }
-        pts[i] = Some(x);
-        Ok(())
-    }
-
-    fn exact_contact(&self, p: usize, q: usize) -> bool {
-        let n = self.l.n();
-        let (p, q) = (p % n, q % n);
-        match self.touched[p] {
-            Some((j, false, _)) => j == q,
-            Some((j, true, s)) => j == q && self.touched[q] == Some((p, true, -s)),
-            None => false,
-        }
-    }
-
-    fn p(&self, i: usize) -> XP {
-        self.pts[i % self.l.n()].clone()
-    }
-
-    fn normal(&self, n: Normal) -> XP {
-        use curve::exact::{kx, psub, xsub};
-        match n {
-            Normal::Line(a, b) => {
-                let d = psub(&self.p(b), &self.p(a));
-                [d[1].clone(), xsub(&kx(0.0), &d[0])]
-            }
-            Normal::Arc(e, p) => psub(&self.p(p), &self.circles[e % self.l.n()].0),
-            Normal::Toward(e, p) => psub(&self.circles[e % self.l.n()].0, &self.p(p)),
-        }
-    }
-
-    fn conditions(&self, obs: &[Ob]) -> Vec<Cond> {
-        use curve::exact::{kx, pcross, pdot, pnorm, psub, xadd, xdiv, xmul};
-        let n = self.l.n();
-        let eps = self.l.eps;
-        let slack = 100.0 * eps;
-        let mut out: Vec<Cond> = Vec::new();
-        let cond = |qs: Vec<X>, holds: Box<dyn Fn(&[I]) -> bool>, what: &'static str, at: usize| Cond { qs: Tape::new(&qs), holds, what, at, cert: false };
-        let mut seen = std::collections::HashSet::new();
-        for i in 0..n {
-            let mut rads = Vec::new();
-            self.pts[i].iter().chain(self.circles[i].0.iter()).for_each(|x| Ex::radicands(x, &mut rads));
-            for r in rads {
-                if seen.insert(std::sync::Arc::as_ptr(&r)) {
-                    out.push(cond(vec![r], Box::new(|b| b[0].lo > 0.0), "its walls meet, and its hull lines touch their arcs, nearly tangentially", i));
-                }
-            }
-        }
-        for k in 0..n {
-            let (u, v) = (psub(&self.p(k), &self.p(k + n - 1)), psub(&self.p(k + 1), &self.p(k)));
-            let (uf, vf) = (curve::at(&u, self.tb), curve::at(&v, self.tb));
-            let q0 = cross(uf, vf);
-            let class = if q0.abs() > eps * (norm(uf) + norm(vf)) { q0.signum() } else { 0.0 };
-            out.push(cond(
-                vec![pdot(&u, &v), xmul(&kx(class), &pcross(&u, &v))],
-                Box::new(move |b| b[0].lo > 0.0 || (class != 0.0 && b[1].lo > 0.0)),
-                "its corner does not fold back",
-                k,
-            ));
-            if self.l.bs[k] != 0.0 {
-                let s = self.l.bs[k].signum();
-                let chord = psub(&self.p(k + 1), &self.p(k));
-                let side = xmul(&kx(s), &pcross(&chord, &psub(&self.circles[k].0, &self.p(k))));
-                out.push(cond(vec![side], Box::new(|b| b[0].lo > 0.0), "an arc's part stays under a half turn", k));
-            }
-        }
-        let boxes: Vec<[I; 2]> = (0..n).map(|i| curve::bounds(&self.pts[i], 0.0, 1.0)).collect();
-        for i in 0..n {
-            for j in i + 2..n {
-                if i == 0 && j == n - 1 {
-                    continue;
-                }
-                let (a, b, c, d) = (boxes[i], boxes[(i + 1) % n], boxes[j], boxes[(j + 1) % n]);
-                if (0..2).any(|k| a[k].hi.max(b[k].hi) + eps < c[k].lo.min(d[k].lo) || c[k].hi.max(d[k].hi) + eps < a[k].lo.min(b[k].lo)) {
-                    continue;
-                }
-                let (a, b, c, d) = (self.p(i), self.p(i + 1), self.p(j), self.p(j + 1));
-                let (s, o) = (psub(&b, &a), psub(&d, &c));
-                let mut qs = vec![pcross(&s, &psub(&c, &a)), pcross(&s, &psub(&d, &a)), pcross(&o, &psub(&a, &c)), pcross(&o, &psub(&b, &c))];
-                qs.extend([a, b, c, d].into_iter().flatten());
-                out.push(cond(
-                    qs,
-                    Box::new(move |q| {
-                        let same = |x: I, y: I| (x.lo > 0.0 && y.lo > 0.0) || (x.hi < 0.0 && y.hi < 0.0);
-                        let (a, b, c, d) = ([q[4], q[5]], [q[6], q[7]], [q[8], q[9]], [q[10], q[11]]);
-                        let boxed = (0..2).any(|k| a[k].hi.max(b[k].hi) + eps < c[k].lo.min(d[k].lo) || c[k].hi.max(d[k].hi) + eps < a[k].lo.min(b[k].lo));
-                        boxed || same(q[0], q[1]) || same(q[2], q[3])
-                    }),
-                    "the profile does not cross itself",
-                    i,
-                ));
-            }
-        }
-        for ob in obs {
-            match *ob {
-                Ob::Side { a, b, p, on } => {
-                    let e = psub(&self.p(b), &self.p(a));
-                    let d = xdiv(&pcross(&e, &psub(&self.p(p), &self.p(a))), &pnorm(&e));
-                    let what = if on { "a point on a hull edge stays on it" } else { "a point stays inside the convex hull of its piece" };
-                    out.push(cond(vec![d], Box::new(move |b| b[0].lo >= -slack && (!on || b[0].hi <= slack)), what, p));
-                }
-                Ob::Along { p, q, a, b } => {
-                    let d = pdot(&psub(&self.p(q), &self.p(p)), &psub(&self.p(b), &self.p(a)));
-                    out.push(cond(vec![d], Box::new(|b| b[0].lo > 0.0), "a run of edges along a hull edge stays in order", p));
-                }
-                Ob::Reach { e, a, b } => {
-                    let nv = self.normal(Normal::Line(a, b));
-                    let nn = pnorm(&nv);
-                    let past = |x: XP| xdiv(&pdot(&nv, &psub(&x, &self.p(a))), &nn);
-                    let ends: Vec<usize> = [e % n, (e + 1) % n].into_iter().filter(|&x| x != a % n && x != b % n).collect();
-                    let mut qs: Vec<X> = ends.iter().map(|&x| past(self.p(x))).collect();
-                    let k = qs.len();
-                    let (c, r) = self.circles[e % n].clone();
-                    let ab = [a % n, b % n];
-                    let tangent = [e % n, (e + 1) % n].into_iter().any(|x| {
-                        let other = if x == ab[0] { ab[1] } else { ab[0] };
-                        ab.contains(&x) && self.exact_contact(x, other) && {
-                            let at = |v: &X| v.at(I::point(self.tb));
-                            at(&r).lo > 0.0 && at(&pdot(&nv, &psub(&self.p(x), &c))).lo > 0.0
-                        }
-                    });
-                    if !tangent {
-                        let turn = kx(self.l.bs[e % n].signum());
-                        qs.push(xmul(&turn, &pcross(&psub(&self.p(e), &c), &nv)));
-                        qs.push(xmul(&turn, &pcross(&nv, &psub(&self.p(e + 1), &c))));
-                        qs.push(xadd(&past(c), &r));
-                    }
-                    out.push(cond(
-                        qs,
-                        Box::new(move |q| q[..k].iter().all(|x| x.hi <= slack) && (tangent || q[k].hi < 0.0 || q[k + 1].hi < 0.0 || q[k + 2].hi <= slack)),
-                        "an arc stays within the hull of the piece above it",
-                        e,
-                    ));
-                }
-                Ob::Turn { n: nu, m: nm } => {
-                    let contact = |x: Normal, y: Normal| match (x, y) {
-                        (Normal::Arc(e, p), Normal::Line(a, b)) => {
-                            (p == a || p == b) && [e % n, (e + 1) % n].contains(&(p % n)) && self.exact_contact(p, if p == a { b } else { a })
-                        }
-                        _ => false,
-                    };
-                    if contact(nu, nm) || contact(nm, nu) {
-                        continue;
-                    }
-                    let r = [nu, nm].map(|k| match k {
-                        Normal::Arc(e, _) => self.circles[e % n].1.clone(),
-                        Normal::Toward(..) | Normal::Line(..) => kx(0.0),
-                    });
-                    let (u, v) = (self.normal(nu), self.normal(nm));
-                    let (q, uv) = (pcross(&u, &v), xmul(&pnorm(&u), &pnorm(&v)));
-                    let at = match nu {
-                        Normal::Arc(_, p) | Normal::Toward(_, p) | Normal::Line(p, _) => p,
-                    };
-                    out.push(cond(
-                        vec![q, uv, pdot(&u, &v), r[0].clone(), r[1].clone()],
-                        Box::new(move |b| {
-                            let s = turn_out([b[3].hi, b[4].hi], slack);
-                            b[0].lo >= 0.0 || (ib(BinOp::Add, b[0], ib(BinOp::Mul, I::point(s), b[1])).lo >= 0.0 && b[2].lo > 0.0)
-                        }),
-                        "an arc's corners stay convex",
-                        at,
-                    ));
-                }
-                Ob::Sliver => out.push(cond(vec![], Box::new(|_| false), "a piece is not a sliver", 0)),
-            }
-        }
-        self.identities(&mut out);
-        out
-    }
-
-    fn identities(&self, out: &mut Vec<Cond>) {
-        use curve::exact::{kx, pnorm, psub, xadd, xmul, xsub};
-        let (n, nw, slack) = (self.l.n(), self.w.walls.len(), 100.0 * self.l.eps);
-        let z = self.z_of_t();
-        let cert = |qs: Vec<X>, what: &'static str, at: usize| Cond {
-            qs: Tape::new(&qs),
-            holds: Box::new(move |b| b.iter().all(|q| q.lo >= -slack && q.hi <= slack)),
-            what,
-            at,
-            cert: true,
-        };
-        for i in 0..n {
-            let Def::Given(g) = self.l.defs[i] else { continue };
-            let what = if let Src::Corner(_) = self.src[g] { "a corner stays on its walls" } else { "a round's end stays on its wall" };
-            out.push(cert(self.src[g].walls(nw).into_iter().map(|w| self.off(w, 0.0, &self.pts[i])).collect(), what, i));
-        }
-        for e in 0..n {
-            let g = self.given(e);
-            let (c, r) = &self.circles[e];
-            match (self.edges[g], self.src[g]) {
-                (On::Round(k), _) => {
-                    let by = -self.w.turn[k] * self.w.rounds[k];
-                    out.push(cert(vec![self.off((k + nw - 1) % nw, by, c), self.off(k, by, c)], "a round stays tangent to its walls", e));
-                }
-                (On::Wall, Src::Corner(w) | Src::RoundOut(w)) if matches!(self.w.walls[w], Wall::Circle(..)) => {
-                    let Wall::Circle(_, r0, sg) = self.w.walls[w] else { unreachable!() };
-                    let cone = xadd(&kx(r0), &xmul(&kx(sg * self.w.slopes[w]), &z));
-                    out.push(cert(vec![xsub(r, &cone)], "an arc wall stays its cone", e));
-                }
-                _ => {}
-            }
-            if self.l.bs[e] != 0.0 {
-                let on = |p: &XP| xsub(&pnorm(&psub(p, c)), r);
-                let ends: Vec<X> = [e, e + 1].into_iter().filter(|&x| self.touched[x % n].is_none()).map(|x| on(&self.p(x))).collect();
-                if ends.len() < 2 {
-                    out.push(Cond {
-                        qs: Tape::new(std::slice::from_ref(r)),
-                        holds: Box::new(move |b| b[0].lo >= -0.5 * slack),
-                        what: "an arc's radius stays positive",
-                        at: e,
-                        cert: true,
-                    });
-                }
-                if !ends.is_empty() {
-                    out.push(cert(ends, "an arc's ends stay on its circle", e));
-                }
-            }
-        }
-    }
-
-    fn reach(&self, conds: &[Cond], t0: f64, t1: f64) -> (f64, f64, Option<usize>) {
-        let (mut upto, mut fail, mut which) = (t1, t1, None);
-        for (k, c) in conds.iter().enumerate() {
-            let (u, f) = curve::reach(|t| c.over(t), t0, fail);
-            if u != fail {
-                (upto, fail, which) = (u, f, Some(k));
-            }
-        }
-        (upto, fail, which)
-    }
-
-    fn still(&self, a: f64, b: f64, by: f64) -> bool {
-        let [ta, tb] = [a, b].map(|z| (z - self.z[0]) / (self.z[1] - self.z[0]));
-        let (lo, hi) = (ta.min(tb), ta.max(tb));
-        let narrow = |i: Option<I>| i.is_some_and(|i| i.hi - i.lo <= by);
-        self.pts.iter().chain(self.circles.iter().map(|c| &c.0)).all(|p| p.iter().all(|x| narrow(curve::hull(|t| x.at(Sl::of(t)).e, lo, hi))))
-            && self.circles.iter().all(|(_, r)| narrow(curve::hull(|t| r.at(Sl::of(t)).e, lo, hi)))
-    }
-
-    fn extent(&self, z: [f64; 2]) -> (P, P) {
-        use curve::exact::{kx, pcross, psub, xadd, xmul};
-        let n = self.l.n();
-        let (ta, tb) = (self.t_at(z[0].min(z[1])), self.t_at(z[0].max(z[1])));
-        let (a, b) = if self.z[1] - self.z[0] > 0.0 { (ta.lo, tb.hi) } else { (tb.lo, ta.hi) };
-        let hull = |x: &X| curve::hull(|t| x.at(Sl::of(t)).e, a, b).unwrap_or(I::ENTIRE);
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        let mut take = |k: usize, v: I| {
-            lo[k] = lo[k].min(v.lo);
-            hi[k] = hi[k].max(v.hi);
-        };
-        for p in &self.pts {
-            (0..2).for_each(|k| take(k, hull(&p[k])));
-        }
-        for e in (0..n).filter(|&e| self.l.bs[e] != 0.0) {
-            let (c, r) = &self.circles[e];
-            let turn = kx(self.l.bs[e].signum());
-            for (k, sg) in [(0, 1.0), (1, 1.0), (0, -1.0), (1, -1.0)] {
-                let mut u = [kx(0.0), kx(0.0)];
-                u[k] = kx(sg);
-                let from = xmul(&turn, &pcross(&psub(&self.p(e), c), &u));
-                let to = xmul(&turn, &pcross(&u, &psub(&self.p(e + 1), c)));
-                if hull(&from).hi < 0.0 || hull(&to).hi < 0.0 {
-                    continue;
-                }
-                take(k, hull(&xadd(&c[k], &xmul(&kx(sg), r))));
-            }
-        }
-        let slack = I::point(100.0 * self.l.eps);
-        let out = |v: f64, op: BinOp| ib(op, I::point(v), slack);
-        ([out(lo[0], BinOp::Sub).lo, out(lo[1], BinOp::Sub).lo], [out(hi[0], BinOp::Add).hi, out(hi[1], BinOp::Add).hi])
-    }
-
-    fn corner(&self, i: usize) -> String {
-        let p = self.l.pts[i % self.l.n()];
-        let k = (0..self.w.pts.len()).min_by(|&a, &b| norm(sub(self.w.pts[a], p)).total_cmp(&norm(sub(self.w.pts[b], p)))).unwrap_or(0);
-        self.w.at(k)
+        self.qs.eval_into(Sl::of(t), sbuf, sout);
+        iout.clear();
+        iout.extend(sout.iter().map(|q| q.e));
+        (self.holds)(iout)
     }
 }

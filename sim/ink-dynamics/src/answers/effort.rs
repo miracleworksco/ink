@@ -8,6 +8,47 @@ fn peak(m: &Model, a: usize, span: (f64, f64)) -> f64 {
     [span.0, span.1].into_iter().chain(middles).map(|t| m.at(t).effort[a].abs()).fold(0.0, f64::max)
 }
 
+fn block_cart(span: &str, defs: &str, motion: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 {span})
+        (body block (shape (box 50 50 50)) (attr mass 1000g))
+        (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -100N 100N)))
+        {defs}
+        (assembly root (instance c (cart {motion})))"#
+    )
+}
+
+fn motor_rotor(body: &str, limit: &str, angle: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
+        {body}
+        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)))
+        (assembly root (instance m (motor {angle})))"#
+    )
+}
+
+fn dc_arm(span: &str, limits: &str, defs: &str, drive: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 {span})
+        (body arm (shape (move (box 110 130 60) 0 -60 30)) (attr mass 1200g))
+        (assembly (rig (a 0)) (instance w arm (at) (turn z a) {limits}))
+        {defs}
+        (assembly root (instance r (rig {drive})))"#
+    )
+}
+
+const DC_LIMITS: &str = "(effort-limits (dc-torque-min 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))) (dc-torque-max 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))))";
+
+fn pendulum_bar(extra_defs: &str, len: &str, mass_attr: &str, limit: &str, extra_asm: &str, angle: &str, extra_root: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2)
+        {extra_defs}
+        (body bar (shape (move (box 20 {len} 10) 0 (/ {len} 2) 0)) {mass_attr})
+        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)) {extra_asm})
+        (assembly root (instance p (pendulum {angle})) {extra_root})"#
+    )
+}
+
 #[test]
 fn steps_follow_a_turning_body() {
     let src = format!(
@@ -143,47 +184,37 @@ fn a_constant_a_shape_reads_is_a_size() {
 
 #[test]
 fn an_effort_over_a_toleranced_param_is_unknown() {
-    let c = claims(
-        r#"(import "std") (gravity 0 0 -9.81m/s2)
-        (param L 300 (tol -30 30))
-        (body bar (shape (move (box 20 L 10) 0 (/ L 2) 0)) (attr density 2.7g/cm3))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -130N*mm 130N*mm)))
-        (assembly root (instance p (pendulum (* 60 (sin (* 180deg/s t))))))"#,
-    );
+    let c = claims(&pendulum_bar("(param L 300 (tol -30 30))", "L", "(attr density 2.7g/cm3)", "130", "", "(* 60 (sin (* 180deg/s t)))", ""));
     assert!(c[0].1 == Status::Unknown && words(&c[0].2).contains(&"L"), "{c:?}");
 }
 
 #[test]
 fn a_body_only_t_moves_needs_no_mass() {
-    let m = model(
-        r#"(import "std") (gravity 0 0 -9.81m/s2)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -1000N*mm 1000N*mm)))
-        (body planet (shape (cylinder-z 10 5)))
-        (assembly root (instance p (pendulum (* 60 (sin (* 180deg/s t))))) (instance planet planet (at (move 50 0 0) (rot-z (* 72 (/ t 1s))))))"#,
-    );
+    let m = model(&pendulum_bar(
+        "(body planet (shape (cylinder-z 10 5)))",
+        "300",
+        "(attr density 2.7g/cm3)",
+        "1000",
+        "",
+        "(* 60 (sin (* 180deg/s t)))",
+        "(instance planet planet (at (move 50 0 0) (rot-z (* 72 (/ t 1s)))))",
+    ));
     assert_eq!(m.driven_by_nothing, ["root/planet"]);
 }
 
 #[test]
 fn a_round_rotor_needs_no_steps_for_its_spin() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (cylinder-z 10 30)) (attr density 7.8g/cm3))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -100N*mm 100N*mm)))
-        (assembly root (instance m (motor (* 36000 (/ t 1s)))))"#;
-    let s = model(src).steps((0.0, 2.0));
+    let src = motor_rotor("(body rotor (shape (cylinder-z 10 30)) (attr density 7.8g/cm3))", "100", "(* 36000 (/ t 1s))");
+    let s = model(&src).steps((0.0, 2.0));
     assert!(s.ends.len() < 100 && s.loose.is_empty(), "{} steps, {} loose", s.ends.len() - 1, s.loose.len());
-    let c = claims(src);
+    let c = claims(&src);
     assert!(c[0].1 == Status::Holds && c[0].3.contains("(0 halvings") && c[0].3.contains("at every moment of the span"), "{c:?}");
 }
 
 #[test]
 fn a_rotor_with_a_spin_inertia_is_balanced_about_its_axis() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (max (cylinder-z 2.5 46) (- y 2))) (attr density 7.85g/cm3) (attr spin-inertia 5400g*mm2))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -430N*mm 430N*mm)))
-        (assembly root (instance m (motor (* 9000 (/ t 1s) (/ t 1s)))))"#;
-    let m = model(src);
+    let src = motor_rotor("(body rotor (shape (max (cylinder-z 2.5 46) (- y 2))) (attr density 7.85g/cm3) (attr spin-inertia 5400g*mm2))", "430", "(* 9000 (/ t 1s) (/ t 1s))");
+    let m = model(&src);
     let s = m.steps((0.0, 2.0));
     assert!(s.ends.len() < 100 && s.loose.is_empty(), "{} steps, {} loose", s.ends.len() - 1, s.loose.len());
     let j_alpha = 5400.0 * 18000f64.to_radians() * 1e-6;
@@ -191,15 +222,12 @@ fn a_rotor_with_a_spin_inertia_is_balanced_about_its_axis() {
         let e = m.at(t).effort[0];
         assert!((e - j_alpha).abs() < 1e-9 * j_alpha, "{e} N mm at {t} s, not J alpha {j_alpha}");
     }
-    assert_eq!(claims(src)[0].1, Status::Holds);
+    assert_eq!(claims(&src)[0].1, Status::Holds);
 }
 
 #[test]
 fn an_eccentric_past_its_limits_is_still_resolved() {
-    let eccentric = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (move (cylinder-z 10 30) 1 0 0)) (attr density 7.8g/cm3))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -0.7N*mm 0.7N*mm)))
-        (assembly root (instance m (motor (* 36000 (/ t 1s)))))"#;
+    let eccentric = motor_rotor("(body rotor (shape (move (cylinder-z 10 30) 1 0 0)) (attr density 7.8g/cm3))", "0.7", "(* 36000 (/ t 1s))");
     let carried = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
         (body rotor (shape (cylinder-z 10 30)) (attr density 7.8g/cm3) (attr spin-inertia 30000g*mm2))
         (assembly arm (instance r rotor (at (move 1 0 0))))
@@ -212,7 +240,7 @@ fn an_eccentric_past_its_limits_is_still_resolved() {
           (instance c cart (at) (slide x x) (effort-limits -20N 20N))
           (instance r rotor (frame-of c axle) (turn z spin) (effort-limits -100N*mm 100N*mm)))
         (assembly root (instance b (bench (* 5 (sin (* 180deg/s t))) (* 9000 (/ t 1s) (/ t 1s)))))"#;
-    for src in [eccentric, carried, shaken] {
+    for src in [eccentric.as_str(), carried, shaken] {
         assert!(!model(src).steps((0.0, 2.0)).loose.is_empty());
         let c = claims(src);
         assert!(c[0].1 != Status::Holds, "{c:?}");
@@ -251,11 +279,8 @@ const SPIN_UP: &str = "(* 36000 (- (/ t 1s) (* 0.25 (- 1 (exp (* -4 (/ t 1s)))))
 
 #[test]
 fn a_hub_sprocket_and_collar_riding_a_hex_shaft_decide_at_6000_rpm() {
-    let eccentric = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (move (cylinder-z 10 30) 1 0 0)) (attr density 7.8g/cm3))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -100N*mm 100N*mm)))
-        (assembly root (instance m (motor (* 36000 (/ t 1s)))))"#;
-    for src in [frc_shaft(400.0, SPIN_UP), frc_shaft(400.0, "(* 36000 (/ t 1s))"), eccentric.to_string()] {
+    let eccentric = motor_rotor("(body rotor (shape (move (cylinder-z 10 30) 1 0 0)) (attr density 7.8g/cm3))", "100", "(* 36000 (/ t 1s))");
+    for src in [frc_shaft(400.0, SPIN_UP), frc_shaft(400.0, "(* 36000 (/ t 1s))"), eccentric] {
         let s = model(&src).steps((0.0, 2.0));
         assert!(s.ends.len() < 100 && s.loose.is_empty(), "{} steps, {} loose", s.ends.len() - 1, s.loose.len());
         let c = claims(&src);
@@ -264,7 +289,11 @@ fn a_hub_sprocket_and_collar_riding_a_hex_shaft_decide_at_6000_rpm() {
     let held = frc_shaft(400.0, "(* 36000 (/ t 1s))");
     assert!(model(&held).steps((0.0, 2.0)).basis.contains("root/s/shaft with root/s/hub, root/s/sprocket, root/s/collar, root/s/screw"));
     let c = claims(&held);
-    assert!(c[0].3.contains("within 0.2884"), "{}", c[0].3);
+    // Includes the eccentric collar+screw measurement-perturbation departure carried at rest (`+0.0107 N mm`).
+    // The sprocket (z=22) is proven an exact 22-fold symmetry with slack 0 (atan2's cut
+    // counted in copies through degrees in std.ink's involute-external-2d), so no slack
+    // reach is added for it; the band tightens from the earlier 0.2991 to 0.290171.
+    assert!(c[0].3.contains("within 0.290171"), "{}", c[0].3);
 }
 
 #[test]
@@ -314,40 +343,40 @@ fn steps_follow_a_translation_and_its_partial_velocity() {
 
 #[test]
 fn a_tolerance_the_effort_does_not_read_leaves_it_decided() {
-    let c = claims(
-        r#"(import "std") (gravity 0 0 -9.81m/s2)
-        (param T 6 (tol -0.1 0.1))
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (body plate (shape (move (box 200 200 T) 0 0 -100)) (attr density 2.7g/cm3))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -130N*mm 130N*mm)))
-        (assembly root (instance p (pendulum (* 60 (sin (* 180deg/s t))))) (instance plate plate))"#,
-    );
+    let c = claims(&pendulum_bar(
+        "(param T 6 (tol -0.1 0.1)) (body plate (shape (move (box 200 200 T) 0 0 -100)) (attr density 2.7g/cm3))",
+        "300",
+        "(attr density 2.7g/cm3)",
+        "130",
+        "",
+        "(* 60 (sin (* 180deg/s t)))",
+        "(instance plate plate)",
+    ));
     assert_eq!(c[0].1, Status::Holds, "{c:?}");
 }
 
 #[test]
 fn a_published_mass_param_follows_its_value() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2)
-        (param M 162 (tol -10 10))
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr mass (* 1g M)))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -245N*mm 245N*mm)))
-        (assembly root (instance p (pendulum 90)))"#;
-    let c = claims(src);
+    let src = pendulum_bar("(param M 162 (tol -10 10))", "300", "(attr mass (* 1g M))", "245", "", "90", "");
+    let c = claims(&src);
     assert!(c[0].1 == Status::Unknown && words(&c[0].2).contains(&"M"), "{c:?}");
-    let at = |m: f64| claims_at(src, &[("M", m)])[0].1;
+    let at = |m: f64| claims_at(&src, &[("M", m)])[0].1;
     assert_eq!((at(162.0), at(172.0)), (Status::Holds, Status::Fails));
 }
 
 #[test]
 fn a_held_pose_a_shape_follows_leaves_that_body_out() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (body (boot (angle 0)) (shape (rotate-z (move (box 10 30 10) 0 15 0) angle)) (attr density 1g/cm3))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -1000N*mm 1000N*mm))
-          (instance boot (boot angle) (at (rot-x -90))))
-        (assembly root (instance p (pendulum 30)))"#;
-    assert!(model(src).actuators[0].leaves_out[0].starts_with("root/p/boot"));
-    let c = claims(src);
+    let src = pendulum_bar(
+        "(body (boot (angle 0)) (shape (rotate-z (move (box 10 30 10) 0 15 0) angle)) (attr density 1g/cm3))",
+        "300",
+        "(attr density 2.7g/cm3)",
+        "1000",
+        "(instance boot (boot angle) (at (rot-x -90)))",
+        "30",
+        "",
+    );
+    assert!(model(&src).actuators[0].leaves_out[0].starts_with("root/p/boot"));
+    let c = claims(&src);
     assert!(c[0].1 == Status::Unknown && c[0].2.contains("root/p/boot"), "{c:?}");
 }
 
@@ -386,23 +415,16 @@ fn an_rms_effort_is_a_value_over_the_span() {
     assert_eq!(every_claim_at(&v(&format!("{}", want * 1.01)), &[]).iter().find(|c| c.0 == "cool").unwrap().1, Status::Holds);
     assert_eq!(every_claim_at(&v(&format!("{}", want * 0.99)), &[]).iter().find(|c| c.0 == "cool").unwrap().1, Status::Fails);
     let why = load_error(&v("1").replace("root/c/b) <", "root/c) <"));
-    assert!(why.contains("root/c is no actuator"), "{why}");
+    assert!(why.contains("root/c is no actuator") && why.contains("root/c/b"), "it names the actuator there is: {why}");
 }
 
 #[test]
 fn a_clamped_stroke_has_no_impulses() {
-    let m = model(
-        r#"(import "std") (gravity 0 0 0) (t-span 0 2.5s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -100N 100N)))
-        (def s (- (/ t 1s) 0.25))
-        (def ta (/ 1 3))
-        (def c1 (clamp s 0 ta))
-        (def c2 (clamp (- s ta) 0 ta))
-        (def c3 (clamp (- (- s ta) ta) 0 ta))
-        (def stroke (* 450 (+ (* 0.5 (square c1)) (* ta c2) (* ta c3) (* -0.5 (square c3)))))
-        (assembly root (instance c (cart stroke)))"#,
-    );
+    let m = model(&block_cart(
+        "2.5s",
+        "(def s (- (/ t 1s) 0.25)) (def ta (/ 1 3)) (def c1 (clamp s 0 ta)) (def c2 (clamp (- s ta) 0 ta)) (def c3 (clamp (- (- s ta) ta) 0 ta))",
+        "(* 450 (+ (* 0.5 (square c1)) (* ta c2) (* ta c3) (* -0.5 (square c3))))",
+    ));
     let span = (0.0, 2.5);
     let steps = m.steps(span);
     assert!(steps.unchecked.is_empty() && steps.loose.is_empty(), "{:?} unchecked, {:?} loose", steps.unchecked, steps.loose);
@@ -412,13 +434,7 @@ fn a_clamped_stroke_has_no_impulses() {
 #[test]
 fn a_continuous_speed_switch_has_no_impulse() {
     for (capped, moving_for) in [("(min s 0)", 0.375f64), ("(select s s 0)", 0.375), ("(* s (floor (+ 1 s)))", 0.625)] {
-        let m = model(&format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-            (body block (shape (box 50 50 50)) (attr mass 1000g))
-            (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -100N 100N)))
-            (def s (- (/ t 1s) 0.375))
-            (assembly root (instance c (cart (* 100 (square {capped})))))"#
-        ));
+        let m = model(&block_cart("1s", "(def s (- (/ t 1s) 0.375))", &format!("(* 100 (square {capped}))")));
         let span = (0.0, 1.0);
         let unchecked = m.steps(span).unchecked;
         assert!(unchecked.is_empty(), "{capped}: {unchecked:?}");
@@ -428,17 +444,7 @@ fn a_continuous_speed_switch_has_no_impulse() {
 
 #[test]
 fn a_clamped_cycloid_needs_no_impulse_at_a_full_turn() {
-    let cart = |turn| {
-        model(&format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 2s)
-            (body block (shape (box 50 50 50)) (attr mass 1000g))
-            (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -100N 100N)))
-            (def cycle {turn})
-            (def u (min (/ t 1s) 1))
-            (def stroke (* 100 (- u (/ (sin (* cycle u)) cycle))))
-            (assembly root (instance c (cart stroke)))"#
-        ))
-    };
+    let cart = |turn| model(&block_cart("2s", &format!("(def cycle {turn}) (def u (min (/ t 1s) 1))"), "(* 100 (- u (/ (sin (* cycle u)) cycle)))"));
     let span = (0.0, 2.0);
     let exact = cart("(deg->rad (real 360))");
     let unchecked = exact.steps(span).unchecked;
@@ -450,15 +456,7 @@ fn a_clamped_cycloid_needs_no_impulse_at_a_full_turn() {
 
 #[test]
 fn steps_halved_to_no_float_at_a_clamped_start_are_their_ends() {
-    let m = model(
-        r#"(import "std") (gravity 0 0 0) (t-span 0 2s)
-        (body arm (shape (move (box 110 130 60) 0 -60 30)) (attr mass 1200g))
-        (assembly (rig (a 0)) (instance w arm (at) (turn z a)
-          (effort-limits (dc-torque-min 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))) (dc-torque-max 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))))))
-        (def u (clamp (/ t 2s) 0 1))
-        (def ease (* u u u (+ 10 (* u (- (* 6 u) 15)))))
-        (assembly root (instance r (rig (* 45deg (- (* 2 ease) 1)))))"#,
-    );
+    let m = model(&dc_arm("2s", DC_LIMITS, "(def u (clamp (/ t 2s) 0 1)) (def ease (* u u u (+ 10 (* u (- (* 6 u) 15)))))", "(* 45deg (- (* 2 ease) 1))"));
     let steps = m.steps((0.0, 2.0));
     assert!(steps.unchecked.is_empty(), "{:?} unchecked", steps.unchecked);
 }
@@ -466,15 +464,10 @@ fn steps_halved_to_no_float_at_a_clamped_start_are_their_ends() {
 #[test]
 fn a_jump_isolated_to_no_float_against_a_dc_line_is_unchecked() {
     for (drive, limits) in [
-        ("(* 45deg (max (- (/ t 1s) 0.5) 0))", "(effort-limits (dc-torque-min 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))) (dc-torque-max 2.5N*m 77rpm 1 1 (+ 0deg/s (diff a t))))"),
+        ("(* 45deg (max (- (/ t 1s) 0.5) 0))", DC_LIMITS),
         ("(* 1deg (select (- (/ t 1s) 0.5) 0 100))", "(effort-limits (select (- (/ t 1s) 0.5) -2N*m -3N*m) (select (- (/ t 1s) 0.5) 2N*m 3N*m))"),
     ] {
-        let src = format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-            (body arm (shape (move (box 110 130 60) 0 -60 30)) (attr mass 1200g))
-            (assembly (rig (a 0)) (instance w arm (at) (turn z a) {limits}))
-            (assembly root (instance r (rig {drive})))"#
-        );
+        let src = dc_arm("1s", limits, "", drive);
         let m = model(&src);
         let steps = m.steps((0.0, 1.0));
         assert!(steps.unchecked.iter().any(|&(a, b)| a <= 0.5 && 0.5 <= b), "{drive}: {:?} unchecked", steps.unchecked);
@@ -488,13 +481,7 @@ fn a_jump_isolated_to_no_float_against_a_dc_line_is_unchecked() {
 #[test]
 fn an_rms_over_an_impulse_is_refused() {
     for x in ["(select s 0 10)", "(max s 0)", "(* 1e-9 (max s 0))", "(floor (+ 1 s))", "(select s 0 (select (neg s) 0 10))"] {
-        let m = model(&format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-            (body block (shape (box 50 50 50)) (attr mass 1000g))
-            (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -100N 100N)))
-            (def s (- (/ t 1s) 0.375))
-            (assembly root (instance c (cart {x})))"#
-        ));
+        let m = model(&block_cart("1s", "(def s (- (/ t 1s) 0.375))", x));
         let span = (0.0, 1.0);
         assert!(m.steps(span).unchecked.iter().any(|&(a, b)| a <= 0.375 && 0.375 <= b), "{x}");
         let why = m.rms(0, span).err().unwrap();

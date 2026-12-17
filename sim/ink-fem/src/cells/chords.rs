@@ -1,0 +1,467 @@
+//! Chords cast across a cell's samples, and which cells are thin or resolved.
+
+use super::K;
+use crate::eval::{Ctx, eval_grads, eval_interval, eval_points};
+use crate::occupancy::{Cov, slope, unit_normal};
+use crate::tape::Tape;
+use ink_core::{V3, interval, tape, v3};
+use std::sync::Arc;
+
+fn dot_lo_along(d: V3, ig: &[interval::I; 3]) -> f64 {
+    if !ig.iter().all(|r| r.lo.is_finite() && r.hi.is_finite()) {
+        return f64::NEG_INFINITY;
+    }
+    (0..3).map(|a| (d[a] * ig[a].lo).min(d[a] * ig[a].hi)).sum()
+}
+
+fn slope_bounds(ig: &[interval::I; 3]) -> (f64, f64) {
+    let slope_hi = v3::norm(ig.map(|r| r.lo.abs().max(r.hi.abs())));
+    let slope_lo = v3::norm(ig.map(|r| {
+        if r.lo > 0.0 {
+            r.lo
+        } else if r.hi < 0.0 {
+            -r.hi
+        } else {
+            0.0
+        }
+    }));
+    (slope_lo, slope_hi)
+}
+
+pub(crate) fn sample_chords(
+    shape: &Arc<Tape>,
+    local: Option<&crate::octree::Local>,
+    cell_tape: Option<&Tape>,
+    ctx: &Ctx,
+    pts: &[V3],
+    size: f64,
+    reach: f64,
+) -> Vec<[Option<f64>; 2]> {
+    sample_chords_with_grads(shape, local, cell_tape, None, ctx, pts, size, reach)
+}
+
+pub(crate) fn sample_chords_with_grads(
+    shape: &Arc<Tape>,
+    local: Option<&crate::octree::Local>,
+    cell_tape: Option<&Tape>,
+    precomputed_grads: Option<&[[f64; 4]]>,
+    ctx: &Ctx,
+    pts: &[V3],
+    size: f64,
+    reach: f64,
+) -> Vec<[Option<f64>; 2]> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let s = size / K as f64;
+    let far = (reach / s).ceil() as i64 + 1;
+    let span = far as f64 * s;
+    let mut out = vec![[None, None]; pts.len()];
+
+    // If gradients are already available (or cheaply computable on `cell_tape`), screen with the
+    // fast slope bound before narrowing the wider reach box or computing its interval gradient.
+    let mut owned_g: Option<Vec<[f64; 4]>> = None;
+    let g: &[[f64; 4]] = if let Some(pg) = precomputed_grads {
+        pg
+    } else if let Some(ct) = cell_tape {
+        owned_g.insert(eval_grads(ct, ctx, pts))
+    } else {
+        let pts_box: [interval::I; 3] = std::array::from_fn(|a| {
+            let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[a]), hi.max(p[a])));
+            interval::I::new(lo, hi)
+        });
+        let t_pts = narrow_over(shape, local, ctx, pts_box);
+        owned_g.insert(eval_grads(&t_pts, ctx, pts))
+    };
+
+    let mut pending: Vec<(usize, Option<V3>)> = Vec::new();
+    let mut any_dir = false;
+    for (i, gi) in g.iter().enumerate() {
+        let sl = slope(gi);
+        if sl > 0.0 && sl.is_finite() && gi[0].abs() / sl >= 0.5 * reach {
+            out[i][usize::from(gi[0] > 0.0)] = Some(f64::INFINITY);
+            continue;
+        }
+        let d = unit_normal(gi);
+        any_dir |= d.is_some();
+        pending.push((i, d));
+    }
+    if pending.is_empty() {
+        return out;
+    }
+
+    let mut blo = [f64::INFINITY; 3];
+    let mut bhi = [f64::NEG_INFINITY; 3];
+    for &(i, d_opt) in &pending {
+        let p = pts[i];
+        for a in 0..3 {
+            let r = match d_opt {
+                Some(d) => span * d[a].abs(),
+                None => span,
+            };
+            blo[a] = blo[a].min(p[a] - r);
+            bhi[a] = bhi[a].max(p[a] + r);
+        }
+    }
+    let b: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(blo[a], bhi[a]));
+    let t: Arc<Tape> = narrow_over(shape, local, ctx, b);
+    let t: &Arc<Tape> = &t;
+    let box_ig = if any_dir { crate::eval::eval_interval_grad(t, ctx, b).d } else { [interval::I::ENTIRE; 3] };
+    let (box_slope_lo, box_slope_hi) = slope_bounds(&box_ig);
+    let box_unscaled = box_slope_hi.is_finite() && box_slope_hi <= SCALED * box_slope_lo;
+    let mut mono_idx: Vec<usize> = Vec::new();
+    let mut mono_pts: Vec<V3> = Vec::new();
+    // Strictly monotone along `d` on `b`, but recast guard unproven: find the unique crossing by binary search.
+    let mut bsearch: Vec<(usize, V3)> = Vec::new();
+    // Build `along` lazily with reserved capacity to avoid repeated reallocations.
+    let (mut lines, mut along): (Vec<usize>, Vec<V3>) = (Vec::new(), Vec::new());
+    let mut offsets_opt: Option<Vec<f64>> = None;
+    let make_offsets = || -> Vec<f64> {
+        let fine = (-8..=8).map(|k| k as f64 / 8.0);
+        let coarse = (3..=2 * far).map(|k| k as f64 / 2.0);
+        let mut v: Vec<f64> = coarse.clone().map(|d| -d).chain(fine).chain(coarse).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let mut full_dirs: Vec<(usize, V3)> = Vec::new();
+    for (i, d_opt) in pending {
+        if let Some(d) = d_opt {
+            let dlo = dot_lo_along(d, &box_ig);
+            if dlo > 0.0 {
+                let here = slope(&g[i]);
+                let sample_unscaled = box_unscaled || (box_slope_hi.is_finite() && box_slope_hi <= SCALED * here && here <= SCALED * box_slope_lo.max(dlo));
+                if sample_unscaled || (box_slope_hi.is_finite() && dlo >= TURNED * box_slope_hi) {
+                    mono_idx.push(i);
+                    mono_pts.push(v3::add(pts[i], v3::scale(d, -s)));
+                    mono_pts.push(v3::add(pts[i], v3::scale(d, s)));
+                    continue;
+                }
+                bsearch.push((i, d));
+                continue;
+            }
+            full_dirs.push((i, d));
+        } else {
+            for d in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                full_dirs.push((i, d));
+            }
+        }
+    }
+    if !full_dirs.is_empty() {
+        let offsets = offsets_opt.get_or_insert_with(make_offsets);
+        lines.reserve(full_dirs.len());
+        along.reserve(full_dirs.len() * offsets.len());
+        for (i, d) in full_dirs {
+            lines.push(i);
+            let p = pts[i];
+            for &k in offsets.iter() {
+                let ks = k * s;
+                along.push([p[0] + d[0] * ks, p[1] + d[1] * ks, p[2] + d[2] * ks]);
+            }
+        }
+    }
+    // Lines the binary search pushes below are already recast; recast each line at most once.
+    let uncast = lines.len();
+    if !mono_idx.is_empty() {
+        let mut mf = Vec::with_capacity(mono_pts.len());
+        eval_points(t, ctx, &mono_pts, &mut mf);
+        for (k, &i) in mono_idx.iter().enumerate() {
+            if !(mf[2 * k] > 0.0) {
+                out[i][0] = Some(f64::INFINITY);
+            }
+            if mf[2 * k + 1] > 0.0 {
+                out[i][1] = Some(f64::INFINITY);
+            }
+        }
+    }
+    if !bsearch.is_empty() {
+        let offsets = offsets_opt.get_or_insert_with(make_offsets).clone();
+        let n = offsets.len();
+        let mid = offsets.iter().position(|&d| d == 0.0).expect("the centre");
+        // Check endpoints (-far, -1, +1, +far) in one batch.
+        let mut end_pts = Vec::with_capacity(bsearch.len() * 4);
+        for &(i, d) in &bsearch {
+            end_pts.push(v3::add(pts[i], v3::scale(d, offsets[0] * s)));
+            end_pts.push(v3::add(pts[i], v3::scale(d, -s)));
+            end_pts.push(v3::add(pts[i], v3::scale(d, s)));
+            end_pts.push(v3::add(pts[i], v3::scale(d, offsets[n - 1] * s)));
+        }
+        let mut ef = Vec::with_capacity(end_pts.len());
+        eval_points(t, ctx, &end_pts, &mut ef);
+        // Samples that cross within [0, n-1]: binary search for the unique crossing index k (line[k-1] <= 0 < line[k]).
+        let mut active: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
+        for (bi, &(i, _)) in bsearch.iter().enumerate() {
+            let (f_lo, f_m, f_p, f_hi) = (ef[4 * bi], ef[4 * bi + 1], ef[4 * bi + 2], ef[4 * bi + 3]);
+            let has0 = !(f_m > 0.0);
+            let has1 = f_p > 0.0;
+            if !(f_lo <= 0.0 && f_hi > 0.0) {
+                if has0 {
+                    out[i][0] = Some(f64::INFINITY);
+                }
+                if has1 {
+                    out[i][1] = Some(f64::INFINITY);
+                }
+            } else {
+                // Narrow initial bracket using -s (mid-8) and +s (mid+8).
+                let lo = if f_p <= 0.0 {
+                    mid + 8
+                } else if f_m <= 0.0 {
+                    mid - 8
+                } else {
+                    0
+                };
+                let hi = if f_m > 0.0 {
+                    mid - 8
+                } else if f_p > 0.0 {
+                    mid + 8
+                } else {
+                    n - 1
+                };
+                active.push((bi, lo, hi, has0, has1));
+            }
+        }
+        if !active.is_empty() {
+            let mut probe_pts = Vec::with_capacity(active.len());
+            let mut probe_f = Vec::with_capacity(active.len());
+            loop {
+                probe_pts.clear();
+                for &(bi, lo, hi, _, _) in &active {
+                    if hi - lo > 1 {
+                        let (i, d) = bsearch[bi];
+                        let m = (lo + hi) / 2;
+                        probe_pts.push(v3::add(pts[i], v3::scale(d, offsets[m] * s)));
+                    }
+                }
+                if probe_pts.is_empty() {
+                    break;
+                }
+                eval_points(t, ctx, &probe_pts, &mut probe_f);
+                let mut pf_idx = 0;
+                for item in &mut active {
+                    if item.2 - item.1 > 1 {
+                        let m = (item.1 + item.2) / 2;
+                        if probe_f[pf_idx] > 0.0 {
+                            item.2 = m;
+                        } else {
+                            item.1 = m;
+                        }
+                        pf_idx += 1;
+                    }
+                }
+            }
+            let cross_pts: Vec<V3> = active
+                .iter()
+                .map(|&(bi, _, hi, _, _)| {
+                    let (i, d) = bsearch[bi];
+                    v3::add(pts[i], v3::scale(d, offsets[hi] * s))
+                })
+                .collect();
+            let gc = eval_grads(t, ctx, &cross_pts);
+            for (&(bi, _, _, has0, has1), gc) in active.iter().zip(&gc) {
+                let (i, d) = bsearch[bi];
+                let recast = unit_normal(gc).and_then(|normal| {
+                    let (here, there) = (slope(&g[i]), slope(gc));
+                    let scaled = !(there <= SCALED * here && here <= SCALED * there);
+                    (scaled && v3::dot(normal, d).abs() < TURNED).then_some(normal)
+                });
+                if let Some(normal) = recast {
+                    lines.push(i);
+                    along.extend(offsets.iter().map(|&k| v3::add(pts[i], v3::scale(normal, k * s))));
+                } else {
+                    if has0 {
+                        out[i][0] = Some(f64::INFINITY);
+                    }
+                    if has1 {
+                        out[i][1] = Some(f64::INFINITY);
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return out;
+    }
+    let offsets = offsets_opt.expect("offsets initialized when lines non-empty");
+    let n = offsets.len();
+    let mid = offsets.iter().position(|&d| d == 0.0).expect("the centre");
+    let mut f = Vec::new();
+    if uncast == lines.len() {
+        eval_points(t, ctx, &along, &mut f);
+        clear_flush_zeros(shape, ctx, &along, &mut f, s);
+    } else {
+        // Recast rays pushed by `bsearch` may step outside the tight directional box `b`.
+        let mut rlo = [f64::INFINITY; 3];
+        let mut rhi = [f64::NEG_INFINITY; 3];
+        for p in &along[uncast * n..] {
+            for a in 0..3 {
+                rlo[a] = rlo[a].min(p[a]);
+                rhi[a] = rhi[a].max(p[a]);
+            }
+        }
+        let fits = (0..3).all(|a| rlo[a] >= b[a].lo && rhi[a] <= b[a].hi);
+        if fits {
+            eval_points(t, ctx, &along, &mut f);
+            clear_flush_zeros(shape, ctx, &along, &mut f, s);
+        } else {
+            if uncast > 0 {
+                eval_points(t, ctx, &along[..uncast * n], &mut f);
+                clear_flush_zeros(shape, ctx, &along[..uncast * n], &mut f, s);
+            }
+            let rb = std::array::from_fn(|a| interval::I::new(rlo[a], rhi[a]));
+            let t_recast = narrow_over(shape, local, ctx, rb);
+            let mut fr = Vec::new();
+            eval_points(&t_recast, ctx, &along[uncast * n..], &mut fr);
+            clear_flush_zeros(shape, ctx, &along[uncast * n..], &mut fr, s);
+            f.extend(fr);
+        }
+    }
+    // Off its zero a field that is not a distance turns its gradient where it scales; where the
+    // surface's normal at the crossing turns from the line by more than TURNED, recast the line along it.
+    if !box_unscaled && uncast > 0 {
+        let mut again: Vec<(usize, V3)> = Vec::new();
+        let at: Vec<(usize, V3)> = (0..uncast)
+            .filter_map(|j| {
+                let line = &f[j * n..(j + 1) * n];
+                let cross = (1..n).filter(|&k| (line[k - 1] > 0.0) != (line[k] > 0.0)).min_by_key(|&k| (k as i64 - mid as i64).abs());
+                cross.map(|k| (j, along[j * n + k]))
+            })
+            .collect();
+        if !at.is_empty() {
+            let gc = eval_grads(t, ctx, &at.iter().map(|x| x.1).collect::<Vec<V3>>());
+            for ((j, _), gc) in at.iter().zip(&gc) {
+                let Some(normal) = unit_normal(gc) else { continue };
+                let d = v3::direction(v3::sub(along[j * n + mid + 1], along[j * n + mid])).unwrap_or(normal);
+                let (here, there) = (slope(&g[lines[*j]]), slope(gc));
+                let scaled = !(there <= SCALED * here && here <= SCALED * there);
+                if scaled && v3::dot(normal, d).abs() < TURNED {
+                    again.push((*j, normal));
+                }
+            }
+        }
+        if !again.is_empty() {
+            let line_of = |j: usize, d: V3| -> Vec<V3> { offsets.iter().map(|&k| v3::add(pts[lines[j]], v3::scale(d, k * s))).collect() };
+            let pts2: Vec<V3> = again.iter().flat_map(|&(j, d)| line_of(j, d)).collect();
+            let mut rlo = [f64::INFINITY; 3];
+            let mut rhi = [f64::NEG_INFINITY; 3];
+            for p in &pts2 {
+                for a in 0..3 {
+                    rlo[a] = rlo[a].min(p[a]);
+                    rhi[a] = rhi[a].max(p[a]);
+                }
+            }
+            let t_recast;
+            let eval_t: &Tape = if (0..3).all(|a| rlo[a] >= b[a].lo && rhi[a] <= b[a].hi) {
+                t
+            } else {
+                let rb = std::array::from_fn(|a| interval::I::new(rlo[a], rhi[a]));
+                t_recast = narrow_over(shape, local, ctx, rb);
+                &t_recast
+            };
+            let mut f2 = Vec::new();
+            eval_points(eval_t, ctx, &pts2, &mut f2);
+            clear_flush_zeros(shape, ctx, &pts2, &mut f2, s);
+            for (q, &(j, _)) in again.iter().enumerate() {
+                f[j * n..(j + 1) * n].copy_from_slice(&f2[q * n..(q + 1) * n]);
+            }
+        }
+    }
+    for (j, &i) in lines.iter().enumerate() {
+        let line = &f[j * n..(j + 1) * n];
+        for (phase, chord) in out[i].iter_mut().enumerate() {
+            let of = |k: usize| (line[k] > 0.0) == (phase == 1);
+            let Some(at) = (0..=8).flat_map(|d| [mid - d, mid + d]).find(|&k| of(k)) else { continue };
+            let hi = (at..n).take_while(|&k| of(k)).last().expect("at");
+            let lo = (0..=at).rev().take_while(|&k| of(k)).last().expect("at");
+            let c = if lo == 0 || hi + 1 == n { f64::INFINITY } else { (offsets[hi + 1] - offsets[lo - 1]) * s };
+            *chord = Some(chord.map_or(c, |v: f64| v.min(c)));
+        }
+    }
+    out
+}
+
+/// A chord probe landing exactly on a flush cut's mouth reads 0.0 with air on both sides;
+/// treating 0.0 as material would read a zero-thickness foil and force spurious cell refinement.
+/// Use the full shape since this box can extend beyond the narrowed chord tape.
+/// Mark exact 0.0 as air only when a tiny box around the point is proved non-negative with
+/// zero-volume zeros (so a real solid face, a thin skin, or a `sqrt(max(0, box))` solid stays <= 0).
+fn clear_flush_zeros(tape: &Tape, ctx: &Ctx, pts: &[V3], vals: &mut [f64], s: f64) {
+    let e = (1e-6 * s).max(1e-9);
+    if !(e > 0.0 && e.is_finite()) {
+        return;
+    }
+    for (&p, v) in pts.iter().zip(vals.iter_mut()) {
+        if *v != 0.0 {
+            continue;
+        }
+        let b: [interval::I; 3] = p.map(|c| interval::I::new(c - e, c + e));
+        if b.iter().all(|x| x.is_finite() && x.lo < x.hi)
+            && ink_core::sign::none_inside_where_faces_meet(tape, ctx, b)
+            && tape.zeros_thin(&ink_core::eval::eval_interval_grad_every(tape, ctx, b))
+        {
+            *v = f64::MIN_POSITIVE;
+        }
+    }
+}
+
+fn narrow_over(shape: &Arc<Tape>, local: Option<&crate::octree::Local>, ctx: &Ctx, b: [interval::I; 3]) -> Arc<Tape> {
+    let base = local.map(|l| l.tape_over(&b));
+    let src = base.as_ref().unwrap_or(shape);
+    if src.len() <= 32 {
+        return src.clone();
+    }
+    thread_local! {
+        static CH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut ch = CH.try_with(std::cell::Cell::take).unwrap_or_default();
+    ch.clear();
+    ch.resize(src.len(), tape::BOTH);
+    eval_interval(src, ctx, b, Some(&mut ch));
+    let t = src.narrowed(&ch);
+    if ch.capacity() <= 65536 {
+        let _ = CH.try_with(|c| c.set(ch));
+    }
+    t
+}
+
+const TURNED: f64 = 0.985;
+const SCALED: f64 = 1.5;
+
+/// A trilinear cell cannot hold a feature thinner than THIN cells across: such cells are split.
+pub(crate) const THIN: f64 = 2.0;
+
+pub(crate) const MATERIAL: u8 = 1;
+pub(crate) const AIR: u8 = 2;
+pub(crate) const PROPERTY: u8 = 4;
+pub(crate) const PROPERTY_SHRINK: f64 = 1e-6;
+pub(crate) const PROPERTY_ROUNDING: f64 = 1e-9;
+pub(crate) const PROPERTY_STEEP: f64 = 8.0;
+pub(crate) const PROPERTY_UNSEEN: f64 = 0.01;
+
+/// Grid-convergence test on a property's ranges over boxes a quarter, half and whole cell wide:
+/// order clamped to [1, 2] so a step cannot read as a resolved smooth variation.
+pub fn variation_resolved(r: f64, r2: f64, r4: f64) -> bool {
+    if r4 == 0.0 {
+        return true;
+    }
+    let (d1, d2) = (r2 - r, r4 - r2);
+    let round = 1.0 + PROPERTY_ROUNDING;
+    if !(r.is_finite() && r2.is_finite() && r4.is_finite()) || d1 <= 0.0 || d2 <= d1 || d2 > 4.0 * d1 * round {
+        return false;
+    }
+    let p = (d2 / d1).log2().max(1.0);
+    r <= round * d1.max(1.25 * d1 / (2f64.powf(p) - 1.0))
+}
+
+pub(crate) fn thin_and_resolved(occ: &[(f64, V3, Cov)], chords: &[[Option<f64>; 2]], size: f64) -> [(u64, u64); 2] {
+    let mut out = [(0, 0); 2];
+    for (i, c) in chords.iter().enumerate() {
+        for (phase, (thin, resolved)) in out.iter_mut().enumerate() {
+            let centre = (occ[i].0 >= 0.5) == (phase == 0);
+            match c[phase] {
+                Some(c) if c < THIN * size => *thin |= 1 << i,
+                Some(_) if centre => *resolved |= 1 << i,
+                _ => {}
+            }
+        }
+    }
+    out
+}

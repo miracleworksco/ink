@@ -3,7 +3,8 @@ use super::following::{holds, rest};
 use super::forces::{Eval, forces, said};
 use super::linalg::modes_of;
 use super::masses::Sensitivity;
-use super::types::{Layout, Stepped};
+use super::sticking::{Holds, Settled, settle};
+use super::types::{Grip, Layout, Stepped};
 use super::{DEVIATION, PER_STEP, RESOLVE, UNRESOLVED};
 use crate::model::{Model, ROUNDING};
 use std::sync::Mutex;
@@ -29,9 +30,18 @@ pub(super) struct Progress {
     pub(super) resume: Option<f64>,
     pub(super) switches: usize,
     pub(super) inertia: Vec<f64>,
-    pub(super) fastest: Vec<f64>,
     pub(super) limited: bool,
     pub(super) sens: Option<Sensitivity>,
+    pub(super) grip: Vec<Grip>,
+    /// The grips are to settle past the last knot, these coordinates' speeds having turned back at it: the first
+    /// of them across the next step, the rest each across one more.
+    pub(super) due: Option<Vec<usize>>,
+    /// Those a step was cut short to reach the turn of, and how many times running.
+    pub(super) aimed: Vec<usize>,
+    pub(super) cuts: usize,
+    pub(super) sticks: usize,
+    /// What holds each held coordinate at the last knot, where it is read there under the grips that stand.
+    pub(super) holds: Option<Holds>,
 }
 
 pub struct Simulation {
@@ -41,9 +51,13 @@ pub struct Simulation {
     pub(super) progress: Mutex<Progress>,
 }
 
-pub(super) fn deriv(y: &[f64], acc: &[f64]) -> Vec<f64> {
-    let n = acc.len();
-    y[n..].iter().copied().chain(acc.iter().copied()).collect()
+pub(super) fn deriv(y: &[f64], ev: &Eval) -> Vec<f64> {
+    let n = ev.acc.len();
+    let mut rate: Vec<f64> = y[n..].iter().chain(&ev.acc).copied().collect();
+    for &(i, would) in &ev.watch {
+        (rate[i], rate[n + i]) = (0.0, would);
+    }
+    rate
 }
 
 impl Simulation {
@@ -116,7 +130,9 @@ impl Simulation {
         let n = lay.n();
         let mut y0: Vec<f64> = start.iter().map(|s| s.0).chain(lay.w.iter().map(|&j| d0[j])).collect();
         y0.extend(start.iter().map(|s| s.1).chain(lay.w.iter().map(|_| 0.0)));
-        let ev = forces(&model, &lay, t0, &y0[..n], &y0[n..], &vec![0.0; n]).map_err(|f| at_start(said(&model, t0, &y0[n..], f)))?;
+        let mut evaluations = 0;
+        let Settled { grip, ev, holds: held } =
+            settle(&model, &lay, t0, &y0[..n], &y0[n..], &vec![0.0; n], &mut evaluations, &[]).map_err(|f| at_start(said(&model, t0, &y0[n..], f)))?;
         let nw = lay.w.len();
         if nw > 0 {
             let m: Vec<Vec<f64>> = (0..nw).map(|a| (0..nw).map(|b| ev.mss[ns + a][ns + b]).collect()).collect();
@@ -137,25 +153,23 @@ impl Simulation {
                 }
             }
         }
-        let mut evaluations = 1;
         for i in 0..ns {
             let delta = 1e-7 * y0[i].abs().max(1.0);
             let mut q = y0[..n].to_vec();
             q[i] += delta;
             evaluations += 1;
-            if let Ok(e) = forces(&model, &lay, t0, &q, &y0[n..], &ev.acc) {
+            if let Ok(e) = forces(&model, &lay, &grip, t0, &q, &y0[n..], &ev.acc) {
                 let own = ((e.acc[i] - ev.acc[i]) / delta).abs().sqrt();
                 if own.is_finite() {
                     lay.own[i] = own.max(slowest);
                 }
             }
         }
-        let (sens, lost) = match Sensitivity::start(&model, &lay, t0, &y0, &ev, &still) {
+        let (sens, lost) = match Sensitivity::start(&model, &lay, &grip, t0, &y0, &ev, &still) {
             Ok(s) => (s, None),
             Err(why) => (None, Some((t0, why))),
         };
-        let f0 = deriv(&y0, &ev.acc);
-        let fastest = y0[n..].iter().map(|v| v.abs()).collect();
+        let f0 = deriv(&y0, &ev);
         let scale = (ns..n).map(|i| lay.gyration[i] * y0[i].abs()).fold(0.0, f64::max);
         let traj = Trajectory {
             t: vec![t0],
@@ -198,9 +212,14 @@ impl Simulation {
             resume: None,
             switches: 0,
             inertia,
-            fastest,
             limited: false,
             sens,
+            grip,
+            due: None,
+            aimed: Vec::new(),
+            cuts: 0,
+            sticks: 0,
+            holds: Some(held),
         };
         Ok(Simulation { model, lay, span, progress: Mutex::new(progress) })
     }

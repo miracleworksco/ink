@@ -19,6 +19,10 @@ fn run(at: &str, body: &str, answer: Option<(usize, &str)>, rel: &str) -> Vec<St
             problems.push(format!("{at}: `{line}` is run, but is not an ink command (mark the block not run)"));
             continue;
         };
+        if w.get(1).map(String::as_str) == Some("flow") && !has_vulkan_driver() {
+            eprintln!("skipped {at}: `{line}` (no Vulkan ICD on this host)");
+            continue;
+        }
         let r = dir.ink(&w[1..]).cwd(&dir).run();
         match serde_json::from_str::<Value>(&r.stdout) {
             Ok(d) if d["ok"] == true => last = Some(d),

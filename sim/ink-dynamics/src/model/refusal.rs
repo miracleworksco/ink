@@ -63,10 +63,14 @@ pub(crate) fn eased_margin(effort: f64, lo: f64, hi: f64, tol: f64) -> f64 {
 }
 
 impl Model {
-    pub fn blocked(&self, a: usize) -> Vec<&str> {
+    fn blocking_bodies(&self, a: usize) -> impl Iterator<Item = (&str, &str)> {
         let coupled = &self.actuators[a].coupled;
         // A compiled actuator's coupled coordinates already include their entire sets.
-        self.massless.iter().filter(|(_, _, along)| along.iter().any(|k| coupled.contains(k))).map(|(label, ..)| label.as_str()).collect()
+        self.massless.iter().filter(|(_, _, along)| along.iter().any(|k| coupled.contains(k))).map(|(label, def, _)| (label.as_str(), def.as_str()))
+    }
+
+    pub fn blocked(&self, a: usize) -> Vec<&str> {
+        self.blocking_bodies(a).map(|(label, _)| label).collect()
     }
 
     pub fn blocks_reaction(&self, r: usize) -> Vec<&str> {
@@ -86,6 +90,11 @@ impl Model {
     fn massless_in(&self, coords: &[usize]) -> Vec<&str> {
         let sets: Vec<usize> = coords.iter().map(|&k| self.sets[k]).collect();
         self.massless.iter().filter(|(_, _, along)| along.iter().any(|k| sets.contains(&self.sets[*k]))).map(|(label, ..)| label.as_str()).collect()
+    }
+
+    /// A coordinate needing zero effort at the sampled moments can still lack a drive.
+    pub(crate) fn undriven(&self, k: usize) -> bool {
+        self.coords[k].moves && self.actuators.iter().all(|a| matches!(a.along[k], Num::C(0.0)))
     }
 
     pub(super) fn needs_drive(&self, k: usize) -> bool {
@@ -109,16 +118,62 @@ impl Model {
         self.refusal_words(a, m, true)
     }
 
+    pub(crate) fn effort_check(&self, a: usize) -> crate::providers::EffortCheck {
+        let refusal = self.missing_mass(a);
+        let missing = refusal.as_ref().map(|_| {
+            let mut definitions: Vec<_> = self.blocking_bodies(a).map(|(_, def)| def.to_owned()).collect();
+            definitions.sort();
+            definitions.dedup();
+            ink_lang::MissingMass { actuator: self.actuators[a].path.clone(), definitions, hint: NO_MASS }
+        });
+        crate::providers::EffortCheck { refusal: refusal.or_else(|| self.left_out(a)), missing }
+    }
+
     pub fn missing_mass(&self, a: usize) -> Option<Refused> {
         let without = self.blocked(a);
         (!without.is_empty()).then(|| Refused::lacks(format!("these moving bodies have no mass: {}: {NO_MASS}", self.massless_said(&without))))
+    }
+
+    pub(crate) fn missing_installation(&self, uses: impl Fn(usize) -> bool) -> Option<Refused> {
+        let (belt, _) = self.couplings.iter().zip(&self.trains).find(|(c, train)| c.pretension.is_none() && uses(**train))?;
+        Some(Refused::lacks(format!("{} has unknown installed pretension: give the installed force per span", belt.name)))
+    }
+
+    // Dependence is structural. A stopped joint still holds a load, and a shaft on the
+    // same train can carry it even when the belt does not meet the motor directly.
+    pub(crate) fn missing_pretension(&self, coords: &[usize]) -> Option<Refused> {
+        self.missing_installation(|train| self.moving_trains(coords).any(|t| t == train))
+    }
+
+    pub(super) fn moving_trains(&self, coords: &[usize]) -> impl Iterator<Item = usize> {
+        let moves = move |c: &super::Coupled| c.moves(coords) || c.ends.iter().any(|e| e.dq.iter().any(|(k, _)| coords.contains(k)));
+        self.couplings.iter().zip(&self.trains).filter_map(move |(c, &t)| moves(c).then_some(t))
+    }
+
+    pub fn missing_reaction_pretension(&self, r: usize) -> Option<Refused> {
+        self.missing_installation(|train| self.trains.iter().enumerate().any(|(c, &t)| train == t && self.reaches(c, r)))
+    }
+
+    pub fn missing_effort_pretension(&self, a: usize) -> Option<Refused> {
+        self.missing_pretension(&self.actuators[a].coupled)
+    }
+
+    pub(crate) fn missing_effort_at(&self, a: usize, t: f64) -> Option<Refused> {
+        self.missing_mass(a).or_else(|| {
+            let missing = self.missing_effort_pretension(a)?;
+            Some(self.at(t).invalid_motion.as_deref().map(Refused::from).unwrap_or(missing))
+        })
+    }
+
+    fn missing_effort_data(&self, a: usize, m: &Moment) -> Option<Refused> {
+        self.missing_mass(a).or_else(|| self.missing_effort_pretension(a).map(|missing| m.invalid_motion.as_deref().map(Refused::from).unwrap_or(missing)))
     }
 
     pub fn refused(&self, a: usize, m: &Moment) -> Option<Refused> {
         if let Some(why) = &m.unsolved {
             return Some(Refused::from(why.clone()));
         }
-        if let Some(why) = self.missing_mass(a) {
+        if let Some(why) = self.missing_effort_data(a, m) {
             return Some(why);
         }
         self.refusal_words(a, m, false).map(|why| match self.left_out(a) {
@@ -128,6 +183,9 @@ impl Model {
     }
 
     pub fn effort_band(&self, a: usize, m: &Moment) -> f64 {
+        if self.missing_effort_pretension(a).is_some() {
+            return f64::INFINITY;
+        }
         if self.commanded(a) {
             return 0.0;
         }
@@ -200,7 +258,7 @@ impl Model {
             return Some(why.clone());
         }
         let act = &self.actuators[a];
-        if let Some(why) = self.missing_mass(a) {
+        if let Some(why) = self.missing_effort_data(a, m) {
             return Some(why.why);
         }
         if m.pm[a].iter().any(|p| !p.is_finite()) {
@@ -235,12 +293,43 @@ impl Model {
     }
 
     fn coupling_refusal(&self, coords: &[usize], m: &Moment, lossless: bool) -> Option<String> {
-        if m.lossless.is_empty() && m.coupling.is_none() {
+        if m.lossless.is_empty() && m.coupling.is_none() && m.coupling_refusals.iter().all(Option::is_none) {
             return None;
         }
+        // A refusal anywhere on a coupling's train reaches every effort through it (shafts, lossless belts,
+        // and lossless queries included): a failed component leaves no valid effort on that train, matching
+        // the standalone refusal when that train runs alone. Another train's refusal reaches none of these.
+        let on_train = |ci: usize| (0..self.couplings.len()).filter(|&cj| self.trains[cj] == self.trains[ci]).find_map(|cj| m.coupling_refusals.get(cj).and_then(Option::as_ref));
         for (ci, c) in self.couplings.iter().enumerate() {
+            if self.passes_whole(ci, m) {
+                continue;
+            }
+            // A torque-only coupling's ends turn as one (no loss), but still refuses invalid shaft geometry or motion
+            // whenever any coordinate moves either end (through its joint drive or its placement). So does a loop's
+            // closure whose parts do not move as one where it joins them: the effort is another mechanism's.
+            if c.joint() {
+                if c.moves(coords) || c.ends.iter().any(|e| e.dq.iter().any(|(k, _)| coords.contains(k))) {
+                    if let Some((_, why)) = m.joint_errors.iter().find(|(k, _)| *k == ci) {
+                        return Some(why.clone());
+                    }
+                    // All-refused rollback clears `joint_errors`, so the whole-mechanism refusal
+                    // reaches a joint-type coupling only through `m.coupling`.
+                    if let Some(why) = m.coupling.as_ref().or(on_train(ci)) {
+                        return Some(why.clone());
+                    }
+                }
+                continue;
+            }
             if !c.moves(coords) {
                 continue;
+            }
+            // The global `m.coupling` refuses regardless of efficiency or losslessness: a whole-mechanism
+            // failure (pre-partition, every component refused, `belts_off`) leaves no valid effort to
+            // report, even for the lossless pass where a unit-efficiency transmission would otherwise
+            // bypass loss discovery. Checked, with the train's own refusals, BEFORE the lossless `continue`
+            // so `refusal_lossless` does not publish an effort that reads from a torn-down train.
+            if let Some(why) = m.coupling.as_ref().or(on_train(ci)) {
+                return Some(format!("{} passes power along its coordinates, and its loss rests on its tensions, which are not found: {why}", c.name));
             }
             if m.lossless.contains(&ci) {
                 if lossless {
@@ -255,22 +344,34 @@ impl Model {
                     c.name
                 ));
             }
-            if let Some(why) = &m.coupling
-                && c.efficiency.as_ref().is_none_or(|(e, b)| {
-                    let ctx = Ctx::new(m.t, self.params.clone());
-                    e.at(&ctx) != 1.0 || b.at(&ctx) != 1.0
-                })
-            {
-                return Some(format!("{} passes power along its coordinates, and its loss rests on its tensions, which are not found: {why}", c.name));
-            }
         }
         None
+    }
+
+    /// Whether every coupling on `ci`'s train passes power whole (a joint, or an efficiency of exactly 1 both ways) and every
+    /// refusal on it is only how lines in parallel share a tension every one-way line can take (`Moment::shared`): the
+    /// power each coordinate puts in is then what reaches the others, however the lines share it, so its efforts are found.
+    fn passes_whole(&self, ci: usize, m: &Moment) -> bool {
+        let ctx = Ctx::new(m.t, self.params.clone());
+        let mut on_train = (0..self.couplings.len()).filter(|&cj| self.trains[cj] == self.trains[ci]);
+        let mut refused = false;
+        let whole = on_train.all(|cj| {
+            let c = &self.couplings[cj];
+            let lossless = c.joint() || c.efficiency.as_ref().is_some_and(|(e, b)| e.at(&ctx) == 1.0 && b.at(&ctx) == 1.0);
+            let own = m.coupling.is_some() || m.coupling_refusals.get(cj).is_some_and(Option::is_some) || m.joint_errors.iter().any(|(k, _)| *k == cj);
+            refused |= own;
+            lossless && (!own || m.shared.get(cj).copied().unwrap_or(false))
+        });
+        whole && refused
     }
 
     pub(crate) fn forward_refusal(&self, m: &Moment) -> Option<String> {
         let sims: Vec<usize> = self.simulated.iter().map(|s| s.0).collect();
         if let Some(why) = self.coupling_refusal(&sims, m, false) {
             return Some(why);
+        }
+        if let Some(why) = self.missing_pretension(&sims) {
+            return Some(why.why);
         }
         let ctx = Ctx::new(m.t, self.params.clone());
         if !self.unseparated.is_empty() && self.couplings.iter().any(|c| c.moves(&sims) && c.efficiency.as_ref().is_some_and(|(e, b)| e.at(&ctx) != 1.0 || b.at(&ctx) != 1.0)) {
@@ -300,7 +401,7 @@ impl Model {
         if let Some(why) = &m.unsolved {
             return Some(Refused::from(why.clone()));
         }
-        if let Some(why) = self.static_refusal(r) {
+        if let Some(why) = self.static_refusal(r).or_else(|| self.missing_reaction_pretension(r).map(|missing| m.invalid_motion.as_deref().map(Refused::from).unwrap_or(missing))) {
             return Some(why);
         }
         let (re, why) = (&self.reactions[r], self.reaction_words(r, m, lossless)?);
@@ -322,8 +423,10 @@ impl Model {
             return Some(format!(
                 "it is not the load where {} meets the rest: {} moves with it and is not on it, and nothing says what joins them, so the push between them \
                  is not known (moves_with). Put what it moves on its frame, (instance NAME CHILD (frame-of ITS-PART FRAME)): a drum on a motor's shaft is \
-                 (frame-of motor shaft), not a joint of its own. Or relate the two by a coupling, one line: (relate A B KIND), KIND std's (cord R) for \
-                 what hangs from a drum, (belt-span ...), (lead-screw LEAD), a gear mesh",
+                 (frame-of motor shaft). Or relate the two by a coupling: (relate A B KIND), KIND std's (cord R) for what hangs from a drum, \
+                 (belt-span ...), (lead-screw LEAD), a gear mesh, a shaft coupling (torque-only lines, (vec \"torque\" P U)) for a shaft turning \
+                 on its own joint and bearings, coaxial with what turns it, or a pinned link or a pin closing a loop (a link's lines, \
+                 (vec \"link\" P U), which push as they pull: docs/DYNAMICS.md, Loops)",
                 re.path,
                 re.moves_with.join(", ")
             ));
@@ -368,6 +471,10 @@ impl Model {
         self.tension_refusal_in(m, &[self.trains[c]])
     }
 
+    pub(super) fn reaction_tensions_refused(&self, r: usize, m: &Moment) -> bool {
+        m.tensions.is_empty() || self.tension_refusal_in(m, &self.trains_reaching(r)).is_some()
+    }
+
     pub fn tension_refusal_strict(&self, m: &Moment, c: usize) -> Option<String> {
         self.tension_refusal(m, c).or_else(|| self.loss_unknown(m, &[self.trains[c]]))
     }
@@ -379,6 +486,10 @@ impl Model {
     pub fn reaction_loss_unknown(&self, r: usize, m: &Moment) -> Option<String> {
         let trains = self.trains_reaching(r);
         self.loss_unknown(m, &trains)
+    }
+
+    pub(crate) fn train_reaches(&self, r: usize) -> bool {
+        (0..self.couplings.len()).any(|c| self.reaches(c, r))
     }
 
     fn loss_unknown(&self, m: &Moment, trains: &[usize]) -> Option<String> {
@@ -394,7 +505,17 @@ impl Model {
     }
 
     fn tension_refusal_in(&self, m: &Moment, trains: &[usize]) -> Option<String> {
-        if let Some(why) = m.unsolved.as_ref().or(m.coupling.as_ref()) {
+        if let Some(why) = m.unsolved.as_ref().or(m.invalid_motion.as_ref()) {
+            return Some(why.clone());
+        }
+        // A per-coupling refusal that falls in one of these trains answers first: a healthy independent train
+        // alongside leaves its own slot at `None`. The global `m.coupling` is the unconditional fallback for
+        // whole-mechanism failures (pre-partition, belts_off, every component refused); it is safe because
+        // partial component failures never set `m.coupling` any more (couplings.rs:couple), so a healthy
+        // independent train cannot be poisoned by an unrelated refusal.
+        let scoped =
+            self.couplings.iter().enumerate().filter(|(ci, _)| trains.contains(&self.trains[*ci])).find_map(|(ci, _)| m.coupling_refusals.get(ci).and_then(Option::as_ref));
+        if let Some(why) = scoped.or(m.coupling.as_ref()) {
             return Some(why.clone());
         }
         let mut without: Vec<&str> = Vec::new();
@@ -432,7 +553,7 @@ impl Model {
         (0..self.couplings.len()).filter(|&c| self.reaches(c, r)).map(|c| self.trains[c]).collect()
     }
 
-    fn train_balances<'a>(&'a self, trains: &'a [usize]) -> impl Iterator<Item = &'a super::Balancing> {
+    pub(super) fn train_balances<'a>(&'a self, trains: &'a [usize]) -> impl Iterator<Item = &'a super::Balancing> {
         self.balances.iter().filter(|b| (0..self.couplings.len()).any(|c| self.couplings[c].side[b.reaction] != 0 && trains.contains(&self.trains[c])))
     }
 

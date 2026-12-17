@@ -78,10 +78,10 @@
 
 ; The impeller clears the frame by 0.9 mm or more as it turns: the tips
 ; the bore by 2 mm, the hub's foot the motor mount by about 1.
-; It holds at each of the 17 moments read. Over the motion the frame is
-; asked member by member (ring, flanges, corners, mount, struts: each clear
-; of the turning impeller), all but the last smooth union's blend where it
-; adds material, whose search reads the whole frame and ends at its limit
-; of boxes; so the answer is not settled, not a yes from the moments.
-; expect-status: runs-clear unknown
+; Proven over the motion, not only at the 17 moments read: the impeller
+; repeats every seventh of a turn (its blades' fold, read at the blade
+; count's value), so one blade's turn stands for the whole of it, and the
+; two shapes are asked member by member (hub and blades against ring,
+; flanges, corners, mount and struts), each smooth union's blend a member
+; of its own that contains what the blend adds.
 (require runs-clear (clearance (shape-of root/impeller) (shape-of root/frame) 0.9))

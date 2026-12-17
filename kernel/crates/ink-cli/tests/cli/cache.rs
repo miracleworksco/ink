@@ -44,3 +44,27 @@ fn an_answer_one_program_computed_is_cached_for_another_built_from_the_same_code
         assert_eq!(cached(&answer), all(true), "{}", pretty(&answer));
     }
 }
+
+#[test]
+fn doctor_cache_override_populates_and_reuses_the_diagnosed_directory() {
+    let s = Scratch::new("doctor-override");
+    let model = s.model("part.ink", MODEL);
+    // A file in the way also blocks writes when the test runs as root.
+    let blocked = s.model("home/.cache", "");
+    let cache = s.path("persistent");
+    let run =
+        |cmd: [&str; 2]| s.ink(cmd).env("HOME", s.path("home")).env("XDG_CACHE_HOME", &blocked).env_remove("LOCALAPPDATA").env_remove("INK_NO_CACHE").env_remove("INK_CACHE_DIR");
+    let dirs = |v: Value| v["checks"].as_array().unwrap().iter().find(|c| c["id"] == "writable_dirs").unwrap().clone();
+    let bad = dirs(run(["doctor", "--json"]).run().json());
+    assert_eq!(bad["status"], "fail");
+    assert!(bad["fix"].as_str().unwrap().contains("INK_CACHE_DIR"));
+    let good = dirs(run(["doctor", "--json"]).env("INK_CACHE_DIR", &cache).run().json());
+    assert_eq!(good["status"], "pass");
+    assert_eq!(good["details"]["cache_dir"], cache);
+    let claims = || cached(&run(["require", &model]).env("INK_CACHE_DIR", &cache).ok());
+    let cold = claims();
+    assert_eq!(cold.len(), 4);
+    assert!(cold.values().all(|hit| !hit));
+    assert!(std::fs::read_dir(&cache).unwrap().flatten().any(|e| e.path().is_dir() && std::fs::read_dir(e.path()).unwrap().flatten().any(|f| f.path().is_file())));
+    assert_eq!(claims(), cold.keys().map(|k| (k.clone(), true)).collect());
+}

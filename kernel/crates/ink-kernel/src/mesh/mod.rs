@@ -9,13 +9,14 @@ mod flat;
 pub mod printability;
 mod proof;
 mod report;
+mod samples;
 mod search;
 mod solid;
 
 #[cfg(test)]
 mod tests;
 
-pub use analysis::{Analysis, Mesh, Shell, analyze, find};
+pub use analysis::{Analysis, Mesh, Shell, analyze, edge_counts, find};
 pub use build::{mesh, mesh_checked, mesh_in_time, mesh_whole};
 pub use flat::Even;
 pub use report::{BRICK_TRIANGLES, Limit, MAX_REGIONS, Region, Unresolved};

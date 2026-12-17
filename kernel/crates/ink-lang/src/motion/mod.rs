@@ -9,26 +9,44 @@ use ink_core::interval;
 use ink_core::tape::Tape;
 pub use ink_kernel::motion::{MAX_STEPS, Motion};
 use ink_kernel::rigid::{Isometry, TurnBounds};
+pub use knots::{playback_events, playback_knots};
 
 mod asked;
+mod belts;
+mod blend;
 mod boxes;
+mod carried_turn;
 mod clock;
+mod combined;
+mod drives;
 mod framed;
 mod frames;
+mod knots;
 mod over;
 mod pivots;
+pub(crate) mod riding;
+mod rollers;
 mod sampling;
 mod search;
+mod sockets;
 mod span;
+mod stair;
 mod turning;
 
 pub use asked::*;
+use blend::*;
 pub use boxes::*;
+pub(crate) use carried_turn::carried_turn;
 pub use clock::*;
+pub(crate) use combined::value_range;
+use combined::*;
+use drives::*;
 pub(crate) use framed::*;
+pub(crate) use frames::split_turn;
 use frames::*;
 pub use over::*;
 use pivots::*;
+pub use riding::{Carried, carried};
 pub use sampling::*;
 pub(crate) use search::*;
 pub(crate) use span::*;
@@ -36,3 +54,5 @@ use turning::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unsound;

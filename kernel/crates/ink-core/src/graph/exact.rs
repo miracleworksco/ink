@@ -1,4 +1,4 @@
-use super::{BinOp, Fingerprint, Graph, Key, Node, NodeId, UnOp, bin_f64, exact_bin, exact_un, un_f64};
+use super::{BinOp, EXACT, Fingerprint, Graph, Node, NodeId, OWNED, REAL, UnOp, bin_f64, exact_bin, exact_un, un_f64};
 use crate::exact::{Exact, Ratio};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -8,8 +8,19 @@ pub(super) struct RealConstant {
 }
 
 impl Graph {
+    fn real_of(&self, n: NodeId) -> Option<RealConstant> {
+        if self.flagged(n, REAL) { self.reals.get(&n).copied() } else { None }
+    }
+
+    /// Moving a constant next to a parameter can recover a fraction that was
+    /// rounded in a static expression. Guard changes of coordinates that rely
+    /// on retaining the same coefficients on both sides of that rewrite.
+    pub fn motion_sensitive_fractions(&self, roots: &[NodeId]) -> bool {
+        self.reachable(roots).into_iter().any(|n| self.has_folded_fraction(self.numeric(n)))
+    }
+
     pub(super) fn has_folded_fraction(&self, a: NodeId) -> bool {
-        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, folded_ratio: true }) = self.reals.get(&a).copied() else {
+        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, folded_ratio: true }) = self.real_of(a) else {
             return false;
         };
         let whole = |x| Ratio::of_f64(x as f64).is_some_and(|r| r.n == x && r.d == 1);
@@ -20,7 +31,7 @@ impl Graph {
         if !self.has_folded_fraction(a) {
             return a;
         }
-        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, .. }) = self.reals.get(&a).copied() else { return a };
+        let Some(RealConstant { exact: Exact { ratio: Some(Ratio { n, d }), .. }, .. }) = self.real_of(a) else { return a };
         let (n, d) = (self.number(n as f64), self.number(d as f64));
         let n = self.real(n);
         self.intern(Node::Bin(BinOp::Div, n, d))
@@ -28,13 +39,13 @@ impl Graph {
 
     // Written decimal literals retain their float values; only folded fractions recover for motion.
     pub(super) fn motion_fraction(&mut self, a: NodeId, other: NodeId) -> NodeId {
-        if !self.has_folded_fraction(a) || self.fixed[other as usize] || !self.value_depends_on(other, |var| matches!(var, super::Var::T | super::Var::Param(_))) {
+        if !self.has_folded_fraction(a) || self.fixed_scalar(other) || !self.value_depends_on(other, |var| matches!(var, super::Var::T | super::Var::Param(_))) {
             return a;
         }
         self.recover_folded_fraction(a)
     }
     pub fn real(&mut self, a: NodeId) -> NodeId {
-        if self.fixed[a as usize] { self.intern(Node::Real(a)) } else { a }
+        if self.fixed_scalar(a) { self.intern(Node::Real(a)) } else { a }
     }
 
     /// `id` hashes what defines the exact number, never its bounds (two can round
@@ -114,8 +125,8 @@ impl Graph {
         };
         let coefficient = match bound.lo == bound.hi && (symbolic(a) || symbolic(b)) {
             true => {
-                let (l, h, c) = (self.constant(value), self.constant(value), self.constant(value));
-                self.intern(Node::Within(l, h, c, id))
+                let c = self.constant(value);
+                self.intern(Node::Within(c, c, c, id))
             }
             false => self.within(bound.lo, bound.hi, value, id),
         };
@@ -158,7 +169,7 @@ impl Graph {
         {
             return self.folded(v, &[a, b], &[x, y], matches!(op, BinOp::Mul | BinOp::Div | BinOp::Pow | BinOp::Emax));
         }
-        if !self.fixed[a as usize] || !self.fixed[b as usize] {
+        if !self.fixed_scalar(a) || !self.fixed_scalar(b) {
             return self.bin_value(op, a, b);
         }
         // Leave a literal identity (0 times a parameter) available to the simplifier.
@@ -172,8 +183,12 @@ impl Graph {
 
     pub(super) fn exact_number(&mut self, v: f64) -> NodeId {
         let v = if v == 0.0 { 0.0 } else { v };
-        let id = self.intern_keyed(Node::Const(v), Key::Exact(v.to_bits()));
-        self.exact.insert(id);
+        if let Some(&id) = self.exact_index.get(&v.to_bits()) {
+            return id;
+        }
+        let id = self.push_node(Node::Const(v));
+        self.exact_index.insert(v.to_bits(), id);
+        self.flags[id as usize] |= EXACT;
         id
     }
 
@@ -183,25 +198,26 @@ impl Graph {
     }
 
     fn intern_real_constant(&mut self, plain: NodeId, real: RealConstant) -> NodeId {
-        use std::hash::{Hash, Hasher};
+        use std::hash::BuildHasher;
         let RealConstant { exact: e, folded_ratio } = real;
         let v = self.constant_value(plain).expect("a constant");
-        if (e.band.lo == v && e.band.hi == v) || (e.ratio.is_some() && e.ratio == crate::exact::Ratio::of_f64(v)) {
+        if (e.band.lo == v && e.band.hi == v) || (e.ratio.is_some() && e.ratio == Ratio::of_f64(v)) {
             return plain;
         }
-        let owned = self.owned.contains(&plain);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (v.to_bits(), e.ratio.map(|r| (r.n, r.d)), e.band.lo.to_bits(), e.band.hi.to_bits(), folded_ratio).hash(&mut h);
-        let mut key = h.finish();
+        let owned = self.flagged(plain, OWNED);
+        // Only the index reads the key: any hash finds the one constant.
+        let mut key = rustc_hash::FxBuildHasher.hash_one((v.to_bits(), e.ratio.map(|r| (r.n, r.d)), e.band.lo.to_bits(), e.band.hi.to_bits(), folded_ratio));
         loop {
-            match self.index.get(&Key::Inexact(key)).copied() {
-                Some(n) if self.constant_value(n).map(f64::to_bits) == Some(v.to_bits()) && self.reals.get(&n) == Some(&real) => return n,
+            match self.inexact_index.get(&key).copied() {
+                Some(n) if self.constant_value(n).map(f64::to_bits) == Some(v.to_bits()) && self.real_of(n) == Some(real) => return n,
                 Some(_) => key = key.wrapping_add(1),
                 None => {
-                    let n = self.intern_keyed(Node::Const(if v == 0.0 { 0.0 } else { v }), Key::Inexact(key));
+                    let n = self.push_node(Node::Const(if v == 0.0 { 0.0 } else { v }));
+                    self.inexact_index.insert(key, n);
                     self.reals.insert(n, real);
+                    self.flags[n as usize] |= REAL;
                     if owned {
-                        self.owned.insert(n);
+                        self.flags[n as usize] |= OWNED;
                     }
                     return n;
                 }
@@ -211,14 +227,14 @@ impl Graph {
 
     pub fn real_value(&self, n: NodeId) -> Option<Exact> {
         let v = self.constant_value(n)?;
-        Some(match self.reals.get(&n) {
+        Some(match self.real_of(n) {
             Some(real) => real.exact,
             None => Exact { ratio: Ratio::of_f64(v), band: crate::interval::I::point(v) },
         })
     }
 
     pub(super) fn fold_real(&mut self, plain: NodeId, op: Result<UnOp, BinOp>, args: &[NodeId]) -> Option<NodeId> {
-        let v = self.constant_value(plain)?;
+        self.constant_value(plain)?;
         let (a, b) = (self.real_value(args[0])?, args.get(1).and_then(|&b| self.real_value(b)));
         let ratio = match (op, b) {
             (Err(BinOp::Add), Some(b)) => a.ratio.zip(b.ratio).and_then(|(x, y)| x.plus(y)),
@@ -234,15 +250,12 @@ impl Graph {
             (None, Err(o), Some(b)) => Exact { ratio: None, band: crate::interval::bin(o, a.band, b.band).0 },
             _ => return None,
         };
-        if (e.band.lo == v && e.band.hi == v) || (e.ratio.is_some() && e.ratio == crate::exact::Ratio::of_f64(v)) {
-            return None;
-        }
-        let folded_ratio = ratio.is_some() && args.iter().all(|n| self.reals.get(n).is_none_or(|real| real.folded_ratio));
+        let folded_ratio = ratio.is_some() && args.iter().all(|&n| self.real_of(n).is_none_or(|real| real.folded_ratio));
         Some(self.intern_real_constant(plain, RealConstant { exact: e, folded_ratio }))
     }
 
     pub fn is_exact(&self, n: NodeId) -> bool {
-        self.exact.contains(&n)
+        self.flagged(n, EXACT)
     }
 
     pub(super) fn exact_band(&mut self, b: crate::interval::I, v: f64, made: Node) -> Option<NodeId> {

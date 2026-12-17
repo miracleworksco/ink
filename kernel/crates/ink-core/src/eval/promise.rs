@@ -10,13 +10,23 @@ use crate::tape::{Op, Tape};
 pub(super) struct Frames {
     pub(super) widths: Vec<f64>,
     values: Option<PromiseMemo>,
-    promises_ok: Option<bool>,
+    promises_ok: Checked,
+}
+
+/// What a pass over one `(tape, ctx)` has found of its promises.
+#[derive(Default)]
+pub(super) struct Checked {
+    /// `all_non_leaping_real`.
+    all_real: Option<bool>,
+    /// Whether the context is the one the tape's promises were first asked in: what the tape keeps
+    /// is this pass's.
+    asked: Option<bool>,
 }
 
 impl Drop for Frames {
     fn drop(&mut self) {
         if let Some(mut values) = self.values.take() {
-            let bytes = (values.at.bounds.capacity() + values.over.bounds.capacity()) * std::mem::size_of::<I>();
+            let bytes = (values.at.bounds.capacity() + values.over.bounds.capacity()) * size_of::<I>();
             if bytes <= 8 << 20 {
                 values.at.read.fill(false);
                 values.over.read.fill(false);
@@ -93,10 +103,13 @@ pub(super) fn promised(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3], frames: &mut
         return None;
     }
     let over = coords.map(|j| values.over.read(tape, ctx, b, j, &mut values.walk));
-    let at = coords.map(|j| values.at.read(tape, ctx, centre, j, &mut values.walk));
-    let d = interval::norm(std::array::from_fn(|j| interval::mag(sub_o(over[j], at[j]))));
+    // A point is its own centre: what is read at it is read over it, once.
+    let PromiseMemo { over: all, at, walk } = values;
+    let at = if (0..3).all(|j| [b[j].hi, centre[j].lo].iter().all(|x| x.to_bits() == b[j].lo.to_bits())) { all } else { at };
+    let middle = coords.map(|j| at.read(tape, ctx, centre, j, walk));
+    let d = interval::norm(std::array::from_fn(|j| interval::mag(sub_o(over[j], middle[j]))));
     let r = interval::mul_up(k.hi, d);
-    let f = add_o(values.at.read(tape, ctx, centre, ins.a, &mut values.walk), I::new(-r, r));
+    let f = add_o(at.read(tape, ctx, centre, ins.a, walk), I::new(-r, r));
     f.is_finite().then_some(f)
 }
 
@@ -110,16 +123,23 @@ fn cone_ins(tape: &Tape, ctx: &Ctx, j: u32, ins: &crate::tape::Ins, s: &[I], b: 
 /// Fast check across a pass over one `(tape, ctx)`: when no promise cone contains a
 /// dynamic op (`Select`, `Grid`, `Read`, `CornerReach`), every non-spatial value in
 /// every non-leaping promise cone is verified once; if all are finite and defined,
-/// every non-leaping promise in the tape holds.
-pub(super) fn promise_valid_cached(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3], cache: &mut Option<bool>) -> bool {
+/// every non-leaping promise in the tape holds. Else a promise that holds over every box
+/// (`promise_valid_everywhere`) holds over this one. Neither answer reads the box, so the tape keeps
+/// both for the first context that asks.
+pub(super) fn promise_valid_cached(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3], cache: &mut Checked) -> bool {
     if tape.promise_leaps(i) {
         return false;
     }
     if tape.promise_always_real(i) {
         return true;
     }
-    let all_ok = *cache.get_or_insert_with(|| all_non_leaping_real(tape, ctx));
-    if all_ok {
+    let kept = *cache.asked.get_or_insert_with(|| tape.promises_asked(ctx).same(ctx));
+    let all_real = || all_non_leaping_real(tape, ctx);
+    if *cache.all_real.get_or_insert_with(|| if kept { tape.promises_all_real(all_real) } else { all_real() }) {
+        return true;
+    }
+    let p = tape.promise(i);
+    if kept && *p.everywhere.get_or_init(|| promise_valid_everywhere(tape, ctx, i, p)) {
         return true;
     }
     promise_valid(tape, ctx, i, b)
@@ -133,11 +153,7 @@ fn all_non_leaping_real(tape: &Tape, ctx: &Ctx) -> bool {
         return true;
     }
     let b = [I::point(0.0); 3];
-    let (mut s, mut f) = PROMISE_SLOTS.with(std::cell::Cell::take);
-    if s.len() < tape.ssa.len() {
-        s.resize(tape.ssa.len(), I::point(0.0));
-        f.resize(tape.ssa.len(), 0);
-    }
+    let (mut s, mut f) = take_slots(tape.ssa.len());
     let mut ok = true;
     for &j in check {
         let j = j as usize;
@@ -156,7 +172,7 @@ fn all_non_leaping_real(tape: &Tape, ctx: &Ctx) -> bool {
 }
 
 /// Every bound that trusts a promise asks this.
-pub(super) fn promise_valid(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool {
+pub fn promise_valid(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool {
     // k read at the frame's image bounds no slope along a way that leaves it.
     if tape.promise_leaps(i) {
         return false;
@@ -165,13 +181,7 @@ pub(super) fn promise_valid(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool
         return true;
     }
     let p = tape.promise(i);
-    // Taken out of the thread's scratch while in use: a nested call takes an empty
-    // one.
-    let (mut s, mut f) = PROMISE_SLOTS.with(std::cell::Cell::take);
-    if s.len() < tape.ssa.len() {
-        s.resize(tape.ssa.len(), I::point(0.0));
-        f.resize(tape.ssa.len(), 0);
-    }
+    let (mut s, mut f) = take_slots(tape.ssa.len());
     for (n, &j) in p.ins.iter().enumerate() {
         let ins = tape.ssa[j as usize];
         let j = j as usize;
@@ -187,8 +197,43 @@ pub(super) fn promise_valid(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool
     holds
 }
 
+/// `promise_valid` for every box at once: a select on a condition that reads space is taken both ways.
+/// Whether a value reads space is the same in each box, a value that does not is the same number in
+/// each, and a box's select keeps one branch's flags or both: what holds here holds in every box.
+fn promise_valid_everywhere(tape: &Tape, ctx: &Ctx, i: usize, p: &crate::tape::Promise) -> bool {
+    let (mut s, mut f) = take_slots(tape.ssa.len());
+    // No value bounded here reads it.
+    let b = [I::point(0.0); 3];
+    for &j in &p.ins {
+        let ins = tape.ssa[j as usize];
+        let j = j as usize;
+        s[j] = I::point(0.0);
+        let both = matches!(ins.op, Op::Select) && f[ins.a as usize] & SPATIAL != 0;
+        let flags = |s: &[I], f: &[u8], v: I| if both { f[ins.a as usize] | f[ins.b as usize] | f[ins.c as usize] } else { real_flags(&ins, |k| s[k as usize], f, v) };
+        if flags(&s, &f, I::point(0.0)) & SPATIAL == 0 {
+            s[j] = cone_ins(tape, ctx, j as u32, &ins, &s, b);
+        }
+        f[j] = flags(&s, &f, s[j]);
+    }
+    let ins = tape.ssa[i];
+    let holds = (f[ins.a as usize] | f[ins.b as usize] | f[ins.c as usize]) & UNREAL == 0;
+    PROMISE_SLOTS.with(|c| c.set((s, f)));
+    holds
+}
+
 thread_local! {
     static PROMISE_SLOTS: std::cell::Cell<(Vec<I>, Vec<u8>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+/// Taken out of the thread's scratch while in use: a nested call takes an empty
+/// one.
+fn take_slots(n: usize) -> (Vec<I>, Vec<u8>) {
+    let (mut s, mut f) = PROMISE_SLOTS.with(std::cell::Cell::take);
+    if s.len() < n {
+        s.resize(n, I::point(0.0));
+        f.resize(n, 0);
+    }
+    (s, f)
 }
 
 // `real_flags`: the value reads x, y or z; or, in space alone, it is not the
@@ -238,6 +283,35 @@ mod tests {
     use super::*;
     use crate::graph::{BinOp, Graph, UnOp};
 
+    /// k = 1 + 1 / p where x < 0 and 2 elsewhere: at p = 0 the promise holds only over boxes right of
+    /// x = 0. Found not to hold everywhere, it is still asked box by box; found to hold everywhere at
+    /// p = 2, it is not taken to hold in another context.
+    #[test]
+    fn a_promise_found_to_hold_everywhere_is_one_that_holds_in_each_box() {
+        let mut g = Graph::new();
+        let (x, p) = (g.var(Var::X), g.var(Var::Param(0)));
+        let (one, two) = (g.constant(1.0), g.constant(2.0));
+        let over = g.bin(BinOp::Div, one, p);
+        let steep = g.add(one, over);
+        let k = g.select(x, steep, two);
+        let lip = g.lipschitz(x, k);
+        let tape = Tape::new(&g, lip);
+        let i = tape.ssa.iter().position(|ins| matches!(ins.op, Op::Lipschitz)).expect("a promise");
+        let boxes = [I::new(-2.0, -1.0), I::new(-1.0, 1.0), I::new(1.0, 2.0), I::point(0.0)].map(|x| [x, I::point(0.0), I::point(0.0)]);
+        for (first, then) in [(2.0, 0.0), (0.0, 2.0)] {
+            let tape = tape.clone();
+            for (val, right_only) in [(first, first == 0.0), (then, then == 0.0), (first, first == 0.0)] {
+                let ctx = Ctx::new(0.0, vec![val]);
+                assert_eq!(promise_valid_everywhere(&tape, &ctx, i, tape.promise(i)), !right_only);
+                for b in boxes {
+                    let direct = promise_valid(&tape, &ctx, i, b);
+                    assert_eq!(direct, !right_only || b[0].lo >= 0.0, "p = {val} over {:?}", b[0]);
+                    assert_eq!(promise_valid_cached(&tape, &ctx, i, b, &mut Checked::default()), direct, "p = {val} over {:?}", b[0]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn cached_promise_validity_matches_direct_check() {
         let mut g = Graph::new();
@@ -256,7 +330,7 @@ mod tests {
         let b = [I::new(-1.0, 1.0), I::new(-1.0, 1.0), I::new(-1.0, 1.0)];
         for val in [2.0, 0.0, f64::INFINITY] {
             let ctx = Ctx::new(0.0, vec![val]);
-            let mut cache = None;
+            let mut cache = Checked::default();
             let cached_a = promise_valid_cached(&tape, &ctx, lip_idx, b, &mut cache);
             let cached_b = promise_valid_cached(&tape, &ctx, lip_idx, b, &mut cache);
             let direct = promise_valid(&tape, &ctx, lip_idx, b);

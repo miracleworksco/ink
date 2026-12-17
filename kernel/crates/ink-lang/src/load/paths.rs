@@ -1,0 +1,284 @@
+use super::*;
+
+thread_local! {
+    static GIVEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Within a load (`ImportDirs`): its `import_dirs`, read once, and each real path found
+    /// (`canonical`), so its every import asks the file system for neither again.
+    static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Loading {
+    dirs: std::rc::Rc<[PathBuf]>,
+    /// `canonical` of each path asked.
+    canonical: HashMap<PathBuf, PathBuf>,
+    /// `real_dir` of each directory asked: none where it has no real path.
+    real: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\C:\...`, `\\?\UNC\server\share`,
+/// and forward-slash variants `//?/C:/...`, `//?/UNC/...`) while leaving normal paths intact.
+pub fn strip_verbatim_str(raw: &str) -> String {
+    let is_drive = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    for (prefix, unc, out_unc) in [(r"\\?\", r"UNC\", r"\\"), ("//?/", "UNC/", "//")] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(unc) {
+                return format!("{out_unc}{}", &rest[4..]);
+            }
+            if is_drive(rest) {
+                return rest.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Returns `path` with any Windows `\\?\` verbatim prefix removed.
+pub fn clean_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) => PathBuf::from(strip_verbatim_str(s)),
+        None => path.to_path_buf(),
+    }
+}
+
+fn push_unique_dir(out: &mut Vec<PathBuf>, d: PathBuf, clean: bool) {
+    if d.is_dir() {
+        let c = d.canonicalize().unwrap_or(d);
+        let c = if clean { clean_path(&c) } else { c };
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+}
+
+/// Directories imports may resolve against for a file or project directory `path`:
+/// `import_dirs()` (`INK_PATH` or auto-discovered catalog roots) first, then ancestor
+/// directories holding a `parts/` or `catalog/parts/` catalog.
+pub fn import_dirs_for(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for d in import_dirs() {
+        push_unique_dir(&mut dirs, d, true);
+    }
+    let start = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    for a in start.ancestors() {
+        if a.join("parts").is_dir() {
+            push_unique_dir(&mut dirs, a.to_path_buf(), true);
+        }
+        if a.join("catalog").join("parts").is_dir() {
+            push_unique_dir(&mut dirs, a.join("catalog"), true);
+        }
+    }
+    dirs
+}
+
+/// Counts `.ink` files beneath `root`, stopping after scanning `limit` directory entries.
+/// Returns `(count, truncated)`.
+pub fn count_ink_files_bounded(root: &Path, limit: usize) -> (usize, bool) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut count = 0usize;
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > limit {
+                return (count, true);
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    stack.push(path);
+                }
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ink")) {
+                count += 1;
+            }
+        }
+    }
+    (count, false)
+}
+
+/// Auto-discovered default catalog directories used when `INK_PATH` is unset or empty:
+/// 1. `~/.ink/plugins/parts/catalog-dir` (reading the path stored inside if it is an existing
+///    directory, skipped when `INK_NO_PLUGINS=1|true` so isolated runs ignore installed plugins);
+/// 2. Sibling `catalog/` next to the running binary (or `../catalog/` when the binary lives in
+///    `bin/`), when it holds a `parts/` subdirectory.
+pub fn default_catalog_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let no_plugins = matches!(std::env::var("INK_NO_PLUGINS").as_deref(), Ok("1" | "true"));
+    if !no_plugins && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()) {
+        let marker = Path::new(&home).join(".ink").join("plugins").join("parts").join("catalog-dir");
+        if let Ok(raw) = std::fs::read_to_string(&marker) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                push_unique_dir(&mut out, PathBuf::from(trimmed), false);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for cand in [dir.join("catalog"), dir.parent().map(|p| p.join("catalog")).unwrap_or_default()] {
+            if !cand.as_os_str().is_empty() && cand.join("parts").is_dir() {
+                push_unique_dir(&mut out, cand, false);
+            }
+        }
+    }
+    out
+}
+
+pub fn import_dirs() -> Vec<PathBuf> {
+    with_import_dirs(|d| d.to_vec())
+}
+
+/// `import_dirs`, read once a load.
+fn with_import_dirs<T>(f: impl FnOnce(&[PathBuf]) -> T) -> T {
+    match LOADING.with_borrow(|l| l.as_ref().map(|l| l.dirs.clone())) {
+        Some(dirs) => f(&dirs),
+        None => f(&read_import_dirs()),
+    }
+}
+
+fn read_import_dirs() -> Vec<PathBuf> {
+    let dirs = std::env::var_os("INK_PATH").unwrap_or_default();
+    let mut ink_path: Vec<PathBuf> = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or(d)).collect();
+    if ink_path.is_empty() {
+        ink_path = default_catalog_dirs();
+    }
+    GIVEN.with_borrow(|given| given.iter().cloned().chain(ink_path).collect())
+}
+
+pub(crate) struct ImportDirs(Vec<PathBuf>, Option<Loading>);
+
+impl ImportDirs {
+    pub(crate) fn set(dirs: &[PathBuf]) -> Self {
+        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+        let given = GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs));
+        let loading = Loading { dirs: read_import_dirs().into(), canonical: HashMap::new(), real: HashMap::new() };
+        Self(given, LOADING.with_borrow_mut(|l| l.replace(loading)))
+    }
+}
+
+impl Drop for ImportDirs {
+    fn drop(&mut self) {
+        GIVEN.with_borrow_mut(|g| *g = std::mem::take(&mut self.0));
+        LOADING.with_borrow_mut(|l| *l = self.1.take());
+    }
+}
+
+pub(crate) fn canonical(path: &Path) -> PathBuf {
+    if let Some(real) = LOADING.with_borrow(|l| l.as_ref().and_then(|l| l.canonical.get(path).cloned())) {
+        return real;
+    }
+    let real = path.canonicalize().unwrap_or_else(|_| {
+        let dir = path.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d });
+        dir.and_then(real_dir).zip(path.file_name()).map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n))
+    });
+    LOADING.with_borrow_mut(|l| l.as_mut().map(|l| l.canonical.insert(path.to_path_buf(), real.clone())));
+    real
+}
+
+/// A directory's real path, if it has one: as `canonicalize`, kept a load.
+pub(crate) fn real_dir(dir: &Path) -> Option<PathBuf> {
+    match LOADING.with_borrow(|l| l.as_ref().map(|l| l.real.get(dir).cloned())) {
+        Some(Some(real)) => real,
+        Some(None) => {
+            let real = dir.canonicalize().ok();
+            LOADING.with_borrow_mut(|l| l.as_mut().map(|l| l.real.insert(dir.to_path_buf(), real.clone())));
+            real
+        }
+        None => dir.canonicalize().ok(),
+    }
+}
+
+pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
+    let there = |f: &Path| f.exists() || !matches!(family::has_member(f), Ok(false));
+    let beside = base.join(p);
+    if there(&beside) || Path::new(p).is_absolute() {
+        return (beside, vec![]);
+    }
+    let mut tried = vec![beside.clone()];
+    for f in with_import_dirs(|d| d.iter().map(|d| d.join(p)).collect::<Vec<_>>()) {
+        if there(&f) {
+            return (f, tried);
+        }
+        tried.push(f);
+    }
+    tried.remove(0);
+    (beside, tried)
+}
+
+/// `path` below an import directory, the first holding it, written with `/`.
+fn under_import_dirs(path: &Path) -> Option<String> {
+    with_import_dirs(|dirs| {
+        dirs.iter().find_map(|d| path.strip_prefix(d).ok().filter(|r| !r.as_os_str().is_empty())).map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+    })
+}
+
+pub(super) fn source_name(path: &Path) -> String {
+    let resolved = canonical(path);
+    match under_import_dirs(&resolved) {
+        Some(r) => format!("imp:{r}"),
+        None => format!("raw:{}", resolved.display()),
+    }
+}
+
+pub fn shown(path: &Path) -> String {
+    // Canonicalize only the parent: a file symlink stays in its directory and a virtual family member (`POL-1997.ink`) resolves.
+    let real = path
+        .file_name()
+        .and_then(|name| {
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            real_dir(dir).map(|d| d.join(name))
+        })
+        .unwrap_or_else(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    // Backslashes start escapes in a model.
+    under_import_dirs(&real).unwrap_or_else(|| path.display().to_string())
+}
+
+pub(crate) fn not_read(path: &Path, e: &std::io::Error) -> String {
+    let index = path.with_file_name(family::INDEX);
+    match family::read_index(path.parent().unwrap_or(Path::new(""))) {
+        Ok(Some(_)) if e.kind() == std::io::ErrorKind::NotFound && path.extension().is_some_and(|x| x == "ink") => {
+            format!("cannot read {}: no such file, and {} names no member {}", shown(path), shown(&index), path.file_stem().unwrap_or_default().to_string_lossy())
+        }
+        _ => format!("cannot read {}: {e}", shown(path)),
+    }
+}
+
+pub(crate) fn index_read(index: &Path) -> (PathBuf, Option<u128>) {
+    (index.to_path_buf(), std::fs::read(index).ok().map(|b| Doc::content_key(&b)))
+}
+
+pub(crate) fn sibling(path: &Path, written: &str) -> Option<String> {
+    let label = match written.trim_end_matches('/') {
+        "" if written.starts_with('/') => "/",
+        s => s,
+    };
+    if path.is_dir() {
+        let mut inks: Vec<String> = std::fs::read_dir(path)
+            .ok()?
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().into_string().ok()?;
+                (name.ends_with(".ink") && std::fs::metadata(e.path()).ok().is_some_and(|m| m.is_file())).then_some(name)
+            })
+            .collect();
+        inks.sort();
+        let such = inks.iter().take(3).map(|n| if label == "/" { format!("\"/{n}\"") } else { format!("\"{label}/{n}\"") }).collect::<Vec<_>>().join(", ");
+        return Some(match inks.len() {
+            0 => format!("{label} is a directory, with no .ink file in it: name a model file"),
+            n => format!("{label} is a directory: name a model file in it ({n} .ink: {such}{})", if n > 3 { ", ..." } else { "" }),
+        });
+    }
+    let name = path.file_name()?.to_str()?;
+    let mut names: Vec<String> = std::fs::read_dir(path.parent()?).ok()?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    if let Ok(Some((fams, _))) = family::read_index(path.parent()?) {
+        names.extend(fams.names().into_iter().map(|n| format!("{n}.ink")));
+    }
+    let found = near(name, names.iter().map(String::as_str).filter(|n| *n != name)).into_iter().next()?;
+    let dir = label.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+    Some(format!("did you mean \"{dir}{found}\"?"))
+}

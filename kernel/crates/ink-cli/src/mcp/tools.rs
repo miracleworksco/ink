@@ -1,0 +1,175 @@
+//! The two generic tools, `ink` (calls that only read) and `ink_write` (calls that write a file):
+//! a command and a free options object each, and the server's instructions.
+
+use serde_json::{Value as J, json};
+
+use super::{READ, TIMEOUT_S, ToolMode, WRITE};
+use crate::plugin;
+use ink::lang::command::{Args, Opt, Writes};
+
+/// Every command a tool runs: ink's own, its packages', then its plugins'.
+pub fn commands() -> Vec<&'static str> {
+    let own = crate::commands(crate::registry()).into_iter().map(|(c, _)| c).filter(|&c| !matches!(c, "mcp" | "plugins"));
+    own.chain(plugin::commands().map(|(_, c)| c.name.as_str())).collect()
+}
+
+pub fn instructions(mode: ToolMode) -> String {
+    match mode {
+        ToolMode::Default => "Use ink_help for schemas and recipes. Units are mm, g, N, MPa, s and deg. \
+            Search before modeling hardware and batch import paths for local frames. A successful call means execution only. \
+            Selected claims or one pose cannot establish full-motion clearance. Check coverage, omissions and unresolved work."
+            .into(),
+        ToolMode::Minimal => format!(
+            "Use `{READ}` for reads and `{WRITE}` for writes with command, file and options. \
+            Ask command help for options. For overlaps use command interfere. Report scope and unresolved work."
+        ),
+        ToolMode::Full => {
+            let order = if plugin::runs("verify") { " Use verify draft-sequence for build order." } else { "" };
+            format!(
+                "Use typed tools or ink and ink_write with command, file and options. Ask spec for section Tour when you need language syntax. \
+                For clearance use ink_interfere. Report scope and unresolved work.{order}"
+            )
+        }
+    }
+}
+
+/// Concise one-line summary for MCP tool descriptions (no repeated CLI man-page prose).
+pub(super) fn brief(cmd: &str) -> &'static str {
+    match cmd {
+        "check" => "Load model, bindings, claims, and warnings.",
+        "eval" => "Field value, gradient, and param/t rates at points.",
+        "bounds" => "Proven outer box. May exceed part size.",
+        "mass" => "Mass, volume, centre of mass, and inertia.",
+        "slice" => "Cross-section loops in a plane (or DXF with out).",
+        "mesh" => "STL/3MF with mesh_extents (mm) and optional print-check, or GLB.",
+        "components" => "Proven cavity count and mesh shells.",
+        "interfere" => "Assembly overlaps. Read all_pairs_proven_clear within verification_scope.",
+        "require" => "Check specific claims with witnesses. For collisions use command interfere.",
+        "ray" => "First ray hits (point, normal, target).",
+        "distance" => "Proven minimum distance between two targets.",
+        "render" => "Labelled PNG views (inline, or to file with out).",
+        "print-check" => "Fast FDM printability check (+z up).",
+        "spec" => "Language reference: contents, section (e.g. Tour), or form.",
+        "std" => "Standard library: contents, section, or definition.",
+        "doctor" => "Diagnose local ink installation, engine, plugins, catalog, and platform health.",
+        "shop" => "Shop Profile memory: options.action read/list/presets; remember/init/use on ink_write.",
+        _ => crate::registry().command(cmd).map(|c| c.help).or_else(|| crate::COMMANDS.iter().find(|c| c.0 == cmd).map(|c| c.1)).unwrap_or(""),
+    }
+}
+
+pub fn reads_words() -> bool {
+    commands().iter().any(|c| crate::words(crate::registry(), c).is_some()) || plugin::commands().any(|(_, c)| c.reads_words)
+}
+
+/// render's `out`: given, the file it writes; not given, the tool's own picture, shown and removed.
+pub const OWN_PICTURE: (&str, &str) = ("render", "out");
+
+pub fn opts_of(cmd: &str) -> Vec<Opt> {
+    let all = crate::commands(crate::registry());
+    let opts = all.into_iter().find(|c| c.0 == cmd).map_or(&[][..], |c| c.1);
+    opts.iter().map(|o| if (cmd, o.name) == OWN_PICTURE { Opt::writes(o.name) } else { *o }).collect()
+}
+
+pub fn writes_file(a: &Args) -> bool {
+    opts_of(&a.cmd).iter().any(|o| match o.writes {
+        Writes::No => false,
+        Writes::File => a.opts.contains_key(o.name),
+        Writes::FileOrOwn => true,
+    })
+}
+
+fn tool_commands(write: bool) -> Vec<&'static str> {
+    let any = |c: &str, w: fn(Writes) -> bool| opts_of(c).iter().any(|o| w(o.writes));
+    commands()
+        .into_iter()
+        .filter(|c| match plugin::command(c) {
+            Some((_, p)) => p.on_tool(write),
+            None if *c == "shop" => true,
+            None if write => any(c, |w| w != Writes::No),
+            None => !any(c, |w| w == Writes::FileOrOwn),
+        })
+        .collect()
+}
+
+fn to_write() -> String {
+    let calls: Vec<String> = tool_commands(true)
+        .into_iter()
+        .map(|c| {
+            let opts = opts_of(c);
+            let given: Vec<&str> = opts.iter().filter(|o| o.writes == Writes::File).map(|o| o.name).collect();
+            match plugin::command(c).map(|(_, p)| &p.writes) {
+                Some(plugin::Writes::ByAction { writes, .. }) => return format!("{c} {}", writes.join("/")),
+                Some(_) => return c.to_string(),
+                None if c == "shop" => return format!("{c} {}", crate::cli::shop::WRITES.join("/")),
+                None => {}
+            }
+            match opts.iter().any(|o| o.writes == Writes::FileOrOwn) {
+                true => c.to_string(),
+                false => format!("{c} given {}", given.join(" or ")),
+            }
+        })
+        .collect();
+    format!("A call that writes a file ({}) is the `{WRITE}` tool's, with the same arguments.", calls.join(", "))
+}
+
+fn description(write: bool) -> String {
+    let mut d = match write {
+        false => format!("Read with ink (options in \"options\", units mm/g/N/MPa/s/deg). {}", to_write()),
+        true => format!("Write or overwrite a file. Arguments match `{READ}`."),
+    };
+    let mine = tool_commands(write);
+    for (name, _, _) in crate::COMMANDS.iter().filter(|c| mine.contains(&c.0) && c.0 != "help") {
+        d += &format!("\n{name}: {}", brief(name));
+    }
+    for c in crate::registry().commands().filter(|c| mine.contains(&c.name)) {
+        d += &format!("\n{}: {}", c.name, c.help);
+    }
+    for (_, c) in plugin::commands().filter(|(_, c)| c.on_tool(write)) {
+        d += &format!("\n{}: {}", c.name, if write { &c.write_help } else { &c.read_help });
+    }
+    if write { d } else { d + "\nhelp: what each option does." }
+}
+
+pub fn tool(write: bool) -> J {
+    let title = if write { "Write files with ink" } else { "Query models with ink" };
+    let mut t = json!({
+        "name": if write { WRITE } else { READ },
+        "title": title,
+        "description": description(write),
+        "annotations": {"readOnlyHint": !write, "destructiveHint": write, "idempotentHint": true, "openWorldHint": false},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "enum": tool_commands(write)},
+                "file": {"type": "string", "description": if reads_words() { "The .ink file (none for help, spec, std and commands that read words)." } else { "The .ink file (none for help, spec and std)." }},
+                "query": {"type": "string", "description": "The words for a command that reads words, not a file."},
+                "options": {"type": "object", "description": "Use true for flags and string lists to repeat options."},
+                "timeout_s": {"type": "number", "description": format!("Return completed work after this many seconds (default {TIMEOUT_S}).")},
+            },
+            "required": ["command"],
+            "additionalProperties": false,
+        },
+    });
+    if !reads_words() {
+        t["inputSchema"]["properties"].as_object_mut().unwrap().remove("query");
+    }
+    if write {
+        let by: serde_json::Map<String, J> = tool_commands(true)
+            .into_iter()
+            .map(|c| {
+                let opts = opts_of(c);
+                let given: Vec<&str> = opts.iter().filter(|o| o.writes == Writes::File).map(|o| o.name).collect();
+                let writes = match plugin::command(c).map(|(_, p)| &p.writes) {
+                    None if c == "shop" => json!({"always": false, "given": [], "actions": crate::cli::shop::WRITES, "read_actions": crate::cli::shop::READS}),
+                    Some(plugin::Writes::ByAction { writes, reads: None }) => json!({"always": false, "given": [], "actions": writes}),
+                    Some(plugin::Writes::ByAction { writes, reads: Some(reads) }) => json!({"always": false, "given": [], "actions": writes, "read_actions": reads}),
+                    Some(w) => json!({"always": *w == plugin::Writes::Yes, "given": []}),
+                    None => json!({"always": opts.iter().any(|o| o.writes == Writes::FileOrOwn), "given": given}),
+                };
+                (c.to_string(), writes)
+            })
+            .collect();
+        t["_meta"] = json!({"ink/writes": by});
+    }
+    t
+}

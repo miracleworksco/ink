@@ -143,7 +143,7 @@ pub fn of_assert(v: &mut ModelView, sk: &Sketches, k: usize, run_res: Option<f64
     };
     let mut cost = match &c {
         Claim::Subset(a, b) | Claim::Disjoint(a, b) | Claim::Touches(a, b) | Claim::Overlaps(a, b) | Claim::Clearance(a, b, _) => proof(v, &[*a, *b]),
-        Claim::Empty(f) | Claim::Range(f) => proof(v, &[*f]),
+        Claim::Empty(f) | Claim::Range(f, _) => proof(v, &[*f]),
         Claim::Print(p) => proof(v, &p.nodes()),
         Claim::Value(..) | Claim::Point { .. } if !over.is_empty() => Cost {
             secs: f64::NAN,

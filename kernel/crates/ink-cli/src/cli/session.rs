@@ -23,7 +23,7 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
     }
     reg.check_command(a)?;
     let load = if a.cmd == "require" { ModelView::load_for_claims } else { ModelView::load_in };
-    let mut s = load(reg, Path::new(&file), &params.values, a.moment()?)?;
+    let mut s = load(reg, Path::new(&file), &params.values, parse_moment(a)?)?;
     if over_ranges && let Some((k, (lo, hi))) = params.values.iter().find_map(|(k, _)| s.doc.ranged_named(k).map(|r| (k, r.1))) {
         return Err(InkError {
             hint: Some(format!("look at one value with ink eval, ink check (its conditions), ink render --param {k}=V")),
@@ -31,13 +31,62 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         });
     }
     if over_ranges {
-        let scope = claim_scope(&s, a)?;
+        let normalized = normalize_t_span_args(a);
+        let scope = claim_scope(&s, normalized.as_ref().unwrap_or(a))?;
         s.set_claim_scope(&scope)?;
     }
     if !over_ranges && a.cmd != "check" && reg.command(&a.cmd).is_none() {
         ink::lang::command::solved(&s)?;
     }
     Ok(s)
+}
+
+/// Accepts comma-delimited `--t-span A,B` (matching `ink verify poses`) in addition to colon
+/// `A:B` by normalizing `A,B` to `A:B` before handing off to `claim_scope`.
+fn normalize_t_span_args(a: &Args) -> Option<Args> {
+    let raw = a.get("t-span")?;
+    if raw.contains(':') || !raw.contains(',') {
+        return None;
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let mut opts = a.opts.clone();
+    opts.insert("t-span".into(), vec![format!("{}:{}", parts[0].trim(), parts[1].trim())]);
+    Some(Args { cmd: a.cmd.clone(), file: a.file.clone(), opts, extra: a.extra.clone() })
+}
+
+fn parse_moment(a: &Args) -> Result<f64, InkError> {
+    if matches!(a.cmd.as_str(), "check" | "inspect")
+        && let Some(raw) = a.get("pose")
+    {
+        if a.get("t").is_some() {
+            return Err(InkError::msg("give only one of --pose and --t"));
+        }
+        let t = ink::lang::command::option_number(raw, ink::lang::Quantity::Time, "--pose", raw)?;
+        if !t.is_finite() {
+            return Err(InkError::msg("--pose expects a finite time"));
+        }
+        return Ok(t);
+    }
+    if a.get("t").is_some() && a.get("at-time").is_some() {
+        return Err(InkError::msg("--at-time and --t both set the moment; pass only one"));
+    }
+    if let Some(raw) = a.get("at-time") {
+        if raw.is_empty() || raw == "true" {
+            return Err(InkError::msg("--at-time expects a moment, a finite number of seconds"));
+        }
+        let t = match raw.parse::<f64>() {
+            Ok(v) => v,
+            Err(_) => ink::lang::command::option_number(raw, ink::lang::Quantity::Time, "--at-time", raw)?,
+        };
+        if !t.is_finite() {
+            return Err(InkError::msg(format!("--at-time expects a moment, a finite number of seconds, got '{raw}'")));
+        }
+        return Ok(t);
+    }
+    a.moment()
 }
 
 pub(crate) fn scope_fields(out: &mut J, s: &Session) {
@@ -105,7 +154,7 @@ impl CliView for Session {
             Value::Vec(items) => J::Array(items.iter().map(|i| self.value_at(i, p)).collect()),
             Value::Data(d) => d.value().clone(),
             Value::Fn(_) => json!("function"),
-            Value::Frame(xf) => self.frame_json(xf),
+            Value::Frame(xf, _) => self.frame_json(xf),
             Value::Point(at) => json!({"point": at.map(|e| n(self.doc.scalar(e, &self.ctx)))}),
             Value::Print(..) => json!({"region": "bounded for empty"}),
             Value::Relation(r) => json!({"relation": r.kind}),
@@ -131,7 +180,7 @@ impl CliView for Session {
             Value::Vec(items) => J::Array(items.iter().map(|i| self.describe(i)).collect()),
             Value::Data(d) => json!({"data": d.value()}),
             Value::Fn(_) => json!("function"),
-            Value::Frame(xf) => json!({"frame": self.frame_json(xf)}),
+            Value::Frame(xf, _) => json!({"frame": self.frame_json(xf)}),
             Value::Point(at) => json!({"point": at.map(|e| n(self.doc.scalar(e, &self.ctx)))}),
             Value::Print(..) => json!({"region": "bounded for empty"}),
             Value::Relation(r) => json!({"relation": r.kind}),
@@ -159,12 +208,33 @@ impl CliView for Session {
 
 pub fn paint<const N: usize>(s: &Session, fields: [Option<ink::graph::NodeId>; N], default: [f32; N], verts: &[V3]) -> Vec<[f32; N]> {
     let mut out = vec![default; verts.len()];
+    // The channels read at once (Tape::many): they share most of what they read.
+    let mut read: Vec<(usize, Tape)> = Vec::new();
     for (j, f) in fields.into_iter().enumerate() {
         let Some(f) = f else { continue };
-        let set = |o: &mut [f32; N], v: f64| o[j] = v.clamp(0.0, 1.0) as f32;
         match s.doc.g.as_const(f) {
-            Some(c) => out.iter_mut().for_each(|o| set(o, c)),
-            None => out.iter_mut().zip(eval_points_par(&Tape::new(&s.doc.g, f), &s.ctx, verts)).for_each(|(o, v)| set(o, v)),
+            Some(c) => out.iter_mut().for_each(|o| o[j] = c.clamp(0.0, 1.0) as f32),
+            None => read.push((j, Tape::new(&s.doc.g, f))),
+        }
+    }
+    if !read.is_empty() && !verts.is_empty() {
+        let many = std::sync::Arc::new(Tape::many(&read.iter().map(|r| &r.1).collect::<Vec<_>>()));
+        let vals = if many.len() >= 128 && verts.len() >= 256 {
+            let (mut lo, mut hi) = (verts[0], verts[0]);
+            for p in verts {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+            let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+            let block = (ext / 16.0).max(1e-3);
+            ink::octree::Local::new(&many, &s.ctx, lo, block).eval_many(verts)
+        } else {
+            eval_points_many_par(&many, &s.ctx, verts)
+        };
+        for (o, v) in out.iter_mut().zip(vals.chunks(read.len())) {
+            read.iter().zip(v).for_each(|((j, _), v)| o[*j] = v.clamp(0.0, 1.0) as f32);
         }
     }
     out

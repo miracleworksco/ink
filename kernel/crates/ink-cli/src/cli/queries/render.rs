@@ -1,13 +1,66 @@
 use super::budget::SEEN;
-use super::mesh::{MeshHow, mesh_items};
-use super::mesh_output::{left_out_json, mesh_warnings, unresolved_json};
-use super::print::print_opts;
+use super::mesh::{MIN_PAINT_INWARD, MeshHow, mesh_items};
+use super::mesh_output::{left_out_json, mesh_warnings, not_drawn, unresolved_json, unresolved_summary};
+use super::print::{counted, print_opts};
 use super::spatial::parse_v3;
-use super::target::{bounded_local, whole_placed_field};
+use super::target::{bound_all, bounded_local, whole_placed_field};
 use crate::{Arc, Args, CliView, InkError, Item, J, Mesh, Session, Tape, V3, export, json, n, paint, render, union_bounds, v3};
-use ink::lang::look::Look;
-use rayon::prelude::*;
+use ink::lang::look::{Look, METALLIC, ROUGHNESS};
 use std::borrow::Cow;
+
+// Only spatial channels need a tape. Put them in world space once, sharing their common
+// expressions (e.g. the outlines of a label) across RGB, metallic and roughness.
+struct Paint {
+    base: render::Material,
+    spatial: Option<(Arc<Tape>, Vec<usize>)>,
+}
+
+impl Paint {
+    fn new(s: &mut Session, item: &Item, [r, g, b]: [f32; 3]) -> Self {
+        let look = Look::of(&item.attrs);
+        let mut base = [r, g, b, METALLIC, ROUGHNESS];
+        let mut slots = Vec::new();
+        let mut tapes = Vec::new();
+        for (i, f) in look.channels()[..5].iter().enumerate() {
+            let Some(f) = *f else { continue };
+            if s.doc.g.depends_on_spatial(f) {
+                let placed = s.doc.place(f, item);
+                slots.push(i);
+                tapes.push(Tape::new(&s.doc.g, placed));
+            } else if i >= 3 {
+                base[i] = s.doc.scalar(f, &s.ctx).clamp(0.0, 1.0) as f32;
+            }
+        }
+        let spatial = (!slots.is_empty()).then(|| (Arc::new(Tape::many(&tapes.iter().collect::<Vec<_>>())), slots));
+        Self { base, spatial }
+    }
+
+    fn sampler<'a>(&'a self, ctx: &'a ink::eval::Ctx, mesh: &Mesh) -> Option<impl Fn(&[V3]) -> Vec<render::Material> + Sync + 'a> {
+        let (tape, slots) = self.spatial.as_ref()?;
+        let (lo, hi) = mesh
+            .verts
+            .iter()
+            .fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| (std::array::from_fn(|a| lo[a].min(p[a])), std::array::from_fn(|a| hi[a].max(p[a]))));
+        let block = (crate::max_extent(lo, hi) / 16.0).max(1e-3);
+        let local = (tape.len() >= 128).then(|| ink::octree::Local::new(tape, ctx, lo, block).with_bounds(hi));
+        Some(move |pts: &[V3]| {
+            let values = match &local {
+                Some(local) => local.eval_many(pts),
+                None => ink::eval::eval_points_many_par(tape, ctx, pts),
+            };
+            values
+                .chunks_exact(slots.len())
+                .map(|v| {
+                    let mut out = self.base;
+                    for (&slot, &value) in slots.iter().zip(v) {
+                        out[slot] = value.clamp(0.0, 1.0) as f32;
+                    }
+                    out
+                })
+                .collect()
+        })
+    }
+}
 
 pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let out = a.get("out").map(str::to_string).unwrap_or(format!("out/{}.png", s.stem()));
@@ -34,8 +87,18 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         None => s.items(a)?,
     };
     let drawn = tops.first().map(String::as_str).or(a.get("target")).unwrap_or("root");
-    let hidden = hide(&mut items, drawn, a.opts.get("hide").map_or(&[], Vec::as_slice))?;
+    let given = |k: &str| a.opts.get(k).map_or(&[][..], Vec::as_slice);
+    let hidden = hide(&mut items, drawn, given("only"), given("hide"))?;
+    let verbose = a.flag("verbose")?;
+    // Clean by default: a picture for people. `--clean` (the default, kept for older callers) and
+    // `--show-unresolved` / `--diagnostics` (magenta boxes and caption where a mesh may miss
+    // material) contradict each other. JSON left_out and warnings report the regions either way.
     let clean = a.flag("clean")?;
+    let asked = [("show-unresolved", a.flag("show-unresolved")?), ("diagnostics", a.flag("diagnostics")?)];
+    let show_unresolved = asked.iter().any(|(_, on)| *on);
+    if let Some((flag, _)) = asked.iter().find(|(_, on)| clean && *on) {
+        return Err(InkError::msg(format!("--clean and --{flag} cannot be combined: --clean draws no unresolved-region boxes, --show-unresolved (--diagnostics) draws them")));
+    }
     let overhangs = match a.flag("highlight-overhangs")? || a.get("max-overhang").is_some() {
         true => Some(print_opts(a)?),
         false => None,
@@ -47,13 +110,24 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         Some(c) => Some(cut_items(s, &mut items, c, cameras[0].eye)?),
         None => None,
     };
-    let size = (a.f64("size")?.unwrap_or(1024.0) as usize).clamp(64, 4096);
+    const DEFAULT_SIZE: f64 = 1024.0;
+    let size = (a.f64("size")?.unwrap_or(DEFAULT_SIZE) as usize).clamp(64, 4096);
+    bound_all(s, &items);
     let all: Vec<(V3, V3, f64)> = items.iter().filter_map(|it| s.item_bounds(it)).collect();
     let finest = union_bounds(&all).map_or(0.0, |(lo, hi)| render::mm_per_px(lo, hi, &cameras, size) / 2.0);
-    let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, ..SEEN })?;
-    let worlds: Vec<Mesh> = meshed.iter().map(|m| m.world()).collect();
+    // Colour and finish no longer require the mesher to split triangles at paint boundaries.
+    // Transmission still uses corner values to decide which fragments enter the depth buffer.
+    let seams = items.iter().any(|it| Look::of(&it.attrs).transmission.is_some_and(|f| s.doc.g.depends_on_spatial(f)));
+    // Surface sampling costs roughly div². Grow that allowance with image width
+    // (at most 4×), keeping previews and the shared assembly budget unchanged.
+    let div = SEEN.div * (size as f64 / DEFAULT_SIZE).max(1.0).sqrt();
+    let (meshed, _) = mesh_items(s, a, &items, MeshHow { div, finest, by_area: false, paint: seams, ..SEEN })?;
+    // Only what is drawn frames the views: a target meshed empty, or a vertex no triangle uses, would widen them.
+    let shown: Vec<usize> = (0..meshed.len()).filter(|&k| !meshed[k].mesh.tris.is_empty()).collect();
+    let (worlds, paints): (Vec<Mesh>, Vec<Cow<[[u32; 3]]>>) = meshed.iter().map(|m| used_only(m.world(), &m.paint)).unzip();
     let z_min = worlds.iter().flat_map(|m| m.verts.iter().map(|v| v[2])).fold(f64::INFINITY, f64::min);
-    let overhang_cos = overhangs.map(|o| (o.max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));
+    // What print-check counts: the limit asked, a face exactly at it not highlighted.
+    let overhang_cos = overhangs.map(|o| (counted(o).max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));
     let normals: Vec<Vec<[f32; 3]>> = meshed
         .iter()
         .map(|m| match &m.place {
@@ -61,54 +135,112 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             Some(rg) => m.normals.iter().map(|n| std::array::from_fn(|i| (0..3).map(|j| rg.r[i][j] * n[j] as f64).sum::<f64>() as f32)).collect(),
         })
         .collect();
-    let transmission: Vec<Vec<f32>> = meshed
+    let (materials, transmission): (Vec<Paint>, Vec<Vec<f32>>) = meshed
         .iter()
         .map(|m| {
             let it = items.iter().find(|it| it.label == m.label).unwrap();
+            let material = Paint::new(s, it, m.colors.first().copied().unwrap_or([0.5; 3]));
             let attrs = match m.place {
                 Some(_) => it.attrs.clone(),
                 None => s.doc.placed_attrs(it),
             };
-            Look::of(&attrs).transmission.map_or_else(Vec::new, |f| paint(s, [Some(f)], [0.0], &m.paint_at).concat())
+            let tr = Look::of(&attrs).transmission.map_or_else(Vec::new, |f| paint(s, [Some(f)], [0.0], &m.paint_at).concat());
+            (material, tr)
         })
-        .collect();
-    let fields: Vec<Option<(Arc<Tape>, V3, V3)>> = meshed
+        .unzip();
+    let fields: Vec<Option<(Arc<Tape>, V3, V3, f64)>> = meshed
         .iter()
         .zip(&transmission)
         .map(|(m, tr)| {
             let it = items.iter().find(|it| it.label == m.label).unwrap();
             let (lo, hi, _) = s.item_bounds(it).filter(|_| tr.is_empty())?;
             let f = s.doc.placed_field(it);
-            Some((Arc::new(Tape::new(&s.doc.g, f)), lo, hi))
+            Some((Arc::new(Tape::new(&s.doc.g, f)), lo, hi, (8.0 * m.quality.res).max(1e-3)))
         })
         .collect();
     let ctx = &s.ctx;
+    let locals: Vec<Option<ink::octree::Local>> = fields.iter().map(|f| f.as_ref().map(|(tape, lo, _, block)| ink::octree::Local::new(tape, ctx, *lo, *block))).collect();
     type Field<'a> = Box<dyn Fn(&[V3]) -> Vec<[f64; 4]> + Sync + 'a>;
-    let reads: Vec<Option<Field>> = fields
+    type Clear<'a> = Box<dyn Fn(V3, V3, f64) -> bool + Sync + 'a>;
+    let reads: Vec<Option<(Field, Clear)>> = locals
         .iter()
-        .map(|f| {
-            let (tape, _, _) = f.as_ref()?;
-            let tape = tape.clone();
-            let d: Field = Box::new(move |p: &[V3]| p.par_chunks(4096).flat_map_iter(|c| ink::eval::eval_grads(&tape, ctx, c)).collect());
-            Some(d)
+        .map(|loc| {
+            let local = loc.as_ref()?;
+            let d: Field = Box::new(move |p: &[V3]| local.grads(p));
+            let c: Clear = Box::new(move |blo: V3, bhi: V3, margin: f64| {
+                let b: [ink::interval::I; 3] = std::array::from_fn(|a| ink::interval::I::new(blo[a], bhi[a]));
+                let t = local.tape_over(&b);
+                let r = ink::eval::eval_interval(&t, ctx, b, None);
+                if !(r.lo > 0.0) {
+                    return false;
+                }
+                if margin <= 0.0 {
+                    return true;
+                }
+                let g = ink::eval::eval_interval_grad(&t, ctx, b);
+                let gm2 = (0..3).fold(0.0f64, |acc, a| {
+                    let m = ink::interval::mag(g.d[a]);
+                    ink::interval::add_up(acc, ink::interval::mul_up(m, m))
+                });
+                let gmax = ink::interval::sqrt_up(gm2);
+                gmax.is_finite() && r.lo.max(g.v.lo) > ink::interval::mul_up(margin, gmax)
+            });
+            Some((d, c))
         })
         .collect();
-    let objs: Vec<render::Object> = (0..meshed.len())
-        .map(|k| render::Object {
+    let samplers: Vec<_> = materials.iter().zip(&worlds).map(|(p, mesh)| p.sampler(ctx, mesh)).collect();
+    let objs: Vec<render::Object> = shown
+        .iter()
+        .map(|&k| render::Object {
             mesh: &worlds[k],
             colors: &meshed[k].colors,
             normals: &normals[k],
             transmission: &transmission[k],
-            solid: fields[k].as_ref().zip(reads[k].as_deref()).map(|((_, lo, hi), field)| render::Solid {
+            paint: &paints[k],
+            surface: match &samplers[k] {
+                // Keep the tie-breaking inset below the scale of a resolved wall, even for micron-scale meshes.
+                Some(sample) => render::Surface::Field { inward: MIN_PAINT_INWARD.min(0.5 * meshed[k].quality.res), sample },
+                None => render::Surface::Uniform(materials[k].base),
+            },
+            solid: fields[k].as_ref().zip(reads[k].as_ref()).map(|((_, lo, hi, _), (field, clear))| render::Solid {
                 lo: *lo,
                 hi: *hi,
-                field,
+                field: &**field,
+                clear: Some(&**clear),
                 reach: 2.0 * meshed[k].quality.res + meshed[k].off,
             }),
         })
         .collect();
-    let marks: Vec<(V3, V3)> = meshed.iter().flat_map(|m| m.quality.unresolved.regions.iter().map(move |r| m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)))).collect();
-    let (img, w, hh, views) = render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean });
+    // A body the picture leaves out entirely is named on a line of its own, once a mesh however many
+    // instances share it, as in the JSON warnings; only evidence of material or gaps warrants a box.
+    for w in not_drawn(&meshed) {
+        eprintln!("warning: {w}");
+    }
+    let regions = meshed.iter().flat_map(|m| m.quality.unresolved.regions.iter().map(move |r| (m, r)));
+    let mut marks = Vec::new();
+    if show_unresolved {
+        for (m, r) in regions {
+            if r.material > 0 || r.gaps > 0 || r.thinnest > 0.0 {
+                marks.push(m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)));
+            }
+        }
+    } else {
+        let k = regions.count();
+        if k > 0 {
+            let plural = if k == 1 { "" } else { "s" };
+            eprintln!(
+                "warning: {k} region{plural} may miss features (see left_out/warnings, or pass --show-unresolved or --diagnostics for counts and boxes around detected material or gaps)"
+            );
+        }
+    }
+    let (mut img, w, hh, views) =
+        render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean: !show_unresolved });
+    if show_unresolved {
+        let reports = meshed.iter().map(|m| &m.quality.unresolved);
+        let seams = reports.clone().map(|u| u.seams).sum();
+        let undecided = reports.map(|u| u.undecided).sum();
+        diagnostic_counts(&mut img, w, seams, undecided, !marks.is_empty());
+    }
     export::write(&out, &export::png(w, hh, &img)).map_err(|e| InkError::msg(format!("cannot write {out}: {e}")))?;
     let vj: Vec<J> = views.iter().map(|v| json!({"view": v.name, "camera_from": v3(v.eye)})).collect();
     let legend: Vec<J> = meshed
@@ -116,7 +248,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .map(|m| {
             let c = m.colors.first().copied().unwrap_or([0.5; 3]);
             json!({"target": m.label, "color": format!("#{:02X}{:02X}{:02X}", (c[0]*255.0) as u8, (c[1]*255.0) as u8, (c[2]*255.0) as u8),
-                   "res": n(m.quality.res), "triangles": m.mesh.tris.len(), "unresolved": unresolved_json(m)})
+                   "res": n(m.quality.res), "triangles": m.mesh.tris.len(), "unresolved": if verbose { unresolved_json(m) } else { unresolved_summary(m) }})
         })
         .collect();
     let layout = match cameras.len() {
@@ -124,6 +256,9 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         _ => format!("2x2: {} top-left, {} top-right, {} bottom-left, {} bottom-right", cameras[0].name, cameras[1].name, cameras[2].name, cameras[3].name),
     };
     let mut r = json!({"out": out, "width": w, "height": hh, "layout": layout, "views": vj, "legend": legend});
+    if a.get("at-time").is_some() || a.get("t").is_some() {
+        r["at_time"] = n(s.ctx.t);
+    }
     if let Some(t) = tops.first() {
         r["target"] = json!(t);
         if tops.len() > 1 {
@@ -153,12 +288,37 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
 
 const AXES: [&str; 3] = ["x", "y", "z"];
 
-fn hide(items: &mut Vec<Item>, drawn: &str, names: &[String]) -> Result<Vec<String>, InkError> {
-    let under = |path: &str, it: &Item| it.label.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    let names_it = |name: &str, it: &Item| match name.contains('/') {
+/// `mesh` without the vertices no triangle uses, and each triangle's places in its colours: `paint` as given, or,
+/// where that is empty (a vertex's own colour), the triangle's vertices before they were renumbered.
+fn used_only<'a>(mesh: Mesh, paint: &'a [[u32; 3]]) -> (Mesh, Cow<'a, [[u32; 3]]>) {
+    let mut new = vec![u32::MAX; mesh.verts.len()];
+    mesh.tris.iter().flatten().for_each(|&i| new[i as usize] = 0);
+    if new.iter().all(|&n| n == 0) {
+        return (mesh, Cow::Borrowed(paint));
+    }
+    let mut verts = Vec::new();
+    for (i, n) in new.iter_mut().enumerate().filter(|(_, n)| **n == 0) {
+        *n = verts.len() as u32;
+        verts.push(mesh.verts[i]);
+    }
+    let tris = mesh.tris.iter().map(|t| t.map(|i| new[i as usize])).collect();
+    let paint = if paint.is_empty() { Cow::Owned(mesh.tris) } else { Cow::Borrowed(paint) };
+    (Mesh { verts, tris }, paint)
+}
+
+fn under(path: &str, it: &Item) -> bool {
+    it.label.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn names_it(name: &str, it: &Item) -> bool {
+    match name.contains('/') {
         true => under(name, it),
         false => it.label.split('/').any(|w| w == name) || it.instance.as_ref().is_some_and(|(body, _)| body == name),
-    };
+    }
+}
+
+/// `--only` or `--hide`'s selectors: a whole path (root/top/lid), else a path from the target drawn (top/lid), else a name.
+fn selectors<'a>(items: &[Item], drawn: &str, names: &'a [String], flag: &str) -> Result<Vec<Cow<'a, str>>, InkError> {
     let mut selectors = Vec::with_capacity(names.len());
     for original in names {
         let name = original.trim_matches('/');
@@ -167,27 +327,41 @@ fn hide(items: &mut Vec<Item>, drawn: &str, names: &[String]) -> Result<Vec<Stri
             let labels = items.iter().map(|it| it.label.as_str());
             return Err(InkError {
                 hint: Some(ink::lang::choices(original, "Its targets", labels)),
-                ..InkError::msg(format!("--hide {original}: no target drawn is it or under it"))
+                ..InkError::msg(format!("--{flag} {original}: no target drawn is it or under it"))
             });
         }
         selectors.push(selector);
     }
-    let hidden = |it: &Item| selectors.iter().any(|n| names_it(n, it));
-    let labels: Vec<String> = items.iter().filter(|it| hidden(it)).map(|it| it.label.clone()).collect();
+    Ok(selectors)
+}
+
+/// Keeps the targets `--only` names (all, if none), then leaves out those `--hide` names; the labels left out.
+fn hide(items: &mut Vec<Item>, drawn: &str, only: &[String], names: &[String]) -> Result<Vec<String>, InkError> {
+    let mut labels = Vec::new();
+    if !only.is_empty() {
+        let kept = selectors(items, drawn, only, "only")?;
+        let keep = |it: &Item| kept.iter().any(|n| names_it(n, it));
+        labels.extend(items.iter().filter(|it| !keep(it)).map(|it| it.label.clone()));
+        items.retain(keep);
+    }
+    let gone = selectors(items, drawn, names, "hide")?;
+    let hidden = |it: &Item| gone.iter().any(|n| names_it(n, it));
+    labels.extend(items.iter().filter(|it| hidden(it)).map(|it| it.label.clone()));
     items.retain(|it| !hidden(it));
     if items.is_empty() {
-        return Err(InkError::msg("--hide leaves nothing to draw: it hides every target"));
+        let kept = if only.is_empty() { "" } else { " --only keeps" };
+        return Err(InkError::msg(format!("--hide leaves nothing to draw: it hides every target{kept}")));
     }
     Ok(labels)
 }
 
-struct Cut {
-    axis: usize,
-    at: f64,
-    removed: String,
+pub(super) struct Cut {
+    pub(super) axis: usize,
+    pub(super) at: f64,
+    pub(super) removed: String,
 }
 
-fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Result<Cut, InkError> {
+pub(super) fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Result<Cut, InkError> {
     use ink::graph::Var;
     let usage = || InkError::msg(format!("--cut {spec}: give an axis x, y or z and, optionally, where: z=25 (else the middle)"));
     let (name, at) = spec.split_once('=').map_or((spec, None), |(n, v)| (n, Some(v)));
@@ -198,7 +372,7 @@ fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Res
         bounds.push(s.item_bounds(it));
     }
     let at = match at {
-        Some(v) => ink::sexp::number_of(v.trim(), ink::units::Quantity::Length, "--cut").map_err(InkError::msg)?,
+        Some(v) => ink::lang::command::option_number(v.trim(), ink::units::Quantity::Length, "--cut", spec)?,
         None => {
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
             for (l, h, c) in bounds.iter().flatten() {
@@ -281,4 +455,28 @@ fn no_material(tape: &Tape, ctx: &ink::eval::Ctx, lo: V3, hi: V3) -> bool {
         }
     }
     true
+}
+
+/// The renderer labels the boxes. Count conservative cells separately across all placements,
+/// above that label if present. Never truncate a count on a small thumbnail.
+fn diagnostic_counts(img: &mut [u8], w: usize, seams: usize, undecided: usize, boxed: bool) {
+    if seams == 0 && undecided == 0 {
+        return;
+    }
+    let label = format!("SEAMS {seams}+  UNDECIDED {undecided}+");
+    let k = (w / 512).max(1);
+    if (label.len() * 6 + 8) * k > w {
+        return;
+    }
+    let y = img.len() / (3 * w) - if boxed { 24 * (w / 256).max(1) } else { 12 * k };
+    for (i, ch) in label.chars().enumerate() {
+        for (j, row) in render::glyph(ch).iter().enumerate() {
+            for (x, _) in row.bytes().enumerate().filter(|(_, b)| *b == b'#') {
+                for dy in 0..k {
+                    let offset = (y + j * k + dy) * w + (4 + i * 6 + x) * k;
+                    img[3 * offset..3 * (offset + k)].fill(70);
+                }
+            }
+        }
+    }
 }

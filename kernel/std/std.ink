@@ -238,8 +238,11 @@
 ; minimum): min(a, b) - k/4 w^2, w = max(0, 1 - |a - b| / k). It lies
 ; between min(a, b) - k/4 and min(a, b). Where a and b are within k of each
 ; other the blend is its own construction, named "blend"; elsewhere it is
-; min(a, b), whose faces are a's and b's. One expression, with no switch
-; that bounds cannot show continuous.
+; min(a, b), whose faces are a's and b's. Note: smooth-union adds up to
+; k/4 mm of bulge past flush or coplanar flat faces within k of the seam;
+; where a flat mating face must stay crisp, clip with half-spaces
+; `(max ... (- face z))` or use `corner-fillet` / `fillet-union`. One
+; expression, with no switch that bounds cannot show continuous.
 (fn smooth-union (a b k)
   (let ((m (min a b))
         (w (max 0 (- 1 (/ (abs (- a b)) k)))))
@@ -325,9 +328,35 @@
 ;
 ; Morphological opening by radius r: removes features too thin for a ball
 ; of radius r to fit inside (thin fins, specks) and rounds convex edges to
-; radius r. Approximate, as redistance is. To check wall thickness use
+; radius r. Approximate, as redistance is: f's distance is sampled on cells
+; of h, r/8 unless given as (opening f r h), coarser only where 8 million
+; samples would not cover f. The ball rolled is a cell smaller than r, so a
+; wall a little over 2r thick keeps its core rather than falling between
+; samples. A shape with nothing thicker than about 2r opens to nothing,
+; which redistance reports as an empty field. f must be bounded; open a 2D
+; profile with (opening-2d f r). To check wall thickness use
 ; (min-thickness f > t): it measures by rays and leaves sharp edges alone.
-(fn opening (f r) (- (redistance (+ (redistance f) r)) r))
+(fn opening (f r more ...)
+  (if (<= r 0) f
+    (let ((h (if (> (len more) 0) (nth more 0) (opening-cell f r)))
+          (q (- r (min h (* 0.5 r)))))
+      (- (redistance (+ (redistance f (res h)) q) (res h)) q))))
+; opening's cell for f and r: r/8, or the extent/128 redistance would choose
+; if finer, never under 1e-4 of the extent, grown until 8 million samples
+; cover f's box.
+(fn opening-cell (f r)
+  (let ((b (bounds f))
+        (d (map (lambda (k) (- (nth (nth b 1) k) (nth (nth b 0) k))) (range 3)))
+        (most (reduce max d))
+        (samples (lambda (h) (fold (lambda (n x) (* n (+ (/ x h) 7))) 1 d))))
+    (fold (lambda (h k) (if (> (samples h) 8e6) (* h 1.25) h))
+          (max (min (/ r 8) (/ most 128)) (* most 1e-4)) (range 64))))
+; Opening of a 2D profile f(x, y) by radius r (optionally its cell h): f made
+; a slab whose faces are over 2r from z = 0, opened, and read at z = 0, where
+; no ball reaches a face.
+(fn opening-2d (f r more ...)
+  (if (<= r 0) f
+    (warp (apply opening (concat (vec (max f (- (abs z) (+ (* 2 r) 2))) r) more)) x y 0)))
 
 ; Hollow a shape: a wall of the given thickness centred on its surface,
 ; everything within half of it of the surface: the shape grown by half
@@ -440,14 +469,22 @@
 ; (extrude-z (ring-2d ri ro) z0 z1), a box (extrude-z (rect-2d sx sy) z0 z1).
 (fn extrude-z (g z0 z1)
   (emax g (- (abs (- z (* 0.5 (+ z0 z1)))) (* 0.5 (- z1 z0)))))
-; The same along x (g's x along world y, its y along z) and along y (g's x
-; along z, its y along x).
+; The same along x and y (cyclic right-handed permutations of (x, y, z)):
+; - extrude-x: 2D x -> world y, 2D y -> world z, extrude -> world x.
+; - extrude-y: 2D x -> world z, 2D y -> world x, extrude -> world y.
+;   Caution for extrude-y: 2D width (x) becomes vertical height (world z),
+;   and 2D height (y) becomes horizontal width (world x). For an XZ cutout
+;   with width along world x and height along world z, swap dimensions
+;   `(rect-2d height width)` or use `(rotate-x (extrude-z g ...) 90)` (note
+;   `rotate-x 90` maps extrusion +z to world -y, so symmetric `[-d, d]`
+;   matches directly, or pass `(neg y1) (neg y0)` for `[y0, y1]`).
 (fn extrude-x (g x0 x1) (warp (extrude-z g x0 x1) y z x))
 (fn extrude-y (g y0 y1) (warp (extrude-z g y0 y1) z x y))
-; The same, its top edge (at z1 only) bevelled c at 45 degrees, or rounded
-; to radius r: raised letters, a plate's edge. Exact where g is a distance
-; inside (a polygon's, lettering's); a part of g thinner than 2c (2r) loses
-; its top.
+; Top edge (z1 ONLY; bottom z0 stays sharp) bevelled c at 45 degrees, or
+; rounded to radius r: raised letters, a plate's top edge. For both ends or
+; z0 only, use `extrude-z-chamfer-ends` (or mirror-z for z0 rounding). Exact
+; where g is a distance inside (a polygon's, lettering's); a part of g
+; thinner than 2c (2r) loses its top.
 (fn extrude-z-chamfer (g z0 z1 c)
   (max (extrude-z g z0 z1) (* (sqrt 0.5) (+ g (- z (- z1 c))))))
 (fn extrude-z-round (g z0 z1 r)
@@ -508,19 +545,29 @@
 ; bounds the distance (1-Lipschitz: slope at most 1).
 (fn torus-z (major minor) (lipschitz 1 (- (len2 (- (len2 x y) major) z) minor)))
 
-; Cone or frustum along z: radius r0 at z0, r1 at z1. z0 < z1 and z1 - z0
-; finite, or ink check warns; a radius may be 0 (a point). Exact, with
+; Cone or frustum along z with radius r0 at z0, r1 at z1. Ink check warns
+; unless z0 < z1 and the slant length is finite. A radius may be 0. Exact, with
 ; slope at most 1 even with its constants rounded to floats, however long
 ; and thin the cone.
+; In the radial section a, b are distances past the smaller and larger
+; caps, u, v past their radii. Project onto the side's normal and tangent.
+; At the large rim either adjacent face's projection past its end gives
+; the corner distance. At the small rim both must go past, hence min.
+; Inside (a <= 0), cap the tangent at a when u >= a. For u < a
+; the other term, emax(a,u), already equals a. There we can relax
+; the limit by a-u. Outside (a > 0) it is then at least c*a - s*u,
+; so the two axes stay perpendicular even in a rounded tie at the cap.
 (fn cone-z (r0 r1 z0 z1)
-  (let ((dr (- r1 r0)) (dz (- z1 z0)) (l (norm2-up dr dz))
-        (side (vec (/ dr l) (/ dz l)))
-        (r (len2 x y)) (p (vec r z)))
-    (check (value (- z1 z0) > 0) (check (value (- z1 z0) < inf)
-      (lipschitz 1 (max (slab-z z0 z1)
-                        (/ (* dz (- r (mix r0 r1 (clamp (/ (- z z0) dz) 0 1)))) l)
-                        (corner-distance-at p (vec r0 z0) (vec -1 0) side)
-                        (corner-distance-at p (vec r1 z1) (vec -1 0) (neg side))))))))
+  (let ((dr (- r1 r0)) (dz (- z1 z0)) (slant-length (norm2-up dr dz))
+        (s (/ (abs dr) slant-length)) (c (/ dz slant-length))
+        (r (len2 x y)) (u (- r (min r0 r1))) (v (- r (max r0 r1)))
+        (a (select dr (- z z1) (- z0 z))) (b (select dr (- z0 z) (- z z1)))
+        (side (+ (* c u) (* s a)))
+        (past-small (- (* c a) (* s u))) (past-large (+ (* c b) (* s v)))
+        (limit (+ a (max 0 (- a u)))))
+    (check (value (- z1 z0) > 0) (check (value slant-length < inf)
+      (lipschitz 1 (max (slab-z z0 z1) (emax b v) (emax side past-large)
+                        (min (emax a u) (emax side (min past-small limit)))))))))
 
 ; Capsule from (0 0 0) to (0 0 h) with radius r (h may be negative). Exact.
 (fn capsule-z (h r) (lipschitz 1 (- (len3 x y (- z (clamp z (min 0 h) (max 0 h)))) r)))
@@ -532,7 +579,15 @@
 (fn slab-x (x0 x1) (max (- x0 x) (- x x1)))
 (fn slab-y (y0 y1) (max (- y0 y) (- y y1)))
 (fn slab-z (z0 z1) (max (- z0 z) (- z z1)))
-; A box by its corners, exact: (emax (slab-x x0 x1) (slab-y y0 y1) (slab-z z0 z1)).
+; Axis-aligned box spanning [x0, x1] x [y0, y1] x [z0, z1] (endpoints in either order). Exact.
+(fn box-bounds (x0 x1 y0 y1 z0 z1)
+  (lipschitz 1 (emax (slab-x (min x0 x1) (max x0 x1))
+                     (slab-y (min y0 y1) (max y0 y1))
+                     (slab-z (min z0 z1) (max z0 z1)))))
+; Axis-aligned cylinders of radius r spanning [a0, a1] at the given cross-axis centre. Exact.
+(fn rod-x (r x0 x1 yc zc) (move (cylinder-x r (abs (- x1 x0))) (* 0.5 (+ x0 x1)) yc zc))
+(fn rod-y (r y0 y1 xc zc) (move (cylinder-y r (abs (- y1 y0))) xc (* 0.5 (+ y0 y1)) zc))
+(fn rod-z (r z0 z1 xc yc) (move (cylinder-z r (abs (- z1 z0))) xc yc (* 0.5 (+ z0 z1))))
 
 
 ; 2D fields in (x, y), for extrude-z and revolve-z.
@@ -555,7 +610,7 @@
 ; c between edge directions e1 and e2, at an angle between 0 and 180
 ; degrees. Exact, with slope at most 1 even with its constants rounded to
 ; floats. A convex profile's distance is the largest of its corners'
-; (cone-z, hexagon-2d). An obtuse wedge whose cosine is within
+; (hexagon-2d). An obtuse wedge whose cosine is within
 ; 2e-15 m^2 / (|e1| |e2|) of 0, m the longer edge's length, is taken as
 ; acute.
 (fn corner-distance-at (p c e1 e2)
@@ -824,7 +879,10 @@
 
 
 ; Loft from 2D profile g0 at z0 to g1 at z1 (fields in x, y), blending
-; linearly. Not an exact distance.
+; the two signed fields linearly in place. Not an exact distance. Because it
+; interpolates field values directly without shifting centres, profiles with
+; offset centres or disjoint footprints pinch at mid-height; keep profiles
+; overlapping or use `sweep` / `sweep-varying` along a path.
 (fn loft-z (g0 g1 z0 z1)
   (max (blend g0 g1 (clamp (/ (- z z0) (- z1 z0)) 0 1)) (slab-z z0 z1)))
 
@@ -861,7 +919,10 @@
 ; to end and tangent; round a corner with an arc. The frame moves without
 ; jumps as s changes; a loop's wrap jumps in s, not in the frame.
 ; A piece is (vec kind length ...): 0 line (a b), 1 arc (c u r f sweep rho).
-(fn path-line (a b) (vec 0 (norm (- b a)) a b))
+(fn path-line (a b)
+  (let ((z0 (* 0 (+ (nth a 0) (nth a 1) (nth a 2) (nth b 0) (nth b 1) (nth b 2))))
+        (zv (vec z0 z0 z0)) (pa (+ a zv)) (pb (+ b zv)))
+    (vec 0 (norm (- pb pa)) pa pb)))
 (fn path-arc (c u r f sweep rest ...)
   (let ((rho (if (== (len rest) 0) r (nth rest 0))))
     (vec 1 (* rho (abs sweep)) c u r f sweep rho)))
@@ -885,15 +946,19 @@
         (next (lambda (i) (nth pieces (if (== i (- n 1)) 0 (+ i 1)))))
         ; How far each piece's end is from the next's start, in place and
         ; direction. A loop's last piece joins its first.
-        (gaps (map (lambda (i)
-                     (let ((p (nth pieces i)) (q (next i)))
-                       (max (norm (- (+ (path-piece-start p) (path-piece-move p (nth p 1))) (path-piece-start q)))
-                            (norm (- (path-piece-tangent p (nth p 1)) (path-piece-tangent q 0))))))
-                   (range (if (== closed 1) n (- n 1))))))
-    (check (value (if (== (len gaps) 0) 0 (reduce max gaps)) < 1e-6)
-      (vec pieces (unit up) closed
-           (fold (lambda (acc l) (concat acc (vec (+ (nth acc -1) l)))) (vec 0) (slice lens 0 -1))
-           (reduce + lens)))))
+        (pos-gaps (map (lambda (i)
+                         (let ((p (nth pieces i)) (q (next i)))
+                           (norm (- (+ (path-piece-start p) (path-piece-move p (nth p 1))) (path-piece-start q)))))
+                       (range (if (== closed 1) n (- n 1)))))
+        (tan-gaps (map (lambda (i)
+                         (let ((p (nth pieces i)) (q (next i)))
+                           (norm (- (path-piece-tangent p (nth p 1)) (path-piece-tangent q 0)))))
+                       (range (if (== closed 1) n (- n 1))))))
+    (check (value (if (== (len pos-gaps) 0) 0 (reduce max pos-gaps)) < 1e-6)
+      (check (value (if (== (len tan-gaps) 0) 0 (reduce max tan-gaps)) < 1e-6)
+        (vec pieces (unit up) closed
+             (fold (lambda (acc l) (concat acc (vec (+ (nth acc -1) l)))) (vec 0) (slice lens 0 -1))
+             (reduce + lens))))))
 (fn path (pieces up) (path-of pieces up 0))
 (fn path-loop (pieces up) (path-of pieces up 1))
 (fn path-length (P) (nth P 4))
@@ -1006,9 +1071,14 @@
 ; overhanging its piece's end (a belt tooth across a tangent point) stays
 ; whole.
 (fn path-features (feature pitch shift)
-  (let ((box (bounds (max feature (- (abs z) 1)))))
-    (vec feature pitch shift (nth (nth box 0) 1) (nth (nth box 1) 1))))
-(fn path-repeat-at (R P i c)
+  ; With shift >= 0, integral pitch >= 1 and shift + pitch <= 2^52, floor
+  ; picks the right multiple and its product is exact (exact_integer_remainder).
+  (let ((box (bounds (max feature (- (abs z) 1))))
+        (safe (min (>= pitch 1) (== pitch (floor pitch)) (>= shift 0) (<= shift (- 4503599627370496 pitch))))
+        (phase (select (neg safe) (mod shift pitch) shift)))
+    (vec feature pitch phase (nth (nth box 0) 1) (nth (nth box 1) 1))))
+(fn path-repeat-at (R P i c) (path-repeat-cuts R P i c (vec)))
+(fn path-repeat-cuts (R P i c cuts)
   (let ((feature (nth R 0)) (pitch (nth R 1)) (shift (nth R 2)) (lo (nth R 3)) (hi (nth R 4))
         (pieces (nth P 0)) (n (len pieces)) (open (== (nth P 2) 0)) (up (nth P 1))
         (p (nth pieces i)) (s (nth c 0)) (s0 (nth (nth P 3) i))
@@ -1024,8 +1094,8 @@
                    (vec (* rho (sin al)) (* d (- r (* rho (cos al)))))))))
     (max (warp feature (nth local 0) (nth local 1) z) (- lo (nth local 1)) (- (nth local 1) hi)
          ; owned features, cut only within a pitch of the piece's ends
-         (min (max (if (* open (== i 0)) -1 (- (gap s0) s))
-                   (if (* open (== i (- n 1))) -1 (- s (gap (+ s0 (nth p 1))))))
+         (min (max (if (* open (== i 0)) -1 (- (if (== (len cuts) 0) (gap s0) (nth cuts 0)) s))
+                   (if (* open (== i (- n 1))) -1 (- s (if (== (len cuts) 0) (gap (+ s0 (nth p 1))) (nth cuts 1)))))
               (+ (nth c 3) pitch))
          (- (nth c 3) (* 0.5 pitch)))))
 (fn path-repeat (feature P pitch shift)
@@ -1049,9 +1119,13 @@
 ; back (land to back), tooth-height, and its tooth, as "tooth" (its
 ; drawing's segments, for timing-tooth-2d) or, where those cannot draw it,
 ; "tooth-polygon". Paths built here lie in z = 0 with up +z; wheels'
-; circles are in x and y.
+; circles are in x and y. Standard profiles, ready for any b below:
+;   gt2-2mm gt2-3mm          Gates PowerGrip GT2 (2GT, 3GT)
+;   htd-3m htd-5m htd-8m     HTD 3M, 5M, 8M
+; e.g. (sync-belt gt2-3mm 16 36 c 9 0). No GT2 5 mm: no sourced drawing.
 ;   (belt-along b P width side shift)      b along any planar pitch path P
 ;   (belt-along-pitched b p P width side shift)   ... its teeth p apart
+;   (belt-along-pieces b pitches P width side shift)   ... each piece its own
 ;   (belt-carried b P width side shift)    the same as std's carried profile
 ; A closed belt on two pulleys, A (ta teeth) at the origin, B (tb) at (c, 0),
 ; p its pitch:
@@ -1061,6 +1135,9 @@
 ;   (sync-belt-path p ta tb c) (sync-belt b ta tb c width shift) (sync-belt-carried ...)
 ; A closed belt round any wheels, inside the loop or on its back:
 ;   (belt-loop-path circles) (sync-belt-around b circles teeth width shift)
+;   (sync-belt-around-pitches b circles teeth)   its teeth's pitch along each piece
+;   (sync-belt-around-station b circles teeth u) the station of the belt's
+;                                                point u mm of belt on
 ; An open belt from start to end round circles (vec cx cy r dir face):
 ;   (belt-route b start circles end width shift)   its shape
 ;   (belt-route-path b start circles end)          its pitch path
@@ -1071,6 +1148,27 @@
 ; A roller chain of pitch p on sprockets of ta and tb teeth, c apart:
 ;   (roller-chain-path p ta tb c)
 ;   (roller-chain-phase-a p ta tb c shift) (roller-chain-phase-b p ta tb c shift)
+
+; The standard profiles. GT2's tooth is the GT pulleys' belt drawing
+; (gt-profile). HTD's (htd-tooth-half) is DOLD's belt drawing: tooth height
+; h, a tip arc ra centred h - ra above the land, straight flanks 7 deg off
+; its axis tangent to it, root rounds rr; pitch-line differentials are
+; SDP-SI's Table 4. The catalog's pulley/standards.json and
+; belt-source-data.json hold the same profiles.
+(fn gt-belt-profile (pitch)
+  (let ((p (gt-profile pitch)))
+    (data pitch pitch pitch-line-differential (nth p 1) back (nth p 3) tooth-height (nth p 2) tooth (gt-tooth-half pitch))))
+(fn htd-tooth-half (h ra rr)
+  (let ((s (sin (deg->rad 7))) (c (cos (deg->rad 7))) (cv (- h ra)) (tu (* ra c)) (tv (+ cv (* ra s)))
+        (cu (+ tu (/ (* tv s) c) (/ (* rr (- 1 s)) c))))
+    (vec (vec tu tv ra 0 cv) (vec (- cu (* rr c)) (- rr (* rr s)) 0 0 0) (vec cu 0 (neg rr) cu rr))))
+(fn htd-belt-profile (pitch pld h height ra rr)
+  (data pitch pitch pitch-line-differential pld back (- height h) tooth-height h tooth (htd-tooth-half h ra rr)))
+(def gt2-2mm (gt-belt-profile 2))
+(def gt2-3mm (gt-belt-profile 3))
+(def htd-3m (htd-belt-profile 3 .381 1.17 2.4 .87 .26))
+(def htd-5m (htd-belt-profile 5 .5715 2.06 3.8 1.49 .42))
+(def htd-8m (htd-belt-profile 8 .6858 3.36 6 2.46 .7))
 
 ;; ---------------------------------------------------------------- a belt along a path
 
@@ -1106,13 +1204,40 @@
 ; The same with teeth p apart along P, each as drawn (a belt stretched
 ; round its loop: p is its length over its tooth count).
 (fn belt-along-pitched (b p P width side shift)
-  (let ((pld (get b "pitch-line-differential"))
+  (belt-along-pieces b (map (lambda (i) p) (range (len (nth P 0)))) P width side (* (/ (get b "pitch") p) shift)))
+; The same with its teeth (nth pitches i) apart along piece i of P, each as
+; drawn: a belt stretched or slack along some pieces and not others
+; (sync-belt-around). shift circulates it by mm of belt at b's pitch: a
+; piece of pitch q moves q / pitch mm a mm, so a tooth passes from piece to
+; piece unbroken. Teeth are b's pitch apart in belt, at (k + 1/2) pitch +
+; shift from the path's start, each piece's mapped to its stations.
+(fn belt-pieces-material (p pitches P)          ; mm of belt before each piece
+  (fold (lambda (acc i) (concat acc (vec (+ (nth acc -1) (* p (/ (nth (nth (nth P 0) i) 1) (nth pitches i)))))))
+        (vec 0) (range (- (len pitches) 1))))
+(fn belt-along-pieces (b pitches P width side shift) (belt-parts b pitches P width side shift (vec)))
+(fn belt-parts (b pitches P width side shift end-phase)
+  (let ((p (get b "pitch")) (pld (get b "pitch-line-differential"))
         (tooth (warp (belt-tooth b) x (- (* side y) pld) z))
         (band (max (- (* side x) pld) (- (- pld (get b "back")) (* side x)) (- (abs y) (* 0.5 width))))
-        (teeth (path-features tooth p (+ shift (* 0.5 p)))))
+        (R (path-features tooth p 0)) (u0 (belt-pieces-material p pitches P))
+        ; A tangent has one owner. Take the midpoint in belt material once,
+        ; then map it to both pieces. Rounding two independent floors in
+        ; path coordinates can drop the entire tooth at a change of pitch.
+        (joins (concat u0 end-phase))
+        (cut (lambda (i) (- (mod (- (+ shift (* 0.5 p)) (nth joins i)) p) (* 0.5 p))))
+        (cuts (lambda (i)
+                (if (> (len end-phase) 0)
+                  (let ((q (/ (nth pitches i) p)) (a (nth (nth P 3) i)))
+                    (vec (+ a (* q (cut i)))
+                         (+ a (nth (nth (nth P 0) i) 1) (* q (cut (+ i 1))))))
+                  (vec))))
+        (teeth (map (lambda (i)
+                      (let ((q (nth pitches i)))
+                        (vec (nth R 0) q (+ (nth (nth P 3) i) (* (/ q p) (- (+ shift (* 0.5 p)) (nth u0 i)))) (nth R 3) (nth R 4))))
+                    (range (len pitches)))))
     ; each piece's band and teeth from its coordinates c, read once
     (path-pieces P (lambda (c i) (min (tag belt-back (path-sweep-at band c))
-                                      (tag belt-teeth (max (path-repeat-at teeth P i c) (- (abs (nth c 2)) (* 0.5 width))))))
+                                      (tag belt-teeth (max (path-repeat-cuts (nth teeth i) P i c (cuts i)) (- (abs (nth c 2)) (* 0.5 width))))))
                  (max (profile-reach band) (profile-reach tooth)))))
 ; The same belt as a std carried profile, for (attr carried ...) beside its
 ; shape: laid straight along x, teeth as on a run, unbounded (the carried
@@ -1173,29 +1298,174 @@
 ; counter-clockwise belt meets them, r the pitch path's radius there.
 ; dir 1 is a pulley inside the loop, r its teeth times the pitch over 2 pi.
 ; dir -1 is an idler outside, on the belt's back, r its radius plus the
-; back less the pitch-line differential.
+; back less the pitch-line differential. A fifth number is the stations a
+; radian round it where they are not r (path-arc's rho: a chain's sprocket).
 (fn belt-loop-path (circles)
   (let ((n (len circles))
         (segs (map (lambda (i) (belt-route-tangent (nth circles i) (nth circles (mod (+ i 1) n)))) (range n)))
         (arc (lambda (i)
-               (let ((node (nth circles i)) (prev (nth segs (mod (+ i (- n 1)) n))) (next (nth segs i)) (r (nth node 2)))
-                 (path-arc (vec (nth node 0) (nth node 1) 0) (vec 0 0 (nth node 3)) r
-                           (vec (/ (- (nth prev 2) (nth node 0)) r) (/ (- (nth prev 3) (nth node 1)) r) 0)
-                           (belt-route-sweep node prev next)))))
-        (line (lambda (sg) (path-line (vec (nth sg 0) (nth sg 1) 0) (vec (nth sg 2) (nth sg 3) 0)))))
+               (let ((node (nth circles i)) (prev (nth segs (mod (+ i (- n 1)) n))) (next (nth segs i)) (r (nth node 2)) (z0 (* 0 r)))
+                 (path-arc (vec (+ z0 (nth node 0)) (+ z0 (nth node 1)) z0) (vec 0 0 (nth node 3)) r
+                           (vec (/ (+ z0 (- (nth prev 2) (nth node 0))) r) (/ (+ z0 (- (nth prev 3) (nth node 1))) r) 0)
+                           (belt-route-sweep node prev next) (if (> (len node) 4) (nth node 4) r)))))
+        (line (lambda (sg) (let ((z0 (* 0 (nth sg 6)))) (path-line (vec (+ z0 (nth sg 0)) (+ z0 (nth sg 1)) z0) (vec (+ z0 (nth sg 2)) (+ z0 (nth sg 3)) z0))))))
     (path-loop (fold (lambda (acc i) (concat acc (vec (arc i) (line (nth segs i))))) (vec) (range n))
                (vec 0 0 1))))
-; Belt b of teeth teeth round circles (belt-loop-path's), its teeth evenly
-; spaced, the loop's length over teeth apart: stretched to its loop where
-; that is not b's pitch, as an idler-tensioned belt is. ink check reports a
-; wheel too small to wrap: a pulley under the teeth's reach, an idler under
-; the back's.
+; Belt b of teeth teeth round circles (belt-loop-path's). Round each wheel
+; it wraps with its teeth (direction 1) its teeth are b's pitch apart, in
+; the wheel's grooves; where the loop is longer or shorter than teeth
+; pitches, the difference is taken up evenly along its runs and round the
+; idlers on its back (direction -1), as a belt slack or stretched on fixed
+; centres takes it: its teeth there (sync-belt-around-pitches) the runs'
+; and back wraps' length over the belt they hold apart. shift circulates it,
+; mm of belt (a wheel's turn times its pitch radius). ink check reports a
+; wheel too small to wrap (a pulley under the teeth's reach, an idler under
+; the back's) and wheels wrapping more belt than it has.
+(fn sync-belt-around-pitches (b circles teeth)
+  (let ((p (get b "pitch")) (P (belt-loop-path circles)) (pieces (nth P 0))
+        ; piece 2k wraps circle k, piece 2k + 1 runs to the next
+        (held (map (lambda (i) (if (== (mod i 2) 0) (> (nth (nth circles (floor (/ i 2))) 3) 0) 0)) (range (len pieces))))
+        (wraps (reduce + (map (lambda (i) (if (nth held i) (nth (nth pieces i) 1) 0)) (range (len pieces)))))
+        (q (* p (/ (- (path-length P) wraps) (- (* p teeth) wraps)))))
+    (check (value (- (* p teeth) wraps) > 0)
+      (map (lambda (i) (if (nth held i) p q)) (range (len pieces))))))
 (fn sync-belt-around (b circles teeth width shift)
   (let ((pld (get b "pitch-line-differential"))
         (room (fold (lambda (m c) (min m (- (nth c 2) (if (> (nth c 3) 0) (+ pld (get b "tooth-height")) (- (get b "back") pld)))))
                     1e9 circles)))
     (check (value room >= 0)
-      (let ((P (belt-loop-path circles))) (belt-along-pitched b (/ (path-length P) teeth) P width 1 shift)))))
+      ; A whole number of teeth gives the same cut at the end as at zero.
+      (belt-parts b (sync-belt-around-pitches b circles teeth) (belt-loop-path circles) width 1
+                  (mod shift (get b "pitch")) (vec (* (get b "pitch") (mod teeth 1)))))))
+; The station along its path (belt-loop-path circles) of the point u mm of
+; belt from where sync-belt-around's belt starts at shift 0 (u + shift at
+; shift): a tooth's land at k pitch + shift, for its frame.
+(fn sync-belt-around-station (b circles teeth u)
+  (let ((p (get b "pitch")) (P (belt-loop-path circles)) (pitches (sync-belt-around-pitches b circles teeth))
+        (u0 (belt-pieces-material p pitches P)) (u (- u (* p teeth (floor (/ u (* p teeth)))))))
+    (fold (lambda (s i) (select (- u (nth u0 i)) s (+ (nth (nth P 3) i) (* (/ (nth pitches i) p) (- u (nth u0 i))))))
+          0 (range (len pitches)))))
+
+;; ---------------------------------------------------------------- drives
+;
+; (drive NAME MEMBER STATION ... OPTION ...) in an assembly is one whole
+; belt drive: its belt's body (its shape, and the profile carried along its
+; path) placed as the instance NAME, a coupling for each run at its
+; tension, each free wheel's turn, and the claims that it closes and
+; meshes. Its stations are instances already placed, in the order the belt
+; meets them; their frames give its path, so nothing is typed twice.
+;   (drive belt (timing-belt gt2-2mm 6)
+;     (pulley motor-pulley 20) (pulley driven 60) (idler tensioner 8)
+;     (teeth 140) (tension 15lbf 0.95))
+; MEMBER   (timing-belt PROFILE WIDTH), PROFILE a belt profile (gt2-2mm,
+;          gt2-3mm, htd-3m, htd-5m, htd-8m, or the catalog's).
+;          (chain STANDARD), a roller chain on sprockets, and (cable
+;          DIAMETER ROPE), a cable or tendon on sheaves and capstans in
+;          space, are below the belt's stations and options.
+; STATION  (pulley PATH TEETH)   a toothed wheel, its teeth in the belt's
+;          (idler PATH RADIUS)   a smooth wheel of that radius on its back
+;          (clamp PATH POINT)    the belt held on PATH at POINT, one of its
+;                                frames or (vec x y z) in its coordinates
+;          A wheel turns about its frame's z through its origin. The
+;          belt's plane is where a clamp holds it, else through its first
+;          pulley's origin; each pulley's origin is within half the belt's
+;          width of it (a catalog pulley's is on it). An open belt runs
+;          from a clamp to a clamp; any other is a loop, which one clamp
+;          may hold (a carriage on a strand).
+; OPTION   (teeth N)             a loop's teeth: it must close on them
+;          (length MM)           an open belt's cut length, clamp to clamp
+;          (fit MM)              how near that it must come, 0.01 unless given
+;          (tension T0 MORE ...) each run a (belt-span ...) at T0, MORE its
+;                                efficiency, (tensile-stiffness EA), (held T0)
+;          (advance MM)          a free loop's circulation, toward its second
+;                                station (may read t)
+;          (phase MM)            where its teeth start; else they mesh the
+;                                first pulley the design turns itself
+;          (attr KEY VALUE)      the belt body's: density, color, sku ...
+; A pulley's rim is read where the belt runs: its teeth must be there, TEETH
+; of them at the belt's pitch, clocked as its part draws them.
+; A wheel the design leaves still is turned by the drive (place what rides
+; it after the drive). One the design turns (a motor's pulley, on its
+; shaft) keeps its motion, which is claimed to mesh: drive:.../mesh-PATH.
+; The belt's material follows a clamp where one holds it. Its claims are
+; named drive:ASSEMBLY/NAME/...: closure, mesh-PATH, in-plane-PATH,
+; clamp-PATH. (attr drive ...) on its body is the solved drive, as data.
+;
+; A roller chain: (drive chain (chain ANSI-25) (sprocket motor 16)
+;   (sprocket driven 32) (links 48) (tension 0N 0.98))
+; STANDARD a chain standard (ANSI-25 ... ISO-10B below, the catalog's).
+; STATION  (sprocket PATH TEETH)        a sprocket inside the loop
+;          (sprocket PATH TEETH idler)  one that passes no power
+;          (sprocket PATH TEETH back)   an idler on the chain's back
+;          (idler PATH RADIUS)          a smooth roller on its plates' edges
+; OPTION   (links N)                    the loop's links, a whole even number
+;          (slack MM)                   how much shorter than them it may be
+;          (connecting-link PART)       the link that closes it, placed on it
+;          (fit MM) (tension T0 MORE ...) (advance MM) (phase MM) (attr K V)
+; Its body is every link drawn (roller-chain-around). Each run is a
+; (chain-span ...) on its mean line, T0 0N for a chain hung slack. Its
+; claims: closure, mesh-PATH, in-plane-PATH, and wrap-PATH, 120 degrees or
+; more on a sprocket that passes power. A rim without TEETH gaps on its
+; pitch circle, or gaps narrower than the chain's rollers, is refused, as
+; are fewer than 7 teeth and an odd or fractional count of links.
+;
+; A cable or tendon: (drive tendon (cable 0.6 wire-rope-7x19)
+;   (anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8)
+;   (anchor link tip) (tension 20N 0.97))
+; ROPE     a rope's record (wire-rope-7x19 ... braided-rope below).
+; STATION  (anchor PATH POINT)          an end, fixed on PATH
+;          (sheave PATH RADIUS)         a wheel free on its mount
+;          (capstan PATH RADIUS)        a wheel that grips the cable
+;          (fairlead PATH POINT RADIUS) a fixed guide it turns round
+;          A wheel turns about its frame's z, in any plane; RADIUS is its
+;          groove's tread radius, above 0 wrapped counter-clockwise about
+;          z, below 0 clockwise; (sheave PATH RADIUS FRAME) is a groove at
+;          that frame of its part. An anchor beside a wheel of its own PATH
+;          ends the cable on that wheel. Two anchors: an open cable. None:
+;          a loop.
+; OPTION   (length MM)                  its length; else as routed at load
+;          (fleet DEG)                  the fleet angle allowed; else the rope's
+;          (fit MM) (tension T0 MORE ...) (advance MM) (attr K V)
+; Its body is a round section along its path in space (cable-along). Each
+; run is a (cable-span ...). Its claims: closure (it keeps its length over
+; the motion), bend-PATH (D/d the rope's least or more), fleet-PATH and
+; grip-PATH (a capstan the design holds does not slip).
+(fn timing-belt (profile width) (vec "timing-belt" profile width))
+(fn drive-belt-pitch (b) (get b "pitch"))
+(fn drive-belt-pld (b) (get b "pitch-line-differential"))
+; From a belt's back to its tooth tips.
+(fn drive-belt-thickness (b) (+ (get b "back") (get b "tooth-height")))
+; The pitch path's radius round a smooth drum the belt's back runs on.
+(fn belt-back-pitch-r (b drum) (+ drum (- (get b "back") (get b "pitch-line-differential"))))
+; The angle (degrees) belt-loop-path's loop wraps circle i.
+(fn belt-loop-wrap (circles i) (* (/ 180 pi) (abs (nth (nth (nth (belt-loop-path circles) 0) (* 2 i)) 6))))
+; Run k of belt-loop-path's loop, (vec p q): p where it leaves circle k, q
+; where it meets the next (z = 0).
+(fn belt-loop-span (circles k)
+  (let ((sg (belt-route-tangent (nth circles k) (nth circles (mod (+ k 1) (len circles))))))
+    (vec (vec (nth sg 0) (nth sg 1) 0) (vec (nth sg 2) (nth sg 3) 0))))
+; A point c (vec x y) against run k: (vec u v L s), u mm along the run from
+; where it leaves circle k, v off it, L the run's length, s the path
+; station of the run's start.
+(fn belt-loop-run-at (circles k c)
+  (let ((sg (belt-route-tangent (nth circles k) (nth circles (mod (+ k 1) (len circles)))))
+        (dx (- (nth c 0) (nth sg 0))) (dy (- (nth c 1) (nth sg 1))))
+    (vec (+ (* dx (nth sg 4)) (* dy (nth sg 5))) (- (* dy (nth sg 4)) (* dx (nth sg 5))) (nth sg 6)
+         (nth (nth (belt-loop-path circles) 3) (+ (* 2 k) 1)))))
+; The turn (degrees, counter-clockwise) of the wheel at circle i under
+; sync-belt-around's belt: a pulley's (direction 1) puts a groove under
+; each tooth of its wrap, a land (a tooth tip) on its +x at 0, as
+; belt-route-phase's does; an idler on the back rolls with it.
+(fn belt-loop-phase (b circles teeth i shift)
+  (let ((p (get b "pitch")) (P (belt-loop-path circles)) (piece (nth (nth P 0) (* 2 i))) (f (nth piece 5)) (r (nth piece 4)))
+    (if (> (nth (nth circles i) 3) 0)
+      (* (/ 180 pi) (+ (atan2 (nth f 1) (nth f 0))
+                       (/ (- shift (nth (belt-pieces-material p (sync-belt-around-pitches b circles teeth) P) (* 2 i))) r)))
+      (* (/ -180 pi) (/ shift r)))))
+; How far a wheel of n teeth, its +x along (xe, ye), is from meshing at the
+; turn phi (degrees): mm of belt at pitch p, 0 at every groove.
+(fn drive-slip (xe ye phi n p)
+  (* (/ p pi) (sin (* pi (/ (- (* (/ 180 pi) (atan2 ye xe)) phi) (/ 360 n))))))
 
 ;; ---------------------------------------------------------------- an open belt
 
@@ -1221,8 +1491,9 @@
 ; their directions, (vec ax ay bx by tx ty L): where it leaves a and meets
 ; b, its unit direction and length.
 (fn belt-route-tangent (a b)
-  (let ((dx (- (nth b 0) (nth a 0))) (dy (- (nth b 1) (nth a 1)))
-        (q (- (* (nth b 2) (nth b 3)) (* (nth a 2) (nth a 3))))
+  (let ((z0 (* 0 (+ (nth a 0) (nth a 1) (nth b 0) (nth b 1) (nth a 2) (nth b 2))))
+        (dx (+ z0 (- (nth b 0) (nth a 0)))) (dy (+ z0 (- (nth b 1) (nth a 1))))
+        (q (+ z0 (- (* (nth b 2) (nth b 3)) (* (nth a 2) (nth a 3)))))
         (d2 (+ (square dx) (square dy))) (L (sqrt (- d2 (square q))))
         (tx (/ (+ (* L dx) (* q dy)) d2))
         (ty (/ (- (* L dy) (* q dx)) d2))
@@ -1245,8 +1516,9 @@
 ; The angle a node turns from entry to exit in its direction, in (0, 2 pi),
 ; with tight interval bounds while the circles move with t.
 (fn belt-route-sweep (node prev next)
-  (let ((ex (- (nth prev 2) (nth node 0))) (ey (- (nth prev 3) (nth node 1)))
-        (xx (- (nth next 0) (nth node 0))) (xy (- (nth next 1) (nth node 1))))
+  (let ((z0 (* 0 (nth node 2)))
+        (ex (+ z0 (- (nth prev 2) (nth node 0)))) (ey (+ z0 (- (nth prev 3) (nth node 1))))
+        (xx (+ z0 (- (nth next 0) (nth node 0)))) (xy (+ z0 (- (nth next 1) (nth node 1)))))
     (+ pi (atan2 (neg (* (nth node 3) (- (* ex xy) (* ey xx)))) (neg (+ (* ex xx) (* ey xy)))))))
 (fn belt-route-arc-length (node prev next)
   (* (nth node 2) (belt-route-sweep node prev next)))
@@ -1345,6 +1617,301 @@
         (s-b0 (+ (* (/ (* ta p) (* 2 pi)) (- (* 2 pi) (* 2 th))) (* c (sin th)))))   ; station at B's lower tangent point
     (* (/ 180 pi) (- (/ (* 2 pi (- shift s-b0)) (* tb p)) th (* 0.5 pi)))))
 
+;; ---------------------------------------------------------------- a roller chain round any wheels
+
+; A chain standard such as (chain-size "25") is a record with pitch,
+; roller-diameter (the bush's where the chain has no rollers, rollerless
+; 1), inner-width (between the inner plates), plate-height and
+; outer-plate-height, inner- and outer-plate-thickness, pin-diameter,
+; pin-length, tooth-width (its sprockets'), mass-kg-per-m and
+; tensile-strength-min-N. std's are those rows, for a (drive ...):
+;   ANSI-25 ANSI-35 ANSI-40 ANSI-50 ANSI-60     ASME B29.1 (ISO 606 A series)
+;   ISO-04B ISO-05B ISO-06B ISO-08B ISO-10B     ISO 606 B series
+; Renold's and Martin's tables, as the catalog's standards.json cites them
+; row by row. 25 and 35 have bushes and no rollers.
+;   (roller-chain-around r circles links shift)   the chain, a loop of links
+;                                                 links round circles
+;   (roller-chain-along r pitches P shift)        ... along any planar path P
+;   (roller-chain-phase r circles links i shift)  circle i's turn, degrees
+;   (roller-sprocket-2d r n)                      an n-tooth sprocket's teeth
+; circles are belt-loop-path's, each (vec cx cy R dir rho toothed): a
+; sprocket of n teeth has R (roller-chain-r p n), rho n p / 2 pi and
+; toothed 1, on either side of the chain (dir 1 inside the loop, -1
+; outside); a smooth roller on the plates' edges R its radius plus half
+; the plate height, rho R, toothed 0.
+(fn roller-chain-standard (name pitch roller width height inner-plate outer-plate pin pin-length tooth-width rollerless straight mass strength)
+  (data name name pitch pitch roller-diameter roller inner-width width plate-height height outer-plate-height height
+        inner-plate-thickness inner-plate outer-plate-thickness outer-plate pin-diameter pin pin-length pin-length
+        tooth-width tooth-width rollerless rollerless straight-plates straight plate-waist-radius 0 plate-gap 0.08
+        mass-kg-per-m mass tensile-strength-min-N strength))
+(def ANSI-25 (roller-chain-standard "ANSI 25" 6.35 3.3 3.1 5.9 0.76 0.76 2.3 7.9 2.794 1 0 0.12 3500))
+(def ANSI-35 (roller-chain-standard "ANSI 35" 9.525 5.08 4.68 8.6 1.29 1.29 3.59 12 4.2672 1 0 0.35 7900))
+(def ANSI-40 (roller-chain-standard "ANSI 40" 12.7 7.92 7.85 11.2 1.55 1.55 3.97 16.4 7.2136 0 0 0.6 13900))
+(def ANSI-50 (roller-chain-standard "ANSI 50" 15.875 10.16 9.4 14.6 2.04 2.04 5.08 20.4 8.7122 0 0 1 21800))
+(def ANSI-60 (roller-chain-standard "ANSI 60" 19.05 11.91 12.57 17.5 2.45 2.45 5.94 25.3 11.6586 0 0 1.47 31300))
+(def ISO-04B (roller-chain-standard "ISO 04B" 6 4 2.8 5 0.6 0.6 1.85 7.4 2.604 0 0 0.12 3000))
+(def ISO-05B (roller-chain-standard "ISO 05B" 8 5 3 7.11 0.76 0.76 2.31 8.6 2.79 0 0 0.18 4400))
+(def ISO-06B (roller-chain-standard "ISO 06B" 9.525 6.35 5.72 8.2 1.29 1.04 3.28 12.5 5.3196 0 1 0.39 8900))
+(def ISO-08B (roller-chain-standard "ISO 08B" 12.7 8.51 7.75 11.7 1.55 1.55 4.45 16.5 7.2075 0 0 0.7 17800))
+(def ISO-10B (roller-chain-standard "ISO 10B" 15.875 10.16 9.65 14.6 1.55 1.55 5.08 18.8 9.1675 0 0 0.96 22200))
+
+; A link's pair of plates about its middle, pins at x = -p/2 and p/2 along
+; z, the chain's plane z = 0: inner (outer 0) or pin-link (outer 1) plates,
+; the pin link's outside the inner's by plate-gap. Each a lobe of the plate
+; height round each pin joined by a web 0.55 of it high (the catalog's
+; drawing), or as the record's plate-waist-radius or straight-plates says.
+(fn roller-chain-plate-2d (r outer)
+  (let ((p (get r "pitch")) (h (if outer (get r "outer-plate-height") (get r "plate-height")))
+        (waist (get r "plate-waist-radius"))
+        (lobes (min (move (circle-2d (* 0.5 h)) (* -0.5 p) 0 0) (move (circle-2d (* 0.5 h)) (* 0.5 p) 0 0))))
+    (if (> waist 0)
+      (let ((yc (sqrt (- (square (+ waist (* 0.5 h))) (square (* 0.5 p))))) (tx (/ (* p h) (* 4 (+ waist (* 0.5 h))))))
+        (subtract (min lobes (rect-2d (- p (* 2 tx)) h))
+                  (min (move (circle-2d waist) 0 yc 0) (move (circle-2d waist) 0 (neg yc) 0))))
+      (min lobes (rect-2d p (if (get r "straight-plates") h (* 0.55 h)))))))
+(fn roller-chain-plates (r outer)
+  (let ((ti (get r "inner-plate-thickness"))
+        (z0 (+ (* 0.5 (get r "inner-width")) (if outer (+ ti (get r "plate-gap")) 0)))
+        (th (if outer (get r "outer-plate-thickness") ti)))
+    (tag plates (warp (extrude-z (roller-chain-plate-2d r outer) z0 (+ z0 th)) x y (abs z)))))
+; A joint about its pin's axis: the pin, the bush through the inner plates
+; and, where the chain has them, the roller.
+(fn roller-chain-joint (r)
+  (let ((w (get r "inner-width")) (dr (get r "roller-diameter")) (dp (get r "pin-diameter"))
+        (pin (tag pins (cylinder-z (* 0.5 dp) (get r "pin-length"))))
+        (bush (tag bushes (cylinder-z (if (get r "rollerless") (* 0.5 dr) (* 0.25 (+ dr dp))) (+ w (* 2 (get r "inner-plate-thickness")))))))
+    (if (get r "rollerless") (min pin bush) (min pin bush (tag rollers (cylinder-z (* 0.5 dr) w))))))
+; The chain along a planar pitch path P (roller-chain-path, belt-loop-path
+; with rho), its pins (nth pitches i) of stations apart along piece i,
+; moved shift mm of chain: a pin at every k pitch + shift, an inner link
+; from each even one to the next, a pin link from each odd. Every link is
+; rigid and whole: on a line along it; round a wrap a chord of the pitch
+; polygon, pin to pin. A link across a tangent point is drawn as the piece
+; holding its middle has it, its far pin's hole up to the wrap's sagitta
+; (r (1 - cos (pitch / 2 rho)), 0.31 mm for ANSI 25 on 16 teeth) from the
+; pin drawn there. end is the chain's length less whole links (0).
+(fn roller-chain-along (r pitches P shift) (roller-chain-parts r pitches P shift 0))
+(fn roller-chain-parts (r pitches P shift end)
+  (let ((p (get r "pitch")) (pieces (nth P 0)) (up (nth P 1)) (u0 (belt-pieces-material p pitches P))
+        (joins (concat u0 (vec end)))
+        (hi (get r "plate-height")) (ho (get r "outer-plate-height"))
+        (rj (* 0.5 (max (get r "roller-diameter") (get r "pin-diameter"))))
+        (inner (roller-chain-plates r 0)) (outer (roller-chain-plates r 1)) (joint (roller-chain-joint r))
+        ; f every `every` mm of chain, the first `off` on from the first
+        ; pin, reaching half across, as piece i has it at its coordinates c.
+        ; chord 1: a link's plates, on a wrap the chord between its pins.
+        (rep (lambda (f every off half chord i c)
+               (let ((piece (nth pieces i)) (q (/ (nth pitches i) p)) (a (nth (nth P 3) i))
+                     (dy (if (* chord (== (nth piece 0) 1))
+                           (* (/ (nth piece 6) (abs (nth piece 6))) (dot (nth piece 3) up) (nth piece 4)
+                              (- 1 (cos (/ (* 0.5 (nth pitches i)) (nth piece 7)))))
+                           0))
+                     (cut (lambda (j) (- (mod (- (+ shift off) (nth joins j)) every) (* 0.5 every)))))
+                 (path-repeat-cuts (vec (move f 0 dy 0) (* q every) (+ a (* q (- (+ shift off) (nth u0 i)))) (- dy half) (+ dy half))
+                                   P i c (vec (+ a (* q (cut i))) (+ a (nth piece 1) (* q (cut (+ i 1))))))))))
+    (path-pieces P (lambda (c i) (min (rep inner (* 2 p) (* 0.5 p) (* 0.5 hi) 1 i c)
+                                      (rep outer (* 2 p) (* 1.5 p) (* 0.5 ho) 1 i c)
+                                      (rep joint p 0 rj 0 i c)))
+                 (+ (max (* 0.5 (+ p (max hi ho))) (* 0.5 (get r "pin-length"))) 0.5))))
+; The stations a link takes along each piece of the loop round circles:
+; the pitch round a sprocket; along the runs and round smooth rollers the
+; rest of the loop over the links it holds there, as a chain a little
+; slack or tight on fixed centres lies. ink check reports sprockets
+; wrapping more chain than the loop has.
+(fn roller-chain-pitches (r circles links)
+  (let ((p (get r "pitch")) (P (belt-loop-path circles)) (pieces (nth P 0))
+        (held (map (lambda (i) (if (== (mod i 2) 0) (nth (nth circles (floor (/ i 2))) 5) 0)) (range (len pieces))))
+        (wraps (reduce + (map (lambda (i) (if (nth held i) (nth (nth pieces i) 1) 0)) (range (len pieces)))))
+        (q (* p (/ (- (path-length P) wraps) (- (* p links) wraps)))))
+    (check (value (- (* p links) wraps) > 0)
+      (map (lambda (i) (if (nth held i) p q)) (range (len pieces))))))
+; The centre distance that closes a chain of links links on sprockets of ta
+; and tb teeth: Newton's method on the loop's length, from the centres
+; that would close it on equal sprockets.
+(fn roller-chain-length (r ta tb c)
+  (path-length (roller-chain-path (get r "pitch") ta tb c)))
+(fn roller-chain-center-distance (r ta tb links)
+  (let ((p (get r "pitch")) (c0 (* 0.5 p (- links (* 0.5 (+ ta tb))))))
+    (fold (lambda (c i) (- c (/ (- (roller-chain-length r ta tb c) (* p links)) (* 2 (sin (roller-chain-theta p ta tb c))))))
+          c0 (range 8))))
+(fn roller-chain-around (r circles links shift)
+  (roller-chain-parts r (roller-chain-pitches r circles links) (belt-loop-path circles) (mod shift (* 2 (get r "pitch"))) 0))
+; The station along the loop of the chain's point u mm of chain from its
+; first pin at shift 0, and link j's frame (path-link-at's: its first pin
+; at the origin, x to its second) on a chain moved shift: pin j to pin
+; j + 1, a pin link where j is odd.
+(fn roller-chain-station (r circles links u)
+  (let ((p (get r "pitch")) (P (belt-loop-path circles)) (pitches (roller-chain-pitches r circles links))
+        (u0 (belt-pieces-material p pitches P)) (u (- u (* p links (floor (/ u (* p links)))))))
+    (fold (lambda (s i) (select (- u (nth u0 i)) s (+ (nth (nth P 3) i) (* (/ (nth pitches i) p) (- u (nth u0 i))))))
+          0 (range (len pitches)))))
+(fn roller-chain-link-at (r circles links j shift)
+  (let ((p (get r "pitch")) (P (belt-loop-path circles))
+        (a (roller-chain-station r circles links (+ (* j p) shift)))
+        (b (roller-chain-station r circles links (+ (* (+ j 1) p) shift))))
+    (path-link-at P a (mod (- b a) (path-length P)))))
+; The same chain as a std carried profile, for (attr carried ...) beside
+; its shape: laid straight along x, a pin at every pitch from 0. P is the
+; chain's mean line, the loop round circles of each sprocket's teeth times
+; the pitch over 2 pi (rho, not the pitch circle a little outside it):
+; along it the chain's material moves a station a mm, as its runs'
+; couplings have it. It says where the chain's mass is as it moves; the
+; chain's links, each rigid, are its shape's.
+(fn roller-chain-carried (r P shift)
+  (let ((p (get r "pitch"))
+        (every (lambda (f at period) (warp f (- (mod (+ (- x at) (* 0.5 period)) period) (* 0.5 period)) y z))))
+    (carried (min (every (roller-chain-plates r 0) (* 0.5 p) (* 2 p)) (every (roller-chain-plates r 1) (* 1.5 p) (* 2 p))
+                  (every (roller-chain-joint r) 0 p))
+             P (path-length P) shift)))
+; The turn (degrees, counter-clockwise) of the wheel at circle i under
+; roller-chain-around's chain: a sprocket's puts a gap under each pin of
+; its wrap, a gap on its +x at 0; a smooth roller rolls with the plates.
+(fn roller-chain-phase (r circles links i shift)
+  (let ((p (get r "pitch")) (P (belt-loop-path circles)) (piece (nth (nth P 0) (* 2 i))) (f (nth piece 5))
+        (c (nth circles i)) (dir (nth c 3)))
+    (if (nth c 5)
+      (* (/ 180 pi) (+ (atan2 (nth f 1) (nth f 0))
+                       (* dir (/ (- shift (nth (belt-pieces-material p (roller-chain-pitches r circles links) P) (* 2 i))) (nth piece 7)))))
+      (* (/ 180 pi) dir (/ shift (nth c 2))))))
+; An n-tooth sprocket's teeth for chain standard r, in x and y about its
+; axis, a gap on +x: each gap a seat 1.005 d + 0.076 across on the pitch
+; circle (ASME B29.1's seating curve, d the roller's diameter), its flanks
+; the arc a roller swings on about the next pin (radius the pitch less the
+; seat's), its tips on a circle p (0.6 + cot (180 / n)) across. The
+; catalog's sprockets are the makers' own tooth forms.
+(fn roller-sprocket-2d (r n)
+  (let ((p (get r "pitch")) (step (/ (* 2 pi) n)) (rp (roller-chain-r p n))
+        (rs (* 0.5 (+ (* 1.005 (get r "roller-diameter")) .076)))
+        ; the angle from the nearest gap; atan2's cut at a tooth's middle,
+        ; which is on -x where n is odd and half a tooth round where even
+        (s (if (== (mod n 2) 0) (* 0.5 step) 0))
+        (ax (+ (* (cos s) x) (* (sin s) y))) (ay (- (* (cos s) y) (* (sin s) x)))
+        (a (- (mod (+ (atan2 ay ax) s (* 0.5 step)) step) (* 0.5 step)))
+        (u (abs (* (len2 x y) (sin a)))) (v (* (len2 x y) (cos a)))
+        (gap (min (- (len2 u (- v rp)) rs)
+                  (max (- (- p rs) (len2 (- u (* rp (sin step))) (- v (* rp (cos step))))) (- rp v)))))
+    (max (circle-2d (* 0.5 p (+ 0.6 (/ 1 (tan (* 0.5 step)))))) (neg gap))))
+
+
+;; ---------------------------------------------------------------- a cable from wheel to wheel in space
+
+; A cable, wire rope or tendon runs from wheel to wheel in space: each
+; wheel turns about its own axis, in its own plane. Its path's nodes are
+;   (cable-point p)             a point it starts from, ends at or turns at
+;   (cable-wheel c u r dir)     a wheel about centre c and unit axis u, r to
+;                               the cable's centreline (the groove's tread
+;                               radius plus half the cable), wrapped
+;                               counter-clockwise about u (dir 1) or
+;                               clockwise (-1)
+; and between two nodes it runs straight, tangent to each wheel's circle
+; where it leaves and meets it:
+;   (cable-run a b k)           (vec p q): p where it leaves a, q where it
+;                               meets b
+; From a point the tangent is exact. Between two wheels whose axes are not
+; parallel no formula gives it: each end is the tangent from the other end,
+; taken in turn k times from the centres, which closes on it by the two
+; radii over the distance between them, squared, a turn (k 12 is exact to
+; rounding for wheels four radii apart). A wheel the cable meets out of its
+; plane it meets at a fleet angle, (cable-fleet u p q) its sine.
+;   (cable-wrap w entry exit)   the arc round wheel w from where it meets
+;                               it to where it leaves, a std path piece
+;   (cable-bend-arc e a b r)    a fairlead: the corner at e of a path from
+;                               a to e to b, rounded to radius r: (vec
+;                               start end arc)
+;   (cable-path pieces up closed)  the pieces as a std path. Unlike (path
+;                               ...) it takes pieces that meet at a fleet
+;                               angle; the drive claims the angle instead.
+;   (cable-along d P)           the cable, d across, swept along P
+;   (cable-carried d P length shift)  the same as std's carried profile
+; A rope is a record of what it may be bent round: min-sheave-ratio, the
+; least sheave tread diameter over the rope's; max-fleet-angle, degrees;
+; where it has one, min-surface-ratio, the least diameter of a fixed
+; surface it turns more than 10 degrees on. std's:
+;   wire-rope-7x19 wire-rope-7x7 wire-rope-7x49   25, 40 and 15 rope
+;       diameters (Sava Industries' recommended minimum pulley diameters);
+;       4 degrees (ISO 16625's limit for ropes that are not rotation
+;       resistant, as Casar's guidelines give it)
+;   braided-rope   8 rope diameters on a sheave, 3 on a fixed surface
+;       (Samson's rope manual, braided ropes: 12-strand Dyneema among
+;       them); it gives no fleet angle: state (fleet DEG)
+(fn rope (name sheave-ratio fleet) (data name name min-sheave-ratio sheave-ratio max-fleet-angle fleet))
+(def wire-rope-7x19 (rope "7x19 wire rope" 25 4))
+(def wire-rope-7x7 (rope "7x7 wire rope" 40 4))
+(def wire-rope-7x49 (rope "7x49 wire rope" 15 4))
+(def braided-rope (data name "braided rope" min-sheave-ratio 8 min-surface-ratio 3))
+(fn cable-point (p) (vec 0 p))
+(fn cable-wheel (c u r dir) (vec 1 c u r dir))
+; Where the cable is tangent to wheel w on its way to point x (side 1) or
+; from it (side -1).
+(fn cable-tangent-point (w x side)
+  (let ((c (nth w 1)) (u (nth w 2)) (r (nth w 3)) (q (- x c)) (qp (- q (* (dot q u) u))) (rho (norm qp))
+        (e (/ qp rho)) (k (/ r rho)))
+    (+ c (* r (+ (* k e) (* (neg side) (nth w 4) (sqrt (- 1 (square k))) (cross u e)))))))
+(fn cable-run (a b k)
+  (let ((pa (nth a 1)) (pb (nth b 1)))
+    (if (== (nth a 0) 1)
+      (if (== (nth b 0) 1)
+        (fold (lambda (pq i) (let ((p (cable-tangent-point a (nth pq 1) 1))) (vec p (cable-tangent-point b p -1))))
+              (vec pa pb) (range k))
+        (vec (cable-tangent-point a pb 1) pb))
+      (if (== (nth b 0) 1) (vec pa (cable-tangent-point b pa -1)) (vec pa pb)))))
+; Signed component of the departure radius along the run, zero at tangency.
+(fn cable-tangent-miss (w p q) (dot (- p (nth w 1)) (unit (- q p))))
+; Signed length left from a to b after bends trim the run to p and q.
+(fn cable-run-room (a b p q) (dot (- q p) (unit (- b a))))
+; The sine of the angle a run from p to q makes with the plane square to u.
+(fn cable-fleet (u p q) (abs (dot u (unit (- q p)))))
+; Where a cable ending on wheel w at point x sits on its circle: x, brought
+; onto it along its radius.
+(fn cable-seat (w x)
+  (let ((c (nth w 1)) (u (nth w 2)) (q (- x c)))
+    (+ c (* (nth w 3) (unit (- q (* (dot q u) u)))))))
+(fn cable-wrap (w entry exit)
+  (let ((c (nth w 1)) (u (nth w 2)) (r (nth w 3)) (dir (nth w 4)) (ex (- entry c)) (xx (- exit c)))
+    (path-arc c (* dir u) r (/ ex r) (+ pi (atan2 (neg (* dir (dot (cross ex xx) u))) (neg (dot ex xx)))))))
+(fn cable-bend-arc (e a b r)
+  (let ((d1 (unit (- e a))) (d2 (unit (- b e))) (cs (dot d1 d2)) (n (cross d1 d2)) (sn (norm n))
+        (tl (* r (sqrt (/ (- 1 cs) (+ 1 cs))))) (start (- e (* tl d1))) (c (+ e (* (/ r sn) (- d2 d1)))))
+    (vec start (+ e (* tl d2)) (path-arc c (/ n sn) r (/ (- start c) r) (atan2 sn cs)))))
+; The angle (radians) a path from a to e to b turns at e.
+(fn cable-turn (e a b)
+  (let ((d1 (unit (- e a))) (d2 (unit (- b e)))) (atan2 (norm (cross d1 d2)) (dot d1 d2))))
+(fn cable-path (pieces up closed)
+  (let ((lens (map (lambda (p) (nth p 1)) pieces)))
+    (vec pieces (unit up) closed
+         (fold (lambda (acc l) (concat acc (vec (+ (nth acc -1) l)))) (vec 0) (slice lens 0 -1))
+         (reduce + lens))))
+; One piece's cable: a line's a capsule, an arc's a torus between the
+; radial planes through its ends (the lines either side round them off).
+(fn cable-piece (p rc)
+  (if (== (nth p 0) 0)
+    (- (segment-distance-at here (nth p 2) (nth p 3)) rc)
+    (let ((q (- here (nth p 2))) (u (nth p 3)) (sweep (nth p 6)) (h (* 0.5 (abs sweep)))
+          (mid (+ (* (nth p 5) (cos (* 0.5 sweep))) (* (cross u (nth p 5)) (sin (* 0.5 sweep)))))
+          (side (cross u mid))
+          (h1 (+ (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side))))
+          (h2 (- (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side)))))
+      (max (- (len2 (- (nth p 4) (len2 (dot q mid) (dot q side))) (dot q u)) rc)
+           (select (- h (* 0.5 pi)) (max h1 h2) (min h1 h2))))))
+(fn cable-along (d P)
+  (lipschitz 1 (reduce min (map (lambda (p) (cable-piece p (* 0.5 d))) (nth P 0)))))
+(fn cable-carried (d P length shift) (carried (- (len2 y z) (* 0.5 d)) P length shift))
+; The station at which piece i of a cable's path starts, and the angle
+; (radians) an arc there turns.
+(fn cable-station (P i) (nth (nth P 3) i))
+(fn cable-sweep (P i) (abs (nth (nth (nth P 0) i) 6)))
+; The angle (radians) about its axis, from fx toward fy, at which a cable
+; meets wheel w at entry: read in a frame the wheel is mounted on it is the
+; wheel's turn that keeps the cable from slipping, less the cable passed
+; over its radius; read in the wheel's own it stays put where the wheel
+; grips.
+(fn cable-wheel-angle (w fx fy entry)
+  (let ((e (- entry (nth w 1)))) (atan2 (dot e fy) (dot e fx))))
+; How far (mm of cable) a wheel of radius r has slipped: a and a0 its
+; cable's angle on it now and where the model loads, radians.
+(fn cable-slip (r a a0) (* r (len2 (- (cos (- a a0)) 1) (sin (- a a0)))))
+
+
 ;; ---------------------------------------------------------------- patterns
 
 ; n copies of f, turned evenly about z or stepped by (dx dy dz).
@@ -1378,6 +1945,340 @@
 ; Unturned frames at each point (vec x y z): copies of f at points are
 ; (at-frames f (point-frames points)).
 (fn point-frames (points) (map (lambda (q) (at (move (nth q 0) (nth q 1) (nth q 2)))) points))
+
+;; ---------------------------------------------------------------- assembly & CAD helpers
+;
+; Cardinal face orientations: each frame's local +z points outward along
+; that world axis, so (face-at +x px py pz) or (at +x (move px py pz))
+; seats a part or fastener facing +x at (px, py, pz).
+(def +x (at (rot-y 90)))
+(def -x (at (rot-y -90)))
+(def +y (at (rot-x -90)))
+(def -y (at (rot-x 90)))
+(def +z (at))
+(def -z (at (rot-x 180)))
+(fn face-at (dir px py pz) (at dir (move px py pz)))
+; Offset any frame f in its own local coordinates.
+(fn offset-frame (f dx dy dz) (at (move dx dy dz) f))
+; Offset every frame in a list in its own local coordinates, or transform every
+; local frame into a placed target frame `base` (preserving dependency tracking).
+(fn offset-frames (frames dx dy dz) (map (lambda (f) (offset-frame f dx dy dz)) frames))
+(fn frames-at (frames base) (map (lambda (f) (at f base)) frames))
+; 180-degree right-handed half-turns of a frame (or standalone steps with no arg):
+;   flip-z: rot-x 180 (+x, -y, -z) — opposes normal z while keeping x aligned
+;   flip-x: rot-y 180 (-x, +y, -z) — opposes normal z and flips x, keeping y
+;   flip-y: rot-z 180 (-x, -y, +z) — spins 180 deg in-plane, keeping normal z
+(fn flip-z (more ...)
+  (if (== (len more) 0) (at (rot-x 180)) (at (rot-x 180) (nth more 0))))
+(fn flip-x (more ...)
+  (if (== (len more) 0) (at (rot-y 180)) (at (rot-y 180) (nth more 0))))
+(fn flip-y (more ...)
+  (if (== (len more) 0) (at (rot-z 180)) (at (rot-z 180) (nth more 0))))
+; Mating anchor on parent face frame `f` with optional axial twist `deg` about
+; f's outward +z and outward gap/clearance `dz` along f's +z.
+; Pair with a child's outward face frame CFRAME:
+;   (instance child part (mate-face (frame-of parent front) 90 0.2mm) back)
+; (`instance` with CFRAME opposes child-face +z against WHERE +z natively).
+; For a child placed WITHOUT CFRAME whose +z must oppose `f`, wrap with flip-z:
+;   (instance child part (flip-z (mate-face (frame-of parent front) 90 0.2mm)))
+(fn mate-face (f more ...)
+  (let ((deg (if (> (len more) 0) (nth more 0) 0))
+        (dz (if (> (len more) 1) (nth more 1) 0)))
+    (at (rot-z deg) (move 0 0 dz) f)))
+; Convert a reflected (left-handed) frame into a right-handed frame with the
+; same origin, x and z (useful when mounting un-mirrored catalog hardware onto
+; a frame exported by a mirrored subassembly).
+(fn right-handed (f) (axes (origin (get f "origin")) (x (get f "x")) (z (get f "z"))))
+
+; Heel-based angle stock and natural-order extruded gussets.
+; (angle-frame heel d1 d2): frame at outer heel corner `heel` (3-vec), legs
+; along unit vectors `d1` (+x) and `d2` (+y), extrusion along d1 x d2 (+z).
+(fn angle-frame (heel d1 d2) (axes (origin heel) (x d1) (z (cross d1 d2))))
+; Centred frame for catalog angle stock whose origin sits half a leg width
+; inside the outer heel corner.
+(fn angle-stock-frame (heel d1 d2 w1 w2)
+  (let ((o (+ heel (* (* 0.5 w1) d1) (* (* 0.5 w2) d2))))
+    (axes (origin o) (x d1) (z (cross d1 d2)))))
+; L-angle solid with outer heel along z in [0, length], legs w1 along +x and
+; w2 along +y, wall thickness th.
+(fn angle-bar (w1 w2 th length)
+  (min (box-bounds 0 w1 0 th 0 length)
+       (box-bounds 0 th 0 w2 0 length)))
+(fn angle-at (heel d1 d2 w1 w2 th length)
+  (place (angle-bar w1 w2 th length) (angle-frame heel d1 d2)))
+; Extruded polygon gussets in natural coordinate order:
+;   gusset-x: pts are (vec y z [bulge r]), extruded along x from x0 to x1
+;   gusset-y: pts are (vec x z [bulge r]), extruded along y from y0 to y1
+;   gusset-z: pts are (vec x y [bulge r]), extruded along z from z0 to z1
+(fn gusset-x (pts x0 x1) (extrude-x (polygon pts) (min x0 x1) (max x0 x1)))
+(fn gusset-y-pt (p)
+  (if (== (len p) 2) (vec (nth p 1) (nth p 0))
+    (if (== (len p) 3) (vec (nth p 1) (nth p 0) (neg (nth p 2)))
+      (vec (nth p 1) (nth p 0) (neg (nth p 2)) (nth p 3)))))
+(fn gusset-y (pts y0 y1) (extrude-y (polygon (map gusset-y-pt pts)) (min y0 y1) (max y0 y1)))
+(fn gusset-z (pts z0 z1) (extrude-z (polygon pts) (min z0 z1) (max z0 z1)))
+
+;; ---------------------------------------------------------------- FRC box tubing
+;
+; Cut-to-length perforated 6061-T6 aluminum box tubing (WCP / REV / VersaFrame
+; conventions): section centred in xy (width along x, height along y), cut ends
+; at z = 0 and z = length. Standard 0.5 in (12.7 mm) FRC hole grid with #10
+; clearance (0.196 in = 4.9784 mm; pass 0.201in for #7 free-fit or 5mm for REV).
+; Pattern modes: "grid" (default: 0.5 in grid on wide & narrow faces), "center"
+; (single centre row on all 4 faces), "wide" (grid on +-y faces only), "narrow"
+; (grid on +-x faces only), "none" (unperforated).
+(fn tube-hole-row (offset length pitch diameter phase)
+  (let ((z0 (* 0 length))
+        (span (- length (* 2 phase)))
+        (r (* 0.5 diameter)))
+    (if (< span (* -1e-6 pitch))
+      1e9
+      (let ((last-c (+ phase (* pitch (floor (+ (/ span pitch) 1e-6))))))
+        (max (move (repeat-z (lipschitz 1 (- (len2 (- x (+ offset z0)) z) r)) pitch) 0 0 phase)
+             (slab-z (- phase r) (+ last-c r)))))))
+(fn tube-face-holes (span length pitch diameter phase grid)
+  (let ((z0 (* 0 span)))
+    (if grid
+      (let ((n (max 1 (- (floor (+ (/ span pitch) 1e-6)) 1))))
+        (reduce min (map (lambda (i)
+                           (tube-hole-row (+ (* -0.5 span) (* pitch (+ i 1))) length pitch diameter phase))
+                         (range n))))
+      (tube-hole-row z0 length pitch diameter phase))))
+(fn frc-tube (w h wall length more ...)
+  (let ((n (len more))
+        (pattern (if (> n 0) (nth more 0) "grid"))
+        (pitch (if (> n 1) (nth more 1) 12.7))
+        (hole-d (if (> n 2) (nth more 2) 4.9784))
+        (phase (if (> n 3) (nth more 3) pitch))
+        (outer-r (if (> n 4) (nth more 4) (* 0 wall)))
+        (inner-r (if (> n 5) (nth more 5) (max (* 0 wall) (- outer-r wall))))
+        (iw (- w (* 2 wall)))
+        (ih (- h (* 2 wall)))
+        (outer (if (> outer-r 0) (rounded-rect-2d w h outer-r) (rect-2d w h)))
+        (inner (if (> inner-r 0) (rounded-rect-2d iw ih inner-r) (rect-2d iw ih)))
+        (shell (check (value iw > 0)
+                 (check (value ih > 0)
+                   (check (value length > 0)
+                     (max (tag outside outer)
+                          (tag inside (neg inner))
+                          (tag cut-ends (slab-z (* 0 length) length))))))))
+    (if (== pattern "none") shell
+      (if (== pattern "center")
+        (subtract shell (tag mounting-holes
+          (min (tube-face-holes w length pitch hole-d phase 0)
+               (rotate-z (tube-face-holes h length pitch hole-d phase 0) 90))))
+        (if (== pattern "grid")
+          (subtract shell (tag mounting-holes
+            (min (tube-face-holes w length pitch hole-d phase 1)
+                 (rotate-z (tube-face-holes h length pitch hole-d phase 1) 90))))
+          (if (== pattern "wide")
+            (subtract shell (tag mounting-holes (tube-face-holes w length pitch hole-d phase 1)))
+            (if (== pattern "narrow")
+              (subtract shell (tag mounting-holes (rotate-z (tube-face-holes h length pitch hole-d phase 1) 90)))
+              (error "frc-tube: pattern must be \"grid\", \"center\", \"wide\", \"narrow\" or \"none\", got" pattern))))))))
+(fn box-tube-2x1 (length more ...)
+  (let ((n (len more))
+        (wall (if (> n 0) (nth more 0) 3.175))
+        (pattern (if (> n 1) (nth more 1) "grid"))
+        (hole-d (if (> n 2) (nth more 2) 4.9784))
+        (phase (if (> n 3) (nth more 3) 12.7))
+        (outer-r (if (> n 4) (nth more 4) (* 0 wall))))
+    (frc-tube 50.8 25.4 wall length pattern 12.7 hole-d phase outer-r)))
+(fn box-tube-1x1 (length more ...)
+  (let ((n (len more))
+        (wall (if (> n 0) (nth more 0) 3.175))
+        (pattern (if (> n 1) (nth more 1) "grid"))
+        (hole-d (if (> n 2) (nth more 2) 4.9784))
+        (phase (if (> n 3) (nth more 3) 12.7))
+        (outer-r (if (> n 4) (nth more 4) (* 0 wall))))
+    (frc-tube 25.4 25.4 wall length pattern 12.7 hole-d phase outer-r)))
+; Named face frames on a box tube of width w (x), height h (y), length L (z in [0, L]).
+; Origin sits on the centre of the named face with local +z pointing outward:
+;   "base" / "end-0" : z = 0, outward -z
+;   "end-1"          : z = L, outward +z
+;   "+x" / "right"   : x = +w/2, z = L/2, outward +x
+;   "-x" / "left"    : x = -w/2, z = L/2, outward -x
+;   "+y" / "front"   : y = +h/2, z = L/2, outward +y
+;   "-y" / "back"    : y = -h/2, z = L/2, outward -y
+(fn tube-face-frame (w h length face)
+  (let ((hx (* 0.5 w)) (hy (* 0.5 h)) (hz (* 0.5 length)))
+    (if (== face "base") (at (rot-x 180))
+      (if (== face "end-0") (at (rot-x 180))
+        (if (== face "end-1") (at (move 0 0 length))
+          (if (== face "+x") (face-at +x hx 0 hz)
+            (if (== face "right") (face-at +x hx 0 hz)
+              (if (== face "-x") (face-at -x (neg hx) 0 hz)
+                (if (== face "left") (face-at -x (neg hx) 0 hz)
+                  (if (== face "+y") (face-at +y 0 hy hz)
+                    (if (== face "front") (face-at +y 0 hy hz)
+                      (if (== face "-y") (face-at -y 0 (neg hy) hz)
+                        (if (== face "back") (face-at -y 0 (neg hy) hz)
+                          (error "tube-face-frame: face must be \"base\", \"end-0\", \"end-1\", \"+x\"/\"right\", \"-x\"/\"left\", \"+y\"/\"front\" or \"-y\"/\"back\", got" face))))))))))))))
+; Outer-surface frame centred on hole `idx` (0, 1, ...) of a box tube (w x h)
+; placed at `tube-frame` (pass `(at)` in tube-local coordinates, or `(frame-of upright)`
+; in an assembly). Outward +z points out of `face` ("+y"/"front", "-y"/"back",
+; "+x"/"right", "-x"/"left"). Optional: `row` (integer row offset from centre,
+; default 0; e.g. -1, 0, +1 for a 2x1 tube's three wide-face rows), `pitch`
+; (default 0.5in = 12.7mm), `phase` (default pitch = 0.5in from z = 0).
+(fn tube-hole-frame (tube-frame w h face idx more ...)
+  (let ((n (len more))
+        (row (if (> n 0) (nth more 0) 0))
+        (pitch (if (> n 1) (nth more 1) 12.7))
+        (phase (if (> n 2) (nth more 2) pitch))
+        (zc (+ phase (* idx pitch)))
+        (rc (* row pitch))
+        (hx (* 0.5 w)) (hy (* 0.5 h))
+        (local (if (== face "+y") (face-at +y rc hy zc)
+                 (if (== face "front") (face-at +y rc hy zc)
+                   (if (== face "-y") (face-at -y rc (neg hy) zc)
+                     (if (== face "back") (face-at -y rc (neg hy) zc)
+                       (if (== face "+x") (face-at +x hx rc zc)
+                         (if (== face "right") (face-at +x hx rc zc)
+                           (if (== face "-x") (face-at -x (neg hx) rc zc)
+                             (if (== face "left") (face-at -x (neg hx) rc zc)
+                               (error "tube-hole-frame: face must be \"+y\"/\"front\", \"-y\"/\"back\", \"+x\"/\"right\" or \"-x\"/\"left\", got" face)))))))))))
+    (at local tube-frame)))
+; List of hole frames on a tube face from `specs`: each item is either an
+; integer hole index `idx` (centre row 0) or `(vec idx row)` (e.g. `(vec 0 -1)`
+; for hole 0 on row -1). Preserves dependency tracking on `tube-frame`.
+(fn tube-hole-frames (tube-frame w h face specs more ...)
+  (map (lambda (s)
+         (let ((k (len (flatten (vec s))))
+               (idx (if (== k 1) s (nth s 0)))
+               (row (if (== k 1) 0 (nth s 1))))
+           (apply tube-hole-frame (concat (vec tube-frame w h face idx row) more))))
+       specs))
+
+;; ---------------------------------------------------------------- bolted joints
+;
+; Single-source-of-truth pattern for bolted stacks: define ONE list of hole
+; frames with (hole-frame dir px py pz), cut every plate with
+; (drill-holes plate holes r depth), and place bolts, nuts and nylock contact
+; zones from the exact same list using (nut-frame ...) and (nylock-zone ...).
+(fn hole-frame (dir px py pz) (face-at dir px py pz))
+(fn hole-cutter (r depth) (cylinder-z r (* 2 depth)))
+(fn drill-holes (shape frames r depth)
+  (if (== (len frames) 0) shape
+    (subtract shape (at-frames (hole-cutter r depth) frames))))
+; In-phase nut seat frame `grip` mm along the thread from a bolt's `seat` frame
+; (if pitch <= 0, advances `grip` without helical twist for unthreaded nuts).
+(fn nut-frame (bolt-seat grip pitch)
+  (if (> pitch 0) (at (along-thread grip pitch) bolt-seat) (at (move 0 0 grip) bolt-seat)))
+; Contact zone around a nylock nut's nylon insert (default 0.1 mm margin).
+(fn nylock-zone (insert more ...)
+  (let ((margin (if (> (len more) 0) (nth more 0) 0.1)))
+    (- insert margin)))
+; Single-source-of-truth fastener stack spec:
+;   (fastener-stack frames grip hole-r [pitch [depth]])
+; One definition drives hole cutting (stack-drill / stack-cutter), bolt placement,
+; in-phase flipped nut placement (stack-nut-frames), and declarative (bolt-pattern ...).
+; Defaults: pitch = 25.4/32 mm (#10-32), depth = grip + 4 mm.
+(fn fastener-stack (frames grip hole-r more ...)
+  (let ((n (len more))
+        (pitch (if (> n 0) (nth more 0) (/ 25.4 32)))
+        (depth (if (> n 1) (nth more 1) (+ grip 4))))
+    (vec frames grip hole-r pitch depth)))
+(fn stack-frames (s) (nth s 0))
+(fn stack-grip (s) (nth s 1))
+(fn stack-hole-r (s) (nth s 2))
+(fn stack-pitch (s) (nth s 3))
+(fn stack-depth (s) (nth s 4))
+(fn stack-cutter (s)
+  (let ((fs (stack-frames s)))
+    (if (== (len fs) 0) 1e9
+      (at-frames (hole-cutter (stack-hole-r s) (stack-depth s)) fs))))
+(fn stack-drill (shape s)
+  (drill-holes shape (stack-frames s) (stack-hole-r s) (stack-depth s)))
+(fn stack-nut-frames (s)
+  (let ((g (stack-grip s)) (p (stack-pitch s)))
+    (map (lambda (f) (nut-frame (flip-z f) g p)) (stack-frames s))))
+(fn stack-at (s base)
+  (vec (frames-at (stack-frames s) base) (stack-grip s) (stack-hole-r s) (stack-pitch s) (stack-depth s)))
+(fn stack-offset (s dx dy dz)
+  (vec (offset-frames (stack-frames s) dx dy dz) (stack-grip s) (stack-hole-r s) (stack-pitch s) (stack-depth s)))
+; Minimum fastener length for a given grip and nut height (default 2 mm thread
+; protrusion past the nut), and shortest standard length from `lengths` that
+; satisfies it.
+(fn fastener-min-length (grip nut-h more ...)
+  (+ grip nut-h (if (> (len more) 0) (nth more 0) 2)))
+(fn fastener-pick-length (grip nut-h lengths more ...)
+  (let ((need (apply fastener-min-length (concat (vec grip nut-h) more)))
+        (best (fold (lambda (acc l) (if (>= l need) (if (< acc 0) l (min acc l)) acc)) -1 lengths)))
+    (if (< best 0) (error "fastener-pick-length: no length in list reaches minimum length" need) best)))
+; Lightweight parametric schematic bolt and nut (seat frame at z = 0, shank
+; along -z, matching catalog fastener conventions) for concept/skeleton models.
+(fn schematic-bolt (dia length head-r head-h)
+  (min (move (cylinder-z head-r head-h) 0 0 (* 0.5 head-h))
+       (tag shank (move (cylinder-z (* 0.5 dia) length) 0 0 (* -0.5 length)))))
+(fn schematic-nut (flats height bore-r)
+  (subtract (extrude-z (hexagon-2d flats) (* 0 height) height)
+            (cylinder-z bore-r (* 3 height))))
+
+;; ---------------------------------------------------------------- schematic mechanisms (507 movements)
+;
+; Concept/skeleton-fidelity mechanism primitives (gears, pulleys, belt/chain
+; runs and moving cable/rope paths) for layout and kinematics before real
+; catalog hardware is selected.
+; Pitch-radius gear blank centred on z = 0 with a shallow reference notch on +x
+; so spin is visible in renders; optional bore radius.
+(fn schematic-gear (pitch-r face more ...)
+  (let ((bore (if (> (len more) 0) (nth more 0) 0))
+        (notch (move (box (* 0.35 pitch-r) (* 0.12 pitch-r) (+ face 2)) (* 0.85 pitch-r) 0 0))
+        (blank (subtract (cylinder-z pitch-r face) notch)))
+    (if (> bore 0) (subtract blank (cylinder-z bore (+ face 2))) blank)))
+; Centre distance and driven angle for a schematic gear pair (negative r2 for
+; an internal ring gear).
+(fn gear-pair-distance (r1 r2) (+ r1 r2))
+(fn gear-pair-turn (r1 r2 angle) (neg (* (/ r1 r2) angle)))
+; Flanged schematic pulley/sheave blank centred on z = 0 with an off-centre
+; indicator hole so rotation is visible; optional bore-r and flange-r.
+(fn schematic-pulley (pitch-r width more ...)
+  (let ((bore (if (> (len more) 0) (nth more 0) 0))
+        (flange-r (if (> (len more) 1) (nth more 1) (+ pitch-r (* 0.25 width))))
+        (ft (max (* 0.15 width) 0.5))
+        (hub (cylinder-z pitch-r width))
+        (flanges (min (move (cylinder-z flange-r ft) 0 0 (* 0.5 (- width ft)))
+                      (move (cylinder-z flange-r ft) 0 0 (* -0.5 (- width ft)))))
+        (marker (move (cylinder-z (* 0.12 pitch-r) (+ width 2)) (* 0.55 pitch-r) 0 0))
+        (body (subtract (min hub flanges) marker)))
+    (if (> bore 0) (subtract body (cylinder-z bore (+ width 2))) body)))
+; Closed schematic belt/chain pitch path in XY around circles (p1, r1) and
+; (p2, r2), and its swept rectangular band of radial thickness and axial width.
+(fn schematic-belt-path (p1 r1 p2 r2)
+  (belt-loop-path (vec (vec (nth p1 0) (nth p1 1) r1 1)
+                       (vec (nth p2 0) (nth p2 1) r2 1))))
+(fn schematic-belt-run (p1 r1 p2 r2 thickness width)
+  (path-sweep (rect-2d thickness width) (schematic-belt-path p1 r1 p2 r2)))
+; Moving 3D cable/rope visuals: exact 3D capsule span from p1 to p2, multi-point
+; rope path, and cascade sheave wrap (anchor -> tangent -> wrap -> tangent -> tie)
+; that follows live frame positions over time t.
+(fn rope-span (p1 p2 r)
+  (lipschitz 1 (- (segment-distance-at here p1 p2) r)))
+(fn rope-path (pts r)
+  (lipschitz 1 (- (polyline-distance pts) r)))
+(fn cascade-rope-visual (anchor-p sheave-p sheave-axis sheave-r tie-p rope-r)
+  (let ((z0 (* 0 (+ sheave-r (nth anchor-p 0) (nth anchor-p 1) (nth anchor-p 2)
+                    (nth sheave-p 0) (nth sheave-p 1) (nth sheave-p 2)
+                    (nth tie-p 0) (nth tie-p 1) (nth tie-p 2))))
+        (zv (vec z0 z0 z0))
+        (ap (+ anchor-p zv)) (sp (+ sheave-p zv)) (tp (+ tie-p zv))
+        (ax (unit sheave-axis))
+        (da (- ap sp))
+        (da-p (- da (* (dot da ax) ax)))
+        (ua (unit da-p)) (na (cross ax ua)) (ka (/ sheave-r (norm da-p)))
+        (ta (+ sp (* sheave-r (- (* ka ua) (* (sqrt (- 1 (square ka))) na)))))
+        (dt (- tp sp))
+        (dt-p (- dt (* (dot dt ax) ax)))
+        (ut (unit dt-p)) (nt (cross ax ut)) (kt (/ sheave-r (norm dt-p)))
+        (tt (+ sp (* sheave-r (+ (* kt ut) (* (sqrt (- 1 (square kt))) nt)))))
+        (down (unit (+ ua ut)))
+        (d-cut (max (dot down ta) (dot down tt)))
+        (wrap-frame (axes (origin sp) (x (unit (- ta sp))) (z ax)))
+        (wrap (max (place (torus-z sheave-r rope-r) wrap-frame)
+                   (half-space (nth down 0) (nth down 1) (nth down 2) d-cut))))
+    (min (rope-span ap ta rope-r)
+         (rope-span tt tp rope-r)
+         wrap)))
 
 ;; ---------------------------------------------------------------- build order
 ;
@@ -1465,15 +2366,15 @@
 ; composed or marks placed on their letters, kerning. Each glyph is its
 ; outline (lines and arcs within 4e-4 em of the font's curves, the regions
 ; a font's overlapping contours fill joined). Tracking is added between
-; characters, not inside a ligature. A line runs in one direction, as
-; the Unicode bidirectional algorithm orders it: left to right, or right
-; to left where its letters are of a right-to-left script (Hebrew, Arabic),
-; with the spaces and punctuation among them. A line it would cut into
-; runs of both directions (a Latin word or a number in Hebrew, Arabic-Indic
-; digits after Arabic letters), or holding a control of the direction or
-; a paragraph's end, is an error: set each direction as a lettering of
-; its own. Brackets are not resolved as a pair, so a few lines of one
-; direction are refused as both ((١)٢). No vertical text.
+; characters, not inside a ligature. A line is ordered as the Unicode
+; bidirectional algorithm orders it, bracket pairs as one: the letters of
+; a right-to-left script (Hebrew, Arabic) right to left, a number or a
+; Latin word among them left to right, each run shaped in its own script
+; (Arabic after Hebrew joined) and a bracket in a right-to-left run
+; mirrored. Marks of direction (LRM, RLM, ALM) and explicit embeddings,
+; overrides and isolates (U+202A..U+202E, U+2066..U+2069) are followed and
+; draw nothing, not even tracking; a line holding a paragraph's end is an
+; error: set each part as a lettering of its own. No vertical text.
 ;
 ; Styles compose as fields. With g = (lettering-2d L):
 ;   raised        (min plate (extrude-z g t (+ t 1)))
@@ -1684,11 +2585,23 @@
 ; angle in radians (SOLIDWORKS Help, K-Factor). A flange, all of the flat
 ; beyond its bend's zone, may be wider than the bend. A bend whose line
 ; lies beyond another's zone is on its flange and folds with it.
+; (sheet-tab a b angle r) is a bend whose flange is only the flat abreast
+; of a -> b: one of two tabs along an edge folds, the material beside it
+; past its line stays. Put a and b at the tab's sides, cut free beside it.
+; (sheet-lance a b angle r l) is a tab bent out of a plate's interior: its
+; flange also ends l past its line, where the holes cut it from the plate
+; (a U-shaped slot round it).
+; (sheet-hem a b angle r) folds 180 degrees or more, to under 360: an open
+; hem at 180 and r > 0, a closed hem at r 0 (its flat pressed onto the
+; sheet; inside diameter th is Protolabs' least open hem), a teardrop or
+; curl past 180. A jog is two opposite bends (a Z).
+; (sheet-k B k) gives bend B (any of these) its own K-factor, for a hem or
+; a bend formed otherwise than the rest; BA is then its own.
 ; sheet refuses a = b, crossing bends (a bend's line through another's
 ; zone, the two zones sharing material), two bends each beyond the other, and a bend's line beyond two
 ; bends neither beyond the other; sheet-frame refuses such a point.
-; Closed corners and tabs bent out of a plate's interior are not built;
-; sheet-unrelieved fails where a design needs them.
+; Closed corners are not built; sheet-unrelieved fails where a design
+; needs them.
 ;   (sheet-folded S)  the folded part: the flat at z 0..th where no bend
 ;     moved it, flanges turned rigidly about their bends' axes, zones rolled
 ;     round theirs, r inside to r + th outside. A point keeps its place
@@ -1705,12 +2618,14 @@
 ;     that face, x the flat's x.
 ;   Rules: regions a design leaves empty, `(empty RULE)`. A failing
 ;   claim's witness point shows where.
-;   (sheet-short-flanges S 4)  flanges under 4 th from the bend's mold line
-;     (where the outside faces meet, extended) anywhere along it that its
-;     zone has material across, either side (Protolabs; mold line: American
-;     Steel & Aluminum), past 90 degrees as at 90. It is air outside the outline, or another bend's
-;     zone, within 4 th - (r + th) tan(min(angle, 90) / 2) of each zone,
-;     and none from 90 degrees at r >= 3 th.
+;   (sheet-short-flanges S 4)  flanges under 4 th + r from the bend's mold
+;     line (where the outside faces meet, extended) anywhere along it that
+;     its zone has material across, either side (Protolabs tabulates 2.5 to
+;     4 th + r; a larger radius takes a wider die; mold line: American
+;     Steel & Aluminum), past 90 degrees as at 90. It is air outside the
+;     outline, another bend's zone, or past a lance's tab, within
+;     4 th + r - (r + th) tan(min(angle, 90) / 2) of each zone: at 90
+;     degrees 3 th of straight flange at any radius.
 ;   (sheet-holes-near-bends S 2.5)  holes within 2.5 th of a bend's zone,
 ;     abreast of its material (American Steel & Aluminum, Geomiq: 2.5 th +
 ;     r from the adjacent flange's inside face, at 90 degrees 2.5 th past
@@ -1720,7 +2635,11 @@
 ;     - within th beside each end of a bend, from th + r behind its zone to
 ;       its far edge. A relief must be at least th wide and th + r deep
 ;       past the bend (American Steel & Aluminum, Geomiq), judged as that
-;       rectangle;
+;       slot with a round end (an obround relief; a rectangular one clears
+;       it too);
+;     - within th beside a tab or lance past its zone, and within th past a
+;       lance's tip: it is cut free by slots at least th wide (Protolabs'
+;       least cutout);
 ;     - past a bend's line beside the bend, on the flange it is on, which
 ;       would fold with it;
 ;     - two bends both bend: a corner's zones meeting, a flange beyond
@@ -1732,6 +2651,15 @@
 ;   (sheet-min-radius S)  the least inside radius, against the material's:
 ;     `(value (sheet-min-radius S) >= th)` (Geomiq; tighter for soft alloys).
 (fn sheet-bend (a b angle r) (vec a b angle r))
+(fn sheet-tab (a b angle r) (vec a b angle r -1 1 0 0))
+(fn sheet-lance (a b angle r l)
+  (if (<= l 0) (error "sheet-lance: its length l must be above 0")
+    (vec a b angle r -1 1 l 0)))
+(fn sheet-hem (a b angle r) (vec a b angle r -1 0 0 1))
+(fn sheet-k (bd k)
+  (if (+ (< k 0) (> k 1)) (error "sheet-k: a bend's K-factor is a fraction of th from its inside face: 0 to 1")
+    (vec (nth bd 0) (nth bd 1) (nth bd 2) (nth bd 3) k (sheet-opt bd 5 0) (sheet-opt bd 6 0) (sheet-opt bd 7 0))))
+(fn sheet-opt (bd i d) (if (> (len bd) i) (nth bd i) d))
 (fn sheet-bend-allowance (angle r th k) (* (deg->rad (abs angle)) (+ r (* k th))))
 (fn sheet (outline holes th k bends)
   (if (<= th 0) (error "sheet: the thickness th must be above 0")
@@ -1739,8 +2667,10 @@
       (error "sheet: the K-factor k is where the neutral surface lies, a fraction of th from the bend's inside face: 0 to 1 (Geomiq tabulates 0.33 to 0.5)")
       (let ((gs (map (lambda (bd) (sheet-geom bd th k)) bends))
             (n (len gs))
-            ; row i, column j: 1 where bend j's line lies beyond bend i's zone
-            (beyond (map (lambda (gi) (map (lambda (gj) (sheet-is-beyond gi (sheet-mid gj))) gs)) gs))
+            ; row i, column j: 1 where bend j's line lies on bend i's actual flange
+            ; (clipped to each bend's parent in one O(n^2) top-down pass so a child bend
+            ; on one tab does not claim a neighbor)
+            (beyond (sheet-beyond-all gs))
             (crossing (fold + 0 (map (lambda (i) (fold + 0 (map (lambda (j)
               (if (== i j) 0 (if (sheet-crosses (nth gs i) (nth gs j)) (sheet-zones-share outline (nth gs i) (nth gs j)) 0))) (range n)))) (range n))))
             (mutual (fold + 0 (map (lambda (i) (fold + 0 (map (lambda (j)
@@ -1758,13 +2688,15 @@
 (fn sheet-flat (S) (extrude-z (nth S 6) 0 (nth S 2)))
 (fn sheet-bend-lines (S)
   (map (lambda (g) (vec (sheet-across g here2) (max (sheet-lat g here2) (nth S 0)))) (nth S 4)))
-(fn sheet-folded (S) (let ((ps (sheet-pieces S))) (reduce min (concat (vec (nth ps 0)) (nth ps 1) (nth ps 2)))))
+(fn sheet-folded (S) (let ((ps (sheet-pieces S))) (reduce min (concat (vec (nth ps 0)) (nth ps 1) (nth ps 2) (nth ps 3)))))
 ; Tests only pairs of pieces no bend joins (a zone joins its flange and the
 ; one it is on) whose proven boxes overlap, boxes taken without the holes.
+; For hems past 180 degrees, also checks the zone's far half against its
+; parent and its near half against its own flange, away from their tangent joins.
 (fn sheet-collisions (S)
   (let ((ps (sheet-pieces S))
         (ws (sheet-pieces (vec (nth S 0) (vec) (nth S 2) (nth S 3) (nth S 4) (nth S 5) (nth S 0) (nth S 7))))
-        (chains (nth S 5)) (n (len chains))
+        (gs (nth S 4)) (chains (nth S 5)) (n (len chains))
         (box (lambda (f) (bounds f (vec (vec 1 1 1) (vec -1 -1 -1)))))
         ; (vec field node-or-bend is-zone box); node -1 is the base
         (pieces (concat
@@ -1776,32 +2708,63 @@
                                  (+ (== (nth p 1) (nth q 1)) (== (nth p 1) (sheet-parent chains (nth q 1)))))))
         (meet (lambda (p q) (let ((a (nth p 3)) (b (nth q 3)))
                 (fold * 1 (map (lambda (k) (* (< (nth (nth a 0) k) (nth (nth b 1) k)) (< (nth (nth b 0) k) (nth (nth a 1) k))))
-                               (range 3)))))))
-    (reduce min (concat (vec 1) (flatten (map (lambda (i) (map (lambda (j)
+                               (range 3))))))
+        (curls (flatten (map (lambda (i)
+          (let ((g (nth gs i)))
+            (if (> (abs (nth g 2)) 180)
+              (let ((par (sheet-parent chains i))
+                    (pf (if (< par 0) (nth ps 0) (nth (nth ps 1) par)))
+                    (ff (nth (nth ps 1) i))
+                    (xf (sheet-xf gs (nth chains i))))
+                (vec (max pf (sheet-xform (sheet-bend-zone-half S i -1) xf))
+                     (max ff (sheet-xform (sheet-bend-zone-half S i 1) xf))))
+              (vec)))) (range n)))))
+    (reduce min (concat (vec 1) curls (flatten (map (lambda (i) (map (lambda (j)
       (let ((p (nth pieces i)) (q (nth pieces j)))
         (if (* (< i j) (- 1 (joined p q)) (meet p q)) (max (nth p 0) (nth q 0)) 1)))
       (range m))) (range m)))))))
-; The folded pieces: (vec base flanges zones), each placed.
+; The folded pieces: (vec base flanges zones welds), each placed.
+; A closed hem (r = 0, |angle| = 180) adds a weld slab across the shared
+; footprint of its parent and return so the contact plane is interior solid,
+; not a zero-valued seam.
 (fn sheet-pieces (S)
   (let ((th (nth S 2)) (gs (nth S 4)) (chains (nth S 5))
         (body (extrude-z (nth S 6) 0 th))
         (cut (lambda (node) (map (lambda (c) (neg (sheet-takes (nth gs c) here2 (nth (nth gs c) 11))))
                                  (sheet-children chains node))))
-        (flange (lambda (i)
+        (flange-flat (lambda (i)
           (let ((chain (concat (nth chains i) (vec i))))
-            (sheet-xform (reduce max (concat (vec body)
-                           (map (lambda (a) (sheet-beyond (nth gs a) here2 (nth (nth gs a) 11))) chain)
-                           (cut i)))
-                         (sheet-xf gs chain)))))
-        (zone (lambda (i) (sheet-xform (sheet-bend-zone S i) (sheet-xf gs (nth chains i))))))
-    (vec (tag flange (reduce max (concat (vec body) (cut -1))))
+            (reduce max (concat (vec body)
+                          (map (lambda (a) (sheet-beyond (nth gs a) here2 (nth (nth gs a) 11))) chain)
+                          (cut i))))))
+        (base-local (reduce max (concat (vec body) (cut -1))))
+        (flange (lambda (i) (sheet-xform (flange-flat i) (sheet-xf gs (concat (nth chains i) (vec i))))))
+        (zone (lambda (i) (sheet-xform (sheet-bend-zone S i) (sheet-xf gs (nth chains i)))))
+        (welds (flatten (map (lambda (i)
+          (let ((g (nth gs i)))
+            (if (* (== (nth g 3) 0) (== (abs (nth g 2)) 180))
+              (let ((par (sheet-parent chains i))
+                    (ploc (if (< par 0) base-local (flange-flat par)))
+                    (qloc (sheet-xform (flange-flat i) (nth g 10)))
+                    (sg (nth g 8)) (zc (if (> sg 0) th 0)) (eps (* 0.25 th)))
+                (vec (tag flange (sheet-xform
+                  (max (warp ploc x y (- zc (* sg eps)))
+                       (warp qloc x y (+ zc (* sg eps)))
+                       (- (abs (- z zc)) eps))
+                  (sheet-xf gs (nth chains i))))))
+              (vec)))) (range (len gs))))))
+    (vec (tag flange base-local)
          (map (lambda (i) (tag flange (flange i))) (range (len gs)))
-         (map (lambda (i) (tag bend (zone i))) (range (len gs))))))
+         (map (lambda (i) (tag bend (zone i))) (range (len gs)))
+         welds)))
 (fn sheet-frame (S u v side)
-  (let ((gs (nth S 4)) (p (vec u v)) (xf (sheet-xf gs (sheet-order (map (lambda (g) (sheet-is-beyond g p)) gs) (nth S 7) (sheet-by-depth (nth S 7)) "sheet-frame: the point"))) (m (nth xf 0))
+  (let ((gs (nth S 4)) (chains (nth S 5)) (p (vec u v))
+        (in-chain (lambda (ch) (fold * 1 (map (lambda (a) (sheet-is-beyond (nth gs a) p)) ch))))
+        (beyond (map (lambda (i) (* (in-chain (nth chains i)) (sheet-is-beyond (nth gs i) p))) (range (len gs))))
+        (xf (sheet-xf gs (sheet-order beyond (nth S 7) (sheet-by-depth (nth S 7)) "sheet-frame: the point"))) (m (nth xf 0))
         (o (+ (sheet-mul m (vec u v (if (> side 0) (nth S 2) 0))) (nth xf 1)))
         (ex (nth m 0)) (ez (* (nth m 2) (if (> side 0) 1 -1))))
-    (if (> (fold + 0 (map (lambda (g) (sheet-in-zone g p)) gs)) 0)
+    (if (> (fold + 0 (map (lambda (i) (* (in-chain (nth chains i)) (sheet-in-zone (nth gs i) p))) (range (len gs)))) 0)
       (error "sheet-frame: the point is in a bend's zone: put a frame on a flange")
       (axes (origin (nth o 0) (nth o 1) (nth o 2)) (x (nth ex 0) (nth ex 1) (nth ex 2))
             (z (nth ez 0) (nth ez 1) (nth ez 2))))))
@@ -1811,32 +2774,38 @@
     (max (slab-z 0 th)
       (reduce min (concat (vec 1) (map (lambda (i)
         (let ((g (nth gs i))
-              (w (- (* kf th) (* (+ (nth g 3) th) (tan (deg->rad (* 0.5 (min 90 (abs (nth g 2)))))))))
+              (w (- (+ (* kf th) (nth g 3)) (* (+ (nth g 3) th) (tan (deg->rad (* 0.5 (min 90 (abs (nth g 2)))))))))
               (s (abs (sheet-across g here2))) (h (* 0.5 (nth g 7))))
-          (if (> w 0)
-            (max (sheet-abreast S g) (- h s) (- s h w)
-                 (reduce min (concat (vec (neg (nth S 0)))
-                   (map (lambda (j) (if (== i j) 1 (sheet-bend-strip (nth gs j) here2))) (range n)))))
-            1)))
+          (max (sheet-abreast S g) (- h s) (- s h w)
+               (reduce min (concat (vec (neg (nth S 0)))
+                 (if (> (nth g 14) 0) (vec (- (nth g 14) (sheet-across g here2))) (vec))
+                 (map (lambda (j) (if (== i j) 1 (sheet-bend-strip (nth gs j) here2))) (range n)))))))
         (range n)))))))
 (fn sheet-holes-near-bends (S kh)
   (let ((th (nth S 2)) (holes (nth S 1)))
     (if (== (len holes) 0) 1
       (max (reduce min holes) (slab-z 0 th)
         (reduce min (concat (vec 1) (map (lambda (g)
-          (max (sheet-abreast S g) (- (abs (sheet-across g here2)) (* 0.5 (nth g 7)) (* kh th)))) (nth S 4))))))))
+          (reduce max (concat (vec (sheet-abreast S g) (- (abs (sheet-across g here2)) (* 0.5 (nth g 7)) (* kh th)))
+                              (if (> (nth g 14) 0) (vec (- (sheet-across g here2) (nth g 14))) (vec))))) (nth S 4))))))))
 (fn sheet-unrelieved (S)
   (let ((th (nth S 2)) (gs (nth S 4)) (chains (nth S 5)) (n (len gs))
         (ends (map (lambda (g)
-          (let ((l (sheet-along g here2)) (s (sheet-across g here2)) (bl (nth g 6)) (h (* 0.5 (nth g 7))))
-            (max (min (max (- (neg th) l) l) (max (- bl l) (- l bl th)))
-                 (- (neg (+ h th (nth g 3))) s) (- s h))))
+          (let ((l (sheet-along g here2)) (s (sheet-across g here2)) (bl (nth g 6)) (h (* 0.5 (nth g 7)))
+                (w (* 0.5 th)) (d (min 0 (+ s h th (nth g 3) (neg w)))) (tip (nth g 14)))
+            (reduce max (concat (vec (- (min (len2 (+ l w) d) (len2 (- l bl w) d)) w))
+                                (if (nth g 13) (if (> tip 0) (vec (- s tip)) (vec)) (vec (- s h)))))))
           gs))
-        (beside (map (lambda (i)
+        (tips (flatten (map (lambda (g)
+          (let ((s (sheet-across g here2)) (tip (nth g 14)))
+            (if (> tip 0) (vec (max (sheet-lat g here2) (- tip s) (- s tip th))) (vec))))
+          gs)))
+        (beside (flatten (map (lambda (i)
           (let ((g (nth gs i)) (s (sheet-across g here2)))
-            (reduce max (concat (vec (neg (sheet-lat g here2)) (neg s) (- s (* 0.5 (nth g 7))))
-                                (sheet-on-flange gs (nth chains i) here2)))))
-          (range n)))
+            (if (nth g 13) (vec)
+              (vec (reduce max (concat (vec (neg (sheet-lat g here2)) (neg s) (- s (* 0.5 (nth g 7))))
+                                       (sheet-on-flange gs (nth chains i) here2)))))))
+          (range n))))
         (pairs (flatten (map (lambda (i) (map (lambda (j)
           (if (sheet-member i (nth chains j))
             ; j's zone off i's flange, and what j takes in i's zone
@@ -1847,20 +2816,24 @@
                                   (sheet-on-flange gs (nth chains i) here2) (sheet-on-flange gs (nth chains j) here2)))
               1)))
           (range n))) (range n)))))
-    (max (nth S 6) (slab-z 0 th) (reduce min (concat (vec 1) ends beside pairs)))))
+    (max (nth S 6) (slab-z 0 th) (reduce min (concat (vec 1) ends tips beside pairs)))))
 
 ; A bend's numbers (sheet-geom) by index: 0 a, 1 b, 2 angle, 3 r, 4 u
 ; (unit a -> b), 5 n (left of u, toward what folds), 6 length, 7 BA, 8 the
 ; angle's sign, 9 a point on its axis (on the zone's start line, r beyond
 ; the inside face), 10 its fold (the transform of the flat beyond its zone:
-; back BA, turned about the axis), 11 how far flanges reach into its zone.
+; back BA, turned about the axis), 11 how far flanges reach into its zone,
+; 12 its K-factor, 13 1 for a tab or lance, 14 a lance's l (0 for none).
+; As written, a bend is (vec a b angle r) and may go on: k (-1 for the
+; sheet's), tab, l, and 1 for a hem.
 ; A transform (vec m t), m its columns, takes p to m p + t. A lineage is
 ; the bends a point lies beyond, from the base out. A node is a flange, -1
 ; the unmoved flat. S is (vec outline holes th k bends lineages flat
 ; depths).
 (fn sheet-cs (deg)
   (let ((a (abs deg)) (sg (if (< deg 0) -1 1)))
-    (if (== a 90) (vec 0 sg) (if (== a 180) (vec -1 0) (vec (cos (deg->rad a)) (* sg (sin (deg->rad a))))))))
+    (if (== a 90) (vec 0 sg) (if (== a 180) (vec -1 0) (if (== a 270) (vec 0 (neg sg))
+      (vec (cos (deg->rad a)) (* sg (sin (deg->rad a)))))))))
 (fn sheet-rodrigues (u deg)
   (let ((cs (sheet-cs deg)) (c (nth cs 0)) (s (nth cs 1)))
     (map (lambda (e) (+ (* e c) (* (cross u e) s) (* u (* (dot u e) (- 1 c)))))
@@ -1875,21 +2848,31 @@
 (fn sheet-xform (f xf)
   (let ((m (nth xf 0)) (d (- here (nth xf 1))))
     (warp f (dot (nth m 0) d) (dot (nth m 1) d) (dot (nth m 2) d))))
-(fn sheet-geom (bd th k)
+(fn sheet-geom (bd th k0)
   (if (== (norm (- (nth bd 1) (nth bd 0))) 0) (error "sheet-bend: a bend's a and b must differ: its line runs from a to b")
   (let ((a (nth bd 0)) (b (nth bd 1)) (ang (nth bd 2)) (r (nth bd 3))
+        (kb (sheet-opt bd 4 -1)) (k (if (< kb 0) k0 kb))
+        (tab (sheet-opt bd 5 0)) (reach (sheet-opt bd 6 0)) (hem (sheet-opt bd 7 0))
         (u (unit (- b a))) (n (vec (neg (nth u 1)) (nth u 0)))
         (ba (sheet-bend-allowance ang r th k))
         (foot (- a (* n (* 0.5 ba))))
         (sg (if (< ang 0) -1 1))
         (p (vec (nth foot 0) (nth foot 1) (+ (if (< ang 0) 0 th) (* sg r))))
         (q (sheet-rodrigues (vec (nth u 0) (nth u 1) 0) ang)))
-    (if (<= r 0) (error "sheet-bend: the inside radius must be above 0")
-      (if (> (abs ang) 180) (error "sheet-bend: a bend folds at most 180 degrees either way")
-        (if (== ang 0) (error "sheet-bend: a bend of 0 degrees folds nothing")
-          (vec a b ang r u n (norm (- b a)) ba sg p
-               (vec q (- p (sheet-mul q (+ p (* (vec (nth n 0) (nth n 1) 0) ba)))))
-               (min (* 0.01 th) (* 0.25 ba)))))))))
+    (sheet-refuse
+      (if hem
+        (vec (vec (< r 0) "sheet-hem: the inside radius must be 0 (a closed hem) or above")
+             (vec (+ (< (abs ang) 180) (>= (abs ang) 360)) "sheet-hem: a hem folds 180 degrees (open, or closed at r 0) to under 360 (a teardrop or curl)")
+             (vec (<= ba 0) "sheet-hem: a closed hem at K-factor 0 has no bend allowance: give it a K-factor above 0"))
+        (vec (vec (<= r 0) "sheet-bend: the inside radius must be above 0 (sheet-hem folds a closed hem at 0)")
+             (vec (> (abs ang) 180) "sheet-bend: a bend folds at most 180 degrees either way (sheet-hem folds past it)")
+             (vec (== ang 0) "sheet-bend: a bend of 0 degrees folds nothing")))
+      (sheet-refuse (vec (vec (* (> reach 0) (<= reach (* 0.5 ba))) "sheet-lance: its tab must reach past its zone: l above BA / 2"))
+        (vec a b ang r u n (norm (- b a)) ba sg p
+             (vec q (- p (sheet-mul q (+ p (* (vec (nth n 0) (nth n 1) 0) ba)))))
+             (min (* 0.01 th) (* 0.25 ba)) k tab reach))))))
+; v, or the first check's error that holds
+(fn sheet-refuse (checks v) (fold (lambda (acc c) (if (nth c 0) (error (nth c 1)) acc)) v checks))
 (fn sheet-mid (g) (* 0.5 (+ (nth g 0) (nth g 1))))
 (fn sheet-across (g p) (dot (nth g 5) (- p (nth g 0))))
 (fn sheet-along (g p) (dot (nth g 4) (- p (nth g 0))))
@@ -1903,9 +2886,18 @@
         (d (- (* 0.5 (nth g 7) (- (/ (* 2 z) th) 1)) (sheet-across g here2))))
     (max (sheet-lat g here2) (warp (nth S 0) (+ x (* (nth n 0) d)) (+ y (* (nth n 1) d)) z))))
 (fn sheet-bend-strip (g p) (max (sheet-lat g p) (- (abs (sheet-across g p)) (* 0.5 (nth g 7)))))
-(fn sheet-is-beyond (g p) (> (sheet-across g p) (* 0.5 (nth g 7))))
+(fn sheet-is-beyond (g p)
+  (* (> (sheet-across g p) (* 0.5 (nth g 7)))
+     (if (nth g 13) (* (<= (sheet-lat g p) 0) (if (> (nth g 14) 0) (<= (sheet-across g p) (nth g 14)) 1)) 1)))
+; f where the bend's flange reaches: everywhere for a bend, abreast for a
+; tab, and short of l past its line for a lance.
+(fn sheet-reach (g p f)
+  (if (nth g 13)
+    (if (> (nth g 14) 0) (max f (sheet-lat g p) (- (sheet-across g p) (nth g 14))) (max f (sheet-lat g p)))
+    f))
 ; Negative on the flange a lineage ends at: beyond each of its bends' zones.
-(fn sheet-on-flange (gs chain p) (map (lambda (a) (- (* 0.5 (nth (nth gs a) 7)) (sheet-across (nth gs a) p))) chain))
+(fn sheet-on-flange (gs chain p)
+  (map (lambda (a) (let ((g (nth gs a))) (sheet-reach g p (- (* 0.5 (nth g 7)) (sheet-across g p))))) chain))
 ; 1 where bend j's line a -> b passes through bend i's zone (touching is
 ; not crossing).
 (fn sheet-crosses (gi gj)
@@ -1927,10 +2919,46 @@
 (fn sheet-member (i l) (fold (lambda (acc a) (max acc (== a i))) 0 l))
 ; Negative beyond the bend's zone less e, and on what the bend takes from
 ; the flange it is on: its zone from e past its start, and all beyond.
-(fn sheet-beyond (g p e) (- (- (* 0.5 (nth g 7)) e) (sheet-across g p)))
+(fn sheet-beyond (g p e) (sheet-reach g p (- (- (* 0.5 (nth g 7)) e) (sheet-across g p))))
 (fn sheet-takes (g p e)
   (let ((s (sheet-across g p)) (h (* 0.5 (nth g 7))))
-    (min (max (sheet-lat g p) (- (+ (neg h) e) s)) (- h s))))
+    (sheet-reach g p (min (max (sheet-lat g p) (- (+ (neg h) e) s)) (- h s)))))
+; Computes ancestor-clipped beyond[i][j] in O(n^2) (plus O(n^2 * |tabs|) tab
+; containment filtering) by dropping non-mutual edges from a bend inside a tab
+; to a bend outside that same tab, then Kahn peeling and intersecting each
+; peeled bend's row with its deepest already-peeled non-mutual parent's row.
+(fn sheet-beyond-all (gs)
+  (let ((n (len gs))
+        (raw (map (lambda (gi) (map (lambda (gj) (sheet-is-beyond gi (sheet-mid gj))) gs)) gs))
+        (tabs (flatten (map (lambda (k) (if (nth (nth gs k) 13) (vec k) (vec))) (range n))))
+        (t-in (map (lambda (j) (fold + 0 (map (lambda (k) (nth (nth raw k) j)) tabs))) (range n)))
+        (same-tabs (lambda (i j)
+          (fold * 1 (map (lambda (k) (if (* (- 1 (== k i)) (- 1 (== k j)) (nth (nth raw k) i)) (nth (nth raw k) j) 1)) tabs))))
+        (raw0 (map (lambda (i) (map (lambda (j)
+          (if (* (nth (nth raw i) j) (+ (same-tabs i j) (nth (nth raw j) i))) 1 0)) (range n))) (range n)))
+        (rem0 (map (lambda (j) (fold + 0 (map (lambda (row) (nth row j)) raw0))) (range n)))
+        (used0 (map (lambda (_) 0) (range n)))
+        (big (* (+ n 1) (+ n 1)))
+        (state (fold (lambda (st _)
+          (let ((used (nth st 0)) (rem (nth st 1)) (done (nth st 2))
+                (pick (fold (lambda (b k)
+                  (if (nth used k) b
+                    (let ((sc (+ (* (nth rem k) (+ n 1)) (nth t-in k))))
+                      (if (< sc (nth b 0)) (vec sc k) b)))) (vec big 0) (range n)))
+                (i (nth pick 1)) (ri (nth raw0 i))
+                (best (fold (lambda (b e)
+                  (if (* (nth (nth e 2) i) (- 1 (nth ri (nth e 0))) (> (nth e 1) (nth b 0)))
+                    (vec (nth e 1) (nth e 2)) b)) (vec -1 (vec)) done))
+                (d (+ (nth best 0) 1))
+                (row (if (< (nth best 0) 0) ri
+                       (map (lambda (j) (* (nth ri j) (nth (nth best 1) j))) (range n)))))
+            (vec (map (lambda (k) (if (== k i) 1 (nth used k))) (range n))
+                 (map (lambda (j) (- (nth rem j) (nth ri j))) (range n))
+                 (concat done (vec (vec i d row))))))
+          (vec used0 rem0 (vec)) (range n)))
+        (done (nth state 2)))
+    (map (lambda (i)
+      (fold (lambda (found e) (if (== (nth e 0) i) (nth e 2) found)) (vec) done)) (range n))))
 ; The bends by depth (how many bends each one's line lies beyond).
 (fn sheet-by-depth (depths)
   (flatten (map (lambda (d) (flatten (map (lambda (i) (if (== (nth depths i) d) (vec i) (vec))) (range (len depths)))))
@@ -1947,20 +2975,244 @@
 ; Bend i's zone in the coordinates of the flange it is on: the point at
 ; angle psi round the axis from the zone's start, radius rho, reads the
 ; outline at psi (r + k th) across the zone, rho - r under the inside face.
-(fn sheet-bend-zone (S i)
-  (let ((th (nth S 2)) (k (nth S 3)) (g (nth (nth S 4) i))
+; Past 180 degrees (a hem's teardrop or curl) psi is read about the zone's
+; bisector, and the zone is either side of its start or end plane.
+(fn sheet-bend-zone (S i) (sheet-bend-zone-half S i 0))
+(fn sheet-bend-zone-half (S i half)
+  (let ((th (nth S 2)) (gs (nth S 4)) (g (nth gs i)) (k (nth g 12))
         (r (nth g 3)) (u (nth g 4)) (n (nth g 5)) (ba (nth g 7)) (p (nth g 9))
-        (cs (sheet-cs (abs (nth g 2))))
+        (deg (abs (nth g 2)))
+        (cs (sheet-cs deg))
         (v (- here p))
         (vn (+ (* (nth n 0) (nth v 0)) (* (nth n 1) (nth v 1))))
         (ve (* (nth g 8) (nth v 2)))
         (va (+ (* (nth u 0) (nth v 0)) (* (nth u 1) (nth v 1))))
         (rho (len2 vn ve))
-        (s (- (* (atan2 vn (neg ve)) (+ r (* k th))) (* 0.5 ba)))
-        (m (+ (nth g 0) (* u va) (* n s))))
-    (max (warp (nth S 6) (nth m 0) (nth m 1) z)
-         (- r rho) (- rho r th) (neg vn) (+ (* vn (nth cs 0)) (* ve (nth cs 1)))
-         (max (neg va) (- va (nth g 6))))))
+        (hc (sheet-cs (* 0.5 deg)))
+        (bis (+ (* vn (nth hc 0)) (* ve (nth hc 1))))
+        (psi (if (> deg 180)
+               (+ (deg->rad (* 0.5 deg))
+                  (atan2 bis (- (* vn (nth hc 1)) (* ve (nth hc 0)))))
+               (atan2 vn (neg ve))))
+        (s (- (* psi (+ r (* k th))) (* 0.5 ba)))
+        (m (+ (nth g 0) (* u va) (* n s)))
+        (start (neg vn)) (end (+ (* vn (nth cs 0)) (* ve (nth cs 1)))))
+    (reduce max (concat
+      (vec (warp (nth S 6) (nth m 0) (nth m 1) z)
+           (- r rho) (- rho r th) (if (> deg 180) (min start end) (max start end))
+           (max (neg va) (- va (nth g 6))))
+      (if (== half 0) (vec) (vec (if (> half 0) bis (neg bis))))
+      (sheet-on-flange gs (nth (nth S 5) i) m)))))
+
+; ---------------------------------------------------------------- holes
+;
+; Hole cutters along -z from a face at z = 0, to subtract from a part
+; whose face is there. Each runs on above the face at its widest, through
+; whatever is there, so place it by its face:
+; (subtract plate (move (counterbore-hole 5.5 inf 10 5.4) 20 10 6)).
+; A through hole is depth inf. The round and slot cutters — and `pocket` /
+; `counterbored` when given profiles with exact exterior distances — are
+; unions of exact pieces: exact outside, so the part's material reads its
+; exact distance to the hole's walls and growing the cutter (shrinking the
+; part at the hole wall) is exact; inside the hole, the field is a distance
+; bound short of the true distance near a step's re-entrant edge, so eroding
+; the cutter (growing the part into the hole) can over-fill there. Their
+; sizes may be params (but a drill point's angle, read at load time).
+
+; A 2D profile g sunk depth below z = 0, flat-bottomed. Exact if g is.
+(fn pocket (g depth) (emax g (- (neg depth) z)))
+; An obround (stadium) slot l long overall along x, w wide, centred (l >= w;
+; equality gives a circle). Exact.
+(fn slot-2d (w l)
+  (check (value (- l w) >= 0)
+    (lipschitz 1 (- (len2 (max 0 (- (abs x) (* 0.5 (- l w)))) y) (* 0.5 w)))))
+(fn slot-hole (w l depth) (pocket (slot-2d w l) depth))
+; A drilled hole of diameter d, its full diameter depth deep, its tip the
+; cone of the drill's point angle tip (118 for a twist drill, DIN 1414-1;
+; 0 for a flat bottom, which a through hole, depth inf, takes). Exact,
+; inside too.
+(fn drill-hole (d depth tip)
+  (let ((a (* 0.5 d)))
+    (if (> tip 0)
+      (let ((h (/ a (tan (deg->rad (* 0.5 tip))))) (p (vec (len2 x y) z)))
+        (lipschitz 1 (max (corner-distance-at p (vec a (neg depth)) (vec 0 1) (unit (vec (neg a) (neg h))))
+                          (corner-distance-at p (vec 0 (- (neg depth) h)) (unit (vec a h)) (unit (vec (neg a) h))))))
+      (pocket (circle-2d a) depth))))
+; Profile g sunk depth under a wider profile gb, holding it, sunk
+; cb-depth: a counterbore of any section. (counterbored (slot-2d 5.5 20)
+; 10 (slot-2d 10 24.5) 5.4) is a counterbored slot.
+(fn counterbored (g depth gb cb-depth)
+  (check (value (- depth cb-depth) > 0) (min (pocket g depth) (pocket gb cb-depth))))
+; A counterbored hole: diameter d depth deep, under a counterbore cb-d
+; across, cb-depth deep, for a socket head (ISO 4762) sunk flush.
+(fn counterbore-hole (d depth cb-d cb-depth)
+  (check (value (- cb-d d) > 0)
+    (counterbored (circle-2d (* 0.5 d)) depth (circle-2d (* 0.5 cb-d)) cb-depth)))
+; A countersunk hole: diameter d depth deep, under a cone cs-d across at
+; the face with an included angle (90 for ISO 10642 flat heads, ISO
+; 15065; 82 for ASME B18.6.3). The cone meets the bore
+; (cs-d - d) / (2 tan(angle / 2)) below the face, which must be above the
+; bottom.
+(fn countersink-hole (d depth cs-d angle)
+  (let ((a (* 0.5 d)) (R (* 0.5 cs-d)) (sc (sin-cos-deg (* 0.5 angle))) (s (nth sc 0)) (c (nth sc 1))
+        (zm (/ (* (- a R) c) s)) (p (vec (len2 x y) z)) (up (vec s c)))
+    (check (value (- cs-d d) > 0) (check (value (+ depth zm) > 0)
+      (min (pocket (circle-2d a) depth)
+           (lipschitz 1 (max (corner-distance-at p (vec a zm) (vec -1 0) up) (corner-distance-at p (vec R 0) (neg up) (vec 0 1)))))))))
+; ISO 273 clearance hole diameter for an M d screw, series "fine",
+; "medium" or "coarse" (M1.6 to M36).
+(fn iso273-clearance (d series)
+  (let ((row (fold (lambda (a r) (if (== (nth r 0) d) r a)) (vec)
+               (vec (vec 1.6 1.7 1.8 2) (vec 1.8 1.9 2 2.2) (vec 2 2.2 2.4 2.6) (vec 2.5 2.7 2.9 3.1)
+                    (vec 3 3.2 3.4 3.6) (vec 3.5 3.7 3.9 4.2) (vec 4 4.3 4.5 4.8) (vec 4.5 4.8 5 5.3)
+                    (vec 5 5.3 5.5 5.8) (vec 6 6.4 6.6 7) (vec 7 7.4 7.6 8) (vec 8 8.4 9 10)
+                    (vec 10 10.5 11 12) (vec 12 13 13.5 14.5) (vec 14 15 15.5 16.5) (vec 16 17 17.5 18.5)
+                    (vec 18 19 20 21) (vec 20 21 22 24) (vec 22 23 24 26) (vec 24 25 26 28)
+                    (vec 27 28 30 32) (vec 30 31 33 35) (vec 33 34 36 38) (vec 36 37 39 42)))))
+    (if (== (len row) 0) (error "iso273-clearance: ISO 273 has no M size" d)
+      (nth row (if (== series "fine") 1 (if (== series "medium") 2 (if (== series "coarse") 3
+        (error "iso273-clearance: the series is \"fine\", \"medium\" or \"coarse\", not" series))))))))
+
+; ---------------------------------------------------------------- moulded features
+;
+; Features of a moulded or printed part standing on a floor whose top
+; face is at z = 0, pulled along +z: each wall drafts in by draft degrees
+; as it rises. A feature runs on below z = 0, into the floor: join them
+; with on-floor, which fillets their roots and keeps them out of the
+; floor's underside. Place each with move and rotate-z first:
+; (on-floor base (min (move (boss 8 3 12 1) 10 10 0) (move (rib 26 10 2 1) 14 10 0)) 0.8 1).
+;
+; A drafted column, 2D: |x| < w/2 at y = 0, narrowing by draft each side
+; as y rises to its top at h, running on below y = 0. Exact.
+(fn drafted-column-2d (w h draft)
+  (let ((sc (sin-cos-deg draft)) (s (nth sc 0)) (c (nth sc 1)) (top (- (* 0.5 w) (/ (* h s) c))))
+    (check (value top > 0)
+      (lipschitz 1 (corner-distance-at (vec (abs x) y) (vec top h) (vec -1 0) (vec s (neg c)))))))
+; Features f joined to floor, every edge where their walls meet its top
+; filleted to fillet-r (fillet-union at the opening 90 + draft, exact
+; where it says: a boss's root, a rib's sides) and f kept only above z = 0
+; where floor is not.
+(fn on-floor (floor f fillet-r draft)
+  (max (fillet-union floor f fillet-r (+ 90 draft)) (min floor (neg z))))
+; A screw boss: od across at its root, height tall, its bore id across at
+; z = 0 widening up with the draft (blind there; on-floor fillets its foot
+; too). Exact inside, a bound outside off the bore's mouth.
+(fn boss (od id height draft)
+  (let ((sc (sin-cos-deg draft)) (r (len2 x y)))
+    (subtract (warp (drafted-column-2d od height draft) r z 0)
+              (lipschitz 1 (corner-distance-at (vec r z) (vec (* 0.5 id) 0) (vec -1 0) (vec (nth sc 0) (nth sc 1)))))))
+; A stiffening rib along x from 0 to len, centred on y = 0, thickness at
+; its root and height tall; its ends are square. Exact. Start one that
+; meets a boss inside the boss's wall, clear of its bore.
+(fn rib (len height thickness draft) (extrude-x (drafted-column-2d thickness height draft) 0 len))
+
+; A cantilever snap-fit hook (Bayer, Snap-Fit Joints for Plastics): a beam
+; along x from its root at x = 0 to its tip at length, base-th thick at
+; the root tapering to tip-th, its back on z = 0, width across y
+; (centred). The hook stands hook-h proud of the beam at its square
+; retention face, hook-len from the tip, and its entry ramp runs from
+; there down to the top of the tip. The beam runs on base-th behind x = 0
+; into the wall it springs from: fillet its root there with fillet-union.
+; A distance bound (a polygon extruded, its numbers read at load time).
+(fn cantilever-snap (length base-th tip-th width hook-h hook-len)
+  (let ((xr (- length hook-len)) (top (+ base-th (* (- tip-th base-th) (/ xr length)))))
+    (warp (extrude-z (polygon (vec (vec (neg base-th) 0) (vec length 0) (vec length tip-th) (vec xr (+ top hook-h))
+                                   (vec xr top) (vec 0 base-th) (vec (neg base-th) base-th)))
+                     (* -0.5 width) (* 0.5 width))
+          x z y)))
+
+; The mating rims of a two-part enclosure meeting at z = 0, its wall the
+; band wall thick inside the outline g (a 2D exact distance, < 0 inside).
+; (enclosure-lip g wall lip-w lip-h): the lower part's lip, the wall's
+; inner lip-w standing lip-h above z = 0 (and lip-w below it, inside
+; the wall). (enclosure-groove g wall lip-w lip-h clearance): the cutter for
+; the upper part's rebate that takes it, clearance wider and higher,
+; running on below z = 0; subtract it from the upper part's wall. Exact
+; where g's offsets are (a band thinner than the outline's inner radius).
+(fn band-2d (g lo hi) (max (- lo g) (- g hi)))
+(fn enclosure-lip (g wall lip-w lip-h) (extrude-z (band-2d g (neg wall) (- lip-w wall)) (neg lip-w) lip-h))
+(fn enclosure-groove (g wall lip-w lip-h clearance)
+  (emax (band-2d g (- (neg wall) clearance) (+ (- lip-w wall) clearance)) (- z lip-h clearance)))
+
+; ---------------------------------------------------------------- frame members
+;
+; Straight members of a welded or bolted frame: a 2D profile g (a tube's
+; ring-2d, a rect-2d, an angle's polygon) along z. Exact inside, a bound
+; outside near their cut edges, as any intersection.
+;
+; Cut at its ends by planes through its axis at z = 0 and z = len, each
+; turned about y by its angle (degrees): the start is z = x tan a, the end
+; z = len - x tan b, so the +x side is short for positive angles. Two
+; members mitred 45 at a and meeting at the origin, one the other mirrored
+; in the plane z = x ((warp m z y x)), close a square corner flush.
+(fn miter-cut (g len a b)
+  (let ((sa (sin-cos-deg a)) (sb (sin-cos-deg b)))
+    (max g (- (* (nth sa 0) x) (* (nth sa 1) z)) (+ (* (nth sb 0) x) (* (nth sb 1) (- z len))))))
+; Coped (fish-mouthed) at z = 0 to sit on a cylinder of radius target-r
+; whose axis runs through the origin in the y z plane at angle degrees to
+; its own (0 < angle < 180; 90: a tee), running to z = len. Its profile must
+; lie within target-r of its axis across x, so the cylinder holds its whole end.
+(fn cope-tube (g len target-r angle)
+  (let ((sc (sin-cos-deg angle)) (s (nth sc 0)) (c (nth sc 1)) (u (vec 0 s c)) (proj (dot here u)))
+    (check (value angle > 0)
+      (check (value (- 180 angle) > 0)
+        (max g (- z len) (- (* c y) (* s z)) (lipschitz 1 (- target-r (norm (- here (* proj u))))))))))
+
+; ---------------------------------------------------------------- shafts
+;
+; A turned shaft along z from z = 0: sections (vec (vec d len) ...) from
+; the bottom up, each optionally (vec d len c0 c1), its bottom and top
+; edges chamfered c0 and c1 at 45 degrees. A distance bound (a polygon
+; turned, its numbers read at load time).
+(fn stepped-shaft (sections)
+  (let ((zs (fold (lambda (a s) (concat a (vec (+ (nth a -1) (nth s 1))))) (vec 0) sections))
+        (opt (lambda (s i) (if (> (len s) i) (nth s i) 0)))
+        (side (apply concat (map (lambda (s z0 z1)
+                (let ((r (* 0.5 (nth s 0))) (c0 (opt s 2)) (c1 (opt s 3)))
+                  (concat (if (> c0 0) (vec (vec (- r c0) z0) (vec r (+ z0 c0))) (vec (vec r z0)))
+                          (if (> c1 0) (vec (vec r (- z1 c1)) (vec (- r c1) z1)) (vec (vec r z1))))))
+              sections (slice zs 0 -1) (slice zs 1))))
+        (pts (concat (vec (vec 0 0)) side (vec (vec 0 (nth zs -1))))))
+    (revolve-z (polygon (fold (lambda (a p) (if (* (== (nth (nth a -1) 0) (nth p 0)) (== (nth (nth a -1) 1) (nth p 1))) a (concat a (vec p))))
+                              (slice pts 0 1) (slice pts 1))))))
+; A shaft's keyseat for a parallel key (DIN 6885-1 form A): w wide, t1
+; deep from the top of a shaft d across, len long overall (len >= w; equality
+; gives a circular cut) with the end mill's round ends, from z = 0 up on the
+; shaft's +y side. A cutter, open beyond the shaft. Exact.
+(fn keyway (d w t1 len)
+  (check (value (- len w) >= 0)
+    (emax (lipschitz 1 (- (len2 x (- z (clamp z (* 0.5 w) (- len (* 0.5 w))))) (* 0.5 w)))
+          (- (- (* 0.5 d) t1) y))))
+; The hub's keyway for it, broached through along z: w wide, t2 beyond
+; the bore d across, on +y. Exact.
+(fn hub-keyway (d w t2) (emax (- (abs x) (* 0.5 w)) (slab-y 0 (+ (* 0.5 d) t2))))
+; DIN 6885-1's key for a shaft over 6 up to 110 across: (vec b h t1 t2),
+; its width and height, the shaft's keyseat depth and the hub's.
+(fn din6885-key (d)
+  (let ((row (fold (lambda (a r) (if (* (> d (nth r 0)) (<= d (nth r 1))) r a)) (vec)
+               (vec (vec 6 8 2 2 1.2 1) (vec 8 10 3 3 1.8 1.4) (vec 10 12 4 4 2.5 1.8) (vec 12 17 5 5 3 2.3)
+                    (vec 17 22 6 6 3.5 2.8) (vec 22 30 8 7 4 3.3) (vec 30 38 10 8 5 3.3) (vec 38 44 12 8 5 3.3)
+                    (vec 44 50 14 9 5.5 3.8) (vec 50 58 16 10 6 4.3) (vec 58 65 18 11 7 4.4) (vec 65 75 20 12 7.5 4.9)
+                    (vec 75 85 22 14 9 5.4) (vec 85 95 25 14 9 5.4) (vec 95 110 28 16 10 6.4)))))
+    (if (== (len row) 0) (error "din6885-key: DIN 6885-1 covers shafts over 6 up to 110 mm, not" d) (slice row 2))))
+; A retaining ring's groove (DIN 471, a circlip on a shaft) round z = 0:
+; groove-d across its bottom, width wide. A cutter, open beyond the shaft.
+; A bore's (DIN 472) is (cylinder-z (* 0.5 groove-d) width). Exact.
+(fn retaining-ring-groove (groove-d width)
+  (lipschitz 1 (emax (- (* 0.5 groove-d) (len2 x y)) (- (abs z) (* 0.5 width)))))
+; A straight-sided spline shaft (ISO 14), 2D: n teeth b wide with parallel
+; flanks between the minor diameter d and the major D, one centred on +x.
+; A distance bound (a polygon of lines and arcs): growing it by
+; (- (spline-2d n d D b) clearance) for a hub opening mitres the tooth
+; corners and can exceed `clearance` there.
+(fn spline-2d (n d D b)
+  (let ((hb (* 0.5 b)) (xr (sqrt (- (square (* 0.5 d)) (square hb)))) (xt (sqrt (- (square (* 0.5 D)) (square hb))))
+        (tip (* 2 (asin (/ b D)))) (root (- (/ (* 2 pi) n) (* 2 (asin (/ b d)))))
+        (tooth (vec (vec xr (neg hb) 0) (vec xt (neg hb) (tan (* 0.25 tip))) (vec xt hb 0) (vec xr hb (tan (* 0.25 root))))))
+    (polygon (apply concat (map (lambda (k)
+        (let ((sc (sin-cos-deg (/ (* 360 k) n))) (s (nth sc 0)) (c (nth sc 1)))
+          (map (lambda (p) (vec (- (* c (nth p 0)) (* s (nth p 1))) (+ (* s (nth p 0)) (* c (nth p 1))) (nth p 2))) tooth)))
+      (range n))))))
 
 ; ---------------------------------------------------------------- load ratings
 
@@ -2041,11 +3293,13 @@
         (ra (+ rp (* mo (+ 1 shift))))
         (rf (- rp (* mo (- 1.25 shift))))
         (r (len2 x y))
-        (pitch (/ (* 2 pi) z))
-        ; Angle from the nearest tooth's centre line, in [0, pitch/2],
-        ; folded inside the gear's material so interval bounds stay tight
-        ; in the gaps, where a mating tooth sits.
-        (th (- (* 0.5 pitch) (abs (- (mod (atan2 y x) pitch) (* 0.5 pitch)))))
+        ; Angle from the nearest tooth's centre line, in [0, pi / z],
+        ; counted in copies through degrees, pi exact: s moves by exactly
+        ; z across atan2's cut, so s - floor(s + 0.5) folds to [-0.5, 0.5]
+        ; at a pitch of 1 recognized exactly for every integer z, and
+        ; z of them fill the circle with no slack (no rounded 2 pi / z).
+        (s (/ (* z (rad->deg (atan2 y x))) 360))
+        (th (abs (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) z))))
         (q (/ (max 0 (- (square r) (square rb))) (square rb)))
         (psi (- (+ (/ pi (* 2 z)) (involute-of-tan (tan (deg->rad pa)))
                    (/ (* 2 shift (tan (deg->rad pa))) z))
@@ -2058,9 +3312,13 @@
         (rb (* rp (cos (deg->rad pa))))
         (r (len2 x y))
         (pitch (/ (* 2 pi) n))
-        ; Angle from the nearest tooth space's centre line, in [0, pitch/2],
-        ; folded inside the ring's teeth.
-        (th (abs (- (mod (atan2 y x) pitch) (* 0.5 pitch))))
+        ; Angle from the nearest tooth space's centre line, in [0, pi / n],
+        ; counted in copies through degrees, pi exact: s moves by exactly
+        ; n across atan2's cut, so s - floor(s + 0.5) folds to [-0.5, 0.5]
+        ; at a pitch of 1 recognized exactly for every integer n, and
+        ; n of them fill the circle with no slack (no rounded 2 pi / n).
+        (s (/ (* n (rad->deg (atan2 y x))) 360))
+        (th (- (* 0.5 pitch) (abs (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) n)))))
         (q (/ (max 0 (- (square r) (square rb))) (square rb)))
         (psi (- (+ (/ pi (* 2 n)) (involute-of-tan (tan (deg->rad pa))) (/ (* 0.5 backlash) rp)) (involute-of-tan-squared q)))
         (space (max (* r (- th psi)) (- r (+ rp (* 1.25 mo))))))
@@ -2401,6 +3659,11 @@
 ; force said in its unit, would stretch it by its own length: a maker's
 ; tension for 0.1% elongation, times 1000. Not given, spans are rigid.
 (fn tensile-stiffness (ea) (vec "tensile-stiffness" ea))
+; Among a coupling's optional arguments, (share weight) declares how parallel
+; couplings (e.g. twin left/right cascade ropes, parallel chains or belts)
+; divide load proportionally to their positive weights: two identical parallel
+; ropes each given (share 1) split load 50/50.
+(fn share (weight) (vec "share" weight))
 ;
 ; An open (uncrossed) belt's or chain's two spans on pitch circles ra
 ; about A's z through its origin and rb about B's: their outer tangents,
@@ -2438,8 +3701,24 @@
 (fn belt-span (span t0 more ...)
   (lambda (fa fb sa sb)
     (relation belt-span (couple (vec (vec (nth span 1) (unit (- (nth span 0) (nth span 1))) 0 (norm (- (nth span 0) (nth span 1))))) t0 more))))
+; One run of a roller chain, as belt-span is a belt's: span (vec p q) on
+; its mean line, tangent to circles of each sprocket's teeth times the
+; pitch over 2 pi, where its pull is the torque over the radius. t0 is 0N
+; for a chain hung slack (the tight side carries the load, the slack side
+; none), or (held T0) under a sprung tensioner.
+(fn chain-span (span t0 more ...)
+  (lambda (fa fb sa sb)
+    (relation chain-span (couple (vec (vec (nth span 1) (unit (- (nth span 0) (nth span 1))) 0 (norm (- (nth span 0) (nth span 1))))) t0 more))))
+; One run of a cable or tendon, from p where it leaves A to q where it
+; meets B, anywhere in space: it pulls and never pushes. t0 is the tension
+; it is installed at.
+(fn cable-span (span t0 more ...)
+  (lambda (fa fb sa sb)
+    (relation cable-span (couple (vec (vec (nth span 1) (unit (- (nth span 0) (nth span 1))) 0 (norm (- (nth span 0) (nth span 1))))) t0 more))))
 ; A cord, cable or strap wound on a drum A (pitch radius r about A's z,
-; through its origin) and tied to B at B's origin: one line from there to
+; through A's frame origin) and tied to B at B's frame origin (pass named
+; frames via (relate (a drum-frame) (b tie-frame) (cord r ...)) so parts need
+; not place their origin at the tie point): one line from B's tie point to
 ; where it leaves the drum, its tangent on the side r's sign says (r > 0:
 ; the side that winds the cord in as A turns about +z). It pulls and never
 ; pushes: what hangs from it must weigh on it. B's motion is the design's
@@ -2463,8 +3742,38 @@
 (fn lead-screw (lead more ...)
   (lambda (fa fb sa sb)
     (let ((o (get fa "origin")) (axis (get fa "z")) (h (/ lead (* 2 pi)))
-          (eff (if (> (len more) 1) more (if (> (len more) 0) (vec (nth more 0) (- 2 (/ 1 (nth more 0)))) more))))
+          (is-opt (lambda (v) (> (len (flatten (vec v))) 1)))
+          (nums (fold (lambda (acc v) (if (is-opt v) acc (concat acc (vec v)))) (vec) more))
+          (opts (fold (lambda (acc v) (if (is-opt v) (concat acc (vec v)) acc)) (vec) more))
+          (eff (if (== (len nums) 1) (concat (vec (nth nums 0) (- 2 (/ 1 (nth nums 0)))) opts) more)))
       (relation lead-screw (couple (vec (vec o axis h) (vec o (neg axis) h)) 0 eff) (data lead lead)))))
+; A shaft coupling (a jaw, bellows or disc coupling) from A's shaft to B's
+; on one axis: a torque-only line each way about A's z, through its
+; origin, so it passes torque and no force, and each part's joint carries
+; its own bodies' weight. Both ride turns of their own on that axis,
+; turning as one. It is rigid and loses nothing: an efficiency, a
+; pretension or a stiffness given it is an error saying why.
+(fn shaft-coupling (more ...)
+  (lambda (fa fb sa sb)
+    (let ((o (get fa "origin")) (axis (get fa "z")))
+      (relation shaft-coupling (couple (vec (vec "torque" o axis) (vec "torque" o (neg axis))) 0 more)))))
+; A pin closing a loop at a frame F on A: A and B turn about F's z through
+; its origin, and the pin holds them together across it, its two tensions
+; the force on B along F's x and along its y (docs/DYNAMICS.md, Loops). A
+; link's line, so it pushes as it pulls, takes no pretension, no efficiency
+; and no stiffness (each an error saying why), and (tension A B) gives its
+; two components in that order.
+(fn pin (f)
+  (lambda (fa fb sa sb)
+    (relation pin (couple (vec (vec "link" (get f "origin") (get f "x")) (vec "link" (get f "origin") (get f "y"))) 0))))
+; A rigid link pinned at P on A and at Q on B: one line between its two
+; pins, written from Q toward P, that pushes as it pulls (above 0 pulls B
+; toward P, below 0 pushes). Its length and direction are read from P and
+; Q. A link's line, so it takes no pretension, no efficiency and no
+; stiffness (each an error), and (tension A B) gives its force signed.
+(fn pin-link (p q)
+  (lambda (fa fb sa sb)
+    (relation pin-link (couple (vec (vec "link" q (unit (- p q)))) 0))))
 
 ; ISO metric external screw thread (60 degree profile) along +z, unbounded:
 ; intersect with a slab for length. Major diameter d, pitch p (M6: d 6 p

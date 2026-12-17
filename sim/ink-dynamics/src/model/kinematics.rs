@@ -11,7 +11,8 @@ pub(super) fn placement(d: &mut Doc, entries: &[NodeId], along: &[usize], eps: &
     let dt2: Vec<NodeId> = dr.iter().chain(&dp).map(|&de| d.derivative(de, Var::T)).collect();
     let dq = partials(d, entries, along, eps);
     let g = &d.g;
-    Placement { r: nums(g, &entries[..9]), dr: nums(g, &dr), p, dp: nums(g, &dp), dt2: nums(g, &dt2), dq }
+    let reads_time_solve = d.solves_read(entries).iter().any(|&i| d.solves[i].on_t);
+    Placement { pose: Default::default(), reads_time_solve, r: nums(g, &entries[..9]), dr: nums(g, &dr), p, dp: nums(g, &dp), dt2: nums(g, &dt2), dq }
 }
 
 pub(super) fn nums<const N: usize>(g: &Graph, ns: &[NodeId]) -> [Num; N] {
@@ -48,7 +49,13 @@ impl Model {
     /// Coordinate partitioning: each loop is re-solved near its root at the previous
     /// state, not followed along t from 0 (which would retrace this state's own motion).
     pub fn state_near(&self, t: f64, q: &[[f64; 3]]) -> Moment {
-        let mut m = self.compute_in(t, self.near_ctx(t, q), &vec![false; self.groups.len()]);
+        self.state_moved(t, q, None)
+    }
+
+    /// As `state_near`, the mass source `moved` (as `mass_sources` numbers them) alone that share of the way to the
+    /// far side of its bounds.
+    pub(crate) fn state_moved(&self, t: f64, q: &[[f64; 3]], moved: Option<(usize, f64)>) -> Moment {
+        let mut m = self.compute_moved(t, self.near_ctx(t, q), &vec![false; self.groups.len()], moved);
         m.q = q.to_vec();
         m
     }
@@ -153,7 +160,7 @@ impl Model {
         Ok((efforts, speeds))
     }
 
-    pub fn limits_over(&self, t: f64, q: &[[I; 3]]) -> Result<Vec<(I, I)>, String> {
+    fn state_over_ctx(&self, t: f64, q: &[[I; 3]]) -> Result<Ctx, String> {
         let mid: Vec<[f64; 3]> = q.iter().map(|c| c.map(|x| x.mid())).collect();
         let mut ctx = self.ctx_with(t, self.state_params(t, &mid))?;
         let mut spans: Vec<(u32, I)> = Vec::new();
@@ -171,7 +178,20 @@ impl Model {
             return Err(format!("a state's bound [{}, {}] is not a finite interval", x.lo, x.hi));
         }
         ctx.p_spans = ink_core::eval::ParamSpans::new(spans.into_iter().filter(|(_, x)| x.lo < x.hi).map(|(p, x)| (p, (x.lo, x.hi))));
+        Ok(ctx)
+    }
+
+    pub fn limits_over(&self, t: f64, q: &[[I; 3]]) -> Result<Vec<(I, I)>, String> {
+        let ctx = self.state_over_ctx(t, q)?;
         Ok(self.actuators.iter().map(|a| (a.lo.over(&ctx), a.hi.over(&ctx))).collect())
+    }
+
+    /// Bounds on `hi - lo` for each actuator over the state box `q`: a
+    /// non-negative lower bound certifies the limits never cross there, and a
+    /// negative upper bound certifies they cross everywhere in it.
+    pub fn limits_gap_over(&self, t: f64, q: &[[I; 3]]) -> Result<Vec<I>, String> {
+        let ctx = self.state_over_ctx(t, q)?;
+        Ok(self.actuators.iter().map(|a| a.gap.over(&ctx)).collect())
     }
 
     pub fn limits_read_state(&self) -> Vec<bool> {
@@ -207,12 +227,26 @@ impl Model {
         Ok(Ctx::new(t, params))
     }
 
-    /// Through a solve no bound over the step is known: the largest exact rate at its ends and middle.
+    /// Through a solve no bound over the step is known: the largest exact rate at its ends and middle, one zero
+    /// apart from its rounding read as zero (a rate that cancels is otherwise noise no step can shrink).
     pub(super) fn rate(&self, n: &Num, s: (f64, f64)) -> Option<f64> {
         match n {
             Num::C(_) => Some(0.0),
             Num::T(t) => crate::steps::rate(t, &Ctx::new(0.0, self.params.clone()), [I::point(0.0); 3], s),
-            Num::S(_, r) => [s.0, ink_core::eval::span_mid(s), s.1].into_iter().try_fold(0.0f64, |m, t| Some(m.max(eval_point(r, &self.ctx(t).ok()?, [0.0; 3]).abs()))),
+            Num::S(_, r) => [s.0, ink_core::eval::span_mid(s), s.1].into_iter().try_fold(0.0f64, |m, t| {
+                let at = Ctx { t_span: Some((t, t)), ..self.ctx(t).ok()? };
+                let rate = if super::rounds_to_zero(r, &at) { 0.0 } else { eval_point(r, &at, [0.0; 3]).abs() };
+                Some(m.max(rate))
+            }),
+        }
+    }
+
+    /// Like `rate`, reusing a pre-built step context `over` (`t = span_mid(s), t_span = Some(s)`).
+    pub(super) fn rate_in(&self, n: &Num, over: &Ctx, s: (f64, f64)) -> Option<f64> {
+        match n {
+            Num::C(_) => Some(0.0),
+            Num::T(t) => crate::steps::rate_in(t, over, [I::point(0.0); 3]),
+            Num::S(_, _) => self.rate(n, s),
         }
     }
 

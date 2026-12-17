@@ -71,10 +71,10 @@ is asked to the finest tolerance of the parts it is about, a part
 declaring none counting at the default.
 
 A param can take a range: a tolerance band, or values to search. Over a
-range, a claim holds only where it is shown for every value. An overlap or
-a contact found at one value says nothing of the others, so those claims
-answer only `fails` (apart at every value, or a contact overlapping too
-deep at one) or `unknown`.
+range, a claim holds only where it is shown for every value. An overlap
+can use a different witness cube on each piece of the range. It fails
+only if the shapes are apart at every value. Contact still answers only
+`fails` (apart at every value or too deep at one) or `unknown`.
 
 Integrals (volume, mass, centre of mass) are decided by proven bounds
 (left unknown where the bounds straddle the limit); over a ranged param
@@ -85,7 +85,7 @@ A guaranteed answer is never wrong to its accuracy, given one assumption:
 the `libm` crate's transcendentals (sin, cos, tan, atan, exp, ln) are
 accurate to a few ulps (steps between adjacent floats), the margin
 ink-core's interval arithmetic widens them by
-(crates/ink-core/src/interval.rs).
+(crates/ink-core/src/interval/).
 
 Answers are about each shape as ink builds it: exactly its formula, except
 a `polygon` with drafted arcs, or degenerating within its allowance of a
@@ -139,7 +139,7 @@ on a higher one (crates/ink-core/tests/layers.rs checks it); the `ink`
 library gathers them for clients.
 
 A package plugs in only through the language's **registry**, the list of
-packages a build has (ink-lang's `ext.rs` and `command.rs`), adding:
+packages a build has (ink-lang's `ext/package.rs` and `command.rs`), adding:
 
 - the forms it reads;
 - the assembly clauses it owns, read with the assembly's names in view,

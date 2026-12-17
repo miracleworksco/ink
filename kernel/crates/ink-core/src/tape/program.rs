@@ -1,7 +1,88 @@
 use super::joins::Joins;
 use super::promise::Promises;
+use super::rotations::Rotation;
 use super::{Ins, Op, Pass};
 use crate::graph::Var;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OffsetAtom {
+    Const(f64),
+    Param(u32),
+}
+
+/// Opposite-sign `Max(a, b)` or `Min(a, b)` where `a + b` cancels structurally down to
+/// at most four constant/param offset atoms (optionally hulled with 0 across paired
+/// `Min`/`Max`/`Emax` branches): `Max(a, b) >= (a + b) / 2` and `Min(a, b) <= (a + b) / 2`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Opposite {
+    pub ins: u32,
+    pub is_max: bool,
+    pub hull_zero: bool,
+    pub n: u8,
+    pub terms: [(OffsetAtom, bool); 4],
+}
+
+impl Opposite {
+    #[inline]
+    pub(crate) fn tighten(&self, ctx: &crate::eval::Ctx, a: crate::interval::I, b: crate::interval::I, v: crate::interval::I) -> crate::interval::I {
+        use crate::interval::{self, I};
+        if !(a.is_finite() && b.is_finite()) {
+            return v;
+        }
+        let mut d = I::point(0.0);
+        let mut nonzero = false;
+        let mut sum_t = 0.0f64;
+        for &(atom, neg) in &self.terms[..self.n as usize] {
+            let t = match atom {
+                OffsetAtom::Const(c) => I::point(c),
+                OffsetAtom::Param(p) => ctx.param(p),
+            };
+            if t.lo != 0.0 || t.hi != 0.0 {
+                nonzero = true;
+                sum_t = interval::add_up(sum_t, interval::mag(t));
+            }
+            d = if neg { interval::sub_o(d, t) } else { interval::add_o(d, t) };
+        }
+        if nonzero {
+            // Under `hull_zero`, a shared `Min`/`Max` may clamp a large inner operand,
+            // so `|a|` and `|b|` do not bound the float rounding of non-zero inner offsets.
+            if self.hull_zero {
+                return v;
+            }
+            let sum_m = interval::add_up(interval::add_up(interval::mag(a), interval::mag(b)), sum_t);
+            if !sum_m.is_finite() || sum_m >= 1e300 {
+                return v;
+            }
+            // Each peeled `Add`/`Sub` incurs <= 0.5 ulp rounding; at most 2 per side gives
+            // <= 1.5 * eps * (|a| + |b| + sum |t_k|). `2 * eps` plus MIN_POSITIVE encloses both
+            // exact reals and IEEE 754 f64 evaluation.
+            let err = interval::add_up(interval::mul_up(2.0 * f64::EPSILON, sum_m), f64::MIN_POSITIVE);
+            d = interval::add_o(d, I::new(-err, err));
+        } else if self.hull_zero {
+            d = interval::hull(d, I::point(0.0));
+        }
+        if !d.is_finite() {
+            return v;
+        }
+        if self.is_max {
+            let lo = interval::mul_o(I::point(0.5), I::point(d.lo)).lo;
+            interval::meet(v, I::new(lo, f64::INFINITY))
+        } else {
+            let hi = interval::mul_o(I::point(0.5), I::point(d.hi)).hi;
+            interval::meet(v, I::new(f64::NEG_INFINITY, hi))
+        }
+    }
+}
+
+/// Unit-period remainder `a - floor(a)` (`shifted == false`, exact range `[0, 1]`) or
+/// shifted fold `a - floor(a + shift)` (`shifted == true`, range `[-shift, 1 - shift]`),
+/// used in `thread-iso`, `repeat-polar`, and involute gears.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnitRemainder {
+    pub ins: u32,
+    pub shift: f64,
+    pub shifted: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct Tape {
@@ -20,16 +101,28 @@ pub struct Tape {
     pub slopes: Vec<bool>,
     pub forms: Vec<std::sync::Arc<Tape>>,
     pub jumps: Vec<u32>,
+    /// Each `abs` instruction, ascending: what a run's choices hand back as `BOTH`.
+    pub(crate) abs: Vec<u32>,
     pub(super) joins: std::sync::OnceLock<Joins>,
     pub(super) promises: std::sync::OnceLock<Promises>,
     pub(super) axes: std::sync::OnceLock<Vec<u8>>,
     pub(crate) levels: std::sync::OnceLock<Vec<(u32, f64)>>,
+    /// The values a max or min reads, and which way (`sign::faces`).
+    pub(crate) meets: std::sync::OnceLock<Vec<(u32, f64)>>,
     /// They depend on the jump, its seam and the params, not on the region bounded.
     pub(crate) seams: crate::eval::Seams,
     pub apart: Vec<(u32, u32, bool)>,
     pub remainders: Vec<(u32, u32)>,
+    pub(crate) unit_remainders: Vec<UnitRemainder>,
+    pub(crate) opposites: Vec<Opposite>,
+    /// cos/sin pairs under `square + square` (twist-z, rotate-z): a few per
+    /// twisted shape, empty on untwisted tapes so evaluators that check it pay
+    /// one `is_empty` branch.
+    pub(crate) rotations: Vec<Rotation>,
     pub(super) work: [usize; 3],
     pub(crate) spatial_minmax: u32,
+    /// A tape of several (`Tape::many`): each one's value, an instruction whose slot is not reused.
+    pub(super) outputs: Vec<u32>,
 }
 
 impl Tape {
@@ -45,6 +138,22 @@ impl Tape {
             return None;
         }
         self.remainders.binary_search_by_key(&(i as u32), |x| x.0).ok().map(|k| self.remainders[k].1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn unit_remainder(&self, i: usize) -> Option<UnitRemainder> {
+        if self.unit_remainders.is_empty() {
+            return None;
+        }
+        self.unit_remainders.binary_search_by_key(&(i as u32), |x| x.ins).ok().map(|k| self.unit_remainders[k])
+    }
+
+    #[inline(always)]
+    pub(crate) fn opposite(&self, i: usize) -> Option<Opposite> {
+        if self.opposites.is_empty() {
+            return None;
+        }
+        self.opposites.binary_search_by_key(&(i as u32), |x| x.ins).ok().map(|k| self.opposites[k])
     }
 
     pub fn space_read(&self) -> [bool; 3] {
@@ -135,7 +244,7 @@ impl Tape {
     /// multi-branch spatial `min`/`max` envelopes (not small CSG solids or
     /// `select`-driven sweeps).
     #[inline(always)]
-    pub(crate) fn affine_eligible(&self) -> bool {
+    pub fn affine_eligible(&self) -> bool {
         let n = self.code.len();
         self.jumps.is_empty() && (32..=3000).contains(&n) && self.spatial_minmax >= 12 && (self.spatial_minmax as usize) * 32 >= n
     }
@@ -159,17 +268,24 @@ impl Tape {
             slopes,
             forms,
             jumps,
+            abs,
             joins: _,
             promises: _,
             axes: _,
             levels: _,
+            meets: _,
             seams: _,
             apart,
             remainders,
+            unit_remainders,
+            opposites,
+            rotations,
             work: _,
             spatial_minmax: _,
+            outputs,
         } = self;
         size_of_val(&**ssa)
+            + size_of_val(&**outputs)
             + size_of_val(&**code)
             + size_of_val(&**grids)
             + size_of_val(&**opaque)
@@ -180,7 +296,12 @@ impl Tape {
             + size_of_val(&**slopes)
             + size_of_val(&**forms)
             + size_of_val(&**jumps)
+            + size_of_val(&**abs)
             + size_of_val(&**apart)
             + size_of_val(&**remainders)
+            + size_of_val(&**unit_remainders)
+            + size_of_val(&**opposites)
+            + size_of_val(&**rotations)
+            + rotations.iter().map(|r| size_of_val(&*r.rest)).sum::<usize>()
     }
 }

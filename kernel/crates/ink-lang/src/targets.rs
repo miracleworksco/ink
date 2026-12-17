@@ -36,8 +36,7 @@ impl Doc {
                 return Self::field_items(target, v);
             }
             let names = self.bodies.iter().map(|b| b.name.as_str()).chain(self.assemblies.iter().map(|a| a.name.as_str()));
-            let hint = closest(target, names).unwrap_or_default();
-            return Err(format!("no body, assembly, or field def named '{target}'. {hint}").trim().to_string());
+            return Err(format!("no body, assembly, or field def named '{target}'. {}", choices(target, "Its bodies and assemblies", names)));
         }
         let mut asm_name = parts[0].to_string();
         if self.assembly(&asm_name).is_none() {
@@ -52,9 +51,9 @@ impl Doc {
                 .iter()
                 .find(|i| i.name == *seg)
                 .ok_or_else(|| format!("assembly '{asm_name}' has no instance '{seg}'. {}", choices(seg, "Its instances", asm.instances.iter().map(|i| i.name.as_str()))))?;
-            let (child, at, joint, on) = (inst.child.clone(), inst.at, inst.joint.clone(), inst.on.clone());
+            let (child, at, joint, on, reads) = (inst.child.clone(), inst.at, inst.joint.clone(), inst.on.clone(), inst.reads.clone());
             xf = self.compose(&at, &xf);
-            above.push(Link { path: parts[..k + 2].join("/"), at, joint, on });
+            above.push(Link { path: parts[..k + 2].join("/"), at, joint, on, reads });
             let last = k == parts.len() - 2;
             if let Some(b) = self.body(&child) {
                 if !last {
@@ -72,14 +71,14 @@ impl Doc {
 
     pub(super) fn flatten(&mut self, asm: &str, parent: &Xf, prefix: &str, links: &[Link]) -> Result<Vec<Item>, String> {
         let a = self.assembly(asm).unwrap();
-        let insts: Vec<(String, String, Xf, Option<Joint>, Vec<String>)> =
-            a.instances.iter().map(|i| (i.name.clone(), i.child.clone(), i.at, i.joint.clone(), i.on.clone())).collect();
+        let insts: Vec<(String, String, Xf, Option<Joint>, Vec<Rest>, Vec<String>)> =
+            a.instances.iter().map(|i| (i.name.clone(), i.child.clone(), i.at, i.joint.clone(), i.on.clone(), i.reads.clone())).collect();
         let mut out = Vec::new();
-        for (name, child, at, joint, on) in insts {
+        for (name, child, at, joint, on, reads) in insts {
             let xf = self.compose(&at, parent);
             let label = format!("{prefix}/{name}");
             let mut path = links.to_vec();
-            path.push(Link { path: label.clone(), at, joint, on });
+            path.push(Link { path: label.clone(), at, joint, on, reads });
             if let Some(b) = self.body(&child) {
                 out.push(Item { label, shape: b.shape, attrs: b.attrs.clone(), instance: Some((child, xf)), links: path });
             } else {
@@ -197,7 +196,7 @@ impl Doc {
             match v {
                 Value::Field(f, said) => {
                     let said = said.as_ref().map(|s| match s.explicit_when {
-                        Some(w) => Rc::new(units::Said { explicit_when: Some(doc.place(w, it)), ..(**s).clone() }),
+                        Some(w) => Arc::new(units::Said { explicit_when: Some(doc.place(w, it)), ..(**s).clone() }),
                         None => s.clone(),
                     });
                     Value::Field(doc.place(*f, it), said)
@@ -233,12 +232,34 @@ impl Doc {
 
     pub fn top_assemblies(&self) -> Vec<&str> {
         let own: Vec<&Assembly> = self.assemblies.iter().filter(|a| a.of.is_none() && self.is_own_file(&a.file)).collect();
-        own.iter().filter(|a| !own.iter().any(|b| b.instances.iter().any(|i| i.child == a.name))).map(|a| a.name.as_str()).collect()
+        own.iter().filter(|a| !self.placed(&a.name)).map(|a| a.name.as_str()).collect()
+    }
+
+    /// Whether `by` places the definition `def`: as a child by its name, or as the copy built from it with arguments
+    /// (`(instance u (unit 40))` places `root/u`, whose `of` is `unit`).
+    pub fn places(&self, by: &Assembly, def: &str) -> bool {
+        let of = |child: &str| self.assembly(child).map(|a| &a.of).or_else(|| self.body(child).map(|b| &b.of)).and_then(|o| o.as_deref());
+        by.instances.iter().any(|i| i.child == def || of(&i.child) == Some(def))
+    }
+
+    /// Whether any assembly places the definition `def`.
+    pub fn placed(&self, def: &str) -> bool {
+        self.assemblies.iter().any(|a| self.places(a, def))
+    }
+
+    /// Default target name when `--target` is omitted: `"root"` if present, else the first
+    /// non-empty top-level assembly written in this file that no other assembly places, else
+    /// `None` (meaning all top-level non-parameterized bodies).
+    pub fn default_target_name(&self) -> Option<&str> {
+        if self.body("root").is_some() || self.assembly("root").is_some() {
+            return Some("root");
+        }
+        self.top_assemblies().into_iter().find(|&name| self.assembly(name).is_some_and(|a| !a.instances.is_empty()))
     }
 
     pub fn default_items(&mut self) -> Result<Vec<Item>, String> {
-        if self.body("root").is_some() || self.assembly("root").is_some() {
-            return self.items("root");
+        if let Some(target) = self.default_target_name().map(str::to_owned) {
+            return self.items(&target);
         }
         if self.bodies.is_empty() {
             return Err("document has no bodies; add (body name (shape expr))".into());

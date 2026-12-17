@@ -195,3 +195,269 @@ fn a_rewrite_keeps_a_promise_only_where_it_still_holds() {
         assert!(matches!(g.nodes[w as usize], Node::Lipschitz(..)));
     }
 }
+
+#[test]
+fn what_a_node_reads_is_known_without_walking_it() {
+    let mut g = Graph::new();
+    let (x, y, z, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z), g.var(Var::T));
+    let (p, q) = (g.var(Var::Param(0)), g.var(Var::Param(1)));
+    let (one, two) = (g.constant(1.0), g.constant(2.0));
+    let xp = g.mul(x, p);
+    let yt = g.add(y, t);
+    let pq = g.sub(p, q);
+    let s = g.select(pq, xp, yt);
+    let l = g.lipschitz(s, two);
+    let d = g.diff(xp, Var::X);
+    // A corner's x, y and z are its frame's: a corner of t and p reads them; one of x, x only where it is.
+    let tp = g.mul(t, p);
+    let c1 = g.corner_reach(tp, one, two, one);
+    let c2 = g.corner_reach(x, q, one, two);
+    let zq = g.add(z, q);
+    let c3 = g.corner_reach(zq, y, xp, t);
+    let r = g.real(pq);
+    let dt = g.diff(yt, Var::T);
+    let all = [x, y, z, t, p, q, one, xp, yt, pq, s, l, d, tp, c1, c2, zq, c3, r, dt];
+    let preds: [&dyn Fn(Var) -> bool; 7] = [
+        &|v| matches!(v, Var::X | Var::Y | Var::Z),
+        &|v| v == Var::T,
+        &|v| matches!(v, Var::X | Var::Y | Var::Z | Var::T),
+        &|v| v == Var::Param(0),
+        &|v| v == Var::Param(1),
+        &|v| matches!(v, Var::T | Var::Param(_)),
+        &|v| v == Var::Y,
+    ];
+    for &n in &all {
+        for (i, pred) in preds.iter().enumerate() {
+            assert_eq!(g.depends_on(n, pred), g.reads_dyn(n, pred, true), "node {n} {:?}, pred {i}", g.nodes[n as usize]);
+            assert_eq!(g.value_depends_on(n, pred), g.reads_dyn(n, pred, false), "node {n} {:?}, pred {i}", g.nodes[n as usize]);
+        }
+        assert_eq!(g.depends_on_spatial(n), g.reads_dyn(n, preds[0], true));
+        assert_eq!(g.depends_on_t(n), g.reads_dyn(n, preds[1], true));
+        assert_eq!(g.depends_on_spatial_or_t(n), g.reads_dyn(n, preds[2], true));
+        let read: Vec<u32> = (0..3).filter(|&k| g.depends_on(n, |v| v == Var::Param(k))).collect();
+        assert_eq!(g.params_depended_on(n), read, "node {n} {:?}", g.nodes[n as usize]);
+    }
+    // A corner of y, moved, reads its frame's y alone: p, not q.
+    let c4 = g.corner_reach(y, one, one, one);
+    let (yp, xq) = (g.add(y, p), g.add(x, q));
+    let moved = g.subst(c4, &[(Var::X, xq), (Var::Y, yp)]);
+    assert!(matches!(g.nodes[moved as usize], Node::CornerReach(..)));
+    assert!(g.depends_on(moved, |v| v == Var::Param(0)) && !g.depends_on(moved, |v| v == Var::Param(1)));
+    assert_eq!(g.params_depended_on(moved), [0]);
+    // A node pushed past `intern` is walked.
+    let raw = g.nodes.len() as NodeId;
+    g.nodes.push(Node::Bin(BinOp::Add, x, t));
+    assert!(g.depends_on_t(raw) && g.depends_on_spatial(raw) && !g.depends_on(raw, |v| matches!(v, Var::Param(_))));
+    assert!(g.params_depended_on(raw).is_empty());
+    let raw_p = g.nodes.len() as NodeId;
+    g.nodes.push(Node::Bin(BinOp::Add, xp, q));
+    assert_eq!(g.params_depended_on(raw_p), [0, 1]);
+}
+
+#[test]
+fn a_floats_ratio_is_its_exact_value_in_lowest_terms() {
+    use crate::exact::Ratio;
+    let mut vs = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.1,
+        0.5,
+        3.0,
+        1e-300,
+        5e-324,
+        -5e-324,
+        2.2250738585072014e-308,
+        1e30,
+        1e38,
+        1.7e38,
+        1e300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::NAN,
+        f64::INFINITY,
+        -f64::INFINITY,
+    ];
+    let mut s = 0x9e3779b97f4a7c15u64;
+    for _ in 0..20000 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        vs.push(f64::from_bits(s));
+        vs.push((s % 100000) as f64 / 64.0);
+        vs.push((s % 1000) as f64 * 1e-3);
+    }
+    vs.extend([2.0f64.powi(-75), 2.0f64.powi(-74), -2.0f64.powi(127), 2.0f64.powi(127)]);
+    // Scale the float itself to an integer and let Ratio::new reduce it by gcd.
+    let by_gcd = |v: f64| {
+        if v == 0.0 {
+            return Ratio::new(0, 1);
+        }
+        let shift = 1075u32.saturating_sub((v.abs().to_bits() >> 52) as u32);
+        let d = 1i128.checked_shl(shift).filter(|&d| d > 0)?;
+        let n = v * d as f64;
+        let limit = 2.0f64.powi(127);
+        if (-limit..limit).contains(&n) { Ratio::new(n as i128, d) } else { None }
+    };
+    for v in vs {
+        assert_eq!(Ratio::of_f64(v), by_gcd(v), "{v:e}");
+    }
+}
+
+#[test]
+fn the_node_index_finds_each_node_by_its_key_through_collisions_and_growth() {
+    use super::index::NodeIndex;
+    // Keys stand in by id; `h` collides every id on four hashes, two sharing the
+    // top half that places and tells them apart.
+    let hashes = [0x00u64, 1 << 57, 0x8000_0000_0000_0000, 0x10];
+    let h = |id: NodeId| hashes[id as usize % 4];
+    let mut ix = NodeIndex::default();
+    for id in 0..1000 {
+        assert_eq!(ix.get(h(id), |m| m == id), None);
+        assert_eq!(ix.get_or_insert(h(id), id, |m| m == id), None, "{id} new");
+        assert_eq!(ix.get_or_insert(h(id), 5000, |m| m == id), Some(id), "{id} found, not put again");
+    }
+    assert_eq!(ix.len(), 1000);
+    let copy = ix.clone();
+    for id in 0..1000 {
+        assert_eq!(ix.get(h(id), |m| m == id), Some(id));
+        assert_eq!(copy.get(h(id), |m| m == id), Some(id));
+    }
+    assert_eq!(ix.get(h(1000), |m| m == 1000), None);
+    // A tag that differs never asks `same`.
+    assert_eq!(ix.get(1 << 60, |_| panic!("compared a node whose tag differs")), None);
+}
+
+#[test]
+fn the_graph_index_keeps_one_node_per_key_and_exact_real_and_aliased_nodes_apart() {
+    use crate::exact::{Exact, Ratio};
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let neg_zero = g.constant(-0.0);
+    let zero = g.constant(0.0);
+    assert_eq!(neg_zero, zero, "-0 is 0's node");
+    assert_eq!(g.constant_value(zero).map(f64::to_bits), Some(0));
+    let exact_zero = g.exact_number(-0.0);
+    assert_ne!(exact_zero, zero, "an exact 0 is its own node");
+    assert!(g.is_exact(exact_zero) && !g.is_exact(zero));
+    assert_eq!(g.exact_number(0.0), exact_zero);
+    assert_eq!(g.constant(0.0), zero, "the plain 0 is still found");
+    let third = g.constant(1.0 / 3.0);
+    let real = g.real_constant(third, Exact::of(Ratio { n: 1, d: 3 }));
+    assert_ne!(real, third, "a real constant is its own node");
+    assert_eq!(g.real_constant(third, Exact::of(Ratio { n: 1, d: 3 })), real);
+    assert_eq!(g.constant(1.0 / 3.0), third);
+    let p = g.var(Var::Param(0));
+    let xp = g.add(x, p);
+    let aliased = g.with_reads_of(x, p);
+    assert_ne!(aliased, x, "x reading the param's motion is an alias");
+    assert_eq!(g.var(Var::X), x, "an alias is never found by its key");
+    assert_eq!(g.var_node(Var::X), Some(x));
+    assert_eq!(g.var_node(Var::Y), None);
+    assert_eq!(g.add(x, p), xp);
+    let made = g.nodes.len();
+    let mut ids = Vec::new();
+    for k in 0..50_000 {
+        let c = g.constant(k as f64 + 0.5);
+        ids.push(g.mul(x, c));
+    }
+    let copy = g.clone();
+    for k in 0..50_000 {
+        let c = g.constant(k as f64 + 0.5);
+        assert_eq!(g.mul(x, c), ids[k]);
+    }
+    assert_eq!(g.nodes.len(), made + 100_000, "every node found again, none made");
+    let mut copy = copy;
+    let c = copy.constant(7.5);
+    assert_eq!(copy.mul(x, c), ids[7]);
+    assert_eq!(copy.nodes.len(), g.nodes.len());
+}
+
+#[test]
+fn spatial_subst_skips_fixed_subtrees_and_quick_cache_stays_exact() {
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let y = g.var(Var::Y);
+    let p = g.var(Var::Param(0));
+    let t = g.var(Var::T);
+    let z0 = g.constant(0.0);
+    let c1 = g.constant(1.0);
+    let cm1 = g.constant(-1.0);
+    assert_eq!(g.constant(-0.0), z0);
+    assert_eq!(g.constant(1.0), c1);
+    assert_eq!(g.constant(-1.0), cm1);
+    assert_eq!(g.var(Var::X), x);
+    assert_eq!(g.var(Var::T), t);
+
+    // Fixed non-partial subtree: (p + 1) * (p - 1), tagged.
+    let pp1 = g.add(p, c1);
+    let pm1 = g.add(p, cm1);
+    let fixed_expr = g.mul(pp1, pm1);
+    let tagged_fixed = g.tag("fixed-part", fixed_expr);
+    let tagged_again = g.tag("fixed-part", fixed_expr);
+    assert_eq!(tagged_fixed, tagged_again);
+
+    // Spatial-only subst leaves fixed non-partial root unchanged in O(1).
+    let shift = g.add(x, c1);
+    assert_eq!(g.subst(tagged_fixed, &[(Var::X, shift)]), tagged_fixed);
+
+    // Spatial expression combining fixed subtree + spatial coords + time.
+    let xt = g.add(x, t);
+    let prod = g.mul(tagged_fixed, xt);
+    let expr = g.add(prod, y);
+    let neg_y = g.neg(y);
+    let warped = g.subst(expr, &[(Var::X, shift), (Var::Y, neg_y)]);
+    let tp = crate::tape::Tape::new(&g, warped);
+    let ctx = crate::eval::Ctx::new(2.5, vec![3.0]);
+    let got = crate::eval::eval_point(&tp, &ctx, [4.0, 5.0, 0.0]);
+    let expected = ((3.0 + 1.0) * (3.0 - 1.0)) * ((4.0 + 1.0) + 2.5) + (-5.0);
+    assert_eq!(got, expected);
+
+    // Strict mode partial op under fixed subtree is NOT skipped across strictness change.
+    let neg1 = g.constant(-1.0);
+    g.strict = true;
+    let partial_fixed = g.un(UnOp::Sqrt, neg1);
+    assert!(g.may_lack_a_result(partial_fixed));
+    let sub_strict = g.subst(partial_fixed, &[(Var::X, shift)]);
+    assert_eq!(sub_strict, partial_fixed);
+    g.strict = false;
+    let sub_relaxed = g.subst(partial_fixed, &[(Var::X, shift)]);
+    assert_eq!(g.constant_value(sub_relaxed), Some(0.0));
+}
+
+#[test]
+fn node_index_stores_zero_and_u32_max_through_growth() {
+    use super::index::NodeIndex;
+    let mut idx = NodeIndex::default();
+    // Both h >> 32 == 0 and non-zero tags, at the exact NodeId boundaries 0 and u32::MAX.
+    let entries: Vec<(u64, NodeId)> =
+        vec![(0u64, NodeId::MAX), (1u64 << 32, 0), (0x1234_5678_0000_0000, NodeId::MAX - 1)].into_iter().chain((1u32..40).map(|k| ((k as u64 + 10) << 32 | k as u64, k))).collect();
+    for &(h, id) in &entries {
+        assert_eq!(idx.get_or_insert(h, id, |m| m == id), None);
+    }
+    assert_eq!(idx.len(), entries.len());
+    for &(h, id) in &entries {
+        assert_eq!(idx.get(h, |m| m == id), Some(id));
+        assert_eq!(idx.get_or_insert(h, id, |m| m == id), Some(id));
+    }
+}
+
+#[test]
+fn a_large_graph_copy_interns_arithmetic_identically_and_can_grow_independently() {
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let y = g.var(Var::Y);
+    let angle = g.un(UnOp::Sin, x);
+    let offset = g.add(angle, y);
+    for i in 0..100_001 {
+        g.constant(i as f64);
+    }
+    let mut h = g.clone();
+    assert_eq!(h.un(UnOp::Sin, x), angle);
+    assert_eq!(h.add(angle, y), offset);
+    let a = h.sub(angle, y);
+    assert_eq!(h.nodes.len(), g.nodes.len() + 1);
+    assert_eq!(g.sub(angle, y), a);
+    assert_eq!(g.subst(offset, &[(Var::X, y)]), h.subst(offset, &[(Var::X, y)]));
+}

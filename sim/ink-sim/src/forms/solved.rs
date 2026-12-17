@@ -270,8 +270,12 @@ impl SolvedStudy {
     }
 
     pub fn run(doc: &mut Doc, ctx: &Ctx, name: &str, opts: &RunOpts) -> R<SolvedStudy> {
-        let (mut setup, physics, ys) = crate::study_setup(doc, ctx, name, opts.res, opts.tol)?;
-        (setup.split_as, setup.both_ways) = (opts.split_as, opts.both_ways);
+        let case = crate::StudyCase::new(doc, ctx, name, *opts, None)?;
+        Self::from_case(doc, name, case)
+    }
+
+    pub(super) fn from_case(doc: &mut Doc, name: &str, case: crate::StudyCase<'_>) -> R<SolvedStudy> {
+        let crate::StudyCase { ctx, opts, mut setup, physics, ys, moved } = case;
         let (mut sol, reads) = crate::solve_kept(doc, ctx, name, (&setup).into())?;
         // No geometric test tells a roller on a flat cut from a symmetry cut: buckle every
         // admissible reading, each with its own prestress.
@@ -303,6 +307,7 @@ impl SolvedStudy {
                 }
                 let factor = match crate::solve_cached_checked(&setup, ctx) {
                     Err(e) if e.is_invalid_mirror() => continue,
+                    Err(e) if e.is_stopped() => return Err(crate::solve_error(name, e)),
                     Ok(s) if s.valid().is_ok() && s.report.incomplete.is_empty() && s.report.dropped_cells == 0 => s.report.buckle.and_then(|b| b.answer()),
                     _ => None,
                 };
@@ -327,7 +332,6 @@ impl SolvedStudy {
         let st = doc.form::<Study>(name).expect("a solved study exists");
         let shape = st.shape;
         let support_margin = st.support_margin.unwrap_or(crate::SUPPORT_MARGIN_MM);
-        let moved = st.moved;
         let fix_names: Vec<String> = st.fixes.iter().map(|f| f.name.clone()).collect();
         let margin = support_margin.max(2.0 * sol.h);
         let symmetry = st.fixes.iter().filter(|f| matches!(f.boundary, crate::Boundary::Mirror { .. })).map(|f| f.name.clone()).collect();

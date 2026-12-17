@@ -23,7 +23,6 @@ use super::readout::SurfaceReads;
 use super::run::{Rhs, Run, lift as lift_of};
 use super::study::Study;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn transient(
     model: &Model,
     tr: Transient,
@@ -47,7 +46,8 @@ pub(super) fn transient(
     let timed_loads = &loads.timed;
     let keep = &joined.keep;
     let SurfaceReads { own: ref surface_points, ref held, ref held_from, .. } = *reads;
-    let Run { ref mut x, ref mut iters, ref mut res, ref mut history, ref mut peak_time, ref mut peak, ref mut time_levels } = *run;
+    let Run { ref mut x, ref mut iters, ref mut res, ref mut history, ref mut peak_time, ref mut peak, ref mut time_levels, breaks: ref mut history_breaks } = *run;
+    history_breaks.clone_from(&breaks);
     let floor = 1e-8 * m.iter().sum::<f64>() / nn as f64;
     let md: Vec<f64> = (0..sys.ndofs).map(|i| m[i / ndof].max(floor)).collect();
     let tol = s.tol.max(1e-6);
@@ -68,7 +68,7 @@ pub(super) fn transient(
         let mut again = Surfaces { pressure: None, measures: Vec::new(), split: surf.split.clone(), facets: surf.facets.clone(), samples: surf.samples.clone() };
         let mut holds = hold_fixes(st, model.cells, &mut again)?;
         let mut held = held_cells(st, model.cells, &mut holds)?;
-        let (sys_t, mut f_t, mesh_t) = assemble(st, model.cells, &holds, &mut held, keep);
+        let (sys_t, mut f_t, _, mesh_t) = assemble(st, model.cells, &holds, &mut held, keep, true)?;
         sys_t.fold(&mut f_t, ndof);
         if f_t.len() != f_held.len() {
             return Err("a held temperature made again at a step numbered the nodes otherwise".into());
@@ -141,6 +141,7 @@ pub(super) fn transient(
         let even = Multigrid::build(sys, final_idx);
         let (mut longest, mut other): (f64, Option<(f64, Multigrid)>) = (0.0, None);
         for w in ends.windows(2) {
+            super::halt()?;
             let (a, t) = (w[0], w[1]);
             longest = longest.max(t - a);
             sys.shift = md.iter().map(|c| c / (t - a)).collect();
@@ -148,7 +149,8 @@ pub(super) fn transient(
                 other = Some((t - a, Multigrid::build(sys, final_idx)));
             }
             let mg = if t - a == dt { &even } else { &other.as_ref().unwrap().1 };
-            let precond = |r: &[f64]| mg.vcycle(0, sys, r);
+            let mut scratch = mg.scratch::<1>(sys);
+            let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch);
             // (K + C/dt) dT = f + C/dt T - (K + C/dt) T
             let mut b = force_over(a, t)?;
             let now = held_before(a, t);
@@ -158,7 +160,7 @@ pub(super) fn transient(
             sys.apply(x, &mut ax);
             b.par_iter_mut().with_min_len(GRAIN).zip(&sys.shift).zip(&*x).zip(&ax).for_each(|(((b, c), x), a)| *b += c * x - a);
             let mut dx = vec![0.0; sys.ndofs];
-            let (it, r) = pcg(sys, &[], &precond, &b, &mut dx, tol, MAX_ITER);
+            let (it, r) = pcg(sys, &[], &mut precond, &b, &mut dx, tol, MAX_ITER);
             (*iters, *res) = (*iters + it, res.max(r));
             x.par_iter_mut().with_min_len(GRAIN).zip(&dx).for_each(|(x, d)| *x += d);
             sys.expand(x, ndof);

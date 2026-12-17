@@ -20,15 +20,20 @@ pub fn read_params(tape: &Tape, ctx: &Ctx) -> Vec<u32> {
     if ctx.p_spans.is_empty() {
         return Vec::new();
     }
-    let mut ks: Vec<u32> = tape
-        .ssa
-        .iter()
-        .filter_map(|i| match i.op {
-            Op::Var(Var::Param(k)) if ctx.p_spans.get(k).is_some() => Some(k),
-            _ => None,
-        })
-        .flat_map(|k| ctx.p_spans.sources(k))
-        .collect();
+    let mut stack: Vec<&Tape> = vec![tape];
+    let mut ks: Vec<u32> = Vec::new();
+    while let Some(t) = stack.pop() {
+        ks.extend(
+            t.ssa
+                .iter()
+                .filter_map(|i| match i.op {
+                    Op::Var(Var::Param(k)) if ctx.p_spans.get(k).is_some() => Some(k),
+                    _ => None,
+                })
+                .flat_map(|k| ctx.p_spans.sources(k)),
+        );
+        stack.extend(t.forms.iter().map(|f| f.as_ref()));
+    }
     ks.sort_unstable();
     ks.dedup();
     ks
@@ -40,7 +45,17 @@ pub fn can_halve(span: (f64, f64), whole: (f64, f64), depth: u32) -> bool {
 }
 
 pub fn spans_t(tape: &Tape, ctx: &Ctx) -> bool {
-    ctx.t_span.is_some_and(|s| s.0 < span_mid(s) && span_mid(s) < s.1) && tape.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T)))
+    if !ctx.t_span.is_some_and(|s| s.0 < s.1) {
+        return false;
+    }
+    let mut stack: Vec<&Tape> = vec![tape];
+    while let Some(t) = stack.pop() {
+        if t.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T))) {
+            return true;
+        }
+        stack.extend(t.forms.iter().map(|f| f.as_ref()));
+    }
+    false
 }
 
 pub fn middle(ctx: &Ctx, t: bool) -> Ctx {

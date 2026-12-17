@@ -4,6 +4,35 @@ use crate::eval::{Ctx, eval_interval_clamped, eval_point};
 use crate::graph::{BinOp, Graph, UnOp, Var};
 use crate::interval::I;
 
+mod rounding;
+
+#[test]
+fn joint_compilation_shares_work_and_keeps_output_order() {
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let p = g.var(Var::Param(0));
+    let angle = g.mul(t, p);
+    let a = g.un(UnOp::Sin, angle);
+    let b = g.un(UnOp::Cos, angle);
+    // A root can already have been compiled as another root's input, or requested twice.
+    assert!(Tape::from_roots(&g, &[t, t]).same(&Tape::many(&[&Tape::new(&g, t); 2])));
+    let roots = [b, angle, a, b, p];
+    let together = Tape::from_roots(&g, &roots);
+    let separate = roots.map(|r| Tape::new(&g, r));
+    assert!(together.same(&Tape::many(&separate.each_ref())));
+    assert_eq!(together.len(), g.reachable(&roots).len() + roots.len() - 1);
+    let mut values = Vec::new();
+    let mut ctx = Ctx::new(0.0, vec![2.0]);
+    let times = [-1.0, 0.0, 0.25, 1.0];
+    crate::eval::eval_times_many(&together, &ctx, [0.; 3], &times, &mut values);
+    for (i, t) in times.into_iter().enumerate() {
+        ctx.t = t;
+        for (j, tape) in separate.iter().enumerate() {
+            assert_eq!(values[i * roots.len() + j], eval_point(tape, &ctx, [0.; 3]));
+        }
+    }
+}
+
 #[test]
 fn a_param_s_way_is_the_one_every_read_moves_the_output() {
     let mut g = Graph::new();
@@ -102,6 +131,48 @@ fn conjuncts_are_as_many_as_the_instructions_at_most() {
     let t = Tape::new(&g, f);
     let terms = t.conjuncts();
     assert!(terms.len() <= t.len() && terms.len() == 1, "{} terms of a tape {} long", terms.len(), t.len());
+}
+
+#[test]
+fn a_lipschitz_promise_is_one_conjunct() {
+    let mut g = Graph::new();
+    let (x, z) = (g.var(Var::X), g.var(Var::Z));
+    let slab = g.max(x, z);
+    let one = g.constant(1.0);
+    let f = g.lipschitz(slab, one);
+    let t = Tape::new(&g, f);
+    assert_eq!((t.conjuncts().len(), t.conjuncts_in(true).len()), (1, 2));
+}
+
+#[test]
+fn sign_pruning_keeps_no_promise_on_a_changed_field() {
+    let mut g = Graph::new();
+    let (x, one, half) = (g.var(Var::X), g.constant(1.0), g.constant(0.5));
+    let floor = g.constant(-0.25);
+    let clipped = g.max(x, floor);
+    let f = g.lipschitz(clipped, one);
+    let offset = g.add(f, half);
+    let eighth = g.constant(0.125);
+    let near = g.add(f, eighth);
+    let y = g.var(Var::Y);
+    let side = g.max(y, f);
+    let shared = g.min(near, side);
+    let ctx = Ctx::new(0.0, vec![]);
+    let prune = |root| {
+        let t = Tape::new(&g, root);
+        let mut vals = Vec::new();
+        eval_interval_clamped(&t, &ctx, [I::new(-1.0, 1.0); 3], &[], &mut vals).unwrap();
+        let mut ch = vec![BOTH; t.len()];
+        t.sign_choices(&vals, &mut ch);
+        t.simplify(&ch)
+    };
+    // The floor cannot change the sign of f but can change the sign of f + 0.5.
+    assert_eq!(prune(f).len(), 1);
+    assert_eq!(eval_point(&prune(offset), &ctx, [-1.0; 3]), 0.25);
+    // One path to the root needs only the sign, the other needs the actual distance.
+    let shared = prune(shared);
+    assert!(shared.ssa.iter().any(|i| matches!(i.op, Op::Lipschitz)));
+    assert_eq!(eval_point(&shared, &ctx, [-1.0, 1.0, 0.0]), -0.125);
 }
 
 #[test]
@@ -226,4 +297,125 @@ fn positive_subnormal_seam_gap_never_collapses_to_one_sheet() {
     let at2 = crate::eval::eval_interval_grad_every(&t2, &ctx, [I::point(0.0); 3]);
     let held2 = t2.sheet(&ch2, &g2_all, Some((&at2, [0.25; 3])), [0.0, 1.0, 0.0]);
     assert!(matches!(held2, super::Sheet::Thin(t) if t > 0.0), "subnormal slope gap must not collapse to Sheet::One: {held2:?}");
+}
+
+#[test]
+fn a_simplified_tape_is_read_as_one_built_whole_from_its_instructions() {
+    let mut g = Graph::new();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |m: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % m
+    };
+    let mut nodes = vec![g.var(Var::X), g.var(Var::Y), g.var(Var::Z), g.var(Var::T), g.var(Var::Param(0)), g.constant(1.5)];
+    for _ in 0..400 {
+        let (a, b, c) = (nodes[next(nodes.len())], nodes[next(nodes.len())], nodes[next(nodes.len())]);
+        let n = match next(10) {
+            0 => g.min(a, b),
+            1 => g.max(a, b),
+            2 => {
+                let s = g.add(a, b);
+                g.min(a, s)
+            }
+            3 => {
+                let q = g.bin(BinOp::Div, a, b);
+                let fl = g.un(UnOp::Floor, q);
+                let p = g.mul(b, fl);
+                g.sub(a, p)
+            }
+            4 => g.select(a, b, c),
+            5 => g.bin(BinOp::Atan2, a, b),
+            6 => g.tag("t", a),
+            7 => g.un(UnOp::Sin, a),
+            _ => g.add(a, b),
+        };
+        nodes.push(n);
+    }
+    let all = nodes[nodes.len() - 64..].iter().fold(nodes[0], |m, &n| g.max(m, n));
+    let t = Tape::new(&g, all);
+    let mut read = [0; 3];
+    for _ in 0..64 {
+        let ch: Vec<u8> = (0..t.len()).map(|_| [BOTH, BOTH, FIRST, SECOND][next(4)]).collect();
+        let s = t.simplify(&ch);
+        let whole = Tape::from_ssa(s.ssa.clone(), s.outputs.clone());
+        let code = |t: &Tape| t.code.iter().map(|i| (Tape::op_words(i.op), i.out, i.a, i.b, i.c)).collect::<Vec<_>>();
+        assert_eq!(code(&s), code(&whole));
+        assert_eq!(
+            (s.nslots, &s.jumps, &s.apart, &s.remainders, s.work, s.spatial_minmax, &s.slopes),
+            (whole.nslots, &whole.jumps, &whole.apart, &whole.remainders, whole.work, whole.spatial_minmax, &whole.slopes)
+        );
+        read = [read[0] + s.jumps.len(), read[1] + s.apart.len(), read[2] + s.remainders.len()];
+    }
+    assert!(read.iter().all(|&n| n > 0), "jumps, apart and remainders read: {read:?}");
+}
+
+#[test]
+fn every_op_is_read_as_its_kind() {
+    use super::instruction::{KINDS, Kind};
+    use crate::graph::Var;
+    let bins = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Min, BinOp::Max, BinOp::Atan2, BinOp::Pow, BinOp::Emax];
+    let uns = [UnOp::Neg, UnOp::Abs, UnOp::Sqrt, UnOp::Square, UnOp::Exp, UnOp::Ln, UnOp::Sin, UnOp::Cos, UnOp::Tan, UnOp::Floor, UnOp::Rad, UnOp::Deg];
+    let vars = [Var::X, Var::Y, Var::Z, Var::T, Var::Param(3)];
+    let ops = [Op::Const(1.0), Op::Select, Op::Tag(2), Op::Grid(1, 3), Op::Read, Op::Lipschitz, Op::Frame, Op::Real, Op::Within(4), Op::CornerReach(1, 2)]
+        .into_iter()
+        .chain(bins.map(Op::Bin))
+        .chain(uns.map(Op::Un))
+        .chain(vars.map(Op::Var))
+        .chain((0..6).map(Op::Deriv));
+    for op in ops {
+        assert_eq!(KINDS[op.kind() as usize], Kind::of(op), "{op:?}");
+    }
+}
+
+#[test]
+fn simplify_respects_public_ssa_op_edits() {
+    use crate::eval::{Ctx, eval_point};
+    use crate::graph::Var;
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let t = g.var(Var::T);
+    let root = g.max(x, t);
+    let mut tape = Tape::new(&g, root);
+    let last = tape.ssa.len() - 1;
+    tape.ssa[last].op = Op::Bin(BinOp::Add);
+    tape.code[last].op = Op::Bin(BinOp::Add);
+    let mut choices = vec![BOTH; tape.len()];
+    choices[last] = FIRST;
+    let simplified = tape.simplify(&choices);
+    let ctx = Ctx::new(5.0, vec![]);
+    assert_eq!(eval_point(&simplified, &ctx, [2.0, 0.0, 0.0]), 7.0);
+}
+
+#[test]
+fn simplify_during_thread_teardown_does_not_panic() {
+    use crate::graph::Var;
+    struct SimplifyOnDrop(Option<Tape>);
+    impl Drop for SimplifyOnDrop {
+        fn drop(&mut self) {
+            if let Some(t) = self.0.take() {
+                let choices = vec![BOTH; t.len()];
+                let s = t.simplify(&choices);
+                assert_eq!(s.len(), t.len());
+            }
+        }
+    }
+    thread_local! {
+        static OWNER: std::cell::RefCell<SimplifyOnDrop> = const { std::cell::RefCell::new(SimplifyOnDrop(None)) };
+    }
+    let handle = std::thread::spawn(|| {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let y = g.var(Var::Y);
+        let m = g.max(x, y);
+        let t = Tape::new(&g, m);
+        // Initialize OWNER before this thread ever touches simplify's thread-local SCRATCH,
+        // so SCRATCH is destroyed before OWNER runs Drop.
+        OWNER.with(|o| o.borrow_mut().0 = Some(t.clone()));
+        let mut choices = vec![BOTH; t.len()];
+        let last = t.len() - 1;
+        choices[last] = FIRST;
+        let s = t.simplify(&choices);
+        assert_eq!(s.len(), 1);
+    });
+    handle.join().expect("thread teardown simplify should not panic");
 }

@@ -296,9 +296,13 @@ pub fn run(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f6
         record = Some(optimize(a, &settings, at, setup.tol)?);
         Ok(())
     })
-    .map_err(|m| InkError::msg(format!("topology '{name}': {m}")))?;
+    .map_err(|m| if sim::stop::reached() { stopped(name) } else { InkError::msg(format!("topology '{name}': {m}")) })?;
     let mut layout = Layout { sol, record: record.expect("a redesigned solve ran its redesign"), part: Part { buckle: None, failure: None, failure_named: None, h: setup.h } };
     layout.part = part(doc, at, &study, setup, &layout);
+    // A part check the call's time limit cut short is the call's stop: never kept as the layout's.
+    if sim::stop::reached() {
+        return Err(stopped(name));
+    }
     if let Some((k, _)) = key
         && layout.sol.report.failure.is_none()
     {
@@ -306,6 +310,10 @@ pub fn run(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f6
         doc.solved.insert(k, Arc::new((tol, layout.clone())));
     }
     Ok(layout)
+}
+
+fn stopped(name: &str) -> InkError {
+    InkError::time_limit(format!("topology '{name}'"))
 }
 
 #[cfg(test)]

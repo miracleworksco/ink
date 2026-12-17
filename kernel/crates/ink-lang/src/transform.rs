@@ -1,5 +1,17 @@
 use super::*;
 
+impl Xf {
+    /// A change of coordinates for distance and containment needs R^T R = I.
+    /// Either handedness works, but it must be fixed over the entire scope.
+    /// Keep Isometry::over for operations that require a proper rotation.
+    pub(crate) fn preserves_distances(&self, g: &Graph, scope: &Ctx) -> bool {
+        let entries = self.r.iter().flatten().chain(&self.t);
+        !entries.clone().any(|&n| g.depends_on_spatial(n))
+            && ink_kernel::rigid::finite_over(g, entries, scope)
+            && ink_kernel::rigid::turn_bounds(g, &self.r, scope).is_some_and(|b| b.skew == 0.0 && b.det.lo == b.det.hi && b.det.lo.abs() == 1.0)
+    }
+}
+
 pub(super) fn frame_dot(g: &mut Graph, mut acc: NodeId, row: [NodeId; 3], col: [NodeId; 3]) -> NodeId {
     for (a, b) in row.into_iter().zip(col) {
         let p = g.frame_bin(BinOp::Mul, a, b);
@@ -31,10 +43,43 @@ impl Doc {
             }
             t[i] = frame_dot(&mut self.g, b.t[i], b.r[i], a.t);
         }
-        Xf { r, t }
+        let result = Xf { r, t };
+        // Keep candidate offsets while building assemblies. Inverting the composed
+        // placement later need not recover the original time-independent expression.
+        let timed = |x: &Xf| x.r.iter().flatten().chain(&x.t).any(|&n| self.g.depends_on_t(n));
+        if self.building.is_some() && timed(b) && !timed(a) {
+            self.frame_offsets.insert((*b, result), *a);
+            self.frame_steps.entry(result).or_insert((*b, *a));
+        }
+        result
     }
 
-    pub(super) fn unit(&mut self, v: &[NodeId], at: &Sexp, what: &str, hint: &str, constructed: bool) -> R<Vec<NodeId>> {
+    /// Candidate static offset taking `base` to `target` (direct or chained through static steps).
+    /// Only a hint: callers verify recomposition against the actual world placement.
+    pub(crate) fn frame_offset(&mut self, base: &Xf, target: &Xf) -> Option<Xf> {
+        if base == target {
+            return Some(self.identity());
+        }
+        if let Some(&o) = self.frame_offsets.get(&(*base, *target)) {
+            return Some(o);
+        }
+        let mut cur = *target;
+        let mut chain = Vec::new();
+        for _ in 0..16 {
+            let &(parent, step) = self.frame_steps.get(&cur)?;
+            chain.push(step);
+            if parent == *base {
+                let id = self.identity();
+                let total = chain.into_iter().rev().fold(id, |acc, s| self.compose(&s, &acc));
+                self.frame_offsets.insert((*base, *target), total);
+                return Some(total);
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    pub(super) fn unit(&mut self, v: &[NodeId], at: &Sexp, what: &str, hint: &str, constructed: bool) -> R<(Vec<NodeId>, NodeId)> {
         let g = &mut self.g;
         // Axis-aligned, the norm is the absolute component, even where its square underflows.
         let un = if constructed { Graph::un_real } else { Graph::un };
@@ -48,7 +93,7 @@ impl Doc {
             let sq: Vec<_> = v.iter().map(|&a| un(g, UnOp::Square, a)).collect();
             sq[1..].iter().fold(sq[0], |acc, &s| bin(g, BinOp::Add, acc, s))
         };
-        if !self.g.depends_on(n2, |x| matches!(x, Var::X | Var::Y | Var::Z)) {
+        if !self.g.depends_on_spatial(n2) {
             match self.g.as_const(n2) {
                 Some(c) if c > 0.0 && c.is_finite() => {}
                 Some(c) => {
@@ -64,7 +109,7 @@ impl Doc {
         }
         let g = &mut self.g;
         let n = if single.is_some() { n2 } else { un(g, UnOp::Sqrt, n2) };
-        Ok(v.iter().map(|&a| bin(g, BinOp::Div, a, n)).collect())
+        Ok((v.iter().map(|&a| bin(g, BinOp::Div, a, n)).collect(), n))
     }
 
     pub fn check_conditions(&self, ctx: &Ctx, motion: Option<(f64, f64)>, failed: &[usize], at_load: bool, of: Option<&[u32]>) -> R<()> {
@@ -84,7 +129,7 @@ impl Doc {
             if read.as_ref().is_some_and(|r| !solved_on_t || !r.contains(&c.len2)) {
                 continue;
             }
-            let reads_t = solved_on_t || self.g.depends_on(c.len2, |v| matches!(v, Var::T));
+            let reads_t = solved_on_t || self.g.depends_on_t(c.len2);
             if solves.iter().any(|i| failed.contains(i)) || (at_load && reads_t) || (motion.is_some() && solved_on_t && !derived) {
                 continue;
             }
@@ -185,7 +230,7 @@ impl Doc {
             return Ok(Xf { r, t: [z, z, z] });
         }
         let hint = "(rot ax ay az deg) turns about the axis (ax, ay, az), which needs a nonzero length. If it reads a param or t, keep it nonzero over their ranges";
-        let u = self.unit(&axis, at, &format!("the axis of {at}"), hint, true)?;
+        let (u, _) = self.unit(&axis, at, &format!("the axis of {at}"), hint, true)?;
         let g = &mut self.g;
         let [s, c] = turn_sin_cos(g, deg);
         let one = g.constant(1.0);
@@ -216,12 +261,30 @@ impl Doc {
         Ok(Xf { r, t: [z, z, z] })
     }
 
-    pub(super) fn eval_at(&mut self, steps: &[Sexp], env: &mut Env) -> R<Xf> {
-        let usage = "usage: (at step ...) with steps (move dx dy dz) (rot-x deg) (rot-y deg) (rot-z deg) (rot ax ay az deg) or a frame, applied in order";
-        let mut xf = self.identity();
+    pub(super) fn eval_at(&mut self, steps: &[Sexp], env: &mut Env) -> R<(Xf, Arc<[(usize, String)]>)> {
+        let usage =
+            "usage: (at step ...) with steps (move dx dy dz) (rot-x deg) (rot-y deg) (rot-z deg) (rot ax ay az deg) (mirror-x) (mirror-y) (mirror-z) or a frame, applied in order";
+        let (mut xf, mut on): (Xf, Arc<[(usize, String)]>) = (self.identity(), Arc::from([]));
         for step in steps {
+            // Steps after a frame act in the outer coordinates, unlike its local offsets.
+            if !on.is_empty() {
+                on = crate::value::with_outer(&on, self.asm_depth);
+            }
             let head = step.list().and_then(|l| l.first()).and_then(|h| h.sym()).unwrap_or("");
-            let s = if matches!(head, "move" | "rot-x" | "rot-y" | "rot-z" | "rot") {
+            let s = if matches!(head, "mirror-x" | "mirror-y" | "mirror-z") {
+                let sp = step.list().unwrap();
+                if sp.len() != 1 {
+                    return Err(self.err_hint(step, format!("the step '{head}' takes no arguments, got {}", sp.len() - 1), Some(usage.into())));
+                }
+                let mut m = self.identity();
+                let axis = match head {
+                    "mirror-x" => 0,
+                    "mirror-y" => 1,
+                    _ => 2,
+                };
+                m.r[axis][axis] = self.g.constant(-1.0);
+                m
+            } else if matches!(head, "move" | "rot-x" | "rot-y" | "rot-z" | "rot") {
                 let sp = step.list().unwrap();
                 let ps = match head {
                     "move" => "dx dy dz",
@@ -256,13 +319,16 @@ impl Doc {
                 }
             } else {
                 match self.eval(step, env).map_err(|err| self.misplaced(err, step, usage))? {
-                    Value::Frame(f) => f,
+                    Value::Frame(f, rests) => {
+                        on = rests_both(&on, &rests);
+                        f
+                    }
                     other => return Err(self.err_hint(step, format!("bad placement step: a {}, not a step or a frame", other.kind()), Some(usage.into()))),
                 }
             };
             xf = self.compose(&xf, &s);
         }
-        Ok(xf)
+        Ok((xf, on))
     }
 
     pub(super) fn eval_axes(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Xf> {
@@ -307,12 +373,29 @@ impl Doc {
         let x = axial(&mut self.g, x);
         let z = axial(&mut self.g, z);
         let normal = cross(&mut self.g, &z, &x);
-        let z =
+        let (z, nz) =
             self.unit(&z, e, &format!("the z of {e}"), "z is the frame's normal, which needs a nonzero length. If it reads a param or t, keep it nonzero over their ranges", true)?;
-        let y =
+        let (y, ny) =
             self.unit(&normal, e, &format!("the x of {e}, square to its z,"), "x must not be parallel to z: x is made square to z, and of an x along z nothing is left", true)?;
         let x = cross(&mut self.g, &y, &z);
-        Ok(Xf { r: std::array::from_fn(|i| [x[i], y[i], z[i]]), t: o })
+        let r = std::array::from_fn(|i| [x[i], y[i], z[i]]);
+        self.axes_lengths.insert(r, [nz, ny]);
+        Ok(Xf { r, t: o })
+    }
+
+    pub(crate) fn isometry_over(&self, xf: &Xf, scope: &Ctx) -> bool {
+        use ink_kernel::rigid::finite_over;
+        // axes constructs Y = unit(Z cross X), Z' = unit(Z), X' = Y cross Z'
+        // in real arithmetic. The cross products give a proper orthonormal basis
+        // wherever both divisors are positive and finite, even when they vary.
+        if let Some(lengths) = self.axes_lengths.get(&xf.r) {
+            return finite_over(&self.g, xf.r.iter().flatten().chain(&xf.t), scope)
+                && lengths.iter().all(|&n| {
+                    let len = eval::eval_interval_scope(&Tape::new(&self.g, n), scope, [ink_core::interval::I::ENTIRE; 3], None);
+                    len.lo > 0.0 && len.hi.is_finite()
+                });
+        }
+        xf.preserves_distances(&self.g, scope)
     }
 
     pub fn to_world(&mut self, v: &Value, xf: &Xf) -> Value {

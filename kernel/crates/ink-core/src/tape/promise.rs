@@ -11,6 +11,10 @@ pub(super) struct Promises {
     /// or `CornerReach`. If every one of these is finite and defined at `ctx`,
     /// every non-leaping promise in the tape is valid at `ctx` for every box.
     non_spatial_check: Option<Box<[u32]>>,
+    /// The first context to ask of the promises (`eval::promise`), and what it found of them all there:
+    /// neither reads a box, and a mesh asks at each of millions of points.
+    asked: std::sync::OnceLock<crate::eval::Ctx>,
+    all_real: std::sync::OnceLock<bool>,
 }
 
 impl Promises {
@@ -84,7 +88,7 @@ impl Promises {
                 Some(list.into_boxed_slice())
             }
         };
-        Self { operands: operands.into_boxed_slice(), always_real, leaps, non_spatial_check }
+        Self { operands: operands.into_boxed_slice(), always_real, leaps, non_spatial_check, asked: Default::default(), all_real: Default::default() }
     }
 }
 
@@ -99,6 +103,8 @@ pub struct Promise {
     /// coordinates over a box need not hold the way between centre and point, so k's
     /// bound read at the image need not bound the slope along it.
     pub leaps: bool,
+    /// Whether it holds over every box, in the context the tape was first asked in (`Tape::promises_asked`).
+    pub(crate) everywhere: std::sync::OnceLock<bool>,
 }
 
 impl Promise {
@@ -183,7 +189,7 @@ impl PromiseScratch {
         }
         uses.clear();
         *dirty = false;
-        Promise { ins: ins.into_iter().map(|(j, _)| j).collect(), cond, leaps }
+        Promise { ins: ins.into_iter().map(|(j, _)| j).collect(), cond, leaps, everywhere: Default::default() }
     }
 }
 
@@ -204,6 +210,16 @@ impl Tape {
 
     pub(crate) fn promise_leaps(&self, i: usize) -> bool {
         self.promises.get_or_init(|| Promises::of(&self.ssa)).leaps[i]
+    }
+
+    /// The first context to ask of the tape's promises: a tape is bounded in one, all but always.
+    pub(crate) fn promises_asked(&self, ctx: &crate::eval::Ctx) -> &crate::eval::Ctx {
+        self.promises.get_or_init(|| Promises::of(&self.ssa)).asked.get_or_init(|| ctx.clone())
+    }
+
+    /// What `find` says of all the promises in the context first asked, found once.
+    pub(crate) fn promises_all_real(&self, find: impl FnOnce() -> bool) -> bool {
+        *self.promises.get_or_init(|| Promises::of(&self.ssa)).all_real.get_or_init(find)
     }
 
     pub(crate) fn promise_non_spatial_check(&self) -> Option<&[u32]> {

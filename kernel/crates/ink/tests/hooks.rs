@@ -2,7 +2,7 @@ use ink::InkError;
 use ink::claims::{ClaimOptions, Status, run_asserts};
 use ink::graph::Var;
 use ink::lang::sexp::Sexp;
-use ink::lang::{AssertDef, Claim, Cmp, Doc, Form, Measured, Outcome, Package, ParamProvider, Reader, Registry, RunOpts, Steps, Value};
+use ink::lang::{AssertDef, Claim, Cmp, Doc, Form, Measured, Outcome, Package, ParamProvider, Reader, Registry, RunOpts, Runs, Steps, Value};
 use ink::view::ModelView;
 use std::path::Path;
 use std::sync::Arc;
@@ -121,6 +121,7 @@ impl ParamProvider for Reading {
     }
     fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, ink::lang::Refused> {
         params[self.owns[0]] = match (self.mode.as_str(), self.from) {
+            ("midpoint", _) => 64.0,
             ("far", _) => 1e9,
             ("huge", _) => 1e18,
             ("twice", Some(k)) => 2.0 * params[k],
@@ -140,7 +141,7 @@ impl ParamProvider for Reading {
     }
     fn error(&self, _: &[f64], _: f64) -> Option<Vec<f64>> {
         match self.mode.as_str() {
-            "error" => Some(vec![SPAN_WIDTH]),
+            "error" | "midpoint" => Some(vec![SPAN_WIDTH]),
             "band-error" => Some(vec![0.1]),
             "far" => Some(vec![0.5]),
             "huge" => Some(vec![1e3]),
@@ -153,7 +154,7 @@ impl ParamProvider for Reading {
 }
 
 struct Cell;
-struct CellForm(String, u32);
+struct CellForm(String, Vec<u32>);
 struct Pull(f64);
 
 impl Package for Cell {
@@ -164,11 +165,11 @@ impl Package for Cell {
         &["cell"]
     }
     fn metrics(&self) -> &'static [(&'static str, &'static str)] {
-        &[("pull", "the load a cell reads")]
+        &[("pull", "the load a cell reads"), ("factor", "reciprocal load")]
     }
     fn read(&self, r: &mut Reader, form: &Sexp, _head: &str, args: &[Sexp]) -> Result<Arc<dyn Form>, InkError> {
-        let [name, e] = args else { return Err(r.err(form, "(cell NAME LOAD)")) };
-        Ok(Arc::new(CellForm(r.name(name)?, r.field(e)?)))
+        let Some((name, loads)) = args.split_first().filter(|(_, loads)| (1..=2).contains(&loads.len())) else { return Err(r.err(form, "(cell NAME LOAD [OPPOSING-LOAD])")) };
+        Ok(Arc::new(CellForm(r.name(name)?, loads.iter().map(|e| r.field(e)).collect::<Result<_, _>>()?)))
     }
 }
 
@@ -177,16 +178,24 @@ impl Form for CellForm {
         &self.0
     }
     fn metrics(&self) -> Vec<&'static str> {
-        vec!["pull"]
+        vec!["pull", "factor"]
     }
     fn run(&self, doc: &mut Doc, ctx: &ink::eval::Ctx, _: &RunOpts) -> Result<Box<dyn Outcome>, InkError> {
-        Ok(Box::new(Pull(doc.scalar(self.1, ctx))))
+        Ok(Box::new(Pull(self.1.iter().map(|&n| doc.scalar(n, ctx)).reduce(|a, b| a - b).unwrap())))
+    }
+    fn run_with_rates(&self, doc: &mut Doc, at: &[(ink::eval::Ctx, RunOpts)], rates: &[&[f64]]) -> Result<(Runs, Runs), InkError> {
+        let rates = rates.iter().map(|r| Box::new(Pull(r.iter().copied().reduce(|a, b| a - b).unwrap())) as Box<dyn Outcome>).collect();
+        Ok((self.run_each(doc, at)?, rates))
     }
     fn worst_reads(&self) -> Vec<(String, Vec<u32>)> {
-        vec![("load".into(), vec![self.1])]
+        vec![("load".into(), self.1.clone())]
     }
     fn linear_in_worst(&self, metric: &str) -> Option<bool> {
-        (metric == "pull").then_some(false)
+        match metric {
+            "pull" => Some(false),
+            "factor" => Some(true),
+            _ => None,
+        }
     }
     fn of_sums(&self, outcomes: &[&dyn Outcome], weights: &[Vec<f64>], metric: &str) -> Option<Vec<Measured>> {
         let p: Vec<f64> = outcomes.iter().map(|o| o.as_any()?.downcast_ref::<Pull>().map(|d| d.0)).collect::<Option<_>>()?;
@@ -199,7 +208,12 @@ impl Outcome for Pull {
         Some(self)
     }
     fn metric(&self, m: &str) -> Option<Measured> {
-        (m == "pull").then(|| Measured { value: Ok(self.0.abs()), unbounded: None, ..Measured::none(String::new()) })
+        let value = match m {
+            "pull" => self.0.abs(),
+            "factor" => 1.0 / self.0.abs(),
+            _ => return None,
+        };
+        Some(Measured { value: Ok(value), unbounded: None, ..Measured::none(String::new()) })
     }
 }
 
@@ -421,16 +435,43 @@ fn a_band_small_beside_its_value_still_moves_a_claim_about_shapes() {
 }
 
 #[test]
-fn a_band_whose_step_is_lost_to_rounding_moves_its_answer_by_an_amount_not_found() {
+fn a_band_is_read_even_when_a_step_from_the_moment_would_round_away() {
     let ask = |mode: &str, at: &str| {
         let mut v = view(&format!("(def g (gauge {mode}))\n(cell c (+ 10 (- g {at})))\n(require low (pull c < 20))"));
         run_asserts(&mut v, Some("low"), false, ClaimOptions::default()).unwrap().asserts.remove(0).check
     };
     let lost = ask("huge", "1e18");
-    let said = format!("{lost:?}");
-    assert!(lost.status == Status::Unknown && said.contains("how far that moves the answer is not found"), "{said}");
+    assert_eq!(lost.status, Status::Unknown, "{lost:?}");
+    let ink::claims::Evidence::Metric { measured, .. } = &lost.evidence else { panic!("{lost:?}") };
+    assert_eq!(measured.band.as_ref().unwrap().high, 1010.0);
     let kept = ask("far", "1e9");
     assert!(kept.status == Status::Holds, "{kept:?}");
+}
+
+#[test]
+fn a_banded_load_rate_keeps_the_last_bit_of_a_cancelling_response() {
+    let mut v = view(
+        "(def g (gauge error))
+        (cell c (+ 1e18 g) (+ 1e18 (* 0.9999999999999999 g)))",
+    );
+    let metric = ink::lang::FormMetric { package: "cell", form: "c".into(), metric: "pull", shape: None, of: None };
+    let measured = v.measure(&metric, RunOpts::default()).unwrap();
+    assert_eq!(measured.value, Ok(0.0));
+    let band = measured.band.unwrap();
+    assert_eq!((band.low, band.high), (0.0, SPAN_WIDTH * 2f64.powi(-53)));
+}
+
+#[test]
+fn rounding_a_nonrepresentable_rate_cannot_cancel_its_whole_band() {
+    // The second coefficient is the upper float enclosing 1/3. Choosing it for both would hide the difference.
+    let mut v = view(
+        "(def g (gauge error))
+        (cell c (+ 1e18 (/ g 3)) (+ 1e18 (* 0.33333333333333337 g)))",
+    );
+    let metric = ink::lang::FormMetric { package: "cell", form: "c".into(), metric: "pull", shape: None, of: None };
+    let high = v.measure(&metric, RunOpts::default()).unwrap().band.unwrap().high;
+    let exact = 2f64.powi(-53) / 3.0 * SPAN_WIDTH;
+    assert!(high >= exact && high <= 4.0 * exact, "{high} for {exact}");
 }
 
 #[test]
@@ -444,4 +485,22 @@ fn a_banded_value_times_one_the_motion_changes_is_not_read_at_one_moment() {
     assert!(product.status == Status::Unknown && said.contains("how far that moves the answer is not found"), "{said}");
     let sum = ask("(+ g f)", "2e9");
     assert!(sum.status == Status::Holds, "{sum:?}");
+}
+
+#[test]
+fn rounded_opposing_loads_cover_the_jump_at_the_next_float() {
+    let mut v = view("(def p (gauge midpoint)) (cell c (+ 1e18 p) (+ 1e18 (* 0.9999999999999999 p)))");
+    let jump = |p: f64| (1e18 + p) - (1e18 + 1.0f64.next_down() * p);
+    assert_eq!((jump(64.0), jump(64.0f64.next_up())), (0.0, 128.0));
+    let m = v.measure(&ink::lang::FormMetric { package: "cell", form: "c".into(), metric: "pull", shape: None, of: None }, RunOpts::default()).unwrap();
+    assert!(m.value.is_err() || m.band.as_ref().unwrap().high >= 128.0, "{m:?}");
+}
+
+#[test]
+fn reciprocal_load_band_rounds_both_endpoints_outward() {
+    let mut v = view("(def p (gauge error)) (cell c (+ 1 (* 2.220446049250313e-16 p)))");
+    let m = v.measure(&ink::lang::FormMetric { package: "cell", form: "c".into(), metric: "factor", shape: None, of: None }, RunOpts::default()).unwrap();
+    assert_eq!(m.value, Ok(1.0));
+    let b = m.band.unwrap();
+    assert!(b.low < 1.0 && b.high > 1.0, "{b:?}");
 }

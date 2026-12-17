@@ -72,7 +72,11 @@ impl ParamProvider for Reacting {
         if let Some(why) = model.reaction_refused(self.index, &m) {
             return Err(why);
         }
-        if let Some(why) = model.reaction_loss_unknown(self.index, &self.read(model, params, t, model.span).0) {
+        // A loss can only arrive along a train. Keep choosing the motion now
+        // for a parameter-dependent frame: later reads reuse its first grid.
+        if (model.train_reaches(self.index) || self.followed().is_some_and(|(_, reads)| !reads.is_empty()))
+            && let Some(why) = model.reaction_loss_unknown(self.index, &self.read(model, params, t, model.span).0)
+        {
             return Err(Refused::from(why));
         }
         for (k, v) in self.owns.iter().zip(self.values(&m, params, t)?.0) {
@@ -198,8 +202,12 @@ impl Reacting {
         }
     }
 
+    fn followed(&self) -> Option<&(Arc<[Num; 12]>, Vec<usize>)> {
+        self.frame.as_ref().or(self.supports.first().map(|s| s.given.as_ref().unwrap_or(&s.load)))
+    }
+
     fn served<T>(&self, params: &[f64], f: impl FnOnce(&Serve) -> T) -> T {
-        let followed = self.frame.as_ref().or(self.supports.first().map(|s| s.given.as_ref().unwrap_or(&s.load)));
+        let followed = self.followed();
         let frame = |t: f64| -> [f64; 12] {
             let ctx = Ctx::new(t, params.to_vec());
             followed.map_or([0.0; 12], |(fr, _)| fr.each_ref().map(|n| n.at(&ctx)))
@@ -294,9 +302,9 @@ impl Divided {
         let w = &m.reactions[index];
         let Ok((base, _, thrust)) = split::split_located(w, &parts, self.by.drive, true) else { return Vec::new() };
         let o = [w.frame[9], w.frame[10], w.frame[11]];
-        m.mass_w[index]
-            .iter()
-            .filter_map(|(df, dm)| {
+        m.mass_w
+            .of(index)
+            .filter_map(|(ref df, ref dm)| {
                 if !model::known_change(df, dm) {
                     return Some((vec![[f64::INFINITY; 6]; base.len()], f64::INFINITY));
                 }
@@ -362,9 +370,9 @@ pub fn reaction_moves(run: &command::Read, path: &str, t: f64, local: Option<&[f
     let Some(index) = run.model.reactions.iter().position(|r| r.path == path) else { return Vec::new() };
     let m = run.model.at(t);
     let frame = m.reactions[index].frame;
-    m.mass_w[index]
-        .iter()
-        .map(|(df, dm)| {
+    m.mass_w
+        .of(index)
+        .map(|(ref df, ref dm)| {
             if !model::known_change(df, dm) {
                 return ([f64::INFINITY; 3], [f64::INFINITY; 3]);
             }

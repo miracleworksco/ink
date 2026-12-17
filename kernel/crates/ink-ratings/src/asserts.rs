@@ -26,11 +26,12 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
             let kind = match e.open {
                 Some(Open::Lacks) => Verdict::NotSettled(Unsettled::Lacks),
                 Some(Open::Outside) => Verdict::NotAvailable(Unavailable::Outside),
-                Some(Open::Stopped) | None => Verdict::NotSettled(Unsettled::Undecided),
+                Some(Open::Stopped) => Verdict::Stopped,
+                None => Verdict::NotSettled(Unsettled::Undecided),
             };
             why = Some((kind, e.message.clone()));
         }
-        Evidence::Stopped => fact.notes.push("the call's time limit had passed".into()),
+        Evidence::Stopped => why = Some((Verdict::Stopped, String::new())),
         _ => {}
     }
     fact.terms.extend(check.accuracy.map(|x| ("accuracy".into(), x)));
@@ -50,7 +51,8 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
         Status::Holds => Verdict::Yes,
         Status::Fails => Verdict::No,
         Status::Unknown => {
-            let (verdict, reason) = why.unwrap_or((Verdict::NotSettled(Unsettled::Undecided), String::new()));
+            let default = if check.stopped() { Verdict::Stopped } else { Verdict::NotSettled(Unsettled::Undecided) };
+            let (verdict, reason) = why.unwrap_or((default, String::new()));
             fact.notes.extend(Some(reason).filter(|r| !r.is_empty()));
             return Fact { held: Some(verdict), ..fact };
         }

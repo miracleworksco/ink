@@ -42,7 +42,7 @@ pub fn design(view: &mut ModelView) -> Result<(Design, Formulas), String> {
         let Some(within) = &require.within else { continue };
         let says = if require.excluding.is_empty() { Says::Within(within.clone()) } else { Says::WithinBut(within.clone(), require.excluding.clone()) };
         rules.push(Rule { about: about(&require.name, ""), says, from: format!("{}:{}", require.file, require.line) });
-        ratings(&mut view.doc, within, &mut rules, &mut formulas, &mut worked, &mut least)?;
+        ratings(&view.doc.items(within)?, &mut rules, &mut formulas, &mut worked, &mut least)?;
         let top = within.split('/').next().unwrap().to_string();
         if !tops.contains(&top) {
             stated(view, &top, &top, &mut facts);
@@ -116,28 +116,27 @@ pub fn design_states(doc: &mut Doc, target: &str) -> Vec<(About, String)> {
 
 pub fn takes(doc: &mut Doc, target: &str) -> Result<Vec<About>, String> {
     let (mut rules, mut formulas, mut worked) = (vec![], vec![], vec![]);
-    ratings(doc, target, &mut rules, &mut formulas, &mut worked, &mut vec![])?;
-    let mut read: Vec<About> = vec![];
-    for rule in &rules {
-        let Says::Ordered(terms) = &rule.says else { continue };
-        read.extend(terms.iter().filter_map(|t| if let Term::Read(a) | Term::Size(a) = t { Some(a.clone()) } else { None }));
+    let items = doc.items(target)?;
+    ratings(&items, &mut rules, &mut formulas, &mut worked, &mut vec![])?;
+    let mut read = vec![];
+    for rule in rules {
+        let Says::Ordered(terms) = rule.says else { continue };
+        read.extend(terms.into_iter().filter_map(|t| if let Term::Read(a) | Term::Size(a) = t { Some(a) } else { None }));
     }
-    read.extend(formulas.iter().map(|f| f.at.clone()));
-    for item in doc.items(target)? {
+    let mut known: std::collections::HashSet<_> = worked.into_iter().collect();
+    for formula in formulas {
+        known.insert(formula.about);
+        read.push(formula.at);
+    }
+    for item in items {
         let Some((_, Value::Vec(derives))) = item.attrs.iter().find(|(name, _)| name == "derives") else { continue };
         for (_, reads) in derives.iter().filter_map(Doc::derived_reads) {
             read.extend(reads.iter().filter_map(|name| duty::READS.iter().find(|(what, _)| what == name)).map(|(_, of)| about(of, &item.label)));
             read.extend(reads.iter().map(|name| about(name, &item.label)));
         }
     }
-    let made = |a: &About| worked.contains(a) || formulas.iter().any(|f| f.about == *a);
-    let mut takes: Vec<About> = vec![];
-    for a in read.into_iter().filter(|a| !made(a)) {
-        if !takes.contains(&a) {
-            takes.push(a);
-        }
-    }
-    Ok(takes)
+    read.retain(|a| known.insert(a.clone()));
+    Ok(read)
 }
 
 pub fn stated_and_taken(view: &mut ModelView) -> Result<(Design, Vec<About>), String> {
@@ -207,7 +206,7 @@ fn stated(view: &ModelView, assembly: &str, path: &str, facts: &mut Vec<Fact>) {
 
 fn frame_place(doc: &Doc, child: &str, path: &str, frame: &str) -> String {
     let (mut child, mut path, mut frame) = (child, path.to_string(), frame);
-    while let Some((_, of, Some(its))) = doc.assembly(child).and_then(|a| a.frame_on.iter().find(|(name, ..)| name == frame)) {
+    while let Some((_, of, Some(its), _)) = doc.assembly(child).and_then(|a| a.frame_on.iter().find(|(name, ..)| name == frame)) {
         for instance in of[0].split('/') {
             let Some(next) = doc.assembly(child).and_then(|a| a.instances.iter().find(|i| i.name == instance)) else { return format!("{path} {frame}") };
             (child, path) = (&next.child, format!("{path}/{instance}"));
@@ -227,8 +226,8 @@ fn base(x: f64, unit: &str) -> Result<(f64, &'static str), String> {
     Ok((value, known.quantity.unit()))
 }
 
-fn ratings(doc: &mut Doc, target: &str, rules: &mut Vec<Rule>, formulas: &mut Vec<Formula>, works: &mut Vec<About>, least: &mut Vec<(About, f64, String)>) -> Result<(), String> {
-    for item in doc.items(target)? {
+fn ratings(items: &[ink_lang::Item], rules: &mut Vec<Rule>, formulas: &mut Vec<Formula>, works: &mut Vec<About>, least: &mut Vec<(About, f64, String)>) -> Result<(), String> {
+    for item in items {
         let worked = item.attrs.iter().find(|(name, _)| name == "derives").map(|(_, derives)| Value::strings_first(derives)).unwrap_or_default();
         works.extend(worked.iter().map(|name| about(name, &item.label)));
         let Some((_, carried)) = item.attrs.iter().find(|(name, _)| name == "ratings") else { continue };
@@ -237,6 +236,7 @@ fn ratings(doc: &mut Doc, target: &str, rules: &mut Vec<Rule>, formulas: &mut Ve
         if let Some(name) = by_name.keys().find(|name| worked.contains(name)) {
             return Err(format!("{}: '{name}' is a rating and a fact the part works out (its derives). Rename one", item.label));
         }
+        let record = item.attrs.iter().find(|(name, _)| name == "spec").and_then(|(_, spec)| if let Value::Data(spec) = spec { Some(spec.value()) } else { None });
         for (name, rating) in by_name {
             let rule = about(name, &item.label);
             if rules.iter().any(|r| r.about == rule) {
@@ -249,17 +249,15 @@ fn ratings(doc: &mut Doc, target: &str, rules: &mut Vec<Rule>, formulas: &mut Ve
                 let what = term["read"].as_str().ok_or_else(|| bad("a term is a number with its unit, a read, or a table at a read"))?;
                 Ok(about(what, &term["on"].as_str().map_or(item.label.clone(), |frame| format!("{} {frame}", item.label))))
             };
-            let record = item.attrs.iter().find(|(name, _)| name == "spec").and_then(|(_, spec)| if let Value::Data(spec) = spec { Some(spec.value()) } else { None });
-            let held = |named: &Json| -> Result<Json, String> {
-                let Some(path) = named.get("record").and_then(Json::as_array) else { return Ok(named.clone()) };
+            let held = |named| -> Result<&Json, String> {
+                let Some(path) = Json::get(named, "record").and_then(Json::as_array) else { return Ok(named) };
                 let record = record.ok_or_else(|| bad("it reads its record, and its body carries none: (attr spec RECORD)"))?;
-                let said: Vec<String> = path.iter().map(|k| k.as_str().map_or_else(|| k.to_string(), String::from)).collect();
-                let found = path.iter().try_fold(record, |at, key| match (key.as_str(), key.as_u64()) {
-                    (Some(key), _) => at.get(key),
-                    (_, Some(index)) => at.get(index as usize),
-                    _ => None,
+                let found = path.iter().try_fold(record, |at, key| match key {
+                    Json::String(k) => at.get(k),
+                    _ => at.get(key.as_u64()? as usize),
                 });
-                found.cloned().ok_or_else(|| bad(&format!("its record has no {}", said.join(" "))))
+                let said = || path.iter().map(|k| k.as_str().map_or_else(|| k.to_string(), String::from)).collect::<Vec<_>>().join(" ");
+                found.ok_or_else(|| bad(&format!("its record has no {}", said())))
             };
             let (mut terms, mut tables) = (vec![], 0);
             for term in rating["ordered"].as_array().ok_or_else(|| bad("no `ordered`"))? {
@@ -272,9 +270,8 @@ fn ratings(doc: &mut Doc, target: &str, rules: &mut Vec<Rule>, formulas: &mut Ve
                     let (n, unit) = base(n, unit).map_err(|why| bad(&why))?;
                     Term::Number(n, unit.into())
                 } else if let Some(table) = term.get("table") {
-                    let points = held(&table["points"])?;
-                    let points = points.as_array().ok_or_else(|| bad("a table has points"))?;
-                    let mut read = vec![];
+                    let points = held(&table["points"])?.as_array().ok_or_else(|| bad("a table has points"))?;
+                    let mut read = Vec::with_capacity(points.len());
                     for p in points {
                         let (Some(x), Some(y)) = (held(&p[0])?.as_f64(), held(&p[1])?.as_f64()) else { return Err(bad("a point is [x, y]")) };
                         read.push((x, y));

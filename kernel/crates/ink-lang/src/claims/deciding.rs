@@ -1,5 +1,40 @@
 use super::*;
 
+/// Whether the claim holds at the witness `at` in the numbers as written (`Doc::exact_value_at`), though their floats
+/// fail it there. Unknown where they are not all exact fractions: the floats' answer stands.
+fn met_as_written(v: &ModelView, f: ink_core::graph::NodeId, c: Comparison, at: &ink_kernel::scope::At) -> bool {
+    use ink_core::exact::Ratio;
+    let mut params = v.ctx.params.clone();
+    at.params.iter().for_each(|&(k, x)| params[k as usize] = x);
+    let ranged: Vec<u32> = at.params.iter().map(|p| p.0).collect();
+    let exact = |n| v.doc.exact_value_at(n, &params, &ranged);
+    let limit = v.doc.value_bounds.get(&(f, c.bound.to_bits())).map_or_else(|| Ratio::of_f64(c.bound), |&n| exact(n));
+    let apart = exact(f).zip(limit).and_then(|(a, b)| a.minus(b));
+    !at.params.is_empty() && apart.is_some_and(|d| point_status(Comparison { bound: 0.0, ..c }, d.n as f64 / d.d as f64) == Status::Holds)
+}
+
+/// Why a claim on `f` over the ranged params bounds nothing: it reads a derivative along a param (`Graph::along_param`)
+/// of a value that may jump within them, where a select's branches part or a floor steps.
+fn jumping(v: &ModelView, f: ink_core::graph::NodeId) -> Option<String> {
+    use ink_core::graph::{ALONG_PARAM, Node, UnOp};
+    let g = &v.doc.g;
+    let jump = g.reachable(&[f]).into_iter().find_map(|n| {
+        let Node::Deriv(_, of, ALONG_PARAM) = g.nodes[n as usize] else { return None };
+        // No jump recorded is no jump only where every rate is bounded too: a switch two params set is not located.
+        let (_, blur, parted) = ink_core::eval::eval_interval_scope_blur_jump(&Tape::new(g, of), &v.ctx, [I::point(0.0); 3], None);
+        let steps = |n: &u32| {
+            let over = matches!(g.nodes[*n as usize], Node::Un(UnOp::Floor, _)).then(|| ink_core::eval::eval_interval_scope(&Tape::new(g, *n), &v.ctx, [I::point(0.0); 3], None));
+            over.is_some_and(|i| !(i.lo == i.hi))
+        };
+        if blur.iter().any(|b| !b.1.is_finite()) || g.reachable(&[of]).iter().any(steps) { Some(f64::INFINITY) } else { (!(parted == 0.0)).then_some(parted) }
+    })?;
+    let by = if jump.is_finite() { format!(" by up to {}", format!("{jump:.6}").trim_end_matches('0').trim_end_matches('.')) } else { String::new() };
+    Some(format!(
+        "it bounds a derivative along a param of a value that may jump{by} within the ranged params (a select's branches parting, or a floor stepping): \
+         the derivative is each branch's own slope and says nothing of the jump. Claim the value itself over the range, or range the params clear of the switch"
+    ))
+}
+
 pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Result<Check, InkError> {
     let limit = ink_kernel::stop::Limit::current();
     let res = opts.res;
@@ -12,15 +47,16 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
     if let Some(c) = estimated(v, &claim, &roots, tol, opts) {
         return Ok(Check { ranged: v.ranged_reads(&roots), ..c });
     }
+    let jumps = match claim {
+        Claim::Value(f, ..) if !v.ranged_reads(&[f]).is_empty() => jumping(v, f),
+        _ => None,
+    };
     let mut c = match claim {
         Claim::Empty(f) => shallow(v, f, tol, res),
         Claim::Print(p) => check_print(v, &p, res, tol),
-        Claim::Range(f) => Check { held: None, ..shallow(v, f, tol, res) },
-        Claim::Clearance(a, b, d) if d > 0.0 => clearance(v, a, b, d, res, (if tol > 0.0 { 0.5 * tol } else { v.finest() }).min(d / 16.0)),
-        Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) => {
-            let f = v.doc.g.max(a, b);
-            shallow(v, f, tol, res)
-        }
+        Claim::Range(f, _) => Check { held: None, ..shallow(v, f, tol, res) },
+        Claim::Clearance(a, b, d) => apart(v, a, b, d, res, tol),
+        Claim::Disjoint(a, b) => apart(v, a, b, 0.0, res, tol),
         Claim::Subset(a, b) => {
             let f = subset_field(&mut v.doc.g, a, b);
             shallow_except(v, f, Some((a, b)), tol, res)
@@ -34,7 +70,8 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
             let (s, sampled) = estimate_scope(v, &parts, res, |i| all_of(each(i).into_iter()));
             let integrals: Vec<(f64, Status)> = s.sums.iter().copied().zip(each(&s.sums)).collect();
             let sampled_scope = sampled.is_some();
-            let c = checked(s.status, Evidence::Integral { integrals, res: s.res, sampled });
+            let bounds = s.bounds.filter(|_| !sampled_scope);
+            let c = checked(s.status, Evidence::Integral { integrals, bounds, res: s.res, sampled });
             Check { unbounded: !s.whole, ..if sampled_scope { c.estimate() } else { c } }
         }
         Claim::Mean { parts, frames, cmp, bound } => mean(v, &parts, &frames, Comparison { cmp, bound, tol }, res),
@@ -83,7 +120,7 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                     }
                 }
             };
-            checked(status, Evidence::Value(x))
+            Check { note: (status == Status::Unknown).then_some(BOUNDS_ACROSS), ..checked(status, Evidence::Value(x)) }
         }
         Claim::Value(f, cmp, bound) if v.ranged_reads(&[f]).is_empty() => {
             let x = v.doc.scalar(f, &v.ctx);
@@ -94,7 +131,8 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                 checked(point_status(Comparison { cmp, bound: 0.0, tol }, d.n as f64 / d.d as f64), Evidence::Value(x))
             } else {
                 let ctx = v.doc.params_read(&[f]).into_iter().fold(v.ctx.clone(), |c, k| c.with_band(k as u32, (v.ctx.params[k], v.ctx.params[k])));
-                let iv = ink_core::eval::eval_interval_scope(&Tape::new(&v.doc.g, f), &ctx, [I::point(0.0); 3], None);
+                let tape = Tape::new(&v.doc.g, f);
+                let iv = ink_core::eval::eval_interval_scope(&tape, &ctx, [I::point(0.0); 3], None);
                 let value = if iv.contains(x) { x } else { iv.mid() };
                 if c.holds_on(iv) {
                     checked(Status::Holds, Evidence::Value(value))
@@ -103,18 +141,51 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
                 } else if v.doc.g.value_depends_on(f, |n| n == Var::T) && point_status(c, x) == Status::Holds {
                     Check { accuracy: None, ..checked(Status::Holds, Evidence::Value(x)) }
                 } else {
-                    checked(Status::Unknown, Evidence::Value(value))
+                    // Read at one moment, a value that reads t is open for that, not for its bounds.
+                    let widened = !v.doc.g.value_depends_on(f, |n| n == Var::T);
+                    Check { note: widened.then_some(BOUNDS_ACROSS), ..checked(Status::Unknown, Evidence::Value(value)) }
                 }
             }
         }
+        // A derivative along a param is each branch's slope: where what it is of may jump within the ranged params
+        // (an 80 mm step reads 0 either side), no bound on it says the value moves smoothly, and none is given.
+        Claim::Value(..) if jumps.is_some() => checked(Status::Unknown, Evidence::Unproven(jumps.expect("found"))),
         Claim::Value(f, cmp, bound) => {
-            let tape = Tape::new(&v.doc.g, f);
-            let result = ranged::value_span(&tape, &v.ctx, [0.0; 3], Comparison { cmp, bound, tol }, &v.proof_options(res, 0.0));
+            let value = v.doc.ranged_value(f, &v.ctx);
+            let (tape, c, options) = (Tape::new(&v.doc.g, value), Comparison { cmp, bound, tol }, v.proof_options(res, 0.0));
+            // What cancels across the whole scope is shown at once: only what is left is searched in pieces.
+            let mut result = match crate::motion::value_range(v, value).filter(|&whole| c.holds_on(whole)) {
+                Some(whole) => ValueSpan::proven((whole.lo, whole.hi), 1, 0),
+                None => ranged::value_span(&tape, &v.ctx, [0.0; 3], c, &options),
+            };
+            // A witness fails as its numbers are written, not as their floats round: 54.05 + 1 - 50.15 - 4.5 is 0.4, and its
+            // floats' 0.3999999999999986 no violation of >= 0.4. Where the written numbers meet the bound the claim sits on
+            // its limit there, and a violation is looked for either side of it.
+            if let Some((at, x)) = result.witness.clone().filter(|w| met_as_written(v, f, c, &w.0)) {
+                let (k, w) = at.params[0];
+                let (lo, hi) = v.ctx.p_spans.get(k).expect("a witness's param is ranged");
+                let beside = [(lo, w), (w, hi)].map(|side| ranged::value_span(&tape, &v.ctx.with_param(k, side), [0.0; 3], c, &options));
+                let real = beside.into_iter().find(|side| side.witness.as_ref().is_some_and(|w| !met_as_written(v, f, c, &w.0)));
+                result = match real {
+                    Some(side) => ValueSpan { range: result.range, ..side },
+                    None => ValueSpan { status: ranged::Status::Unknown, witness: None, witness_bounds: None, on_limit: Some((at, x)), ..result },
+                };
+            } else if result.status == ranged::Status::Unknown && value != f {
+                // An outward bound can straddle the limit without producing a
+                // witness. Keep the rounding diagnostic for the original centre.
+                let centre = ink_kernel::scope::middle(&v.ctx, true);
+                let at = ink_kernel::scope::At::of(&centre);
+                let x = v.doc.scalar(f, &centre);
+                if c.fails_on(I::point(x)) && met_as_written(v, f, c, &at) {
+                    result.on_limit = Some((at, x));
+                }
+            }
             checked(Status::of(result.status), Evidence::ValueSpan(result))
         }
         Claim::Overlaps(a, b) => {
             let f = v.doc.g.max(a, b);
-            let (p, whole) = v.prove_with(f, &v.proof_options(res, tol));
+            let options = v.proof_options(res, tol);
+            let (p, whole) = v.prove_with(f, &options);
             let apart = p.exact();
             let mut c = in_window(Status::of(p.status()), whole, Evidence::Overlaps(p, None));
             c.status = match c.status {
@@ -132,14 +203,17 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
             {
                 *thin = Some(side.max(0.0));
             }
-            let read = v.ranged_reads(&[a, b]);
-            if c.status == Status::Holds && !read.is_empty() {
-                let stays = match &c.evidence {
-                    Evidence::Overlaps(Proof { verdict: query::Verdict::Disproven { witness, .. }, .. }, _) => stays_inside(&Tape::new(&v.doc.g, f), &v.ctx, *witness, &read),
-                    _ => false,
-                };
-                if !stays {
-                    (c.status, c.note) = (Status::Unknown, Some(AT_ONE_VALUE));
+            if c.status == Status::Holds
+                && !v.ranged_reads(&[a, b]).is_empty()
+                && let Evidence::Overlaps(Proof { verdict: query::Verdict::Disproven { witness, .. }, .. }, _) = &c.evidence
+            {
+                let r = v.reach(f);
+                let covered = query::overlaps_everywhere(&v.clipped(f), &v.ctx, r.lo, r.hi, *witness, &options, &|| limit.reached());
+                if limit.reached() {
+                    c = checked(Status::Unknown, Evidence::Stopped);
+                } else if !covered {
+                    c.status = Status::Unknown;
+                    c.note = Some("overlap found at the reported values. The search could not confirm enough shared material across the full parameter range");
                 }
             }
             c
@@ -159,6 +233,12 @@ pub(crate) fn decide(v: &mut ModelView, claim: Claim, opts: ClaimOptions) -> Res
     c.accuracy = c.accuracy.map(|_| tol);
     Ok(c)
 }
+
+/// Why a value read at one point (no ranged param, no t) stays undecided: its bounds, not its float, reach across the limit.
+/// Said where nothing says more of the value (asking.rs: a claim against an enclosed threshold says what the value is).
+pub(super) const BOUNDS_ACROSS: &str = "the value shown is its float, and its proven bounds reach across the limit: it sits on the limit to rounding, or the bounds have \
+                             widened through an iterated solve or a difference quotient, which carry each step's rounding where the float cancels it. State \
+                             the solved number by its digits, and write what the design never varies as a (def NAME ...), not a (param NAME ...)";
 
 pub(crate) fn error_bands(v: &ModelView, roots: &[u32]) -> (Vec<(usize, f64)>, Vec<String>) {
     let mut band: Vec<(usize, f64)> = Vec::new();
@@ -206,9 +286,77 @@ pub(crate) fn error_bands(v: &ModelView, roots: &[u32]) -> (Vec<(usize, f64)>, V
     (band, crossed)
 }
 
+fn allowances(v: &ModelView, roots: &[u32]) -> impl Iterator<Item = (usize, f64)> {
+    let read = v.doc.params_read(roots);
+    v.doc.allowances.iter().copied().filter(move |a| a.1 != 0.0 && read.contains(&a.0))
+}
+
+/// The params these roots read within a band their claim has yet to range
+/// (`estimated`), each with its half-width: an allowance on the shape built, or a
+/// solve's error (infinite where its guard is not shown over the band). Until
+/// the claim ranges it none is the one number it is written as, so nothing
+/// worked out from that number (a rewrite, a symmetry) is the claim's.
+pub(crate) fn banded_reads(v: &ModelView, roots: &[u32]) -> Vec<(usize, f64)> {
+    let (mut band, _) = error_bands(v, roots);
+    for (k, w) in allowances(v, roots) {
+        match band.iter_mut().find(|b| b.0 == k) {
+            Some(b) => b.1 = ink_core::interval::add_up(b.1.abs(), w.abs()),
+            None => band.push((k, w.abs())),
+        }
+    }
+    band.retain(|b| v.ctx.p_spans.get(b.0 as u32).is_none());
+    band
+}
+
+fn substitute_ends(v: &mut ModelView, n: u32, band: &[(usize, f64)], ends: &[f64]) -> u32 {
+    let at: Vec<_> = band.iter().zip(ends).map(|(&(k, _), &x)| (Var::Param(k as u32), v.doc.g.constant(x))).collect();
+    v.subst(n, &at)
+}
+
+// When each parameter moves the field in only one direction, ask first at
+// its fullest extent. Keep the opposite corner to confirm a penetration.
+fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> Option<(Claim, Vec<f64>)> {
+    let ks: Vec<_> = band.iter().map(|&(k, _)| k as u32).collect();
+    let ways = v.param_ways(f, &ks);
+    let mut full = Vec::new();
+    let mut thin = Vec::new();
+    for (&(k, w), way) in band.iter().zip(ways) {
+        let delta = match way {
+            Some(0) => return None,
+            Some(d) if d < 0 => w,
+            _ => -w,
+        };
+        full.push(v.ctx.params[k] + delta);
+        thin.push(v.ctx.params[k] - delta);
+    }
+    let mut end = |n| substitute_ends(v, n, band, &full);
+    let claim = match *claim {
+        Claim::Empty(a) => Claim::Empty(end(a)),
+        Claim::Disjoint(a, b) => Claim::Disjoint(end(a), end(b)),
+        Claim::Subset(a, b) => Claim::Subset(end(a), end(b)),
+        _ => return None,
+    };
+    Some((claim, thin))
+}
+
+pub(crate) fn prove_pair_ahead(v: &mut ModelView, (a, b): (u32, u32), res: Option<f64>, tol: f64) {
+    if !v.doc.solves_read(&[a, b]).is_empty() {
+        return;
+    }
+    let (a, b) = (crate::motion::at_moment(v, a), crate::motion::at_moment(v, b));
+    let band: Vec<_> = allowances(v, &[a, b]).collect();
+    if band.is_empty() || band.iter().any(|&(k, w)| !w.is_finite() || v.ctx.p_spans.get(k as u32).is_some()) {
+        return;
+    }
+    let f = v.doc.g.max(a, b);
+    if let Some((Claim::Disjoint(a, b), _)) = extremes(v, &Claim::Disjoint(a, b), f, &band) {
+        let full = v.doc.g.max(a, b);
+        v.prove_ahead(full, &v.proof_options(res, tol), &[v.ctx.t]);
+    }
+}
+
 fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: ClaimOptions) -> Option<Check> {
     let (band, crossed) = error_bands(v, roots);
-    let read = v.doc.params_read(roots);
     let carried: Vec<usize> = match claim {
         Claim::Metric { metric: m, .. } if m.shape.is_none() => match v.doc.ext_form(Some(m.package), &m.form) {
             Some(e) if m.linear_in_worst(e.form.as_ref()).is_some() => v.doc.params_read(&e.form.worst_reads().iter().flat_map(|(_, n)| n.iter().copied()).collect::<Vec<u32>>()),
@@ -219,7 +367,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
     let mut band: Vec<(usize, f64)> = band.into_iter().filter(|b| !carried.contains(&b.0)).collect();
     let bounded = band.is_empty();
     let shape_or_value = !matches!(claim, Claim::Metric { .. } | Claim::Integral { .. } | Claim::Mean { .. });
-    let allowed: Vec<(usize, f64)> = v.doc.allowances.iter().copied().filter(|a| a.1 != 0.0 && read.contains(&a.0)).collect();
+    let allowed: Vec<_> = allowances(v, roots).collect();
     if shape_or_value {
         band.extend(allowed.iter().copied());
     }
@@ -246,31 +394,15 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                 Claim::Subset(a, b) => Some(subset_field(&mut v.doc.g, a, b)),
                 _ => None,
             };
-            let at_ends = |v: &mut ModelView, n: u32, ends: &[f64]| {
-                let at: Vec<(Var, u32)> = band.iter().zip(ends).map(|(&(k, _), &x)| (Var::Param(k as u32), v.doc.g.constant(x))).collect();
-                v.subst(n, &at)
-            };
-            let ways: Option<Vec<i8>> = inside.and_then(|f| {
-                let ks: Vec<u32> = band.iter().map(|&(k, _)| k as u32).collect();
-                v.param_ways(f, &ks).into_iter().map(|w| w.map_or(Some(1), |w| (w != 0).then_some(w))).collect()
-            });
-            let end = |k: usize, w: f64, up: bool| v.ctx.params[k] + if up { w } else { -w };
-            let corners: Vec<Vec<f64>> = match &ways {
-                Some(ways) => vec![band.iter().zip(ways).map(|(&(k, w), &d)| end(k, w, d > 0)).collect()],
-                None => [false, true].iter().map(|&up| band.iter().map(|&(k, w)| end(k, w, up)).collect()).collect(),
-            };
-            let asked = match (&ways, claim) {
-                (Some(ways), c) => {
-                    let fullest: Vec<f64> = band.iter().zip(ways).map(|(&(k, w), &d)| end(k, w, d < 0)).collect();
-                    let c = match *c {
-                        Claim::Empty(a) => Claim::Empty(at_ends(v, a, &fullest)),
-                        Claim::Disjoint(a, b) => Claim::Disjoint(at_ends(v, a, &fullest), at_ends(v, b, &fullest)),
-                        Claim::Subset(a, b) => Claim::Subset(at_ends(v, a, &fullest), at_ends(v, b, &fullest)),
-                        _ => unreachable!("a claim with what it says is empty"),
-                    };
-                    decide(v, c, opts)
+            let at_ends = |v: &mut ModelView, n, ends: &[f64]| substitute_ends(v, n, &band, ends);
+            let extremes = inside.and_then(|f| extremes(v, claim, f, &band));
+            let monotone = extremes.is_some();
+            let (corners, asked) = match extremes {
+                Some((full, thin)) => (vec![thin], decide(v, full, opts)),
+                None => {
+                    let ends = |up: bool| band.iter().map(|&(k, w)| v.ctx.params[k] + if up { w } else { -w }).collect();
+                    (vec![ends(false), ends(true)], v.at_point(over.clone(), |v| decide(v, claim.clone(), opts)))
                 }
-                (None, _) => v.at_point(over.clone(), |v| decide(v, claim.clone(), opts)),
             };
             if let Ok(c) = &asked
                 && c.status == Status::Holds
@@ -284,26 +416,42 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                     return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Point { at: p, bounds: (iv.lo, iv.hi) }) });
                 }
             }
+            // One moment and one value of each ranged param, still over all of the band.
+            let at = |t: f64, params: &[(u32, f64)]| {
+                let mut at = Ctx { t, t_span: None, ..over.clone() };
+                for &(k, x) in params {
+                    at.params[k as usize] = x;
+                    at.p_spans.narrow(k, (x, x));
+                }
+                at
+            };
+            // The centre can remain inside while the thinnest allowed
+            // shape no longer contains the requested depth.
+            let penetrates = |v: &ModelView, f, found: &Verdict| match found {
+                Verdict::Disproven { witness, t, params, .. } => ball::contains_ball(&Arc::new(Tape::new(&v.doc.g, f)), &at(*t, params), *witness, tol),
+                _ => false,
+            };
+            if let Claim::Touches(a, b) = *claim
+                && let Ok(c) = &asked
+                && c.status == Status::Fails
+                && let Evidence::Touches { overlap, gap } = &c.evidence
+            {
+                // A gap proven over the band rules out contact. A single
+                // penetration must still be confirmed for every allowance.
+                let apart = matches!(&**gap, Evidence::ClearanceSearch { verdict: Verdict::Proven, .. } | Evidence::Vacuous(_));
+                let both = v.doc.g.max(a, b);
+                if apart || matches!(&**overlap, Evidence::Empty(p) if penetrates(v, both, &p.verdict)) {
+                    return Some(Check { accuracy: accuracy(c.accuracy), ..c.clone() });
+                }
+            }
             if let Some(f) = inside {
-                let at = |t: f64, params: &[(u32, f64)]| {
-                    let mut at = Ctx { t, t_span: None, ..over.clone() };
-                    for &(k, x) in params {
-                        at.params[k as usize] = x;
-                        at.p_spans.narrow(k, (x, x));
-                    }
-                    at
-                };
-                let fails = |v: &ModelView, found: &Verdict| match found {
-                    Verdict::Disproven { witness, t, params, .. } => eval_interval(&Tape::new(&v.doc.g, f), &at(*t, params), witness.map(I::point), None).hi < 0.0,
-                    _ => false,
-                };
                 if let Ok(c) = &asked
                     && let Evidence::Empty(found) = &c.evidence
-                    && fails(v, &found.verdict)
+                    && penetrates(v, f, &found.verdict)
                 {
                     return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Empty(found.clone())) });
                 }
-                let spent = ways.is_some()
+                let spent = monotone
                     && matches!(&asked, Ok(c) if c.status == Status::Unknown
                         && matches!(&c.evidence, Evidence::Empty(p) if matches!(p.verdict, Verdict::Unknown { ended: query::Ended::Limit | query::Ended::Stopped, .. })));
                 if !spent {
@@ -321,7 +469,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                             v.prove(both, opts.res, tol).0
                         }
                     };
-                    if fails(v, &found.verdict) {
+                    if penetrates(v, f, &found.verdict) {
                         return Some(Check { accuracy: accuracy(Some(tol)), ..checked(Status::Fails, Evidence::Empty(found)) });
                     }
                 }
@@ -348,8 +496,24 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                         return Some(Check { accuracy: accuracy(c.accuracy), ..c });
                     }
                 }
+                // Where no end of the band is the smallest shape: a pair found at the values written
+                // fails the claim at every value in the band when each point is inside its shape at
+                // every one. The points do not move with the band, so neither does their distance.
+                let written: Vec<f64> = band.iter().map(|&(k, _)| v.ctx.params[k]).collect();
+                let c = Claim::Clearance(at_ends(v, a, &written), at_ends(v, b, &written), d);
+                if let Ok(c) = decide(v, c, opts)
+                    && c.status == Status::Fails
+                    && let Evidence::ClearanceSearch { verdict: Verdict::Disproven { t, params, .. }, pair: Some((p, q)), .. } = &c.evidence
+                    && query::distance_up(*p, *q) < d
+                {
+                    let at = at(*t, params);
+                    let inside = |n: u32, x: &V3| eval_interval(&Tape::new(&v.doc.g, n), &at, x.map(I::point), None).hi < 0.0;
+                    if (inside(a, p) && inside(b, q)) || (inside(a, q) && inside(b, p)) {
+                        return Some(Check { accuracy: accuracy(c.accuracy), ..c });
+                    }
+                }
             }
-            if ways.is_some()
+            if monotone
                 && let Ok(c) = asked
                 && c.status == Status::Unknown
             {

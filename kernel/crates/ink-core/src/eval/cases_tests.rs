@@ -1,14 +1,14 @@
-use super::{Ctx, ParamSpans, eval_interval_cases, eval_interval_scope, span_mid};
+use super::{Ctx, ParamSpans, eval_interval_cases, eval_interval_cases_none_inside, eval_interval_scope, span_mid};
 use crate::graph::{BinOp, Graph, NodeId, Var};
 use crate::interval::I;
 use crate::tape::Tape;
 use num_rational::BigRational as Q;
 
-fn q(x: f64) -> Q {
+pub(super) fn q(x: f64) -> Q {
     Q::from_float(x).unwrap()
 }
 
-const VARS: [Var; 5] = [Var::T, Var::X, Var::Y, Var::Z, Var::Param(0)];
+pub(super) const VARS: [Var; 5] = [Var::T, Var::X, Var::Y, Var::Z, Var::Param(0)];
 
 #[derive(Clone)]
 struct Cond {
@@ -113,7 +113,8 @@ fn only_a_constant_multiple_switches_together() {
     }
 }
 
-struct Rng(u64);
+/// SplitMix64: a seeded stream the randomized tests share.
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -123,13 +124,13 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
-    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
         xs[self.below(xs.len())]
     }
-    fn unit(&mut self) -> f64 {
+    pub(super) fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
@@ -138,7 +139,7 @@ impl Rng {
 fn bounds_by_case_hold_fields_switching_together() {
     let (ctx, b, ranges) = scope();
     let mut rng = Rng(0x5eed);
-    let (mut narrower, mut checked) = (0, 0);
+    let (mut narrower, mut checked, mut nonneg) = (0, 0, 0);
     for field in 0..1500 {
         let mut g = Graph::new();
         let nforms = 1 + rng.below(3);
@@ -191,6 +192,15 @@ fn bounds_by_case_hold_fields_switching_together() {
         }
         let tape = Tape::new(&g, f);
         let v = eval_interval_cases(&tape, &ctx, b);
+        // Stopping at the first case below 0 answers as the whole bound does, at either sign.
+        for shift in [0.0, 2.0, -v.lo] {
+            let k = g.constant(shift);
+            let sum = g.bin(BinOp::Add, f, k);
+            let shifted = Tape::new(&g, sum);
+            let full = eval_interval_cases(&shifted, &ctx, b).none_inside();
+            assert_eq!(eval_interval_cases_none_inside(&shifted, &ctx, b), full, "field {field} shifted {shift}");
+            nonneg += usize::from(full);
+        }
         let wide = eval_interval_scope(&tape, &ctx, b, None);
         narrower += usize::from(v.hi - v.lo < wide.hi - wide.lo);
         let value = |p: &[Q; 5]| sel.iter().map(|&(c, lo, hi)| if conds[c].at(p) < q(0.0) { lo } else { hi }).sum::<f64>();
@@ -222,4 +232,5 @@ fn bounds_by_case_hold_fields_switching_together() {
     }
     eprintln!("{checked} values checked; the bound by cases narrower than the scope's in {narrower} of 1500 fields");
     assert!(narrower > 300, "{narrower}");
+    assert!(nonneg > 300 && nonneg < 4200, "{nonneg} of 4500 shifted fields proven at least 0");
 }

@@ -1,9 +1,9 @@
 use super::sampling::Tracker;
-use super::{M3, Model, Moment, Num, Point, Strip, V3, mv, tr};
+use super::{M3, Model, Moment, Num, Point, Strip, V3, mul, mv, rot, tr, vee};
 use ink_carried::{Carried, PathPiece};
 use ink_core::eval::Ctx;
 use ink_core::graph::{Graph, NodeId, Var};
-use ink_core::v3::{cross, norm};
+use ink_core::v3::{add, cross, scale, sub};
 use ink_kernel::query::Measured;
 use ink_kernel::stop::{Limit, Stopped};
 use ink_lang::Doc;
@@ -21,6 +21,17 @@ pub(super) fn weigh(v: &mut ModelView, shape: NodeId, rho: Option<NodeId>, inert
     if limit.reached() { Err(Stopped) } else { Ok(mass) }
 }
 
+pub(super) fn strip_cut(v: &mut ModelView, c: &Carried) -> (f64, NodeId) {
+    let length = v.doc.scalar(c.length, &v.ctx);
+    let g = &mut v.doc.g;
+    let x = g.var(Var::X);
+    let l = g.constant(length);
+    let (before, after) = (g.neg(x), g.sub(x, l));
+    let ends = g.max(before, after);
+    let cut = g.max(c.profile, ends);
+    (length, cut)
+}
+
 /// Material station m sits at a = m + shift - start along a piece, so at fixed m:
 /// d/dt = (d/da) a' + ∂/∂t, d/dq = (d/da) da/dq + ∂/∂q.
 pub(super) fn strip(
@@ -29,20 +40,23 @@ pub(super) fn strip(
     c: &Carried,
     xf: &ink_lang::Xf,
     rho: NodeId,
+    preweighed: Option<(f64, Option<Measured>)>,
     along: &[usize],
     eps: &[u32],
     of: Vec<usize>,
     tracker: &mut Tracker,
 ) -> Result<Option<(Strip, Vec<[[NodeId; 3]; 2]>, Measured)>, Stopped> {
-    let length = v.doc.scalar(c.length, &v.ctx);
-    let g = &mut v.doc.g;
-    let x = g.var(Var::X);
-    let l = g.constant(length);
-    let (before, after) = (g.neg(x), g.sub(x, l));
-    let ends = g.max(before, after);
-    let cut = g.max(c.profile, ends);
-    let Some(m) = weigh(v, cut, Some(rho), true)? else { return Ok(None) };
+    let (length, m) = match preweighed {
+        Some((length, Some(m))) => (length, m),
+        Some((_, None)) => return Ok(None),
+        None => {
+            let (length, cut) = strip_cut(v, c);
+            let Some(m) = weigh(v, cut, Some(rho), true)? else { return Ok(None) };
+            (length, m)
+        }
+    };
     let d = &mut v.doc;
+    let x = d.g.var(Var::X);
     let speed = d.derivative(c.shift, Var::T);
     let acc = d.derivative(speed, Var::T);
     tracker.add(d, &[speed], None, None, &[]);
@@ -111,6 +125,76 @@ pub(super) fn strip(
     Ok(Some((strip, ends, m)))
 }
 
+struct FrameSample {
+    rotation: M3,
+    omega_world: V3,
+    position: V3,
+    velocity: V3,
+}
+
+impl FrameSample {
+    fn rotation_resolved(&self, end: &Self, dt: f64) -> bool {
+        // R' = [omega_world]× R, so the Rodrigues step acts on the left of the starting pose.
+        let step = scale(add(scale(self.omega_world, 0.5), scale(end.omega_world, 0.5)), dt);
+        let length = |v: V3| v[0].hypot(v[1]).hypot(v[2]);
+        let angle = length(step);
+        let mut predicted = self.rotation;
+        if angle > 0.0 {
+            let axis = step.map(|v| v / angle);
+            let sin = angle.sin();
+            let one_minus_cos = 2.0 * (0.5 * angle).sin().powi(2);
+            for j in 0..3 {
+                let column = self.rotation.map(|row| row[j]);
+                let tangent = cross(axis, column);
+                let delta = add(scale(tangent, sin), scale(cross(axis, tangent), one_minus_cos));
+                for i in 0..3 {
+                    predicted[i][j] += delta[i];
+                }
+            }
+        }
+        let residual = predicted.iter().flatten().zip(end.rotation.iter().flatten()).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+        // Estimate integration error from the sampled change in angular velocity. An angular
+        // error d contributes at most sqrt(2) |d| in Frobenius norm, at any starting phase.
+        let variation = std::f64::consts::FRAC_1_SQRT_2 * dt.abs() * length(sub(end.omega_world, self.omega_world));
+        let rounding = 64.0 * f64::EPSILON * angle.max(1.0);
+        angle.is_finite() && variation.is_finite() && residual.is_finite() && residual <= variation + rounding
+    }
+
+    fn translation_resolved(&self, end: &Self, dt: f64, curvature: V3) -> bool {
+        (0..3).all(|i| {
+            let (x, y) = (self.position[i], end.position[i]);
+            let travel = dt * (0.5 * self.velocity[i] + 0.5 * end.velocity[i]);
+            let error = ((y - x) - travel).abs();
+            let allowance = (dt * curvature[i]).abs();
+            let rounding = 64.0 * f64::EPSILON * x.abs().max(y.abs()).max(travel.abs()).max(1.0);
+            error.is_finite() && allowance.is_finite() && error <= allowance + rounding
+        })
+    }
+}
+
+struct MomentumSample {
+    t: f64,
+    frames: Vec<FrameSample>,
+    // N s and N mm s about the same fixed point.
+    momenta: [V3; 2],
+}
+
+impl MomentumSample {
+    fn motion_resolved(&self, mid: &Self, end: &Self) -> bool {
+        self.frames.iter().zip(&mid.frames).zip(&end.frames).all(|((a, b), c)| {
+            // Departure from linear velocity interpolation estimates the translation quadrature error.
+            let curvature = sub(b.velocity, add(scale(a.velocity, 0.5), scale(c.velocity, 0.5)));
+            [(a, b, mid.t - self.t), (b, c, end.t - mid.t)].into_iter().all(|(start, end, dt)| start.rotation_resolved(end, dt) && start.translation_resolved(end, dt, curvature))
+        })
+    }
+
+    fn slope(&self, end: &Self, k: usize) -> Option<V3> {
+        let (a, b) = (self.momenta[k], end.momenta[k]);
+        let slope = sub(b, a).map(|v| v / (end.t - self.t));
+        a.into_iter().chain(b).chain(slope).all(f64::is_finite).then_some(slope)
+    }
+}
+
 impl Model {
     /// Each carried rigid body's mass (g) and world centre at t (mm), and the carried labels no rigid sum can count.
     #[allow(clippy::type_complexity)]
@@ -127,75 +211,171 @@ impl Model {
         Some((bodies, other))
     }
 
-    /// Angular momentum about the world origin (N mm s), by central differences at t ± h.
-    pub fn carried_momentum(&self, r: usize, t: f64, h: f64) -> Option<V3> {
-        let carries = &self.reactions[r].carries;
-        let (before, after) = (self.ctx(t - h).ok()?, self.ctx(t + h).ok()?);
-        let mut sum = [0.0; 3];
-        for b in self.bodies.iter().filter(|b| carries.contains(&b.label)) {
-            let placed = |ctx: &Ctx| -> (M3, V3) {
-                let (rot, p) = (b.at.r.each_ref().map(|n| n.at(ctx)), b.at.p.each_ref().map(|n| n.at(ctx)));
-                let rot: M3 = std::array::from_fn(|i| std::array::from_fn(|j| rot[3 * i + j]));
-                let c = mv(&rot, &b.center);
-                (rot, std::array::from_fn(|i| c[i] + p[i]))
-            };
-            let ((r0, c0), (r1, c1)) = (placed(&before), placed(&after));
-            let (c, v): (V3, V3) = (std::array::from_fn(|i| 0.5 * (c0[i] + c1[i])), std::array::from_fn(|i| (c1[i] - c0[i]) / (2.0 * h)));
-            // The skew part of R1 R0ᵀ (the turn over 2h) gives ω to second order.
-            let turn: M3 = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| r1[i][k] * r0[j][k]).sum()));
-            let w: V3 = [(turn[2][1] - turn[1][2]) / (4.0 * h), (turn[0][2] - turn[2][0]) / (4.0 * h), (turn[1][0] - turn[0][1]) / (4.0 * h)];
-            let spin = |rot: &M3| mv(rot, &mv(&b.inertia, &mv(&tr(rot), &w)));
-            let (s0, s1) = (spin(&r0), spin(&r1));
-            let orbit = cross(c, v);
-            for i in 0..3 {
-                sum[i] += 1e-6 * (b.mass * orbit[i] + 0.5 * (s0[i] + s1[i]));
-            }
-        }
-        Some(sum)
+    /// Instantaneous angular momentum (N mm s) about a fixed world point, from the pose and its first
+    /// derivative. In body coordinates the skew matrix Rᵀ R' gives the angular velocity directly.
+    pub fn carried_momentum(&self, r: usize, t: f64, about: V3) -> Option<V3> {
+        let angular = self.momentum_sample(r, t, about)?.momenta[1];
+        angular.into_iter().all(f64::is_finite).then_some(angular)
     }
 
-    /// Moment about the world origin (N mm) of all but the joint; `gravity` in m/s².
-    pub fn carried_moment(&self, r: usize, m: &Moment, gravity: V3) -> Option<V3> {
+    fn momentum_sample(&self, r: usize, t: f64, about: V3) -> Option<MomentumSample> {
+        let carries = &self.reactions[r].carries;
+        let ctx = self.ctx(t).ok()?;
+        let at = |n: &Num| n.at(&ctx);
+        let mut sample = MomentumSample { t, frames: Vec::new(), momenta: [[0.0; 3]; 2] };
+        for b in self.bodies.iter().filter(|b| carries.contains(&b.label)) {
+            let (r, dr) = (b.at.r.each_ref().map(at), b.at.dr.each_ref().map(at));
+            let (p, dp) = (b.at.p.each_ref().map(at), b.at.dp.each_ref().map(at));
+            let (rotation, rate) = (rot(&r), rot(&dr));
+            let arm = add(sub(p, about), mv(&rotation, &b.center));
+            let velocity = add(dp, mv(&rate, &b.center));
+            let linear = scale(velocity, b.mass * 1e-6);
+            let omega_world = vee(&mul(&rate, &tr(&rotation)));
+            let omega_local = mv(&tr(&rotation), &omega_world);
+            sample.frames.push(FrameSample { rotation, omega_world, position: p, velocity: dp });
+            let spin = mv(&rotation, &mv(&b.inertia.map(|row| scale(row, 1e-6)), &omega_local));
+            sample.momenta[0] = add(sample.momenta[0], linear);
+            sample.momenta[1] = add(sample.momenta[1], add(cross(arm, linear), spin));
+        }
+        Some(sample)
+    }
+
+    /// Independent force and moment from differences of linear and angular momentum. Check both
+    /// resolutions and each side of the instant, using only the inward side at a span endpoint.
+    pub fn carried_momentum_rates(&self, r: usize, t: f64, about: V3, span: Option<(f64, f64)>) -> [Option<V3>; 2] {
+        let Some(center) = self.momentum_sample(r, t, about) else { return [None; 2] };
+        let h = span.map_or(1e-4, |(a, b)| (b - a) * 1e-4);
+        let (lo, hi) = span.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+        let window = ((t - h).max(lo), (t + h).min(hi));
+        // Bound continuity of each body's pose on the entire stencil. A fixed jump can leave
+        // both momenta unchanged, however fast the body spins or where the switch falls.
+        let base = Ctx::new(window.0.midpoint(window.1), self.params.clone());
+        let over = Ctx { t_span: Some(window), ..base.clone() };
+        let endpoint = t == lo || t == hi;
+        for body in self.bodies.iter().filter(|b| self.reactions[r].carries.contains(&b.label)) {
+            let pose = &body.at;
+            let smooth = |n: &Num| super::bounded::smooth(n, &over, &base, window);
+            if pose.reads_time_solve || !pose.r.iter().chain(&pose.p).all(smooth) {
+                return [None; 2];
+            }
+            // At a stop the endpoint velocity can agree with the braking branch even though its
+            // acceleration differs. Without a second side, require continuity of the acceleration
+            // on the closed inward stencil before using its momentum difference.
+            if endpoint && !pose.dt2.iter().all(smooth) {
+                return [None; 2];
+            }
+        }
+        let mut sides = Vec::with_capacity(2);
+        for end in [window.0, window.1] {
+            if end == t && (end == lo || end == hi) {
+                continue;
+            }
+            let mid = t.midpoint(end);
+            if mid == t || mid == end {
+                return [None; 2];
+            }
+            let (Some(mid), Some(end)) = (self.momentum_sample(r, mid, about), self.momentum_sample(r, end, about)) else { return [None; 2] };
+            if !center.motion_resolved(&mid, &end) {
+                return [None; 2];
+            }
+            sides.push((mid, end));
+        }
+        let length = |v: V3| v[0].hypot(v[1]).hypot(v[2]);
+        std::array::from_fn(|k| {
+            let slopes = |(mid, end): &(MomentumSample, MomentumSample)| Some((center.slope(mid, k)?, center.slope(end, k)?));
+            let (fine, coarse) = slopes(sides.first()?)?;
+            // Allow the stencil a tenth of the tighter balance tolerance, independent of the solver.
+            let close = |a: V3, b: V3| {
+                let error = length(sub(a, b));
+                let tolerance = 1e-4 * length(a) + 1e-7;
+                error.is_finite() && tolerance.is_finite() && error <= tolerance
+            };
+            if let Some(side) = sides.get(1) {
+                let (fine2, coarse2) = slopes(side)?;
+                let mean = |a, b| add(scale(a, 0.5), scale(b, 0.5));
+                let rate = mean(fine, fine2);
+                // Extrapolate each one-sided slope to the instant. Smooth jerk cancels, an acceleration kink survives.
+                let inward = |f, c| add(f, sub(f, c));
+                (close(rate, mean(coarse, coarse2)) && close(rate, inward(fine, coarse)) && close(rate, inward(fine2, coarse2))).then_some(rate)
+            } else {
+                close(fine, coarse).then_some(fine)
+            }
+        })
+    }
+
+    /// Moment about `about` (N mm) of all but the joint; `gravity` in m/s². Each term keeps its own
+    /// application point: bodies' weights pull at their centres, loads at their `at`, coupling lines
+    /// where they meet each body. Computing about the joint's origin directly avoids differencing a
+    /// world-origin sum, whose shift would scale an unmatched force (an ancestor load counted in the
+    /// force check but not here) by the joint's arm into a fictitious moment.
+    pub fn carried_moment(&self, r: usize, m: &Moment, gravity: V3, about: V3) -> Option<V3> {
         let ctx = self.ctx(m.t).ok()?;
         let (bodies, _) = self.carried_masses(r, m.t)?;
         let mut sum = [0.0; 3];
         for (mass, c) in bodies {
-            let w = cross(c, gravity.map(|g| mass * 1e-3 * g));
+            let arm: V3 = std::array::from_fn(|i| c[i] - about[i]);
+            let w = cross(arm, gravity.map(|g| mass * 1e-3 * g));
             (0..3).for_each(|i| sum[i] += w[i]);
         }
         for load in self.loads.iter().filter(|l| l.of.contains(&r)) {
             let (f, tq, at) = (load.force.each_ref().map(|n| n.at(&ctx)), load.torque.each_ref().map(|n| n.at(&ctx)), load.at.each_ref().map(|n| n.at(&ctx)));
-            let lever = cross(at, f);
+            let arm: V3 = std::array::from_fn(|i| at[i] - about[i]);
+            let lever = cross(arm, f);
             (0..3).for_each(|i| sum[i] += tq[i] + lever[i]);
         }
         if self.couplings.iter().any(|c| c.side[r] != 0) {
-            if m.coupling.is_some() || m.tensions.is_empty() {
+            if self.reaction_tensions_refused(r, m) {
                 return None;
             }
             for c in self.couplings.iter().filter(|c| c.side[r] != 0) {
-                for (i, (p, u, pitch, _)) in c.lines.iter().enumerate() {
-                    let (p, u) = (p.each_ref().map(|e| e.at(&ctx)), u.each_ref().map(|e| e.at(&ctx)));
-                    let t = m.tensions[c.first + i] / norm(u);
-                    let f = u.map(|x| f64::from(c.side[r]) * t * x);
-                    let lever = cross(p, f);
+                for (i, (_, _, pitch, _)) in c.lines.iter().enumerate() {
+                    let super::line::Line { p, u, .. } = c.line_at(i, &ctx);
+                    let f = u.map(|x| f64::from(c.side[r]) * m.tensions[c.first + i] * x);
+                    let arm: V3 = std::array::from_fn(|i| p[i] - about[i]);
+                    let lever = if c.torque { [0.0; 3] } else { cross(arm, f) };
                     (0..3).for_each(|k| sum[k] += lever[k] + pitch.at(&ctx) * f[k]);
                 }
             }
         }
         for fr in m.frictions.iter().filter(|fr| self.bears(fr, r)) {
-            (0..3).for_each(|k| sum[k] += fr.moment[k]);
+            // fr.moment is about the world origin; shift to `about` so a friction force at an offset
+            // joint does not leave a false `about × fr.force` moment.
+            let shift = cross(about, fr.force);
+            (0..3).for_each(|k| sum[k] += fr.moment[k] - shift[k]);
+        }
+        Some(sum)
+    }
+
+    /// Force (N) on the bodies this reaction carries, using the same compiled load membership
+    /// `carried_moment` uses so the books' force and moment sums can never disagree on which loads
+    /// belong here. A load on a rigid subassembly path a carried item lies under is included; a load
+    /// on an ancestor (including the study root) is not.
+    pub fn carried_force(&self, r: usize, m: &Moment) -> Option<V3> {
+        let ctx = self.ctx(m.t).ok()?;
+        let mut sum = [0.0; 3];
+        for load in self.loads.iter().filter(|l| l.of.contains(&r)) {
+            let f = load.force.each_ref().map(|n| n.at(&ctx));
+            (0..3).for_each(|k| sum[k] += f[k]);
         }
         Some(sum)
     }
 
     /// Mass g, centre mm, inertia about it g mm², in the body's frame.
     #[cfg(any(test, feature = "exact-masses"))]
-    pub fn set_mass(&mut self, label: &str, mass: f64, center: V3, inertia: M3) {
+    pub fn set_mass(&mut self, label: &str, mass: f64, center: V3, inertia: super::M3) {
         let b = self.bodies.iter_mut().find(|b| b.label == label).unwrap_or_else(|| panic!("no moving body {label}"));
         (b.mass, b.center, b.inertia) = (mass, center, inertia);
         self.moments.lock().unwrap().clear();
         self.chosen.lock().unwrap().clear();
         self.swept.lock().unwrap().clear();
+        self.static_bodies.take();
+    }
+
+    /// Nominal mass and the sum of its source bounds (g), for checking the motion against the measured inputs.
+    #[cfg(test)]
+    pub(crate) fn measured_mass(&self, label: &str) -> (f64, f64) {
+        let b = self.bodies.iter().find(|b| b.label == label).expect("a moving body");
+        (b.mass, b.measure.iter().map(|d| d.0.abs()).sum())
     }
 
     #[cfg(test)]
@@ -213,13 +393,24 @@ impl Model {
         (0..3).for_each(|i| (0..3).for_each(|l| b.inertia[i][l] += by * di[i][l]));
         self.moments.lock().unwrap().clear();
         self.swept.lock().unwrap().clear();
+        self.static_bodies.take();
+    }
+
+    /// The body's mass not measured: as a density published with no bounds leaves it.
+    #[cfg(test)]
+    pub(crate) fn unmeasure(&mut self, label: &str) {
+        let b = self.bodies.iter_mut().find(|b| b.label == label).unwrap_or_else(|| panic!("no moving body {label}"));
+        b.measure = vec![(f64::INFINITY, [0.0; 3], [[0.0; 3]; 3])];
+        self.moments.lock().unwrap().clear();
+        self.swept.lock().unwrap().clear();
+        self.static_bodies.take();
     }
 
     /// (mass per mm g, its error g, length mm).
     #[cfg(test)]
     pub(crate) fn strip(&self, label: &str) -> (f64, f64, f64) {
         let s = self.strips.iter().find(|s| s.label == label).unwrap_or_else(|| panic!("no carried body {label}"));
-        (s.mass, s.err, s.length.at(&Ctx::new(0.0, self.params.clone())))
+        (s.mass, s.err, s.length.at(&ink_core::eval::Ctx::new(0.0, self.params.clone())))
     }
 
     #[cfg(test)]

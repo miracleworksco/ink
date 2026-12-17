@@ -148,14 +148,24 @@ pub fn proof_json(p: &Proof, names: &Names, attained: Option<(f64, bool)>) -> J 
     r
 }
 
-fn estimate_values(r: &mut J, values: &[(f64, Status)], singular: &str, plural: &str) {
-    let one = |(x, s): &(f64, Status)| json!({"estimate": n(*x), "status": s.as_str()});
+/// `value` is the estimate where the search stopped. `bounds` enclose the result at that resolution.
+fn estimate_values(r: &mut J, values: &[(f64, Status)], proven: Option<&[(f64, f64)]>, singular: &str, plural: &str) {
+    let one = |k: usize| {
+        let mut one = json!({"estimate": n(values[k].0), "status": values[k].1.as_str()});
+        if let Some(b) = proven {
+            one["bounds"] = bounds(b[k].0, b[k].1);
+        }
+        one
+    };
     match values {
         [value] => {
             r["value"] = n(value.0);
-            r[singular] = one(value);
+            if let Some(b) = proven {
+                r["value_bounds"] = bounds(b[0].0, b[0].1);
+            }
+            r[singular] = one(0);
         }
-        all => r[plural] = J::Array(all.iter().map(one).collect()),
+        all => r[plural] = J::Array((0..all.len()).map(one).collect()),
     }
 }
 
@@ -209,21 +219,28 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
             }
             if let Some((q, p)) = pair {
                 r["witness_pair"] = json!({"in_second": v3(*q), "in_first": v3(*p)});
-                if let Verdict::Disproven { value, .. } = verdict {
-                    r["value"] = n(*value);
+                if let Verdict::Disproven { .. } = verdict {
                     r["gap"] = n((0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt());
+                    r["gap_note"] = json!(
+                        "The gap estimates the distance between the witness points. The value rounds it up to give an upper bound on minimum separation. \
+                         Even a positive gap can hide overlap. Neither number measures penetration depth. \
+                         For bounds, run ink distance FILE --a A --b B on the same shapes. Match the witness time (--t T) and inputs (--param NAME=VALUE) where applicable."
+                    );
                 }
             }
             r["res"] = n(*res);
         }
-        Evidence::Integral { integrals, res, sampled } => {
-            estimate_values(&mut r, integrals, "integral", "integrals");
+        Evidence::Integral { integrals, bounds, res, sampled } => {
+            estimate_values(&mut r, integrals, bounds.as_deref().filter(|_| c.motion.is_none()), "integral", "integrals");
             sampled_fields(&mut r, sampled.as_ref(), names);
             r["res"] = n(*res);
         }
-        Evidence::Mean { weight, means, res, sampled } => {
-            estimate_values(&mut r, means, "mean", "means");
+        Evidence::Mean { weight, weight_bounds, means, bounds: proven, res, sampled } => {
+            estimate_values(&mut r, means, proven.as_deref().filter(|_| c.motion.is_none()), "mean", "means");
             r["weight"] = json!({"estimate": n(*weight)});
+            if let Some(b) = weight_bounds.filter(|_| c.motion.is_none()) {
+                r["weight"]["bounds"] = bounds(b.0, b.1);
+            }
             sampled_fields(&mut r, sampled.as_ref(), names);
             r["res"] = n(*res);
         }
@@ -311,6 +328,14 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                 let hint = proof + &hunt_fields(&mut r, result.hunt);
                 r.as_object_mut().expect("an answer").entry("hint").or_insert(json!(hint));
             }
+            if let Some((at, v)) = &result.on_limit {
+                r["on_limit"] = json!({"params": params_json(names, &at.params), "value": n(*v)});
+                r["hint"] = json!(format!(
+                    "the claim sits on its limit: at on_limit's params its numbers as written meet the limit, and only their floats ({}) miss it, \
+                     which is no violation and no proof. Leave the limit a margin (a micron), or give the claim an (accuracy a)",
+                    n(*v)
+                ));
+            }
             if let Some((at, v)) = &result.witness {
                 if !at.params.is_empty() {
                     r["params"] = params_json(names, &at.params);
@@ -325,7 +350,7 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
         Evidence::NotCovered(why) | Evidence::Unproven(why) => r["note"] = json!(why),
         Evidence::Stepped => {}
         Evidence::Outside(why) => r["unavailable"] = json!(why),
-        Evidence::Stopped => r["hint"] = json!("not checked: the call's time limit (timeout_s) had passed. A call of its own (name) checks it"),
+        Evidence::Stopped => r["hint"] = json!("not checked: the call's time limit (timeout_s) had passed. Retry with a longer time limit"),
         Evidence::Unsolved(e) => {
             r["unavailable"] = json!(e.message);
             if let Some(h) = &e.hint {
@@ -434,8 +459,8 @@ fn left_fields(r: &mut J, s: &crate::motion::Stepped, all: &[String]) {
             let others = o.get("param_spans").and_then(J::as_object).is_some_and(|p| p.keys().any(|k| k != "t"));
             let at = if others { "one moment and value of the ranged params" } else { "one moment" };
             hint = format!(
-                "measured only at the moments in motion.steps. A contact or overlap found at {at} says nothing of the others, so ranging t cannot prove it. \
-                 To prove it, claim what can hold at every moment (a clearance, disjoint, a value), or ask it at rest with why the motion can't change it"
+                "measured only at the moments in motion.steps. A contact found at {at} says nothing of the others, so this search left part of the span unproven. \
+                 To prove it, claim what can hold at every moment (a clearance, an overlap, disjoint, a value), or ask it at rest with why the motion can't change it"
             );
         } else if let Some(h) = inner.get("hint").or(inner.get("note")).and_then(J::as_str) {
             hint += &format!(" (motion.t_ranged): {h}");
@@ -456,6 +481,9 @@ pub fn motion_fields(r: &mut J, s: &crate::motion::Stepped) {
         o["how"] = json!("rigid");
     } else if s.ranged {
         o["how"] = json!("t ranged");
+        if m.steps > 0 {
+            o["intervals"] = json!(m.steps);
+        }
     } else {
         o["how"] = json!("measured");
         o["steps"] = json!(m.steps);

@@ -430,7 +430,17 @@ impl Tape {
     }
 
     pub(crate) fn at<V: Val>(&self, t: V) -> Vec<V> {
-        let mut v: Vec<V> = Vec::with_capacity(self.ops.len());
+        let mut buf = Vec::with_capacity(self.ops.len());
+        let mut out = Vec::with_capacity(self.roots.len());
+        self.eval_into(t, &mut buf, &mut out);
+        out
+    }
+
+    pub(crate) fn eval_into<V: Val>(&self, t: V, v: &mut Vec<V>, out: &mut Vec<V>) {
+        v.clear();
+        if v.capacity() < self.ops.len() {
+            v.reserve(self.ops.len() - v.capacity());
+        }
         for op in &self.ops {
             let x = match *op {
                 Op::K(c) => V::k(c),
@@ -440,11 +450,12 @@ impl Tape {
             };
             v.push(x);
         }
-        self.roots.iter().map(|&r| v[r]).collect()
+        out.clear();
+        out.extend(self.roots.iter().map(|&r| v[r]));
     }
 }
 
-pub(crate) fn reach(holds: impl Fn(I) -> bool, t0: f64, t1: f64) -> (f64, f64) {
+pub(crate) fn reach(mut holds: impl FnMut(I) -> bool, t0: f64, t1: f64) -> (f64, f64) {
     let part = |a: f64, b: f64| I::new(a.min(b), a.max(b));
     let (mut upto, mut fail) = (t0, t1);
     let mut todo = vec![(t0, t1)];

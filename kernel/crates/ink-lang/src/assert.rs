@@ -120,7 +120,11 @@ impl Doc {
         );
         let (head, a) = c.head_args().ok_or_else(|| self.err_hint(c, "a claim must be a list", Some(usage.clone())))?;
         let env = &mut Vec::new();
-        let bad = |d: &Doc| d.err_hint(c, format!("malformed claim '{head}'"), Some(usage.clone()));
+        let bad = |d: &Doc| {
+            // The hint writes the author's own expressions into a claim: one calling what is no function here is named, not offered back.
+            let uncalled = a.iter().find(|e| e.head_args().is_some_and(|(h, _)| !d.calls(h)));
+            d.err_hint(c, format!("malformed claim '{head}'"), Some(claim_hint(head, a, uncalled, &usage, &d.registry.metrics())))
+        };
         const BOUND: &str = "a claim's bound must be a number (constants and params), not a field of x y z or t";
         Ok(match (head, a) {
             ("empty", [f]) => match self.eval(f, env)? {
@@ -142,7 +146,7 @@ impl Doc {
                     self.one_said("value", &[value.clone(), bound.clone()], c)?;
                 }
                 let f = self.as_field(value, f)?;
-                if self.g.depends_on(f, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
+                if self.g.depends_on_spatial(f) {
                     return Err(self.err(c, "value claims take numbers (params, t), not fields of x y z"));
                 }
                 let cmp = self.cmp_of(op)?;
@@ -180,7 +184,8 @@ impl Doc {
                 let below = self.g.bin_real(BinOp::Sub, f, lo);
                 let above = self.g.bin_real(BinOp::Sub, hi, f);
                 let violation = self.g.min(below, above);
-                Claim::Range(self.g.max(region, violation))
+                // The region is kept: the claim reads its violation only inside it.
+                Claim::Range(self.g.max(region, violation), region)
             }
             ("volume", [f, op, v]) => {
                 let f = self.field(f, env)?;
@@ -269,7 +274,7 @@ impl Doc {
         if let Some(v) = self.g.as_const(f) {
             return Some(v);
         }
-        if self.g.depends_on(f, |v| matches!(v, Var::X | Var::Y | Var::Z | Var::T)) {
+        if self.g.depends_on_spatial_or_t(f) {
             return None;
         }
         Some(self.load_eval(f))
@@ -379,5 +384,61 @@ impl Doc {
             }
             _ => return Err(self.err(op, "comparison must be one of < <= > >=")),
         })
+    }
+}
+
+/// What a malformed claim headed `head` should have been: the comparison inside its claim,
+/// that claim's own usage, or the nearest claim, before every claim.
+fn claim_hint(head: &str, a: &[Sexp], uncalled: Option<&Sexp>, usage: &str, metrics: &str) -> String {
+    const CLAIMS: [&str; 12] = ["empty", "disjoint", "subset", "within", "clearance", "touches", "range", "volume", "value", "overlaps", "integral", "mean"];
+    fn compared<'e>(e: &'e Sexp, metrics: &str) -> Option<(&'e str, &'e [Sexp])> {
+        e.head_args().filter(|(h, _)| ["volume", "integral", "mean"].contains(h) || metrics.split(' ').any(|m| m == *h))
+    }
+    let compared = |e| compared(e, metrics);
+    if let Some(i) = ["<", "<=", ">", ">="].iter().position(|op| *op == head) {
+        let [lhs, rhs] = a else { return usage.to_string() };
+        // (> 10 (volume b)) is (volume b < 10).
+        let (lhs, rhs, op) = if compared(lhs).is_none() && compared(rhs).is_some() { (rhs, lhs, [">", ">=", "<", "<="][i]) } else { (lhs, rhs, head) };
+        return match compared(lhs) {
+            Some((h, args)) => {
+                let args: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+                format!("the comparison goes inside the claim: ({h} {} {op} {rhs})", args.join(" "))
+            }
+            None => match uncalled {
+                Some(e) => {
+                    // (< 400g (mass strut)) bounds the mass from below: its comparison is read from the mass's side.
+                    let (op, bound) = if std::ptr::eq(e, rhs) { ([">", ">=", "<", "<="][i], lhs) } else { (op, rhs) };
+                    let (called, of) = e.head_args().expect("a call");
+                    let mass = match of {
+                        [of] if called == "mass" => format!(". A mass is density's integral, in g: (integral {of} (attr density) {op} {bound})"),
+                        _ => String::new(),
+                    };
+                    format!("a number's claim is (value EXPR {op} v), but '{called}' in {e} is no function here{mass}")
+                }
+                None => format!("a number's claim is (value EXPR {op} v): (value {lhs} {op} {rhs})"),
+            },
+        };
+    }
+    let own = |head: &str| {
+        let (i, _) = usage.match_indices(&format!("({head} ")).next()?;
+        let rest = &usage[i..];
+        let mut depth = 0;
+        let end = rest.char_indices().find(|&(_, ch)| {
+            depth += match ch {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        Some(format!("usage: {}", &rest[..end.map_or(rest.len(), |(j, _)| j + 1)]))
+    };
+    if CLAIMS.contains(&head) {
+        return own(head).unwrap_or_else(|| usage.to_string());
+    }
+    let near = crate::words::near(head, CLAIMS.into_iter().chain(metrics.split(' ').filter(|m| !m.is_empty()))).into_iter().next();
+    match near {
+        Some(n) => format!("did you mean '{n}'? {}", own(n).unwrap_or_else(|| format!("its metrics: {metrics}"))),
+        None => usage.to_string(),
     }
 }

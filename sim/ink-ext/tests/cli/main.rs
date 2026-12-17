@@ -5,16 +5,18 @@ mod cache;
 mod common;
 mod docs;
 mod dynamics;
+mod flow;
 mod help;
 mod models;
 mod receipt;
 mod require;
 mod studies;
 mod topology;
+mod units;
 mod withheld;
 
-pub const DOCS: &[&str] = &["README.md"];
-pub const REFERENCES: &[&str] = &["docs/SIM.md", "docs/DYNAMICS.md", "docs/TOPOLOGY.md"];
+pub const DOCS: &[&str] = &["README.md", "docs/START.md"];
+pub const REFERENCES: &[&str] = &["docs/SIM.md", "docs/DYNAMICS.md", "docs/TOPOLOGY.md", "docs/FLOW.md"];
 pub const QUICK_AT_LEAST: usize = 4;
 
 pub const SLOW: &[&str] = &[
@@ -29,8 +31,10 @@ pub const SLOW: &[&str] = &[
     "benchmarks/15-",
     "benchmarks/21-",
     "benchmarks/25-",
+    "benchmarks/27-",
     "benchmarks/28-",
     "benchmarks/30-",
+    "benchmarks/38-",
 ];
 
 // Exceeds 16 GiB job limit cold (~18 GiB on 5M cells); run alone.

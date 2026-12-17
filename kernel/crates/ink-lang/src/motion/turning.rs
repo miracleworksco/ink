@@ -1,15 +1,5 @@
 use super::*;
 
-pub(super) const DRIVE: &str = "searched over one period of the drive every read of t passes through (each shape turned with it repeating by its own turn symmetry): that period's angles stand for every moment";
-
-pub(super) struct Drive {
-    pub(super) node: u32,
-    pub(super) window: (f64, f64),
-    pub(super) slack: f64,
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(super) travel: f64,
-}
-
 pub(crate) struct DriveWitness {
     pub node: u32,
     pub k: u32,
@@ -121,400 +111,255 @@ fn invert_drive<T>(tape: &Tape, mut ctx: Ctx, span: (f64, f64), target: f64, mut
     None
 }
 
-fn xy_radius(lo: V3, hi: V3) -> f64 {
-    lo[0].abs().max(hi[0].abs()).hypot(lo[1].abs().max(hi[1].abs())).next_up()
+/// What is worked out of a claim's fields before it is asked (a drive's period, a
+/// shape's turn symmetry, a field written again), worked out with every param
+/// the claim will range over a band (`claims::banded_reads`) ranged over it,
+/// and told which: at the one number written it would hold of that number
+/// alone. None where a band has no finite bounds.
+pub(super) fn over_bands<R>(v: &mut ModelView, roots: &[u32], f: impl FnOnce(&mut ModelView, &[u32]) -> Option<R>) -> Option<R> {
+    let banded = claims::banded_reads(v, roots);
+    if banded.is_empty() {
+        return f(v, &[]);
+    }
+    if !banded.iter().all(|b| b.1.is_finite()) {
+        return None;
+    }
+    let spans: Vec<(u32, (f64, f64))> = banded
+        .iter()
+        .map(|&(k, w)| {
+            let b = interval::add_o(interval::I::point(v.ctx.params[k]), interval::I::new(-w, w));
+            (k as u32, (b.lo, b.hi))
+        })
+        .collect();
+    let ks: Vec<u32> = spans.iter().map(|s| s.0).collect();
+    let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() };
+    v.at_point(over, |v| f(v, &ks))
 }
 
-pub(super) fn drive(v: &mut ModelView, roots: &[u32], span: (f64, f64), k: u32) -> Option<Drive> {
-    use ink_core::symmetry::{Order, turn_symmetry};
-    let tries = tries(v, roots, k)?;
+/// Re-express (rate * d) mod pitch using the remainder of d itself, which can
+/// share a period with another part on the same drive. All three scalar ranges
+/// are independent of space and model parameters.
+pub(super) fn folded_phase(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Option<(Claim, u32)> {
+    let roots = v.doc.claim_roots(claim);
+    let g = &mut v.doc.g;
+    let ctx = Ctx { t_span: Some(span), ..v.ctx.clone() };
+    let mut by = std::collections::HashMap::new();
+    let mut first = None;
+    let nodes = g.reachable(&roots);
+    for &n in &nodes {
+        let range = |n| ink_core::eval::eval_interval_scope(&Tape::new(g, n), &ctx, [interval::I::point(0.0); 3], None);
+        // A guarded phase may use the folded branch only if the same branch is
+        // active throughout the original motion, including its endpoints.
+        if let Node::Select(c, yes, _) = g.nodes[n as usize]
+            && let Some(&phase) = by.get(&yes)
+            && !g.depends_on(c, |w| w != Var::T)
+            && range(c).hi < 0.0
+        {
+            by.insert(n, phase);
+            continue;
+        }
+        let Node::Bin(BinOp::Sub, a, m) = g.nodes[n as usize] else { continue };
+        let Node::Bin(BinOp::Mul, x, y) = g.nodes[m as usize] else { continue };
+        let Some((p, _)) = [(x, y), (y, x)].into_iter().find(|&(p, f)| {
+            let Node::Un(UnOp::Floor, q) = g.nodes[f as usize] else { return false };
+            matches!(g.nodes[q as usize], Node::Bin(BinOp::Div, b, k) if b == a && k == p)
+        }) else {
+            continue;
+        };
+        let Node::Bin(BinOp::Mul, x, y) = g.nodes[a as usize] else { continue };
+        let Some((rate, d)) = [(x, y), (y, x)].into_iter().find(|&(r, d)| !g.depends_on(r, |_| true) && g.depends_on_t(d)) else { continue };
+        if g.depends_on(p, |_| true) || g.depends_on(d, |w| w != Var::T) {
+            continue;
+        }
+        let (pitch, rate_range, travel) = (range(p), range(rate), range(d));
+        let period = (pitch.lo / rate_range.mid()).round();
+        let full_product = interval::mul_up(travel.hi, rate_range.hi);
+        use ink_core::period::exact_integer_remainder;
+        if !(travel.lo < travel.hi
+            && rate_range.lo > 0.0
+            && pitch.lo == pitch.hi
+            && exact_integer_remainder(travel, period)
+            && exact_integer_remainder(interval::I::new(0.0, full_product), pitch.lo))
+        {
+            continue;
+        }
+
+        // For d = n*period + r, the full product less n*pitch differs from
+        // rate*r by n*(rate*period - pitch), plus rounding of both products.
+        // Enclose this BEFORE the outer floor so either side of a seam is kept.
+        let ideal = interval::bin(BinOp::Div, pitch, interval::I::point(period)).0;
+        let mismatch = interval::mag(interval::bin(BinOp::Sub, rate_range, ideal).0);
+        let rounding = interval::add_up(interval::mul_up(full_product, 4.0 * f64::EPSILON), f64::MIN_POSITIVE);
+        let error = interval::add_up(rounding, interval::mul_up(travel.hi, mismatch)).max(1e-100);
+        if !(error < 0.25 * pitch.lo) {
+            continue;
+        }
+        let wrap = |g: &mut ink_core::graph::Graph, a, p| {
+            let q = g.bin(BinOp::Div, a, p);
+            let f = g.un(UnOp::Floor, q);
+            let m = g.mul(p, f);
+            g.sub(a, m)
+        };
+        let period = g.constant(period);
+        let r = wrap(g, d, period);
+        let scaled = g.mul(rate, r);
+        let id = ink_core::graph::Fingerprint::default().str("folded phase").word(n as u64).f64(error).value() as u64;
+        let noise = g.within(-error, error, 0.0, id);
+        let enclosed = g.add(scaled, noise);
+        by.insert(n, wrap(g, enclosed, p));
+        first.get_or_insert(d);
+    }
+    let drive = first?;
+    // At each moment one error value covers the whole spatial field.
+    // A time derivative would also need the rate of that error.
+    if nodes.iter().any(|&n| matches!(g.nodes[n as usize], Node::Deriv(_, _, 3))) {
+        return None;
+    }
+    Some((with_nodes(claim, &mut |n| g.replace(n, &by))?, drive))
+}
+
+/// The claim asked of each turning shape's cover in its place, and each cover as
+/// placed with the symmetry a search charges it (for `ModelView::covers`), where
+/// one has a fold that overruns the circle (`ink_core::symmetry::cover`). None
+/// where none has, or the claim is not one a larger solid makes harder (disjoint,
+/// a clearance over 0), or reads a covered shape where its slack is not the
+/// claim's (`slack_read`). Its yes is the claim's; its no is the cover's alone.
+///
+/// The cover is worked out at the values the shape's fixed params have, and read
+/// on in the shape as written: it reads every param the shape does (a solve's,
+/// which may move with t, as well), and is the same cover at those values. The
+/// fold's pitch as the claim reads it, in reals, is held to the cover's slack.
+pub(super) fn covered(v: &mut ModelView, claim: &Claim) -> Option<(Claim, Vec<(u32, ink_core::symmetry::Symmetry)>)> {
+    use ink_core::symmetry::{Order, cover, folds, read_on, turn_symmetry};
+    let (a, b) = match *claim {
+        Claim::Disjoint(a, b) => (a, b),
+        Claim::Clearance(a, b, gap) if gap > 0.0 => (a, b),
+        _ => return None,
+    };
+    let reached: std::collections::HashSet<u32> = v.doc.g.reachable(&[a, b]).into_iter().collect();
     let g = &v.doc.g;
-    let reached: std::collections::HashSet<u32> = g.reachable(roots).into_iter().collect();
-    let moving = |n: u32| g.depends_on(n, |x| x == Var::T);
-    let placed: Vec<(u32, crate::Placed)> = v
+    let turning: Vec<(u32, crate::Placed)> = v
         .doc
         .placements()
         .into_iter()
-        .filter(|(w, p)| reached.contains(w) && p.at.r.iter().flatten().chain(&p.at.t).any(|&n| moving(n)) && !g.depends_on(p.shape, |x| x == Var::T))
+        .filter(|(w, p)| reached.contains(w) && p.at.r.iter().flatten().chain(&p.at.t).any(|&n| g.depends_on_t(n)) && !g.depends_on_t(p.shape))
         .collect();
-    let mut shapes = Vec::new();
-    for (w, p) in placed {
-        if ink_kernel::stop::reached() {
+    let (mut by, mut covers) = (std::collections::HashMap::new(), Vec::new());
+    for (w, p) in turning {
+        let fixed = fixed_params(v, p.shape);
+        if turn_symmetry(&v.doc.g, fixed).order != Order::Of(1) {
+            continue;
+        }
+        let Some(c) = cover(&mut v.doc.g, fixed) else { continue };
+        let Order::Of(n) = c.symmetry.order else { continue };
+        // The shape's folds as written that are the cover's at the fixed values.
+        let read: Vec<(u32, Option<u32>)> = folds(&v.doc.g, p.shape).into_iter().filter(|f| c.folds.contains(&fixed_params(v, f.0))).map(|f| (f.0, f.2)).collect();
+        let other = read_on(&mut v.doc.g, p.shape, &read.iter().map(|f| f.0).collect::<Vec<_>>(), c.by);
+        if fixed_params(v, other) != c.other {
+            continue;
+        }
+        // Each fold turned 2 pi / n reads within |n P - 2 pi| + (2 pi - TAU) of a point
+        // of the cover, under the 2 slack charged: P as read, at the params' values.
+        let charged = 2.0 * c.symmetry.slack;
+        let held = read.iter().all(|&(_, pitch)| {
+            let at = interval::I::point(0.0);
+            let pitch = pitch.map_or(interval::I::point(1.0), |q| ink_core::eval::eval_interval(&Tape::new(&v.doc.g, q), &v.ctx, [at; 3], None));
+            let pitch = interval::un(UnOp::Abs, pitch);
+            let turns = interval::mul_o(interval::I::point(n as f64), pitch);
+            let off = interval::mag(interval::bin(BinOp::Sub, turns, interval::I::new(std::f64::consts::TAU, std::f64::consts::TAU.next_up())).0);
+            interval::add_up(off, 2.5e-16) <= charged
+        });
+        if !held {
+            continue;
+        }
+        if !slack_read(&v.doc.g, claim, &[a, b], w) {
             return None;
         }
-        let sym = turn_symmetry(&v.doc.g, p.shape);
-        if sym.order != Order::Of(1) {
-            shapes.push((w, p, sym));
-        }
+        let s = v.doc.g.min(p.shape, other);
+        let crate::Value::Field(world, _) = v.doc.to_world(&crate::Value::Field(s, None), &p.at) else { continue };
+        // In w's place the cover takes on what w reads over the motion, under a name
+        // no shape the claim was written with has: the same shape written out, or
+        // rewritten into it, is no cover. Placed as the cover, so a search knows it.
+        let name = cover_name(v, &reached);
+        let world = v.doc.g.tag(&name, world);
+        v.doc.record_placed(world, s, &p.at);
+        by.insert(w, world);
+        covers.push((world, c.symmetry));
     }
+    if by.is_empty() {
+        return None;
+    }
+    let (a, b) = (v.doc.g.replace(a, &by), v.doc.g.replace(b, &by));
+    let asked = match *claim {
+        Claim::Clearance(_, _, gap) => Claim::Clearance(a, b, gap),
+        _ => Claim::Disjoint(a, b),
+    };
+    Some((asked, covers))
+}
+
+/// The name every cover `covered` places is tagged with: reused while no node
+/// reachable from the current claim carries that tag, and freshly allocated
+/// unused in the graph if a later authored node ever reuses the cached name.
+fn cover_name(v: &mut ModelView, reached: &std::collections::HashSet<u32>) -> String {
     let g = &v.doc.g;
-    let every: Vec<(u32, crate::Placed)> = v.doc.placements().into_iter().filter(|(w, p)| reached.contains(w) && !g.depends_on(p.shape, |x| x == Var::T)).collect();
-    let every: Vec<(u32, crate::Placed, ink_core::symmetry::Symmetry)> = every.into_iter().map(|(w, p)| (w, p, turn_symmetry(&v.doc.g, p.shape))).collect();
-    for d in tries {
-        if ink_kernel::stop::reached() {
-            return None;
-        }
-        let found = through(v, roots, &shapes, d, span, k).or_else(|| carried_round(v, roots, &every, d, span, k));
-        if let Some(x) = found {
-            return (!ink_kernel::stop::reached()).then_some(x);
+    if let Some(name) = v.cover_tag.as_ref() {
+        let used_in_claim =
+            g.tag_names.iter().position(|n| n == name).is_some_and(|tid| reached.iter().any(|&id| matches!(g.nodes[id as usize], Node::Tag(t, _) if t as usize == tid)));
+        if !used_in_claim {
+            return name.clone();
         }
     }
-    None
+    let fresh = (0..).map(|i| format!("cover {i}")).find(|n| !g.tag_names.contains(n)).expect("a name");
+    v.cover_tag = Some(fresh.clone());
+    fresh
 }
 
-struct DriveParam {
-    tn: u32,
-    by: std::collections::HashMap<u32, u32>,
-    range: interval::I,
-    ctx: Ctx,
-}
-
-fn drive_param(v: &mut ModelView, d: u32, span: (f64, f64), k: u32) -> Option<DriveParam> {
-    let tn = v.doc.g.var(Var::T);
-    let a = v.doc.g.var(Var::Param(k));
-    let by: std::collections::HashMap<u32, u32> = [(d, a)].into();
-    let over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
-    let range = ink_core::eval::eval_interval_scope(&Tape::new(&v.doc.g, d), &over, [interval::I::point(0.0); 3], None);
-    if !(range.lo.is_finite() && range.hi.is_finite() && range.lo < range.hi) {
-        return None;
+/// Whether the claim may read w, placed, by a symmetry with slack s (a fold that
+/// falls short of the circle, a cover): each point of w turned lies within s of
+/// a point of w (of the cover) along its circle, each part of w by a turn of its
+/// own, the parts either side of a seam overlapping.
+///
+/// A clearance over 0 asks the distance between solids, and a union's is its
+/// members' least: w may be read through unions and names. Where it meets
+/// another, or is cut from one, what is left after the turn may lie anywhere:
+/// two blades each within their slack of a copy need not share one.
+///
+/// Disjoint (or empty) asks for a cube inside the solids. Every point of w turned
+/// has one of w (of the cover) within s that reads as it does, so a cube inside
+/// w turned is, s in from each face, inside w. Of a union of w and another, each
+/// member's turn is its own, and the two may part to open a slit through the
+/// cube: w only as it is, through names. No other claim reads w by a slack.
+pub(super) fn slack_read(g: &ink_core::graph::Graph, claim: &Claim, roots: &[u32], w: u32) -> bool {
+    match *claim {
+        Claim::Clearance(_, _, gap) if gap > 0.0 => read_through(g, roots, w, |n| matches!(n, Node::Bin(BinOp::Min, ..) | Node::Tag(..))),
+        Claim::Disjoint(..) | Claim::Empty(..) => read_through(g, roots, w, |n| matches!(n, Node::Tag(..))),
+        _ => false,
     }
-    let mut ctx = v.ctx.clone();
-    if ctx.params.len() <= k as usize {
-        ctx.params.resize(k as usize + 1, f64::NAN);
-    }
-    ctx.params[k as usize] = ink_core::eval::span_mid((range.lo, range.hi));
-    let ctx = ctx.with_band(k, (range.lo, range.hi));
-    Some(DriveParam { tn, by, range, ctx })
 }
 
-fn winding_rate(g: &ink_core::graph::Graph, a: Var, ctx: &Ctx, wound: &[(u32, i32)]) -> Option<Option<ink_core::period::Coef>> {
-    use ink_core::period::{Coef, form};
-    wound.iter().try_fold(None, |sum: Option<Coef>, &(n, m)| match form(&Tape::new(g, n), a, ctx)? {
-        None => Some(sum),
-        Some(c) => {
-            let c = c.times(m as i128)?;
-            match sum {
-                None => Some(Some(c)),
-                Some(s) => s.plus(c),
-            }
-        }
-    })
-}
-
-fn carried_round(v: &mut ModelView, roots: &[u32], placed: &[(u32, crate::Placed, ink_core::symmetry::Symmetry)], d: u32, span: (f64, f64), k: u32) -> Option<Drive> {
-    use ink_core::period::{Coef, Shown, period_kept};
-    use ink_core::symmetry::Order;
-    if placed.len() < 2 {
-        return None;
-    }
-    let DriveParam { tn, by, range, ctx } = drive_param(v, d, span, k)?;
-    let is_a = |x: Var| x == Var::Param(k);
-    let is_const = |g: &ink_core::graph::Graph, n: u32, x: f64| {
-        let i = ink_core::eval::eval_interval(&Tape::new(g, n), &ctx, [interval::I::point(0.0); 3], None);
-        i.lo == x && i.hi == x
+/// What node n reads: its children, and a corner's reach its corner's two ends.
+pub(super) fn node_reads(g: &ink_core::graph::Graph, n: u32) -> impl Iterator<Item = u32> {
+    let node = g.nodes[n as usize];
+    let (c, k) = node.children();
+    let corner = match node {
+        Node::CornerReach(ci, ..) => Some([g.corners[ci as usize].0, g.corners[ci as usize].1]),
+        _ => None,
     };
-    let mut each: Vec<(u32, ink_core::symmetry::Symmetry, Option<Coef>, [u32; 3], u32)> = Vec::new();
-    for &(w, p, sym) in placed {
-        if ink_kernel::stop::reached() {
-            return None;
-        }
-        let r = p.at.r.map(|row| row.map(|n| v.doc.g.replace(n, &by)));
-        let t = p.at.t.map(|n| v.doc.g.replace(n, &by));
-        let g = &v.doc.g;
-        if !(is_const(g, r[0][2], 0.0)
-            && is_const(g, r[1][2], 0.0)
-            && is_const(g, r[2][0], 0.0)
-            && is_const(g, r[2][1], 0.0)
-            && (is_const(g, r[2][2], 1.0) || is_const(g, r[2][2], -1.0)))
-        {
-            return None;
-        }
-        let moving = |n: u32| g.depends_on(n, is_a);
-        ink_kernel::rigid::own_turn(g, &r, &ctx, moving)?;
-        let turned = winding_rate(g, Var::Param(k), &ctx, &ink_kernel::rigid::carried(g, r[0][0], r[1][0], &ctx, moving)?)?;
-        each.push((w, sym, turned, t, p.shape));
-    }
-    let first = each[0].3;
-    let mut round: Option<Coef> = None;
-    for e in &each[1..] {
-        let off: Vec<u32> = (0..3).map(|j| v.doc.g.sub(e.3[j], first[j])).collect();
-        let off = ink_kernel::rigid::simplified(&mut v.doc.g, &off, &ctx).unwrap_or(off);
-        let g = &v.doc.g;
-        let moving = |n: u32| g.depends_on(n, is_a);
-        if moving(off[2]) {
-            return None;
-        }
-        if !moving(off[0]) && !moving(off[1]) {
-            if !(is_const(g, off[0], 0.0) && is_const(g, off[1], 0.0)) {
-                return None;
-            }
+    c.into_iter().take(k).chain(corner.into_iter().flatten())
+}
+
+/// Whether the roots read w only through nodes that `pass`.
+fn read_through(g: &ink_core::graph::Graph, roots: &[u32], w: u32, pass: impl Fn(Node) -> bool) -> bool {
+    // Reachable comes in node order, every node after what it reads.
+    let mut on = std::collections::HashSet::from([w]);
+    for n in g.reachable(roots) {
+        if n == w || !node_reads(g, n).any(|x| on.contains(&x)) {
             continue;
         }
-        let th = winding_rate(g, Var::Param(k), &ctx, &ink_kernel::rigid::carried(g, off[0], off[1], &ctx, moving)?)??;
-        if round.is_some_and(|r| r != th) {
-            return None;
+        if !pass(g.nodes[n as usize]) {
+            return false;
         }
-        round = Some(th);
+        on.insert(n);
     }
-    let round = round?;
-    let (mut map, mut kept, mut slack) = (by.clone(), Vec::new(), 0.0);
-    let mut kept_ctx = ctx.clone();
-    for (w, sym, turned, _, shape) in each {
-        let less = round.times(-1)?;
-        let own = match turned {
-            None => Some(less),
-            Some(c) => c.plus(less)?,
-        };
-        let coef = match (sym.order, own) {
-            (Order::Of(n), Some(c)) => Some(c.times(n as i128)?),
-            (Order::Of(_), None) | (Order::Every, _) => None,
-        };
-        if sym.slack > 0.0 {
-            let (lo, hi, _) = v.whole(shape).then(|| v.bounds(shape)).flatten()?;
-            slack = interval::add_up(slack, interval::mul_up(interval::mul_up(2.0, sym.slack), xy_radius(lo, hi)));
-        }
-        let kd = kept_ctx.params.len().max(v.doc.params.len()) as u32;
-        kept_ctx.params.resize(kd as usize + 1, 0.0);
-        kept_ctx = kept_ctx.with_band(kd, (0.0, 0.0));
-        map.insert(w, v.doc.g.var(Var::Param(kd)));
-        kept.push((Var::Param(kd), coef));
-    }
-    let tops: Vec<u32> = roots.iter().map(|&n| v.doc.g.replace(n, &map)).collect();
-    if v.doc.g.reachable(&tops).iter().any(|&n| n == tn || matches!(v.doc.g.nodes[n as usize], Node::Var(Var::X | Var::Y | Var::Z))) {
-        return None;
-    }
-    let tapes: Vec<Tape> = tops.iter().map(|&n| Tape::new(&v.doc.g, n)).collect();
-    let Shown::Base(b) = period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &kept)? else { return None };
-    Some(Drive { node: d, window: b.window((range.lo, range.hi))?, slack, travel: range.hi - range.lo })
-}
-
-pub(super) fn tries(v: &ModelView, roots: &[u32], k: u32) -> Option<Vec<u32>> {
-    let g = &v.doc.g;
-    let tn = g.nodes.iter().position(|n| matches!(n, Node::Var(Var::T)))? as u32;
-    let reach = g.reachable(roots);
-    // Params derived from `k` depend on time values directly, not a rewritten drive.
-    if reach.iter().any(|&n| matches!(g.nodes[n as usize], Node::Var(Var::Param(j)) if v.ctx.p_spans.is_derived(j) && v.ctx.p_spans.sources(j).contains(&k))) {
-        return None;
-    }
-    let (mut on_t, mut on_p) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    let mut ts: Vec<u32> = Vec::new();
-    for &n in &reach {
-        let (c, m) = g.nodes[n as usize].children();
-        let node = g.nodes[n as usize];
-        if n == tn || c[..m].iter().any(|a| on_t.contains(a)) {
-            on_t.insert(n);
-            ts.push(n);
-        }
-        if matches!(node, Node::Var(Var::X | Var::Y | Var::Z)) || c[..m].iter().any(|a| on_p.contains(a)) {
-            on_p.insert(n);
-        }
-    }
-    let at: std::collections::HashMap<u32, usize> = ts.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let first_root = roots.iter().filter_map(|r| at.get(r)).min().copied()?;
-    let mut over = vec![0i64; ts.len() + 1];
-    for (i, &n) in ts.iter().enumerate() {
-        let (c, m) = g.nodes[n as usize].children();
-        for a in &c[..m] {
-            if let Some(&j) = at.get(a)
-                && j + 1 < i
-            {
-                over[j + 1] += 1;
-                over[i] -= 1;
-            }
-        }
-    }
-    let mut covered = 0;
-    let mut chain: Vec<u32> = Vec::new();
-    for (i, &n) in ts.iter().enumerate().take(first_root + 1) {
-        covered += over[i];
-        if on_p.contains(&n) {
-            break;
-        }
-        if covered == 0 {
-            chain.push(n);
-        }
-    }
-    #[derive(Clone, Copy, PartialEq)]
-    enum Read {
-        Lin,
-        Kept,
-        Other,
-    }
-    let read_of = |n: u32, read: &std::collections::HashMap<u32, Read>| {
-        let (c, m) = g.nodes[n as usize].children();
-        let arg = |a: u32| if on_t.contains(&a) { read.get(&a).copied().unwrap_or(Read::Other) } else { Read::Kept };
-        let free = |a: u32| !on_t.contains(&a);
-        let args: Vec<Read> = c[..m].iter().map(|&a| arg(a)).collect();
-        if args.contains(&Read::Other) {
-            return Read::Other;
-        }
-        if !args.contains(&Read::Lin) {
-            return Read::Kept;
-        }
-        match g.nodes[n as usize] {
-            Node::Un(UnOp::Neg | UnOp::Rad | UnOp::Deg, _) | Node::Tag(..) | Node::Real(_) => Read::Lin,
-            Node::Un(UnOp::Sin | UnOp::Cos | UnOp::Tan, _) => Read::Kept,
-            Node::Bin(BinOp::Add | BinOp::Sub, a, b) if (arg(a) == Read::Lin || free(a)) && (arg(b) == Read::Lin || free(b)) => Read::Lin,
-            Node::Bin(BinOp::Mul, a, b) if free(a) || free(b) => Read::Lin,
-            Node::Bin(BinOp::Div, _, b) if free(b) => Read::Lin,
-            _ => Read::Other,
-        }
-    };
-    let last = *chain.last()?;
-    let mut read: std::collections::HashMap<u32, Read> = std::collections::HashMap::new();
-    let mut keeps: Vec<Read> = Vec::new();
-    let mut next = 1;
-    for &n in &ts[at[&chain[0]]..=at[&last]] {
-        if n == chain[0] {
-            read.insert(n, Read::Lin);
-            continue;
-        }
-        let r = read_of(n, &read);
-        if chain.get(next) == Some(&n) {
-            keeps.push(r);
-            read.insert(n, Read::Lin);
-            next += 1;
-        } else {
-            read.insert(n, r);
-        }
-    }
-    let mut proposed = vec![last];
-    for j in (0..keeps.len()).rev() {
-        match keeps[j] {
-            Read::Other => break,
-            Read::Kept => proposed.push(chain[j]),
-            Read::Lin => {}
-        }
-    }
-    let mut tries = vec![tn];
-    for d in proposed.into_iter().rev() {
-        if !tries.contains(&d) {
-            tries.push(d);
-        }
-    }
-    Some(tries)
-}
-
-fn through(v: &mut ModelView, roots: &[u32], shapes: &[(u32, crate::Placed, ink_core::symmetry::Symmetry)], d: u32, span: (f64, f64), k: u32) -> Option<Drive> {
-    use ink_core::period::{Shown, period_kept};
-    use ink_core::symmetry::Order;
-    let DriveParam { tn, by, range, ctx } = drive_param(v, d, span, k)?;
-    let mut kept_ctx = ctx.clone();
-    let (mut map, mut kept, mut also, mut slack) = (by.clone(), Vec::new(), Vec::new(), 0.0);
-    let mut rates: Vec<(f64, f64)> = Vec::new();
-    let is_a = |x: Var| x == Var::Param(k);
-    for &(w, p, sym) in shapes {
-        if ink_kernel::stop::reached() {
-            return None;
-        }
-        let r = p.at.r.map(|row| row.map(|n| v.doc.g.replace(n, &by)));
-        let g = &v.doc.g;
-        let Some(wound) = ink_kernel::rigid::own_turn(g, &r, &ctx, |n| g.depends_on(n, is_a)) else { continue };
-        let Some(rate) = winding_rate(g, Var::Param(k), &ctx, &wound) else { continue };
-        if let Some(c) = rate {
-            let reach = v.whole(p.shape).then(|| v.bounds(p.shape)).flatten().map_or(f64::INFINITY, |(lo, hi, _)| xy_radius(lo, hi));
-            let c = c.value();
-            rates.push((c.lo.abs().max(c.hi.abs()), reach));
-        }
-        let coef = match (sym.order, rate) {
-            (Order::Of(n), Some(c)) => match c.times(n as i128) {
-                Some(c) => Some(c),
-                None => continue,
-            },
-            _ => None,
-        };
-        let moved = match sym.slack > 0.0 {
-            false => 0.0,
-            true => {
-                let Some((lo, hi, _)) = v.whole(p.shape).then(|| v.bounds(p.shape)).flatten() else { continue };
-                interval::mul_up(interval::mul_up(2.0, sym.slack), xy_radius(lo, hi))
-            }
-        };
-        let kd = kept_ctx.params.len().max(v.doc.params.len()) as u32;
-        kept_ctx.params.resize(kd as usize + 1, 0.0);
-        kept_ctx = kept_ctx.with_band(kd, (0.0, 0.0));
-        let stand = v.doc.g.var(Var::Param(kd));
-        map.insert(w, stand);
-        kept.push((Var::Param(kd), coef));
-        let t = p.at.t.map(|n| v.doc.g.replace(n, &by));
-        also.extend(ink_kernel::rigid::simplified(&mut v.doc.g, &t, &ctx).unwrap_or(t.to_vec()));
-        slack = interval::add_up(slack, moved);
-    }
-    let tops: Vec<u32> = roots.iter().map(|&n| v.doc.g.replace(n, &map)).chain(also).collect();
-    if v.doc.g.reachable(&tops).contains(&tn) {
-        return None;
-    }
-    let tapes: Vec<Tape> = tops.iter().map(|&n| Tape::new(&v.doc.g, n)).collect();
-    let Shown::Base(b) = period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &kept)? else { return None };
-    if let Some(window) = b.window((range.lo, range.hi)) {
-        return Some(Drive { node: d, window, slack, travel: range.hi - range.lo });
-    }
-    let none: Vec<(Var, Option<ink_core::period::Coef>)> = kept.iter().map(|k| (k.0, None)).collect();
-    let (Shown::Base(turns), Shown::Base(rest)) =
-        (period_kept(&[], Var::Param(k), &kept_ctx, &kept)?, period_kept(&tapes.iter().collect::<Vec<_>>(), Var::Param(k), &kept_ctx, &none)?)
-    else {
-        return None;
-    };
-    nearly(turns.shift(), rest.shift(), (range.lo, range.hi)).map(|(window, off)| {
-        let moved = rates.iter().fold(0.0, |sum, &(rate, reach)| interval::add_up(sum, interval::mul_up(interval::mul_up(2.0, interval::mul_up(off, rate)), reach)));
-        Drive { node: d, window, slack: interval::add_up(slack, moved), travel: range.hi - range.lo }
-    })
-}
-
-// Match rational multiples i*turns ~= j*rest (within 1e-9) and bound cumulative drift `off` over `range`.
-fn nearly(turns: interval::I, rest: interval::I, range: (f64, f64)) -> Option<((f64, f64), f64)> {
-    const NEARLY: u32 = 64;
-    if !(turns.lo > 0.0 && rest.lo > 0.0 && turns.hi.is_finite() && rest.hi.is_finite()) {
-        return None;
-    }
-    let (i, apart) = (1..=NEARLY)
-        .flat_map(|i| (1..=NEARLY).map(move |j| (i, j)))
-        .map(|(i, j)| {
-            let (a, b) = (interval::mul_o(interval::I::point(i as f64), turns), interval::mul_o(interval::I::point(j as f64), rest));
-            (i, (a.hi - b.lo).abs().max((b.hi - a.lo).abs()).next_up())
-        })
-        .find(|&(i, apart)| apart <= 1e-9 * i as f64 * turns.lo)?;
-    let period = interval::mul_up(i as f64, turns.hi);
-    let whole = ((range.1 - range.0) / (i as f64 * turns.lo)).ceil() + 1.0;
-    let off = interval::mul_up(whole, apart);
-    let end = interval::add_up(interval::add_up(range.0, period), interval::mul_up(2.0, off));
-    (off.is_finite() && end < range.1).then_some(((range.0, end), off))
-}
-
-// Past 2^PARAM_SPLITS body sizes, even the finest t-subdivision sweeps over more than one body size.
-const FAR: f64 = (1u32 << ink_kernel::scope::PARAM_SPLITS) as f64;
-
-pub(super) fn sweeps_far(v: &mut ModelView, roots: &[u32], span: (f64, f64)) -> Option<String> {
-    let (travel, own) = sweeps(v, roots, span, FAR)?;
-    Some(format!(
-        "a body it reads travels {travel:.1} over the span, over {FAR} times its size ({own:.2}). Even the finest pieces of t would sweep it by more than its size, so t ranged was not tried"
-    ))
-}
-
-pub(super) fn sweeps(v: &mut ModelView, roots: &[u32], span: (f64, f64), far: f64) -> Option<(f64, f64)> {
-    let within: Vec<u32> = v.doc.g.reachable(roots).into_iter().filter(|n| v.doc.placed.contains_key(n)).collect();
-    let placed: Vec<(u32, Xf)> =
-        within.iter().filter(|&&n| !within.iter().any(|&o| o != n && v.doc.g.reachable(&[o]).contains(&n))).filter_map(|n| v.doc.placed.get(n).map(|p| (p.shape, p.at))).collect();
-    let size = |(lo, hi): (V3, V3)| (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
-    for (shape, at) in placed {
-        if !claims::reads_t(v, &at.r.iter().flatten().chain(&at.t).copied().collect::<Vec<u32>>()) {
-            continue;
-        }
-        let local = match claims::reads_t(v, &[shape]) {
-            false => v.whole(shape).then(|| v.bounds(shape)).flatten(),
-            true => {
-                let over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() };
-                v.at_point(over, |v| v.whole(shape).then(|| v.bounds(shape)).flatten())
-            }
-        };
-        let Some((lo, hi, _)) = local else { continue };
-        let Some(iso) = Isometry::over(&v.doc.g, &at.r, &at.t, &Ctx { t_span: Some(span), ..v.ctx.clone() }) else { continue };
-        let Some(pieces) = swept(&v.doc.g, &v.ctx, &Sweep::from(&iso), (lo, hi), span, false) else { continue };
-        let hull = pieces.iter().map(|p| p.1).reduce(ink_core::v3::box_union).expect("pieces");
-        let (own, travel) = (size((lo, hi)), size(hull));
-        if own > 0.0 && travel > far * own {
-            return Some((travel, own));
-        }
-    }
-    None
+    true
 }

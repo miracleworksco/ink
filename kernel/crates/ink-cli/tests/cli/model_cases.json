@@ -1,0 +1,18 @@
+[
+  {"why": "holds", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": ["kernel", "sim", "catalog"]},
+  {"why": "bad count", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 2}, "accept": []},
+  {"why": "zero count", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1, "no": 0}, "accept": ["kernel", "sim"]},
+  {"why": "missing", "rows": [], "counts": {}, "accept": []},
+  {"why": "duplicate", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}, {"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 2}, "accept": []},
+  {"why": "extra", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}, {"name": "extra", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 2}, "accept": []},
+  {"why": "status-less rating", "rows": [{"name": "fit", "verdict": "yes"}], "counts": {"yes": 1}, "accept": ["sim", "catalog"]},
+  {"why": "wrong status", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": [], "text": "; expect-status: fit fails"},
+  {"why": "declared estimate", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": null}], "counts": {"yes": 1}, "accept": ["kernel", "sim", "catalog"], "text": "; expect-status: fit holds estimate"},
+  {"why": "estimate disagrees", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": null}], "counts": {"yes": 1}, "accept": [], "text": "; expect-status: fit holds"},
+  {"why": "absent declaration target", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": [], "text": "; expect-status: absent holds"},
+  {"why": "warning prefix", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": ["kernel", "sim", "catalog"], "text": "; expect-warning: note", "warning": "note here"},
+  {"why": "warning substring", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": ["kernel"], "text": "; expect-warning: here", "warning": "note here"},
+  {"why": "normalized root", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": ["kernel", "sim"], "text": "; expect-warning: note", "warning": "$ROOT/note here"},
+  {"why": "undeclared warning", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": [], "warning": "note here"},
+  {"why": "missing warning", "rows": [{"name": "fit", "verdict": "yes", "status": "holds", "accuracy": 0}], "counts": {"yes": 1}, "accept": [], "text": "; expect-warning: here"}
+]

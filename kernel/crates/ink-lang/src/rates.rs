@@ -19,7 +19,7 @@ impl Doc {
     fn speed(&mut self, drive: NodeId, read: &[NodeId]) -> NodeId {
         let partial = self.g.diff(drive, Var::T);
         let rate = self.through_solves(drive, Var::T, partial);
-        let rate = if self.g.depends_on(drive, |v| v == Var::T) || self.solves_read(&[drive]).iter().any(|&i| self.solves[i].on_t) { self.g.mark_speed(rate, read) } else { rate };
+        let rate = if self.g.depends_on_t(drive) || self.solves_read(&[drive]).iter().any(|&i| self.solves[i].on_t) { self.g.mark_speed(rate, read) } else { rate };
         crate::estimate::keep_conditions(self, drive, rate)
     }
 

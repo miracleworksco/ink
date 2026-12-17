@@ -11,16 +11,57 @@ pub const STRESS_OVER_READ: f64 = 0.04;
 /// Under its read: bonded interfaces read up to 8.2% under (a 0.189 mm bonded ring); 1.2x that.
 pub const STRESS_UNDER_READ: f64 = 0.10;
 
+/// How a peak stress was recovered from its solve's field. It, not its read error's wording, decides
+/// the order its grids converge at (`Study::metric_grid_error`); `how` only says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StressRecovery {
+    /// The cell's own trilinear gradient: a derivative of the displacement, order 1.
+    Cell,
+    /// A well-conditioned 10-term quadratic Zienkiewicz-Zhu patch over superconvergent centroids
+    /// on curved cut cells: order 2.
+    Patch,
+}
+
+impl StressRecovery {
+    pub const ALL: [StressRecovery; 2] = [StressRecovery::Cell, StressRecovery::Patch];
+
+    pub fn order(self) -> f64 {
+        match self {
+            StressRecovery::Cell => 1.0,
+            StressRecovery::Patch => 2.0,
+        }
+    }
+
+    /// The read error's explanation, for display only.
+    pub fn how(self) -> &'static str {
+        match self {
+            StressRecovery::Cell => {
+                "a peak stress may lie over its read by 22% over the cells its peak's radius spans (at least 4%), and under it by 10%, beyond its grid error: twice and 1.2 times the worst of 150 reads with known answers; over, of the most its solve's field reaches on the surface between its reads where that is more"
+            }
+            StressRecovery::Patch => {
+                "a peak stress (patch-recovered on curved cut cells) may lie over its read by 22% over the cells its peak's radius spans (at least 4%), and under it by 10%, beyond its grid error: twice and 1.2 times the worst of 150 reads with known answers; over, of the most its solve's field reaches on the surface between its reads where that is more"
+            }
+        }
+    }
+
+    /// The recovery a stress read error was made by (`stress_read`): matched whole against each
+    /// recovery's own explanation, never by a phrase in it, so rewording one moves both sides at
+    /// once. `ReadError` is the kernel's and carries no field of the sim's to say it.
+    pub fn of(read: &crate::lang::ReadError) -> Option<StressRecovery> {
+        StressRecovery::ALL.into_iter().find(|r| r.how() == read.how)
+    }
+}
+
 /// The read error of a peak stress, or a safety factor (inverted), its radius spanning `cells`
 /// and the field reaching `climbed` times the read between surface reads (`climbed_scalar`): a
 /// convex edge oblique to the cells is read inside it (a bar turned 37 degrees read 4% low on
 /// every grid). Both are clamped finite (cells to `RESOLVED_RADIUS_CELLS`, climb to at least 1):
 /// an unbounded allowance at a crease would let the excluded support-margin stress answer instead.
-fn stress_read(metric: &str, cells: f64, climbed: f64) -> Option<crate::lang::ReadError> {
+pub(super) fn stress_read(metric: &str, cells: f64, climbed: f64, recovery: StressRecovery) -> Option<crate::lang::ReadError> {
     let cells = cells.max(RESOLVED_RADIUS_CELLS);
     let climbed = if climbed.is_finite() { climbed.max(1.0) } else { 1.0 };
     let (over, under) = ((1.0 + STRESS_OVER_READ.max(STRESS_OVER_READ_CELLS / cells)) * climbed - 1.0, STRESS_UNDER_READ);
-    let how = "a peak stress may lie over its read by 22% over the cells its peak's radius spans (at least 4%), and under it by 10%, beyond its grid error: twice and 1.2 times the worst of 150 reads with known answers; over, of the most its solve's field reaches on the surface between its reads where that is more";
+    let how = recovery.how();
     match metric {
         "max-stress" => Some(crate::lang::ReadError { below: Some(under), above: Some(over), proven: false, how }),
         "min-safety-factor" => Some(crate::lang::ReadError { below: Some(over / (1.0 + over)), above: Some(under / (1.0 - under)), proven: false, how }),
@@ -222,9 +263,18 @@ impl SolvedStudy {
             unseen: curved
                 .or(sol.report.glued
                 .map(|(n, at, width)| {
-                    let what = if width > 0.0 { format!("a gap about {width} mm wide at {at:?}") } else { format!("a gap or hairline whose sides bounds do not show joined, at {at:?},") };
+                    // A claim's coarsest grid, four of its cells, must part it too (`parting_cell`).
+                    let part = ink_fem::parting_cell(width, sol.h);
+                    let (what, fix) = if part > 0.0 {
+                        let res = ink_fem::sig_down(part / 4.0);
+                        (format!("a gap about {width} mm wide at {at:?}"), format!("to part it, refine to (res {res}) or finer (its coarsest grid, four times as coarse, then parts it), or close the gap in the model"))
+                    } else if width > 0.0 {
+                        (format!("a gap about {width} mm wide at {at:?}, within the step its width is read on,"), "close the gap in the model, or widen it: no cells are sure to part it".into())
+                    } else {
+                        (format!("a gap or hairline whose sides bounds do not show joined, at {at:?},"), "join the pieces with overlapping material, or open the gap".into())
+                    };
                     format!(
-                        "{what} that its {} glue shut ({n} cells hold material on both sides of air too thin for their samples to part): it solved the part with the gap filled",
+                        "{what} that its {} glue shut ({n} cells hold material on both sides of air too thin for their samples to part): it solved the part with the gap filled; {fix}",
                         cells()
                     )
                 })
@@ -251,7 +301,12 @@ impl SolvedStudy {
             }),
             unbounded,
             extent,
-            read_error: stress_read(metric, peak_surface.map_or(f64::INFINITY, |(_, (r, h))| r / h), if stress_metric { self.climbed(metric) } else { 1.0 })
+            read_error: stress_read(
+                metric,
+                peak_surface.map_or(f64::INFINITY, |(_, (r, h))| r / h),
+                if stress_metric { self.climbed(metric) } else { 1.0 },
+                if stress_metric && at.is_some_and(|p| sol.peak_uses_quadratic_spr(p)) { StressRecovery::Patch } else { StressRecovery::Cell },
+            )
                 .or_else(|| band.is_none().then(|| {
                     // Precision is derived for nodal fields only; others fall back to the residual.
                     if matches!(metric, "max-displacement" | "max-temperature") {

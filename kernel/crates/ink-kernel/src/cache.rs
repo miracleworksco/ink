@@ -5,15 +5,32 @@ use ink_core::tape::{Names, Tape};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn dir(kind: &str) -> Option<PathBuf> {
-    if std::env::var_os("INK_NO_CACHE").is_some() {
-        return None;
+/// The directory diagnosed by `ink doctor`. INK_CACHE_DIR names the cache
+/// itself, while platform cache locations are shared by many applications.
+pub fn root() -> PathBuf {
+    let var = |key: &str| std::env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+    if let Some(dir) = var("INK_CACHE_DIR") {
+        return dir;
     }
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("ink").join(kind))
+    if cfg!(windows)
+        && let Some(dir) = var("LOCALAPPDATA")
+    {
+        return dir.join("ink").join("cache");
+    }
+    if let Some(dir) = var("XDG_CACHE_HOME") {
+        return dir.join("ink");
+    }
+    if let Some(home) = var("HOME").or_else(|| var("USERPROFILE")) {
+        return home.join(".cache").join("ink");
+    }
+    std::env::temp_dir().join("ink-cache")
 }
 
-pub const SCHEMA: u64 = 2;
+fn dir(kind: &str) -> Option<PathBuf> {
+    enabled().then(|| root().join(kind))
+}
+
+pub const SCHEMA: u64 = 3;
 
 pub fn key(code: u128, inputs: u128) -> u128 {
     let mut fp = ink_core::graph::Fingerprint::default();
@@ -56,14 +73,45 @@ fn hash(bytes: &[u8]) -> u128 {
     fp.value()
 }
 
+fn checksum(bytes: &[u8]) -> [u8; 16] {
+    let mut fp = Fingerprint::default();
+    fp.word(bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &w in chunks {
+        fp.word(u64::from_le_bytes(w));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        fp.word(u64::from_le_bytes(tail));
+    }
+    fp.value().to_le_bytes()
+}
+
+fn encode(json: &[u8]) -> Vec<u8> {
+    let body = miniz_oxide::deflate::compress_to_vec(json, 3);
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(&checksum(&body));
+    out.extend_from_slice(&body);
+    out
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let (tag, body) = bytes.split_at_checked(16)?;
+    if checksum(body) != tag {
+        return None;
+    }
+    let json = miniz_oxide::inflate::decompress_to_vec(body).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
 pub fn load<T: serde::de::DeserializeOwned>(kind: &str, key: u128) -> Option<T> {
     let path = dir(kind)?.join(format!("{key:032x}.json.z"));
     let bytes = std::fs::read(&path).ok()?;
     if let Ok(f) = std::fs::File::options().append(true).open(&path) {
         _ = f.set_modified(std::time::SystemTime::now());
     }
-    let json = miniz_oxide::inflate::decompress_to_vec(&bytes).ok()?;
-    serde_json::from_slice(&json).ok()
+    decode(&bytes)
 }
 
 pub fn enabled() -> bool {
@@ -84,7 +132,7 @@ fn store_inner<T: serde::Serialize>(kind: &str, key: u128, value: &T, overwrite:
     }
     let Some(dir) = dir(kind) else { return };
     let Ok(json) = serde_json::to_vec(value) else { return };
-    let bytes = miniz_oxide::deflate::compress_to_vec(&json, 3);
+    let bytes = encode(&json);
     // Write then publish atomically so concurrent readers never see a partial file.
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     let tmp = dir.join(format!("{key:032x}.{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
@@ -131,11 +179,49 @@ pub static MISSES: AtomicUsize = AtomicUsize::new(0);
 pub static HITS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn served() {
-    HITS.fetch_add(1, Ordering::Relaxed);
+    Counts { hits: 1, misses: 0 }.accept();
 }
 
 thread_local! {
     static HERE: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    static AHEAD: std::cell::Cell<Option<Counts>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
+    hits: usize,
+    misses: usize,
+}
+
+impl Counts {
+    pub fn accept(self) {
+        count_here(self.misses);
+        if let Some(mut c) = AHEAD.get() {
+            c.hits += self.hits;
+            c.misses += self.misses;
+            AHEAD.set(Some(c));
+            return;
+        }
+        if self.hits > 0 {
+            HITS.fetch_add(self.hits, Ordering::Relaxed);
+        }
+        if self.misses > 0 {
+            MISSES.fetch_add(self.misses, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A speculative search can outlive its claim. Its runner has a private
+/// one-thread pool, so keep its counts here until the caller takes the answer.
+pub fn ahead<R>(run: impl FnOnce() -> R) -> (R, Counts) {
+    struct Restore(Option<Counts>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AHEAD.set(self.0);
+        }
+    }
+    let _restore = Restore(AHEAD.replace(Some(Counts::default())));
+    (run(), AHEAD.get().unwrap())
 }
 
 pub fn here() -> (usize, bool) {
@@ -149,8 +235,7 @@ pub fn count_here(n: usize) {
 }
 
 pub fn computed() {
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    HERE.set((HERE.get().0 + 1, false));
+    Counts { hits: 0, misses: 1 }.accept();
 }
 
 pub fn ask(code: u128, query: &str, inputs: impl FnOnce(&mut Fingerprint) -> bool) -> Option<u128> {
@@ -200,10 +285,6 @@ pub fn memo_region<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt:
 ) -> T {
     let (key, ctx) = ask_region(code, query, tapes, ctx, (lo, hi), inputs);
     answer(key, || compute(&ctx))
-}
-
-pub fn cached_region<T: serde::de::DeserializeOwned>(code: u128, query: &str, tapes: &[&Tape], ctx: &Ctx, (lo, hi): (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> Option<T> {
-    load(ANSWERS, ask_region(code, query, tapes, ctx, (lo, hi), inputs).0?)
 }
 
 pub fn ask_region(code: u128, query: &str, tapes: &[&Tape], ctx: &Ctx, region: (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> (Option<u128>, Ctx) {
@@ -258,14 +339,14 @@ pub fn question(fp: &mut Fingerprint, tapes: &[&Tape], ctx: &Ctx) -> Option<Name
 /// One pass prunes at a time (the lock): overlapping passes each deleting to the budget would empty the cache.
 fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
     use std::io::Write;
-    let Ok(mut f) = std::fs::File::options().create(true).append(true).open(root.join("written")) else { return };
+    let Ok(mut f) = std::fs::File::options().create(true).append(true).open(root.join(".ink-written")) else { return };
     let due = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.len() * 4096 > budget / 10);
     if f.write_all(&vec![0; wrote.div_ceil(4096) as usize]).is_err() || !due(&f) {
         return;
     }
     // Windows needs a writable handle to lock and truncate the counter.
     #[cfg(windows)]
-    let Ok(f) = std::fs::File::options().read(true).write(true).open(root.join("written")) else { return };
+    let Ok(f) = std::fs::File::options().read(true).write(true).open(root.join(".ink-written")) else { return };
     if f.try_lock().is_err() || !due(&f) {
         return;
     }
@@ -277,6 +358,8 @@ fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
         .filter_map(|k| std::fs::read_dir(k.path()).ok())
         .flatten()
         .flatten()
+        // An override may point at a shared mount. Leave unrelated files alone.
+        .filter(|e| e.file_name().as_encoded_bytes().strip_suffix(b".json.z").is_some_and(|k| k.len() == 32 && k.iter().all(u8::is_ascii_hexdigit)))
         .filter_map(|e| {
             let m = e.metadata().ok()?;
             #[cfg(unix)]
@@ -353,7 +436,7 @@ mod tests {
         std::fs::create_dir_all(&f.0).unwrap();
         let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
         for i in 0..64u64 {
-            let p = f.0.join(format!("{i:02}.json.z"));
+            let p = f.0.join(format!("{i:032x}.json.z"));
             std::fs::write(&p, [1; 4096]).unwrap();
             std::fs::File::options().append(true).open(&p).unwrap().set_modified(t0 + std::time::Duration::from_secs(i)).unwrap();
         }
@@ -361,16 +444,20 @@ mod tests {
         let old = f.1.join("reads");
         std::fs::create_dir_all(&old).unwrap();
         for i in 0..4u64 {
-            let p = old.join(format!("{i}.json.z"));
+            let p = old.join(format!("{i:032x}.json.z"));
             std::fs::write(&p, [1; 4096]).unwrap();
             std::fs::File::options().append(true).open(&p).unwrap().set_modified(t0 - std::time::Duration::from_secs(10)).unwrap();
         }
+        let other = f.1.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("keep.json.z"), [1; 4096]).unwrap();
         let budget = 16 * 4096;
         super::prune(&f.1, 1, budget);
         assert_eq!(left(), 64, "a block written is under a tenth of the budget");
         super::prune(&f.1, 1, budget);
         assert_eq!(left(), 14, "the oldest go");
-        assert!(f.0.join("63.json.z").exists() && !f.0.join("49.json.z").exists());
+        assert!(other.join("keep.json.z").exists());
+        assert!(f.0.join(format!("{:032x}.json.z", 63)).exists() && !f.0.join(format!("{:032x}.json.z", 49)).exists());
         assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0, "the other kind's, older, went first");
         super::prune(&f.1, 1, budget);
         assert_eq!(left(), 14, "the count starts again");
@@ -383,7 +470,7 @@ mod tests {
         std::fs::create_dir_all(&f.0).unwrap();
         let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
         for i in 0..516u64 {
-            let p = f.0.join(format!("{i:03}.json.z"));
+            let p = f.0.join(format!("{i:032x}.json.z"));
             std::fs::write(&p, vec![1; if i % 129 == 0 { 64 * 4096 } else { 4096 }]).unwrap();
             std::fs::File::options().append(true).open(&p).unwrap().set_modified(t0 + std::time::Duration::from_secs(i)).unwrap();
         }
@@ -598,5 +685,47 @@ mod tests {
         });
         assert!((0..workers).all(|_| waited.recv() == Ok(h)));
         assert_eq!(h, super::hash(&bytes));
+    }
+
+    #[test]
+    fn a_single_bit_flip_in_a_cached_entry_is_rejected() {
+        for value in [Some([0.0, 2.0, 3.0]), Some([1_419_222.0, 123_456_789.7, 141.0])] {
+            let json = serde_json::to_vec(&value).unwrap();
+            let bytes = super::encode(&json);
+            assert_eq!(super::decode::<Option<[f64; 3]>>(&bytes), Some(value));
+            for byte in 0..bytes.len() {
+                for bit in 0..8 {
+                    let mut flipped = bytes.clone();
+                    flipped[byte] ^= 1 << bit;
+                    assert_eq!(super::decode::<Option<[f64; 3]>>(&flipped), None, "bit flip at byte {byte} bit {bit} for {value:?} must be rejected");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutated_tape_metadata_changes_the_cache_key() {
+        use ink_core::eval::Ctx;
+        use ink_core::graph::{BinOp, Graph, UnOp, Var};
+        use ink_core::tape::Tape;
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let half = g.constant(0.5);
+        let q = g.bin(BinOp::Div, x, half);
+        let fl = g.un(UnOp::Floor, q);
+        let prod = g.mul(half, fl);
+        let rem = g.sub(x, prod);
+        let two = g.constant(2.0);
+        let shifted = g.sub(rem, two);
+        let zero = g.constant(0.0);
+        let f = g.max(zero, shifted);
+        let original = Tape::new(&g, f);
+        assert!(!original.remainders.is_empty(), "expected remainder metadata");
+        let mut cleared = original.clone();
+        cleared.remainders.clear();
+        let ctx = Ctx::new(0.0, vec![]);
+        let k0 = super::region_key(crate::code(), "zero-volume", &[&original], &ctx, ([1.0, 0.0, 0.0], [10.0, 1.0, 1.0]), |_| {}).0;
+        let k1 = super::region_key(crate::code(), "zero-volume", &[&cleared], &ctx, ([1.0, 0.0, 0.0], [10.0, 1.0, 1.0]), |_| {}).0;
+        assert_ne!(k0, k1, "clearing Tape::remainders must produce a distinct cache key");
     }
 }

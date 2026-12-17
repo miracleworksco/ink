@@ -1,13 +1,15 @@
-use super::brick::{B, Brick, cell_of};
+use super::brick::{B, Brick, cell_of, padded_box};
+use super::build::{CellSet, Cells};
 use super::proof::{CROSSED, FOUND, INSIDE, PROVEN, proven, resolve_untried};
 use super::report::Ran;
-use crate::octree::Grid;
+use super::samples::Samples;
+use crate::octree::{Cell, CellHash, Grid};
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_points};
+use ink_core::eval::{Ctx, eval_grads, eval_interval};
 use ink_core::interval::I;
-use ink_core::sign::{drawn, inside};
+use ink_core::sign::inside;
 use ink_core::tape::{Pass, Tape};
-use ink_core::v3::norm;
+use ink_core::v3::unit;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -31,7 +33,6 @@ pub(super) fn searched_cells(allowed: f64, h: f64, finest: f64) -> usize {
     if 0.5 * h >= finest { (allowed / PART_COST).max(0.0) as usize } else { 0 }
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn search(
     bricks: &mut [Brick],
     whole: &Arc<Tape>,
@@ -39,9 +40,9 @@ pub(super) fn search(
     grid: &Grid,
     allowed: f64,
     finest: f64,
-    cells: &HashMap<[i64; 3], (u32, u8)>,
-    failing: &mut HashSet<[i64; 3]>,
-    untried_cells: &mut HashMap<[i64; 3], (usize, u16)>,
+    cells: &Cells,
+    failing: &mut CellSet,
+    untried_cells: &mut HashMap<[i64; 3], (usize, u16), CellHash>,
     ran: &Ran,
 ) -> (Vec<([i64; 3], V3, bool, f64)>, f64, f64, HashMap<(u32, u16), f64>) {
     let h = grid.h;
@@ -56,14 +57,6 @@ pub(super) fn search(
     let box_of = |i0: [i64; 3], k: u16| {
         let lo = grid.pos(cell_of(i0, k));
         (lo, lo.map(|x| x + h))
-    };
-    let held_of = |b: &Brick| (grid.pos(b.i0).map(|x| x - 0.5 * h), grid.pos(b.i0).map(|x| x + (B as f64 + 0.5) * h));
-    let tape_of = |b: &Brick| {
-        let (lo, hi) = held_of(b);
-        b.tape.clone().unwrap_or_else(|| {
-            ran.tapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::query::focus(whole, ctx, lo, hi)
-        })
     };
     let (mut spacing, mut left, mut samples, mut coarsest) = (h, allowed, 0.0, 0.0f64);
     let affords = |left: f64| (left / PART_COST).max(0.0) as usize;
@@ -126,9 +119,11 @@ pub(super) fn search(
                 .par_iter()
                 .map(|g| {
                     let b = &bricks_ref[g[0].2 as usize];
-                    let brick_tape = tape_of(b);
-                    let (hl, hh) = held_of(b);
-                    let held_bx: [I; 3] = std::array::from_fn(|a| I::new(hl[a], hh[a]));
+                    let held = padded_box(grid, Cell { i: b.i0, size: B });
+                    let brick_tape = b.tape.clone().unwrap_or_else(|| {
+                        ran.tapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::query::focus(whole, ctx, held.map(|i| i.lo), held.map(|i| i.hi))
+                    });
                     let mut sub_parts: [Vec<usize>; SUB_BLOCKS] = std::array::from_fn(|_| Vec::new());
                     let mut sub_boxes: [Option<(V3, V3)>; SUB_BLOCKS] = [None; SUB_BLOCKS];
                     for (q, &(lo, hi, _, oi)) in g.iter().enumerate() {
@@ -165,11 +160,11 @@ pub(super) fn search(
                         let qs = &sub_parts[sid];
                         let at: Vec<V3> = qs.iter().flat_map(|&q| lattice_points(g[q].0, g[q].1)).collect();
                         let mut v = Vec::new();
-                        eval_points(&tape, ctx, &at, &mut v);
-                        ran.points.fetch_add(at.len() * tape.work(Pass::Point), std::sync::atomic::Ordering::Relaxed);
+                        let samples = Samples::new(&tape, whole, ctx, bx, Some(ran)).with_padded(&brick_tape, held);
                         ran.boxes.fetch_add(8 * qs.len() * tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
-                        let open = drawn(&brick_tape, ctx, &at, &mut v, Some((held_bx, &**whole)));
-                        let shows = |i: usize| !(v[i] == 0.0 && open.contains(&at[i]));
+                        let open = samples.drawn(&at, &mut v);
+                        let open: HashSet<_> = open.into_iter().map(|p| p.map(f64::to_bits)).collect();
+                        let shows = |i: usize| v[i] != 0.0 || !open.contains(&at[i].map(f64::to_bits));
                         for (idx, &q) in qs.iter().enumerate() {
                             let (lo, hi, bi, oi) = g[q];
                             let side = b.open[oi as usize].1 & INSIDE != 0;
@@ -268,7 +263,8 @@ pub(super) fn search(
             let (lo, hi) = (grid.pos(b.i0), grid.pos(b.i0).map(|x| x + B as f64 * h));
             let near = crate::query::focus(whole, ctx, lo.map(|x| x - h), hi.map(|x| x + h));
             let pts: Vec<(V3, bool)> = g.iter().map(|f| (f.2, b.open[f.1 as usize].1 & INSIDE == 0)).collect();
-            let runs = across(&near, ctx, &pts, h);
+            let bx = std::array::from_fn(|a| I::new(lo[a] - h, hi[a] + h));
+            let runs = across(&Samples::new(&near, whole, ctx, bx, Some(ran)), &pts, h);
             g.iter().zip(pts).zip(runs).map(|((f, (p, material)), r)| (cell_of(b.i0, b.open[f.1 as usize].0), p, material, r)).collect::<Vec<_>>()
         })
         .collect();
@@ -297,20 +293,25 @@ pub(super) fn search(
 
 const ACROSS: usize = 16;
 
-fn across(tape: &Tape, ctx: &Ctx, pts: &[(V3, bool)], h: f64) -> Vec<f64> {
+fn across(samples: &Samples, pts: &[(V3, bool)], h: f64) -> Vec<f64> {
     let step = h / ACROSS as f64;
     let at: Vec<V3> = pts.iter().map(|p| p.0).collect();
     let mut rays: Vec<(V3, V3, bool)> = Vec::with_capacity(2 * pts.len());
-    for (&(p, side), g) in pts.iter().zip(eval_grads(tape, ctx, &at)) {
-        let n = norm([g[1], g[2], g[3]]);
-        let u = if n > 0.0 && n.is_finite() { [g[1] / n, g[2] / n, g[3] / n] } else { [0.0, 0.0, 1.0] };
+    for (&(p, side), g) in pts.iter().zip(eval_grads(samples.tape, samples.ctx, &at)) {
+        let u = unit([g[1], g[2], g[3]]);
+        let u = if u == [0.0; 3] { [0.0, 0.0, 1.0] } else { u };
         rays.push((p, u, side));
         rays.push((p, u.map(|x| -x), side));
     }
     let along = |(p, u, _): (V3, V3, bool), s: f64| -> V3 { std::array::from_fn(|a| p[a] + s * u[a]) };
     let line: Vec<V3> = rays.iter().flat_map(|&r| (1..=ACROSS).map(move |i| along(r, step * i as f64))).collect();
     let mut v = Vec::new();
-    eval_points(tape, ctx, &line, &mut v);
+    let mut unknown = vec![false; rays.len()];
+    if !samples.read(&line, &mut v) {
+        for (u, fs) in unknown.iter_mut().zip(v.chunks(ACROSS)) {
+            *u = fs.iter().any(|f| f.is_nan());
+        }
+    }
     let mut span: Vec<(f64, f64)> = v
         .chunks(ACROSS)
         .zip(&rays)
@@ -321,7 +322,11 @@ fn across(tape: &Tape, ctx: &Ctx, pts: &[(V3, bool)], h: f64) -> Vec<f64> {
         .collect();
     for _ in 0..20 {
         let mids: Vec<V3> = rays.iter().zip(&span).map(|(&r, &(a, b))| along(r, 0.5 * (a + b))).collect();
-        eval_points(tape, ctx, &mids, &mut v);
+        if !samples.read(&mids, &mut v) {
+            for (u, f) in unknown.iter_mut().zip(&v) {
+                *u |= f.is_nan();
+            }
+        }
         for ((s, &f), r) in span.iter_mut().zip(&v).zip(&rays) {
             let m = 0.5 * (s.0 + s.1);
             if s.0 < s.1 {
@@ -329,5 +334,44 @@ fn across(tape: &Tape, ctx: &Ctx, pts: &[(V3, bool)], h: f64) -> Vec<f64> {
             }
         }
     }
-    span.chunks(2).map(|w| w[0].1 + w[1].1).collect()
+    span.chunks(2).zip(unknown.chunks(2)).map(|(w, u)| if u[0] || u[1] { 0.0 } else { w[0].1 + w[1].1 }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ink_core::graph::{Graph, Var};
+
+    #[test]
+    fn thickness_uses_physical_distance_even_for_tiny_gradients() {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let (k, wall) = (g.constant(1.125 * 2f64.powi(-537)), g.constant(8.5625));
+        let dx = g.sub(x, wall);
+        let f = g.mul(k, dx);
+        let t = Tape::new(&g, f);
+        let ctx = Ctx::new(0.0, vec![]);
+        let samples = Samples::new(&t, &t, &ctx, [I::new(-1.0, 9.0); 3], None);
+        assert_eq!(across(&samples, &[([8.0, 0.0, 0.0], true)], 1.0), [1.5625]);
+    }
+
+    #[test]
+    fn a_probe_outside_the_focus_box_reads_the_whole_field() {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let (k, ten, wall) = (g.constant(1.125 * 2f64.powi(-537)), g.constant(10.0), g.constant(9.0625));
+        let dx = g.sub(x, ten);
+        let ramp = g.mul(k, dx);
+        let stop = g.sub(x, wall);
+        let f = g.max(ramp, stop);
+        let whole = Arc::new(Tape::new(&g, f));
+        let ctx = Ctx::new(0.0, vec![]);
+        let near = crate::query::focus(&whole, &ctx, [-1.0; 3], [9.0; 3]);
+        assert!(near.len() < whole.len());
+        let samples = Samples::new(&near, &whole, &ctx, [I::new(-1.0, 9.0); 3], None);
+        let mut v = Vec::new();
+        assert!(samples.read(&[[8.0, 0.0, 0.0], [9.125, 0.0, 0.0]], &mut v));
+        assert!(v[0] < 0.0);
+        assert_eq!(v[1], 0.0625);
+    }
 }

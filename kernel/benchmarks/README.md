@@ -24,14 +24,14 @@ tools/33-gen-knob.py at n 240, is written there by its tests when missing.
 `tools/` holds independent references: hand calculations in Python and input
 generators.
 
-Numbers are not reused. 14 (column buckling), 29 (I-beam sized by
-optimize) and 37 (solved tolerance) are retired. These live with
-the simulation packages they need. The list includes 3 (twisted blade),
-then 5 (bracket intent), 8 (helical spring), 12 (truss bridge), 13 (pressure
-vessel), 15 (topology bracket), 16 (pin-fin heat sink), 17 (transient
-heat-up), 21 (gyroid lattice), 23 (multi-material bar), 24 (snap-fit), 25 (modal
-plate), 28 (stepped shaft), 30 (compliant guide) and 36 (pin supports). 27 (cooling channel) is held back with the package this release
-leaves out.
+Numbers are not reused. Retired: 14 (column buckling), 29 (I-beam sized by
+optimize) and 37 (solved tolerance). These live with the simulation packages
+they need: 3 (twisted blade), 5 (bracket intent), 8 (helical spring), and
+then 12 (truss bridge), 13 (pressure vessel), 15 (topology bracket),
+plus 16 (pin-fin heat sink), 17 (transient heat-up), 21 (gyroid lattice),
+and 23 (multi-material bar), 24 (snap-fit), 25 (modal plate), 27 (cooling
+channel), 28 (stepped shaft), 30 (compliant guide), 36 (pin supports),
+and 38 (turbulent pipe) and 39 (oil manifold).
 
 | # | task | checks |
 |---|---|---|

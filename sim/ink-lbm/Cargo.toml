@@ -1,0 +1,26 @@
+[package]
+name = "ink-lbm"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ink's lattice Boltzmann flow engine: D3Q27 cumulant on the GPU (wgpu), walls at an implicit field's zero"
+
+[dependencies]
+ink-core = { path = "../../kernel/crates/ink-core" }
+# The barrier before the host reads what the GPU wrote (ink-gpu-readback).
+ink-gpu-readback = { path = "../ink-gpu-readback" }
+# Vulkan (lavapipe too), Metal and DX12: the backends flow asks for
+# (gpu.rs); no GL compiled in. DX12 is untried here.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
+pollster = "1"
+bytemuck = "1"
+rayon = "1"
+
+# The flags a GPU's lock file is opened with (gpu.rs `lock_file`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

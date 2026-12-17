@@ -5,7 +5,14 @@ fn main() {
     Code {
         also: &[],
         ours: &["ink-core"],
-        theirs: &[("libm", "libm::Libm<f64>"), ("rayon", "rayon::iter::Empty<()>"), SERDE, ("serde_json", "serde_json::Value"), ("miniz_oxide", "miniz_oxide::MZError")],
+        theirs: &[
+            ("libm", "libm::Libm<f64>"),
+            ("num-rational", "num_rational::Ratio<i64>"),
+            ("rayon", "rayon::iter::Empty<()>"),
+            SERDE,
+            ("serde_json", "serde_json::Value"),
+            ("miniz_oxide", "miniz_oxide::MZError"),
+        ],
     }
     .write();
 }

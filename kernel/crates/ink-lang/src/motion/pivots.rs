@@ -12,14 +12,19 @@ pub(super) fn relabel(g: &mut ink_core::graph::Graph, f: u32, m: &[[f64; 3]; 3])
     g.subst(f, &map)
 }
 
-fn fixed_params(v: &mut ModelView, f: u32) -> u32 {
+/// f with each param that is one number written as that number: one no search
+/// ranges, and no claim will (an allowance on the shape built is read over its
+/// band once the claim is asked, so what holds at the number written is not
+/// the claim's).
+pub(super) fn fixed_params(v: &mut ModelView, f: u32) -> u32 {
+    let banded = claims::banded_reads(v, &[f]);
     let ks: Vec<u32> = v
         .doc
         .g
         .reachable(&[f])
         .into_iter()
         .filter_map(|n| match v.doc.g.nodes[n as usize] {
-            Node::Var(Var::Param(k)) if v.ctx.p_spans.get(k).is_none() => Some(k),
+            Node::Var(Var::Param(k)) if v.ctx.p_spans.get(k).is_none() && !banded.iter().any(|b| b.0 == k as usize) => Some(k),
             _ => None,
         })
         .collect();
@@ -30,6 +35,10 @@ fn fixed_params(v: &mut ModelView, f: u32) -> u32 {
 // For z-turn-invariant subfields F, F(R^T(p - T)) = F(p - (T + R*l - l)) = F(p - moved) exactly.
 pub(super) fn split_about(v: &mut ModelView, f: u32, turn: &Xf, centre: [f64; 2], moved: [u32; 3]) -> Option<u32> {
     let f = fixed_params(v, f);
+    split_field(v, f, turn, centre, moved)
+}
+
+pub(super) fn split_field(v: &mut ModelView, f: u32, turn: &Xf, centre: [f64; 2], moved: [u32; 3]) -> Option<u32> {
     let invariant = ink_core::symmetry::carried(&v.doc.g, f, centre, None).invariant;
     if invariant.is_empty() {
         return None;
@@ -203,7 +212,7 @@ fn proven_box(v: &mut ModelView, f: u32, over: &Ctx) -> Option<(V3, V3)> {
         }
         Some((lo, hi))
     };
-    if v.doc.g.depends_on(f, |x| x == Var::T) { v.at_point(over.clone(), get) } else { get(v) }
+    if v.doc.g.depends_on_t(f) { v.at_point(over.clone(), get) } else { get(v) }
 }
 
 fn permute_box_transpose((lo, hi): (V3, V3), p: &[[f64; 3]; 3]) -> (V3, V3) {

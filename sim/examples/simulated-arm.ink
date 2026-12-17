@@ -9,8 +9,8 @@
 ; back, its spring and gravity trading its energy, never past 80. The gate hangs from its
 ; hinge's line alone, beside the servo: nothing joins them. Each motion is known to within
 ; what its bodies' measured masses move it: the gate's claim, 0.001 deg of room, is inside
-; what its leaf's inertia (known to 1-2%) shifts its swing by in time, 0.4 ms, at an even
-; step beside a turning point, so it is not settled.
+; what its leaf's inertia (its rounded edges measured to some 0.5%) shifts its swing by in
+; time, at an even step beside a turning point, so it is not settled.
 ; expect-status: gate-within unknown
 (import "std")
 
@@ -57,7 +57,7 @@
 ; A 60 x 80 mm aluminium leaf hanging from a hinge along y, its spring pulling it back to
 ; hanging, 2 N mm per degree about the hinge: a torque the gate assembly declares, so every
 ; model placing a gate gets it.
-(body leaf (shape (move (box 60 4 80) 30 0 -40)) (attr density 2.7g/cm3) (attr color "#8FA3B8"))
+(body leaf (shape (move (rounded-box 60 4 80 1.5) 30 0 -40)) (attr density 2.7g/cm3) (attr color "#8FA3B8"))
 (assembly (gate (angle 0))
   (instance leaf leaf (at (move 0 0 120)) (turn y angle))
   (load spring leaf (torque 0 (* 1N*mm (* -2 angle)) 0)))

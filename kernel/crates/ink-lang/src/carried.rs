@@ -23,10 +23,6 @@ const DEPTH: usize = 16;
 
 const PIECES: usize = 4096;
 
-fn xyz(x: Var) -> bool {
-    matches!(x, Var::X | Var::Y | Var::Z)
-}
-
 fn zero(g: &Graph, n: u32) -> bool {
     g.as_const(n) == Some(0.0)
 }
@@ -51,7 +47,7 @@ fn neg(g: &mut Graph, a: u32) -> u32 {
 type Affine = [Option<u32>; 4];
 
 fn affine(g: &mut Graph, n: u32, leaves: &mut Vec<u32>, divisors: &mut Vec<u32>) -> Option<Affine> {
-    if !g.depends_on(n, xyz) {
+    if !g.depends_on_spatial(n) {
         leaves.push(n);
         return Some([None, None, None, Some(n)]);
     }
@@ -77,15 +73,15 @@ fn affine(g: &mut Graph, n: u32, leaves: &mut Vec<u32>, divisors: &mut Vec<u32>)
             let (a, b) = (affine(g, a, leaves, divisors)?, affine(g, b, leaves, divisors)?);
             Some(both(g, a, b, sub, neg))
         }
-        Node::Bin(BinOp::Mul, a, b) if !g.depends_on(a, xyz) => {
+        Node::Bin(BinOp::Mul, a, b) if !g.depends_on_spatial(a) => {
             leaves.push(a);
             Some(affine(g, b, leaves, divisors)?.map(|e| e.map(|e| mul(g, a, e))))
         }
-        Node::Bin(BinOp::Mul, a, b) if !g.depends_on(b, xyz) => {
+        Node::Bin(BinOp::Mul, a, b) if !g.depends_on_spatial(b) => {
             leaves.push(b);
             Some(affine(g, a, leaves, divisors)?.map(|e| e.map(|e| mul(g, e, b))))
         }
-        Node::Bin(BinOp::Div, a, b) if !g.depends_on(b, xyz) => {
+        Node::Bin(BinOp::Div, a, b) if !g.depends_on_spatial(b) => {
             divisors.push(b);
             Some(affine(g, a, leaves, divisors)?.map(|e| e.map(|e| g.frame_bin(BinOp::Div, e, b))))
         }
@@ -104,7 +100,7 @@ fn affine_over(g: &mut Graph, n: u32, over: &Ctx) -> Option<Affine> {
 }
 
 fn rigidly(v: &mut ModelView, f: u32, over: &Ctx, depth: usize) -> Option<Rigidly> {
-    if !v.doc.g.depends_on(f, |x| x == Var::T) {
+    if !v.doc.g.depends_on_t(f) {
         let g = &mut v.doc.g;
         let (z, o) = (g.constant(0.0), g.constant(1.0));
         return Some(Rigidly { shape: f, r: [[o, z, z], [z, o, z], [z, z, o]], t: [z; 3], still: true });
@@ -230,7 +226,7 @@ fn moments(v: &mut ModelView, parts: &[(u32, Option<u32>, Vec<u32>)], mean: bool
         own.push(p.shape);
         let g = &mut v.doc.g;
         let one = g.constant(1.0);
-        if w.is_some_and(|w| g.depends_on(w, |x| x == Var::T) || (!p.still && g.depends_on(w, xyz))) {
+        if w.is_some_and(|w| g.depends_on_t(w) || (!p.still && g.depends_on_spatial(w))) {
             return None;
         }
         let weighted = |g: &mut Graph, h: u32| w.map_or(h, |w| g.mul(w, h));
@@ -239,7 +235,7 @@ fn moments(v: &mut ModelView, parts: &[(u32, Option<u32>, Vec<u32>)], mean: bool
         }
         for (i, &h) in hs.iter().enumerate() {
             let list = &mut terms[i + usize::from(mean)];
-            if p.still && !g.depends_on(h, |x| x == Var::T) {
+            if p.still && !g.depends_on_t(h) {
                 let wh = weighted(g, h);
                 list.push((one, at(p.shape, Some(wh))));
                 continue;
@@ -273,7 +269,7 @@ fn moments(v: &mut ModelView, parts: &[(u32, Option<u32>, Vec<u32>)], mean: bool
         }
     }
     let read: Vec<u32> = measured.iter().flat_map(|(s, gs)| std::iter::once(*s).chain(gs.iter().flatten().copied())).chain(own.iter().copied()).collect();
-    if !v.ranged_reads(&read).is_empty() || read.iter().any(|&f| v.doc.g.depends_on(f, |x| x == Var::T)) {
+    if !v.ranged_reads(&read).is_empty() || read.iter().any(|&f| v.doc.g.depends_on_t(f)) {
         return None;
     }
     if !own.iter().all(|&s| v.whole(s)) {
@@ -322,10 +318,15 @@ fn moments(v: &mut ModelView, parts: &[(u32, Option<u32>, Vec<u32>)], mean: bool
                 Some(t) => at_piece(piece_value(&alphas, &sums, mean, k, &Ctx { t, t_span: Some((t, t)), ..over.clone() })),
             };
             let evidence = match mean {
-                false => Evidence::Integral { integrals: values.iter().enumerate().map(|(k, &x)| (x, each(k))).collect(), res: coarsest, sampled: None },
-                true => {
-                    Evidence::Mean { weight: values[0], means: values[1..].iter().enumerate().map(|(k, &x)| (x / values[0], each(k + 1))).collect(), res: coarsest, sampled: None }
-                }
+                false => Evidence::Integral { integrals: values.iter().enumerate().map(|(k, &x)| (x, each(k))).collect(), bounds: None, res: coarsest, sampled: None },
+                true => Evidence::Mean {
+                    weight: values[0],
+                    weight_bounds: None,
+                    means: values[1..].iter().enumerate().map(|(k, &x)| (x / values[0], each(k + 1))).collect(),
+                    bounds: None,
+                    res: coarsest,
+                    sampled: None,
+                },
             };
             let m = Motion { t, steps: pieces, ..Motion::none(if status == Status::Holds { S::Proven } else { S::Disproven }, span) };
             return Some(Check { motion: Some(Stepped { ranged: true, ..Stepped::rigid(m) }), ..claims::checked(status, evidence) });

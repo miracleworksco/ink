@@ -1,7 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+
+/// How a note a tool gives while it weighs a stated fact (`Claims::weighing`) begins when it is about what is
+/// stated, not about its own answer: `Claims` keeps it on the stated fact, whether or not the tool works out
+/// a number to set beside it.
+pub const STATED_BUT: &str = "stated by hand, but ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct About {
@@ -25,6 +30,7 @@ pub enum Verdict {
     No,
     NotSettled(Unsettled),
     NotAvailable(Unavailable),
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +52,7 @@ pub enum Unavailable {
 
 impl Verdict {
     pub fn open(self) -> bool {
-        matches!(self, Verdict::NotSettled(_) | Verdict::NotAvailable(_))
+        matches!(self, Verdict::NotSettled(_) | Verdict::NotAvailable(_) | Verdict::Stopped)
     }
 }
 
@@ -64,6 +70,7 @@ impl fmt::Display for Verdict {
             Verdict::NotAvailable(Unavailable::Circular) => "not available: it rests on itself",
             Verdict::NotAvailable(Unavailable::Empty) => "not available: it checks nothing",
             Verdict::NotAvailable(Unavailable::Units) => "not available: it compares different units",
+            Verdict::Stopped => "stopped: the call's time limit passed",
         })
     }
 }
@@ -227,7 +234,11 @@ impl<'a> Claims<'a> {
         let sources = self.sources(about);
         if differ(&sources) {
             let mut notes: Vec<String> = sources.iter().map(|s| format!("{}: {}", if s.from.is_empty() { "a source" } else { &s.from }, said(s))).collect();
-            notes.extend(sources.iter().flat_map(|s| s.notes.iter().filter(|n| n.starts_with("the model works out ")).cloned()));
+            for n in sources.iter().flat_map(|s| &s.notes).filter(|n| n.starts_with("the model works out ") || n.starts_with(STATED_BUT)) {
+                if !notes.contains(n) {
+                    notes.push(n.clone());
+                }
+            }
             return Fact { about: about.clone(), held: Some(Verdict::NotSettled(Unsettled::Disagree)), notes, ..Fact::default() };
         }
         let mut fact = sources[0].clone();
@@ -299,9 +310,11 @@ impl<'a> Claims<'a> {
         }
         self.weighing = true;
         let measuring: Vec<(usize, Worse)> = (0..self.tools.len()).filter_map(|i| Some((i, self.tools[i].measures()?))).collect();
-        let (mut model, mut unreadable) = (None, None);
+        let (mut model, mut unreadable, mut buts) = (None, None, vec![]);
         for (i, worse) in measuring {
-            match self.reply(i, about).filter(|f| !f.open() && (f.value.is_some() || f.band.is_some()) && f.unit == found[0].unit) {
+            let reply = self.reply(i, about);
+            buts.extend(reply.iter().flat_map(|f| &f.notes).filter(|n| n.starts_with(STATED_BUT)).cloned());
+            match reply.filter(|f| !f.open() && (f.value.is_some() || f.band.is_some()) && f.unit == found[0].unit) {
                 Some(fact) if fact.unreadable() => {
                     unreadable.get_or_insert(fact);
                 }
@@ -313,6 +326,13 @@ impl<'a> Claims<'a> {
             }
         }
         self.weighing = false;
+        for stated in found.iter_mut() {
+            for but in &buts {
+                if !stated.notes.contains(but) {
+                    stated.notes.push(but.clone());
+                }
+            }
+        }
         let Some((mut model, worse)) = model else {
             if let Some(mut fact) = unreadable {
                 fact.notes.push("the model works out a number that is no range: an end, or the number, is not a number, or its low is above its high".into());
@@ -452,7 +472,13 @@ impl<'a> Claims<'a> {
     }
 }
 
-struct Case<'a>(&'a dyn Tool, &'a str, Cell<bool>);
+/// One case's tool, the variable it is a case of, whether it gave a fact, and the values of the variable its
+/// facts say they are at (`at t = 0.615`), each once (compared before rounding).
+struct Case<'a>(&'a dyn Tool, &'a str, Cell<bool>, RefCell<Vec<f64>>);
+
+fn fmt_at(x: f64) -> String {
+    if x == 0.0 || x.abs() >= 1e-3 { ((x * 1e3).round() / 1e3).to_string() } else { x.to_string() }
+}
 
 impl Tool for Case<'_> {
     fn measures(&self) -> Option<Worse> {
@@ -464,6 +490,13 @@ impl Tool for Case<'_> {
         if !claims.weighing() && !fact.open() {
             self.2.set(true);
         }
+        let mut at = self.3.borrow_mut();
+        for value in fact.notes.iter().filter_map(|n| n.strip_prefix(&format!("at {} = ", self.1))?.split_whitespace().next()?.parse::<f64>().ok()).filter(|v| v.is_finite()) {
+            let value = if value == 0.0 { 0.0 } else { value };
+            if !at.iter().any(|x| x.to_bits() == value.to_bits()) {
+                at.push(value);
+            }
+        }
         fact.covers.retain(|(variable, _)| variable != self.1);
         Some(fact)
     }
@@ -471,15 +504,20 @@ impl Tool for Case<'_> {
 
 pub fn over<'t>(design: &Design, asked: &About, variable: &str, tools: &[&dyn Tool], slot: usize, at: &dyn Fn(usize) -> Option<Box<dyn Tool + 't>>) -> (Fact, usize) {
     let index = Index::new(design);
-    let mut answers: Vec<Fact> = vec![];
+    let (mut answers, mut ats, mut units): (Vec<Fact>, Vec<Vec<f64>>, Vec<String>) = (vec![], vec![], vec![]);
     let mut gave = false;
     for case in 0.. {
         let Some(tool) = at(case) else { break };
-        let case = Case(tool.as_ref(), variable, Cell::new(false));
+        let case = Case(tool.as_ref(), variable, Cell::new(false), RefCell::default());
         let with: Vec<&dyn Tool> = tools[..slot].iter().copied().chain([&case as &dyn Tool]).chain(tools[slot..].iter().copied()).collect();
         let mut claims = Claims::indexed(Rc::clone(&index), &with);
-        answers.push(claims.answer(asked));
+        let fact = claims.answer(asked);
         gave |= case.2.get() || claims.contended;
+        // A margin is in its terms' unit, which `ordered` found alike; a term read is one of them.
+        let read: Vec<String> = fact.margin.map_or(vec![], |_| fact.used.iter().map(|u| claims.answer(u).unit).collect());
+        units.push(read.first().filter(|unit| read.iter().all(|u| u == *unit)).cloned().unwrap_or_default());
+        answers.push(fact);
+        ats.push(case.3.into_inner());
     }
     if !gave {
         return (answers.into_iter().next().unwrap_or_else(|| Claims::indexed(index, tools).answer(asked)), 0);
@@ -498,9 +536,14 @@ pub fn over<'t>(design: &Design, asked: &About, variable: &str, tools: &[&dyn To
         (0..answers.len()).min_by(|&a, &b| badness(&answers[a]).cmp(&badness(&answers[b])).then(room(&answers[a]).total_cmp(&room(&answers[b])))).expect("a case gave a fact");
     let mut fact = answers[worst].clone();
     if let Some(room) = fact.margin.filter(|_| answers.len() > 1 && fact.held == Some(Verdict::Yes)) {
+        let at = match ats[worst].as_slice() {
+            [value] => format!("{variable} = {}, ", fmt_at(*value)),
+            _ => String::new(),
+        };
+        let unit = if units[worst].is_empty() { String::new() } else { format!(" {}", units[worst]) };
         fact.notes.push(format!(
-            "shown at the one of the {} values of {variable} that leaves the least room, {}, from the top of what is asked to the bottom of its limit, their bands counted: \
-             a larger demand elsewhere has more room under its limit there",
+            "shown at {at}the tightest of the {} values of {variable} read: there the room left, from the top of what is asked to the bottom of its limit, their bands \
+             counted, is {}{unit}; a larger demand elsewhere has more room under its limit there",
             answers.len(),
             (room * 1e3).round() / 1e3
         ));

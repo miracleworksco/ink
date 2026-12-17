@@ -60,7 +60,7 @@ pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s
 // Re-check a sampled failure with `t` as a point-span param so outward real bounds catch float cancellation.
 pub(super) fn certified(v: &mut ModelView, claim: &Claim, bound: Option<u32>, c: Check, opts: ClaimOptions) -> Check {
     let roots = v.doc.claim_motion_inputs(claim, bound);
-    if c.accuracy.is_none() || !roots.iter().any(|&f| v.doc.g.depends_on(f, |x| x == Var::T)) {
+    if c.accuracy.is_none() || !roots.iter().any(|&f| v.doc.g.depends_on_t(f)) {
         return c;
     }
     let estimate = |c: Check| Check { accuracy: None, ..c };
@@ -185,5 +185,5 @@ pub fn rigid_group(v: &ModelView, it: &crate::Item, span: (f64, f64)) -> Option<
     let moves = |l: &crate::Link| claims::moves(v, &l.at.r.iter().flatten().chain(&l.at.t).copied().collect::<Vec<u32>>(), span);
     let k = it.links.iter().rposition(moves).map_or(0, |i| i + 1);
     let over = Ctx { t_span: Some(span), ..v.ctx.clone() };
-    it.links[..k].iter().all(|l| Isometry::over(&v.doc.g, &l.at.r, &l.at.t, &over).is_some()).then_some(k)
+    it.links[..k].iter().all(|l| v.doc.isometry_over(&l.at, &over)).then_some(k)
 }

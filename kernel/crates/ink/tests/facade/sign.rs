@@ -1,3 +1,4 @@
+use crate::{ROOT, default_view};
 use ink::claims::{AssertReport, ClaimOptions, Evidence, Status, run_asserts};
 use ink::eval::Ctx;
 use ink::graph::{Graph, NodeId, UnOp, Var};
@@ -6,16 +7,13 @@ use ink::{feature, mesh, query, voids};
 use std::path::Path;
 use std::sync::Arc;
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-
 fn at0() -> Ctx {
     Ctx::new(0.0, vec![])
 }
 
 fn check(src: &str, name: &str) -> AssertReport {
     let doc = ink::load_str(src, name, Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = default_view(doc);
     run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap()
 }
 
@@ -325,8 +323,7 @@ fn a_sweep_meshes_in_seconds() {
     if std::env::var_os("INK_SWEEP_ALONE").is_some() {
         let doc = ink::load_str(&std::fs::read_to_string(Path::new(ROOT).join("benchmarks/19-spline-sweep-loft.ink")).unwrap(), "duct", Path::new(ROOT)).unwrap();
         let f = doc.bodies.iter().find(|b| b.name == "duct").unwrap().shape;
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(doc, ctx);
+        let mut v = default_view(doc);
         let (lo, hi, _) = v.bounds(f).unwrap();
         let t = v.clipped(f);
         let (m, _) = mesh::mesh_checked(&t, &v.ctx, lo, hi, 0.6, mesh::Limit::GRID, 0.0).unwrap();

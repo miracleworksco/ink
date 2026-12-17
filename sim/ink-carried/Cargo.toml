@@ -1,10 +1,11 @@
 [package]
 name = "ink-carried"
 version.workspace = true
+repository.workspace = true
 edition = "2024"
 rust-version.workspace = true
 license = "MIT"
-description = "std's carried description (attr carried) as its readers, sharing and dynamics, read it"
+description = "Reads the standard library's carried attribute for dynamics calculations"
 
 [dependencies]
 ink-core = { path = "../../kernel/crates/ink-core" }

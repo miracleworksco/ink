@@ -39,6 +39,15 @@ pub struct Span {
     pub most: (f64, f64),
 }
 
+/// How a simulated coordinate's couplings' friction takes its motion: no loss turns with it; it slips the way of
+/// the sign, its loss charged that way even where a stage's speed has not yet turned; it is held where it stopped.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Grip {
+    Free,
+    Slip(f64),
+    Held,
+}
+
 pub enum Fail {
     Refused(String),
     Unbalanced { locked: bool, why: String },

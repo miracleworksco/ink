@@ -1,5 +1,5 @@
 use ink_core::V3;
-use ink_core::eval::{Ctx, Inputs, MAX_INPUTS, eval_interval_grad_every, eval_interval_scope_every};
+use ink_core::eval::{Ctx, Inputs, MAX_INPUTS, eval_interval_every_in, eval_interval_grad_every_in, eval_interval_scope_every};
 use ink_core::graph::{BinOp, UnOp};
 use ink_core::interval::{self, G, I, add_o, add_up, mag, mul_o, mul_up, norm, sub_o, sum_up};
 use ink_core::tape::{Op, Tape};
@@ -61,13 +61,19 @@ fn centred_bound(parts: &[(&Tape, f64)], ctx: &Ctx, b: [I; 3], enough: Option<f6
     }
     let (mid, hw) = centre_reach(b);
     let c = mid.map(I::point);
-    let at_cs: Vec<Vec<interval::G>> = parts.iter().map(|&(tape, _)| eval_interval_grad_every(tape, ctx, c)).collect();
-    let centre = parts.iter().zip(&at_cs).map(|(&(_, s), g)| (g[g.len() - 1].v.hi - s).next_up()).fold(f64::NEG_INFINITY, f64::max);
+    // Only values are read at the centre: bit for bit the gradient run's (`eval_interval_every`).
+    let at_cs: Vec<Values> = parts.iter().map(|&(tape, _)| Values::every(tape, ctx, c)).collect();
+    let centre = parts.iter().zip(&at_cs).map(|(&(_, s), v)| (v[v.len() - 1].hi - s).next_up()).fold(f64::NEG_INFINITY, f64::max);
     let bound = bound && enough.is_none_or(|level| centre >= level);
+    // The slope at the centre matters only where the centre is below the level: elsewhere no
+    // slope (at least 0) makes the gap above it.
     let cover = tol > 0.0
         && enough.is_some_and(|level| {
-            let slope = at_cs.iter().map(|g| interval::norm(g[g.len() - 1].d.map(interval::mag))).fold(0.0, f64::max);
-            !(level - centre > 2.0 * tol * slope)
+            !(level - centre > 0.0) || {
+                let root = |g: &Slots| interval::norm(g[g.len() - 1].d.map(interval::mag));
+                let slope = parts.iter().map(|&(tape, _)| root(&Slots::every(tape, ctx, c))).fold(0.0, f64::max);
+                !(level - centre > 2.0 * tol * slope)
+            }
         });
     if !bound && !cover {
         return Some((f64::NEG_INFINITY, false));
@@ -76,11 +82,11 @@ fn centred_bound(parts: &[(&Tape, f64)], ctx: &Ctx, b: [I; 3], enough: Option<f6
     let hu = inputs.half_widths(ctx);
     let mut evals = Vec::with_capacity(parts.len());
     for (&(tape, s), mut at_c) in parts.iter().zip(at_cs) {
-        let over = eval_interval_grad_every(tape, ctx, b);
+        let over = Slots::every(tape, ctx, b);
         let scoped = (!inputs.is_empty()).then(|| eval_interval_scope_every(tape, ctx, &inputs, c, true));
         if let Some(sc) = &scoped {
             for (g, v) in at_c.iter_mut().zip(&sc.v) {
-                g.v = *v;
+                *g = *v;
             }
         }
         evals.push((tape, s, at_c, over, scoped));
@@ -95,6 +101,8 @@ fn centred_bound(parts: &[(&Tape, f64)], ctx: &Ctx, b: [I; 3], enough: Option<f6
                     let (v, d) = if tm.neg { (signed(g.v, true), g.d.map(|x| signed(x, true))) } else { (g.v, g.d) };
                     interval::G { v: add_o(v, tm.shift), d, l: g.l, s2: None, m: interval::NO_GRAM }
                 };
+                // At the centre only the value is read.
+                let at = |v: I| interval::G { v: add_o(signed(v, tm.neg), tm.shift), d: [I::point(0.0); 3], l: 0.0, s2: None, m: interval::NO_GRAM };
                 let inputs = scoped.as_ref().filter(|sc| tm.by.is_some() && !sc.d.is_empty()).map(|sc| {
                     let (mut m, mut r) = (add_o(signed(sc.m[tm.i], tm.neg), I::point(-s)), [I::point(0.0); MAX_INPUTS]);
                     for (j, r) in r.iter_mut().enumerate().take(n) {
@@ -108,7 +116,7 @@ fn centred_bound(parts: &[(&Tape, f64)], ctx: &Ctx, b: [I; 3], enough: Option<f6
                     }
                     Box::new((m, r))
                 });
-                TermBounds { at_c: term(&at_c[tm.i]), over: term(&over[tm.i]), inputs, same: Same::of(k, tm) }
+                TermBounds { at_c: at(at_c[tm.i]), over: term(&over[tm.i]), inputs, same: Same::of(k, tm) }
             })
             .collect()
     };
@@ -185,6 +193,84 @@ fn centred_bound(parts: &[(&Tape, f64)], ctx: &Ctx, b: [I; 3], enough: Option<f6
     let half: [f64; 3] = b.map(|x| (0.5 * (x.hi - x.lo)).next_down());
     let covers = plain.iter().enumerate().any(|(k, a)| plain[k + 1..].iter().any(|c| facing_cover(a, c, hw, half, level, tol)));
     Some((worst, covers))
+}
+
+/// `eval_interval_grad_every`'s values in a buffer the thread keeps: a search
+/// bounds a box by them twice a part, and each is a tape long.
+struct Slots(Vec<interval::G>);
+
+thread_local! {
+    static SLOTS: std::cell::RefCell<Vec<Vec<interval::G>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `eval_interval_every`'s values, over a buffer the thread keeps likewise.
+struct Values(Vec<I>);
+
+thread_local! {
+    static VALUES: std::cell::RefCell<Vec<Vec<I>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Values {
+    fn every(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Values {
+        let mut s = VALUES.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        s.clear();
+        eval_interval_every_in(tape, ctx, b, &mut s);
+        Values(s)
+    }
+}
+
+impl std::ops::Deref for Values {
+    type Target = [I];
+    fn deref(&self) -> &[I] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Values {
+    fn deref_mut(&mut self) -> &mut [I] {
+        &mut self.0
+    }
+}
+
+impl Drop for Values {
+    fn drop(&mut self) {
+        let s = std::mem::take(&mut self.0);
+        if s.capacity() * size_of::<I>() <= 4 << 20 {
+            _ = VALUES.try_with(|p| p.try_borrow_mut().map(|mut p| (p.len() < 8).then(|| p.push(s))));
+        }
+    }
+}
+
+impl Slots {
+    fn every(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Slots {
+        let mut s = SLOTS.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        // Emptied, so filled afresh as a new one would be.
+        s.clear();
+        eval_interval_grad_every_in(tape, ctx, b, &mut s);
+        Slots(s)
+    }
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [interval::G];
+    fn deref(&self) -> &[interval::G] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Slots {
+    fn deref_mut(&mut self) -> &mut [interval::G] {
+        &mut self.0
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        let s = std::mem::take(&mut self.0);
+        if s.capacity() * size_of::<interval::G>() <= 4 << 20 {
+            _ = SLOTS.try_with(|p| p.try_borrow_mut().map(|mut p| (p.len() < 8).then(|| p.push(s))));
+        }
+    }
 }
 
 fn facing_cover(a: &TermBounds, c: &TermBounds, hw: [f64; 3], half: [f64; 3], level: f64, tol: f64) -> bool {
@@ -404,7 +490,7 @@ fn pair_weight(a: &G, b: &G) -> f64 {
         return 0.5;
     }
     let (ga, gb) = (ga.map(|v| v / s), gb.map(|v| v / s));
-    let diff: Vec<f64> = (0..3).map(|k| ga[k] - gb[k]).collect();
+    let diff: [f64; 3] = std::array::from_fn(|k| ga[k] - gb[k]);
     let dd: f64 = diff.iter().map(|x| x * x).sum();
     if dd > 0.0 { (-(0..3).map(|k| diff[k] * gb[k]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.5 }
 }

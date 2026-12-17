@@ -95,6 +95,21 @@ fn unresolved_warning(r: &Report, h: f64, physics: StudyPhysics) -> Option<Strin
     })
 }
 
+/// A transient's history for its answer: about 60 of its steps, evenly, and whatever their number its first
+/// and last, each turn (a peak or a trough) and each of the times `keep` (sorted: its peak's, and each moment a
+/// drive jumps), so a chart of it shows them all. One that turns at every step is kept whole.
+fn thinned(history: &[(f64, f64)], keep: &[f64]) -> Vec<(f64, f64)> {
+    let (stride, last) = (history.len().div_ceil(60).max(1), history.len().saturating_sub(1));
+    // A turn is one above rounding: a settled history's last digits wander.
+    let turns = |i: usize| {
+        let ((_, a), (_, v), (_, b)) = (history[i - 1], history[i], history[i + 1]);
+        let more = 1e-9 * v.abs().max(1.0);
+        (v - a > more && v - b >= 0.0) || (a - v > more && b - v >= 0.0) || (v - a >= 0.0 && v - b > more) || (a - v >= 0.0 && b - v > more)
+    };
+    let kept = |t: f64| keep.binary_search_by(|k| k.total_cmp(&t)).is_ok();
+    (0..history.len()).filter(|&i| i % stride == 0 || i == last || kept(history[i].0) || (0 < i && i < last && turns(i))).map(|i| history[i]).collect()
+}
+
 /// `lines_mm2` is sum |n_a| dA by lines through the cells.
 fn surface_measures(r: &Report, out: &mut J) {
     if !r.surface_measures.is_empty() {
@@ -118,7 +133,8 @@ fn reactions_of(r: &Report, heat: bool) -> Vec<J> {
         .collect()
 }
 
-fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
+fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
+    let margin = sv.margin;
     let r = &sv.sol.report;
     let heat = matches!(sv.physics, StudyPhysics::Heat { .. });
     let applied = loads_of(r, heat);
@@ -286,7 +302,8 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
             res
         }
         StudyPhysics::Heat { .. } => {
-            let tmin = (0..sv.sol.node_idx.len()).map(|i| sv.sol.nodal(i)[0]).fold(f64::INFINITY, f64::min);
+            // Read where the peak is: a node outside the material holds an extrapolation (19 C on a part no cooler than 30).
+            let tmin = sv.sol.min_nodal().map_or(f64::NAN, |least| least.value);
             let flux = peak(sv.sol.max_cell_scalar(), json!({}));
             json!({"max_temperature": peak(sv.sol.max_nodal(), json!({})), "min_temperature": n(tmin),
                    "max_heat_flux_w_mm2": flux,
@@ -294,8 +311,10 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         }
     };
     if let (Some(tp), Some((pt, pv, at)), None) = (r.peak_time, r.peak, &r.failure) {
-        let stride = r.history.len().div_ceil(60).max(1);
-        let hist: Vec<J> = r.history.iter().step_by(stride).map(|&(t, v)| json!([n(t), n(v)])).collect();
+        let mut keep = r.history_breaks.clone();
+        keep.push(pt);
+        keep.sort_by(f64::total_cmp);
+        let hist: Vec<J> = thinned(&r.history, &keep).into_iter().map(|(t, v)| json!([n(t), n(v)])).collect();
         let mut transient = json!({
             "headline": "max temperature over reliable nodes",
             "peak": {"value": n(pv), "time_s": n(pt), "at": v3(at)},
@@ -311,6 +330,26 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         results["max_temperature"] = json!({"value": n(pv), "at": v3(at), "time_s": n(pt)});
     }
     let mut warnings: Vec<String> = unresolved_warning(r, sv.sol.h, sv.physics).into_iter().collect();
+    if heat && r.failure.is_none() {
+        // Projected coverage can agree even when sub-cell bevels change the film area.
+        // At fixed |Q|, reducing A by 1% increases |Q|/(h A) by 1/99 of itself.
+        use crate::receipt::words::g;
+        for ((fx, (_, q)), footprint) in study.fixes.iter().zip(&r.reactions).zip(&r.fix_footprints) {
+            if let (Some(h), Some(f)) = (fx.film, footprint)
+                && f.area > 0.0
+            {
+                let change = q[0].abs() / (h * 1e-6 * f.area) / 99.0;
+                warnings.push(format!(
+                    "convection '{}': single grid ({} mm) samples {} mm2. At fixed heat flow, 1% less area changes the mean film temperature difference by {} K. \
+                     Grid convergence is unchecked. Compare area and peak on finer grids or use ink require.",
+                    fx.name,
+                    g(sv.sol.h),
+                    g(f.area),
+                    g(change)
+                ));
+            }
+        }
+    }
     warnings.extend(sv.kinematics_warning());
     warnings.extend(r.warnings.iter().cloned());
     warnings.extend(r.incomplete.iter().map(|e| e.reason(r)));
@@ -339,6 +378,10 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         "reactions": reactions,
         "equilibrium_imbalance": n(imbalance),
     });
+    // A transient's loads are totals at one moment of its run, its end: a pulse over by then reads 0.
+    if let Some(end) = r.peak_time {
+        out["loads_at_time_s"] = n(end);
+    }
     if let Some(m) = moment_imbalance {
         out["moment_imbalance"] = n(m);
     }
@@ -383,6 +426,9 @@ fn set_up_only(s: &mut ModelView, name: &str, res: Option<f64>, plain: bool) -> 
         "solver": {"setup_ms": n(r.setup_ms), "cached": r.cached},
         "loads": loads_of(r, heat),
     });
+    if let Some(tr) = st.transient {
+        out["loads_at_time_s"] = n(tr.duration);
+    }
     if let Some(rx) = reactions {
         out["reactions"] = J::Array(rx);
         out["reactions_from"] = json!("the solve ink already holds for this setup; ink solve gives its results");
@@ -445,7 +491,7 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     let worst = s.at_worst(Some("sim"), &name)?;
     let ctx = worst.as_ref().map_or_else(|| s.ctx.clone(), |(ctx, _)| ctx.clone());
     let sv = SolvedStudy::run(&mut s.doc, &ctx, &name, &RunOpts { res, ..RunOpts::default() })?;
-    let mut out = study_summary(&sv, sv.margin);
+    let mut out = study_summary(&sv, s.doc.form::<Study>(&name).expect("a solved study"));
     out["study"] = json!(name);
     out["sources"] = json!(format!("{:032x}", s.doc.sources()));
     if let Some((_, notes)) = &worst {
@@ -540,6 +586,66 @@ fn probe_estimate(h: f64, frac: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_keeps_fixes_when_a_solve_supplies_reactions() {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let src = r#"(import "std")
+            (study tip (shape (box-bounds 0 8 0 2 0 2))
+              (elastic (E 1500MPa) (nu 0.38) (density 1270kg/m3) (yield 20MPa))
+              (fix base (box-bounds -1 1 -1 3 -1 3))
+              (load tip (force 0 0 -1N) (region (box-bounds 7 9 -1 3 -1 3)))
+              (res 1))"#;
+        let doc = ink_lang::Doc::load_str_in(&REGISTRY, src, "coupon", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.ctx(&[], 0.).unwrap();
+        let mut view = ModelView::new(doc, ctx);
+        let setup = |v: &mut ModelView| set_up_only(v, "tip", None, false).unwrap();
+        let before = setup(&mut view);
+        let solved = cmd_solve(&mut view, &Args::parse(&["solve".into(), "coupon.ink".into(), "--study".into(), "tip".into()])).unwrap();
+        let after = setup(&mut view);
+        assert_eq!(after["fixes"][0]["name"], "base");
+        assert_eq!(after["fixes"], before["fixes"]);
+        assert_eq!(after["reactions"][0]["name"], "base");
+        assert_eq!(after["reactions"], solved["reactions"]);
+    }
+
+    /// A 600 s pulse's 481 steps once read every ninth: its 60 s peak and its last moment were not in the history.
+    #[test]
+    fn a_thinned_history_keeps_its_ends_turns_and_jumps() {
+        let pulse = |t: f64| if t <= 60.0 { 20.0 + t } else { 80.0 - 0.05 * (t - 60.0) };
+        let history: Vec<(f64, f64)> = (0..=480).map(|i| (i as f64 * 1.25, pulse(i as f64 * 1.25))).collect();
+        let every_ninth: Vec<f64> = history.iter().step_by(9).map(|p| p.0).collect();
+        assert!(!every_ninth.contains(&60.0) && every_ninth.last() == Some(&596.25), "what it read before");
+        let kept = thinned(&history, &[60.0, 300.0]);
+        let times: Vec<f64> = kept.iter().map(|p| p.0).collect();
+        assert!(times.is_sorted() && kept.len() <= 60, "{} points", kept.len());
+        assert_eq!((kept[0], *kept.last().unwrap()), ((0.0, 20.0), (600.0, 53.0)));
+        assert!(kept.contains(&(60.0, 80.0)) && times.contains(&300.0), "the peak and each jump: {times:?}");
+        // A trough is a turn too; a settled tail's wander in its last digits is none.
+        let dip: Vec<(f64, f64)> = (0..=200).map(|i| (i as f64, if i <= 100 { (i as f64 - 77.0).abs() } else { 23.0 + 1e-13 * (i % 2) as f64 })).collect();
+        let kept = thinned(&dip, &[]);
+        assert!(kept.contains(&(77.0, 0.0)) && kept.len() == 52, "{}: {kept:?}", kept.len());
+        // A peak crept up on and dropped from is a turn, and the solver's own peak is kept whatever its shape.
+        let crept: Vec<(f64, f64)> = (0..=200)
+            .map(|i| {
+                (
+                    i as f64,
+                    if i < 77 {
+                        80.0 - 1e-11
+                    } else if i == 77 {
+                        80.0
+                    } else {
+                        70.0
+                    },
+                )
+            })
+            .collect();
+        assert!(thinned(&crept, &[]).contains(&(77.0, 80.0)));
+        let level: Vec<(f64, f64)> = (0..=200).map(|i| (i as f64, 80.0)).collect();
+        assert!(!thinned(&level, &[]).contains(&(77.0, 80.0)) && thinned(&level, &[77.0]).contains(&(77.0, 80.0)));
+        assert_eq!(thinned(&history[..7], &[]), &history[..7]);
+        assert_eq!(thinned(&[], &[]), &[]);
+    }
 
     #[test]
     fn the_render_s_colour_map_is_std_s() {

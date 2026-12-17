@@ -11,10 +11,10 @@ pub(crate) static COMMANDS: [Command; 1] = [Command {
                 dynamics, at --t or over --t-span (default the file's): effort, rate, limits, margin and reflected
                 inertia (over a span: peak, RMS, least margin); the effort along each coordinate (an argument the
                 target's instances pass that a joint's drive reads); what no actuator supplies (unpowered).
-                Needs (gravity gx gy gz). An estimate. [--target ASSEMBLY] (default root)
+                Needs (gravity gx gy gz). Peaks are estimates. loaded_motion checks bounded effort over the span. [--target ASSEMBLY] (default root)
                 [--modes] (natural frequencies at the pose at --t, from stated stiffness; needs no gravity)
                 example: ink effort examples/arm.ink",
-    tool: r#"The effort each actuator (a joint with effort-limits) supplies along the written motion, by inverse dynamics, at t or over a span: effort, rate, limits, margin, reflected inertia (over a span: peak, RMS, least margin), effort along each coordinate, what no actuator supplies (unpowered). A rate needs nothing more; an effort needs (gravity gx gy gz) and its bodies' masses, else `lacks` says why. modes: the natural frequencies at t's pose, lowest first, each with the joints moving in it, from stated stiffness (a belt's EA, a stepper's holding stiffness). An estimate. {"target": "root", "t-span": "0:2"} or {"modes": true, "t": 0}"#,
+    tool: r#"The effort each actuator (a joint with effort-limits) supplies along the written motion, by inverse dynamics, at t or over a span: effort, rate, limits, margin, reflected inertia (over a span: peak, RMS, least margin), effort along each coordinate, what no actuator supplies (unpowered). A rate needs nothing more; an effort needs (gravity gx gy gz) and its bodies' masses, else `lacks` says why. loaded_motion separates prescribed motion from bounded actuator effort under gravity and declared loads. modes: the natural frequencies at t's pose, lowest first, each with the joints moving in it, from stated stiffness (a belt's EA, a stepper's holding stiffness). An estimate. {"target": "root", "t-span": "0:2"} or {"modes": true, "t": 0}"#,
     run: ink_lang::command::Run::Model(cmd_effort),
 }];
 
@@ -31,8 +31,10 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     }
     let gravity = dynamics::gravity(&s.doc);
     let span = t_span(a)?.or(s.doc.t_span.filter(|_| a.get("t").is_none()));
-    let Read { model, steps, at, gaps, method, weightless, .. } = read_kinematic(s, target, span)?;
-    let mut out = json!({"target": target, "gravity": gravity.map(|g| g.map(n))});
+    let run = read_kinematic(s, target, span)?;
+    let loaded = crate::loaded::report(s, target, &run);
+    let Read { model, steps, at, gaps, method, weightless, .. } = run;
+    let mut out = json!({"target": target, "loaded_motion": loaded, "gravity": gravity.map(|g| g.map(n))});
     let moments = at.clone();
     let (mut actuators, mut coordinates, mut unpowered, mut reactions, mut couplings) = match (span, steps) {
         (Some(span), Some(mut steps)) => {
@@ -104,33 +106,37 @@ fn withhold(model: &Model, weightless: bool, at: &[(f64, std::sync::Arc<Moment>)
         (false, true) => None,
     };
     let [actuators, coordinates, unpowered, reactions, couplings] = rows;
-    let strip = |j: &mut J, keep: &[&str], why: String| {
+    let strip = |j: &mut J, keep: &[&str], why: String, invalid: Option<&str>| {
         let kept: serde_json::Map<String, J> = j.as_object().into_iter().flatten().filter(|(k, _)| keep.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         *j = J::Object(kept);
-        j["lacks"] = json!(why);
+        match invalid {
+            Some(error) => j["refused"] = json!(error),
+            None => j["lacks"] = json!(why),
+        }
     };
+    let invalid = at.iter().find_map(|(_, m)| m.invalid_motion.as_deref());
     for (k, j) in actuators.iter_mut().enumerate() {
-        let Some(why) = why(model.blocked(k)) else { continue };
-        strip(j, &["path", "rate"], why);
+        let Some(why) = why(model.blocked(k)).or_else(|| model.missing_effort_pretension(k).map(|r| r.why)) else { continue };
+        strip(j, &["path", "rate"], why, invalid.filter(|_| model.missing_effort_pretension(k).is_some()));
         if at.len() > 1
             && let Some((_, m)) = peak(at.iter(), |x| x.1.rate[k].abs())
         {
             j["peak"] = json!({"rate": n(m.rate[k]), "t": n(m.t)});
         }
     }
-    let blocked: Vec<Option<String>> = (0..model.coords.len()).map(|k| why(model.blocks_coord(k))).collect();
+    let blocked: Vec<Option<String>> = (0..model.coords.len()).map(|k| why(model.blocks_coord(k)).or_else(|| model.missing_pretension(&[k]).map(|r| r.why))).collect();
     for (k, j) in coordinates.iter_mut().enumerate() {
         let Some(why) = blocked[k].clone() else { continue };
-        strip(j, &["name", "value", "rate", "acceleration"], why);
+        strip(j, &["name", "value", "rate", "acceleration"], why, invalid.filter(|_| model.missing_pretension(&[k]).is_some()));
     }
     unpowered.retain(|j| !model.coords.iter().zip(&blocked).any(|(c, why)| why.is_some() && j["coordinate"] == json!(c.name)));
     for (r, j) in reactions.iter_mut().enumerate() {
         let Some(why) = why(model.blocks_reaction(r)) else { continue };
-        strip(j, &["path"], why);
+        strip(j, &["path"], why, None);
     }
     for (c, j) in couplings.iter_mut().enumerate() {
         let Some(why) = why(model.blocks_coupling(c)) else { continue };
-        strip(j, &["relation"], why);
+        strip(j, &["relation"], why, None);
     }
 }
 
@@ -183,7 +189,11 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
             let skipped = |w: &[f64]| steps.unchecked.contains(&(w[0], w[1]));
             let middles = steps.ends.windows(2).filter(|w| !skipped(w)).map(|w| (w[1] - w[0], ink_core::eval::span_mid((w[0], w[1]))));
             let ends = |t: f64| (!steps.unchecked.contains(&(t, t))).then_some((0.0, t));
-            let at = ends(span.0).into_iter().chain(middles).chain(ends(span.1)).map(|(w, t)| (w, model.over(span, t))).collect();
+            let at = {
+                use rayon::prelude::*;
+                let pts: Vec<(f64, f64)> = ends(span.0).into_iter().chain(middles).chain(ends(span.1)).collect();
+                pts.par_iter().map(|&(w, t)| (w, model.over(span, t))).collect()
+            };
             (Some(steps), at, gaps)
         }
     };
@@ -395,12 +405,17 @@ fn reaction(model: &Model, r: usize) -> J {
 fn coupling(model: &Model, m: &Moment, k: usize, name: &str, lines: &std::ops::Range<usize>) -> J {
     let mut j = match model.tension_refusal(m, k) {
         Some(why) => json!({"refused": why}),
-        None => json!({"tensions": m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()}),
+        None => json!({lines_key(model, k): m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()}),
     };
     if m.lossless.contains(&k) {
         j["loss"] = json!(coupling_loss(model, name));
     }
     j
+}
+
+/// A coupling's lines' tensions (N), or a shaft coupling's torques (N mm), each way.
+fn lines_key(model: &Model, k: usize) -> &'static str {
+    if model.passes_torque(k) { "torques" } else { "tensions" }
 }
 
 fn coupling_loss(model: &Model, name: &str) -> &'static str {
@@ -545,7 +560,9 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
     let reactions = (0..model.reactions.len())
         .map(|r| {
             let mut j = reaction(model, r);
-            let refused = |t: f64| model.reaction_refusal(r, &model.at(t)).or_else(|| model.reaction_loss_unknown(r, &model.shaken(span, None, r, t).0));
+            let coupled = model.train_reaches(r);
+            let refused =
+                |t: f64| model.reaction_refusal(r, &model.at(t)).or_else(|| if coupled { model.reaction_loss_unknown(r, &model.shaken(span, None, r, t).0) } else { None });
             if let Some((t, why)) = at.iter().find_map(|(_, m)| Some((m.t, refused(m.t)?))) {
                 j["refused"] = json!({"t": n(t), "why": why});
                 return j;
@@ -584,9 +601,9 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
                 j["refused"] = json!({"t": n(t), "why": why});
                 return j;
             }
-            let tightest = |m: &Moment| m.tensions[lines.clone()].iter().fold(0.0f64, |p, x| p.max(*x));
+            let tightest = |m: &Moment| model.tightest(k, m);
             if let Some((_, m)) = peak(at.iter(), |x| tightest(&x.1)) {
-                j["peak"] = json!({"t": n(m.t), "tensions": m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()});
+                j["peak"] = json!({"t": n(m.t), lines_key(model, k): m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()});
             }
             bound(&mut j, at.iter().flat_map(|(_, m)| model.tension_band(k, m.t, Some(span)).map_or(Vec::new(), |b| b.0)));
             if at.iter().any(|(_, m)| m.lossless.contains(&k)) {

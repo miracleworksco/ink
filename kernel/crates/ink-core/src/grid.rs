@@ -16,12 +16,14 @@ pub struct GridData {
     dims: [usize; 3],
     /// x-fastest.
     values: Vec<f32>,
-    /// pyramid[k]: min/max over blocks of 2^(k+1) cells per axis.
+    /// pyramid[k]: min/max over blocks of 2^(k+1) cells per axis. The last level has
+    /// at most 2 blocks per axis; none where the grid has at most 2 points per axis.
     pyramid: Vec<([usize; 3], Vec<(f32, f32)>)>,
     source: Option<Arc<Source>>,
     samples: u128,
     holds: bool,
     cubic: bool,
+    radial: std::sync::OnceLock<Option<I>>,
 }
 
 pub fn index(q: [usize; 3], n: [usize; 3]) -> usize {
@@ -82,7 +84,7 @@ impl GridData {
         dims.iter().for_each(|v| _ = fp.word(*v as u64));
         fp.word(values.len() as u64);
         values.iter().for_each(|v| _ = fp.raw(&v.to_bits().to_le_bytes()));
-        let mut g = GridData { origin, h, dims, values, pyramid: Vec::new(), source: None, samples: fp.value(), holds: false, cubic: false };
+        let mut g = GridData { origin, h, dims, values, pyramid: Vec::new(), source: None, samples: fp.value(), holds: false, cubic: false, radial: Default::default() };
         g.build_pyramid();
         g
     }
@@ -137,19 +139,73 @@ impl GridData {
         self
     }
 
-    pub fn is_cubic_bspline(&self) -> bool {
-        self.cubic
-    }
-
-    /// The last level has at most 2 blocks per axis; none where the grid has at most
-    /// 2 points per axis.
-    pub fn pyramid(&self) -> &[([usize; 3], Vec<(f32, f32)>)] {
-        &self.pyramid
-    }
-
     pub fn with_source(mut self, source: Source) -> GridData {
         self.source = Some(Arc::new(source));
         self
+    }
+
+    /// Radii about Z containing every negative point, including the grid's
+    /// exterior continuation. Independent of the coordinate along the axis.
+    pub fn radial_bounds(&self) -> Option<I> {
+        if self.cubic {
+            return None;
+        }
+        *self.radial.get_or_init(|| self.radial_range())
+    }
+
+    fn radial_range(&self) -> Option<I> {
+        use crate::graph::UnOp::{Sqrt, Square};
+        use crate::interval::{add_o, add_up, mul_o, mul_up, sub_o, un};
+        let [nx, ny, _] = self.dims;
+        let mut floor = vec![f32::INFINITY; nx * ny];
+        let mut big = 0.0_f32;
+        for plane in self.values.chunks_exact(nx * ny) {
+            for (m, &v) in floor.iter_mut().zip(plane) {
+                if !v.is_finite() {
+                    return None;
+                }
+                *m = m.min(v);
+                big = big.max(v.abs());
+            }
+        }
+        // As in corner_bound. A nonnegative exterior distance can only
+        // shrink the negative set. Exclude clamped X/Y by checking its rim.
+        let round = 32.0 * f64::EPSILON * big as f64 + f64::from_bits(1);
+        // Graph::grid clamps to the rounded high endpoint. It can lie
+        // just inside the last cell, so require that whole cell positive.
+        let (_, hi) = self.corners();
+        if (0..2).any(|a| self.dims[a] < 2 || self.local_range(I::point(hi[a]), a).0 < (self.dims[a] - 2) as f64) {
+            return None;
+        }
+        let h = I::point(self.h);
+        let squares = |a: usize| (0..self.dims[a]).map(|i| un(Square, add_o(I::point(self.origin[a]), mul_o(h, I::point(i as f64))))).collect::<Vec<_>>();
+        let (x, y) = (squares(0), squares(1));
+        let (mut inner, mut outer) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (j, row) in floor.chunks_exact(nx).enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                if (i == 0 || j == 0 || i + 2 >= nx || j + 2 >= ny) && v as f64 <= round {
+                    return None;
+                }
+                let r = un(Sqrt, add_o(x[i], y[j]));
+                inner = inner.min(add_o(r, I::point(v as f64)).lo);
+                outer = outer.max(sub_o(r, I::point(v as f64)).hi);
+            }
+        }
+        // With trilinear weights, E[v] <= round at a negative point.
+        // Thus inner - round <= E[r] <= outer + round. For the radius R
+        // of the weighted position, R <= E[r] and (E[r])² <= E[r²]
+        // = R² + h² sum(t_i (1-t_i), i=x,y) <= R² + h²/2.
+        let low = sub_o(I::point(inner), I::point(round)).lo.max(0.0);
+        let variance = mul_up(mul_up(self.h, self.h), 0.5);
+        let min2 = sub_o(un(Square, I::point(low)), I::point(variance)).lo.max(0.0);
+        // Undo local()'s rounded division and subtraction. An unclamped
+        // index is at most n, so one ulp at n and one at (n+ulp)*h
+        // cover each axis. The sum covers the radial displacement.
+        let ulp = |v: f64| v.next_up() - v;
+        let n = nx.max(ny) as f64;
+        let shift = mul_up(2.0, add_up(mul_up(ulp(n), self.h), ulp(mul_up(n.next_up(), self.h))));
+        let bounds = I::new((min2.sqrt().next_down() - shift).next_down().max(0.0), add_up(add_up(outer, round), shift));
+        (bounds.is_finite() && bounds.lo <= bounds.hi).then_some(bounds)
     }
 
     fn at(&self, i: usize, j: usize, k: usize) -> f32 {
@@ -226,14 +282,10 @@ impl GridData {
             let k = (idx[2] + dk).min(self.dims[2] - 1);
             self.at(i, j, k) as f64
         };
-        // The same forms and order as the GPU.
-        let mut c: Vec<f64> = (0..8).map(|n| v(n & 1, (n >> 1) & 1, n >> 2)).collect();
-        for a in 0..3 {
-            c = c.chunks(2).map(|ab| if mask >> a & 1 == 1 { ab[1] - ab[0] } else { ab[0] + (ab[1] - ab[0]) * t[a] }).collect();
-        }
+        let c = std::array::from_fn(|n| v(n & 1, (n >> 1) & 1, n >> 2));
         // Divided by h once per axis, as `per_h` bounds it (and the GPU computes it):
         // h^k itself can underflow or overflow where the quotient does not.
-        (0..mask.count_ones()).fold(c[0], |v, _| v / self.h)
+        (0..mask.count_ones()).fold(reduce(c, mask, t), |v, _| v / self.h)
     }
 
     pub fn component_grad(&self, p: V3, mask: u8) -> (f64, V3) {
@@ -338,17 +390,14 @@ impl GridData {
                 for i in cells[0].0..=cells[0].1 {
                     let c = [i, j, k];
                     let corner = |di: usize, dj: usize, dk: usize| self.at((i + di).min(n[0] - 1), (j + dj).min(n[1] - 1), (k + dk).min(n[2] - 1)) as f64;
-                    let vals: Vec<f64> = (0..8).map(|m| corner(m & 1, (m >> 1) & 1, m >> 2)).collect();
+                    let vals: [f64; 8] = std::array::from_fn(|m| corner(m & 1, (m >> 1) & 1, m >> 2));
                     big = vals.iter().fold(big, |acc, v| acc.max(v.abs()));
                     let t: [(f64, f64); 3] = std::array::from_fn(|a| ((u[a].0 - c[a] as f64).clamp(0.0, 1.0), (u[a].1 - c[a] as f64).clamp(0.0, 1.0)));
                     for m in 0..8usize {
                         let p: [f64; 3] = std::array::from_fn(|a| if m >> a & 1 == 1 { t[a].1 } else { t[a].0 });
-                        let mut r = vals.clone();
-                        for a in 0..3 {
-                            r = r.chunks(2).map(|ab| if mask >> a & 1 == 1 { ab[1] - ab[0] } else { ab[0] + (ab[1] - ab[0]) * p[a] }).collect();
-                        }
-                        lo = lo.min(r[0]);
-                        hiv = hiv.max(r[0]);
+                        let r = reduce(vals, mask, p);
+                        lo = lo.min(r);
+                        hiv = hiv.max(r);
                     }
                 }
             }
@@ -432,13 +481,41 @@ impl GridData {
     }
 }
 
+/// A cell's 8 corners (x-fastest) reduced along x, y, z in turn: the difference
+/// where `mask` differentiates that axis, else the lerp at `t`. The same forms and
+/// order as the GPU.
+fn reduce(mut c: [f64; 8], mask: u8, t: [f64; 3]) -> f64 {
+    for a in 0..3 {
+        for i in 0..4 >> a {
+            let (lo, hi) = (c[2 * i], c[2 * i + 1]);
+            c[i] = if mask >> a & 1 == 1 { hi - lo } else { lo + (hi - lo) * t[a] };
+        }
+    }
+    c[0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::eval::{Ctx, eval_dual, eval_grads, eval_interval, eval_interval_grad, eval_point};
     use crate::graph::{Graph, Var};
     use crate::tape::Tape;
-    use std::sync::Arc;
+
+    #[test]
+    fn the_axis_can_be_inside_even_when_every_sample_is_off_axis() {
+        let mut values = vec![4.0; 72];
+        for i in [2, 3] {
+            for j in [2, 3] {
+                values[i + 6 * j] = -0.01;
+            }
+        }
+        let grid = |v| GridData::new([-2.5, -2.5, 0.0], 1.0, [6, 6, 2], v);
+        let g = grid(values.clone());
+        assert!(g.component([0.0; 3], 0) < 0.0);
+        assert!(g.radial_bounds().unwrap().contains(0.0));
+        values[0] = -1.0;
+        assert!(grid(values).radial_bounds().is_none());
+    }
 
     // The specification, written independently of `component`.
     fn spec(g: &GridData, p: V3, mask: u8) -> f64 {

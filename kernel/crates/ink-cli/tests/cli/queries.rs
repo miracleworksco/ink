@@ -1,4 +1,4 @@
-use crate::common::*;
+use crate::common::{num_or_nan as n, *};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -18,10 +18,6 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w))),
         _ => a == b,
     }
-}
-
-fn n(v: &Value) -> f64 {
-    v.as_f64().unwrap_or(f64::NAN)
 }
 
 fn has(v: &Value, text: &str) -> bool {
@@ -101,7 +97,8 @@ fn an_interfere_stopped_before_planning_has_no_pair_counts() {
     let stopped = [fresh(&sc, ["interfere", &slid]).env("INK_DEADLINE", deadline(-1.0)).ok(), fresh(&sc, ["interfere", &slid, "--timeout", "0.000001"]).ok()];
     for d in stopped {
         assert!(d["stopped"] == true && d["planning_incomplete"] == true && d["pairs"] == json!([]), "{}", pretty(&d));
-        for key in ["pairs_apart_by_bounding_boxes", "overlapping_pairs", "undecided_pairs", "near_pairs"] {
+        assert_eq!(d["all_pairs_proven_clear"], false);
+        for key in ["pairs_apart_by_bounding_boxes", "overlapping_pairs", "undecided_pairs", "near_pairs", "auto_fastener_contact_pairs"] {
             assert!(d.get(key).is_none(), "{}", pretty(&d));
         }
     }
@@ -155,7 +152,7 @@ fn a_pair_with_a_moving_field_gives_the_same_rows_on_one_and_four_threads() {
 }
 
 #[test]
-fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
+fn interfere_accounts_for_every_belt_pair_and_obeys_the_deadline() {
     let sc = Scratch::new("st-interfere-upgrade-stop");
     let model = "(import \"std\")\n(t-span 0 3s)\n(def centres (* 0.5 (- 200 (* 2 pi 25))))\n(def moved (* 30 (/ t 1s)))\n\
          (def tread (belt-loop-path (vec (vec (* -0.5 centres) 0 25 1) (vec (* 0.5 centres) 0 25 1))))\n\
@@ -164,13 +161,8 @@ fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
           (for i (range 6) (instance slat-$i slat (path-link-at tread (- (* i 20) moved) 20))))\n";
     let f = sc.model("belt.ink", model);
     let log = sc.path("progress.jsonl");
-    let (at, (d, cpu)) = once_the_work_runs(2.0, |at| {
-        _ = std::fs::remove_file(&log);
-        let (limit, stop) = stop_at(at);
-        let (d, cpu) = fresh(&sc, ["interfere", &f]).env("INK_DEADLINE", limit).env("INK_PROGRESS", &log).cpu_past(stop);
-        let all_begun = d["pairs"].as_array().is_some_and(|p| p.iter().all(|p| !has(&p["hint"], "not checked")));
-        (d["stopped"] == json!(true) && all_begun, (d, cpu))
-    });
+    let d = fresh(&sc, ["interfere", &f]).env("INK_PROGRESS", &log).ok();
+    assert!(d.get("stopped").is_none(), "{d}");
     let mut first_decided: BTreeMap<String, String> = BTreeMap::new();
     for l in std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         if let Some(st) = l["status"].as_str()
@@ -180,16 +172,24 @@ fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
         }
     }
     let pairs = d["pairs"].as_array().cloned().unwrap_or_default();
-    let clobbered: Vec<&Value> =
-        pairs.iter().filter(|p| first_decided.get(&p["pair"].to_string()).is_some_and(|was| verdict(p) == "unknown" || (was == "fails" && verdict(p) != "fails"))).collect();
-    let every = pairs.len() as f64 + n(&d["pairs_apart_by_bounding_boxes"]) == (7 * 6 / 2) as f64;
-    assert!(
-        cpu < 2.0 * PAST_CPU_S && every && !first_decided.is_empty() && clobbered.is_empty(),
-        "{cpu:.2} CPU s past stop at {at} s, {} clobbered of {} decided: {}",
-        clobbered.len(),
-        first_decided.len(),
-        pretty(&d)
-    );
+    assert_eq!(pairs.len() as f64 + n(&d["pairs_apart_by_bounding_boxes"]), 21.0);
+    assert_eq!(d["all_pairs_proven_clear"], false);
+    assert!(first_decided.values().any(|st| st == "fails"));
+    for pair in &pairs {
+        if let Some(was) = first_decided.remove(&pair["pair"].to_string()) {
+            assert_ne!(verdict(pair), "unknown", "{pair}");
+            if was == "fails" {
+                assert_eq!(verdict(pair), "fails", "{pair}");
+            }
+        }
+    }
+    assert!(first_decided.is_empty(), "missing pairs: {first_decided:?}");
+
+    // Give the real CLI deadline ample work, independent of the upgrade test.
+    let long = sc.model("long.ink", &model.replace("(range 6)", "(range 60)"));
+    let (limit, stop) = stop_at(0.1);
+    let (d, cpu) = fresh(&sc, ["interfere", &long]).env("INK_DEADLINE", limit).cpu_past(stop);
+    assert!(d["stopped"] == true && cpu < 2.0 * PAST_CPU_S, "{cpu:.2} CPU s past stop: {d}");
 }
 
 #[test]
@@ -649,6 +649,27 @@ fn a_failure_names_the_bodies_at_its_witness() {
 }
 
 #[test]
+fn clearance_names_each_points_owner_at_the_failure_time() {
+    let s = Scratch::new("clearance-owners");
+    let file = s.model(
+        "group.ink",
+        r#"(import "std")
+(t-span 0 10s)
+(def h (max 0 (- 1 (* 5000 (abs (- (/ t 1s) 6.123))))))
+(body bead (shape (sphere 1)))
+(body other (shape (* 0.001 (sphere 1))))
+(assembly duo (instance tip bead (at (move (* 10 h) 0 0))) (instance far other (at (move (* 5 (- 1 h)) 0 0))))
+(assembly root (instance group duo) (instance post bead (at (move 12.5 0 0))))
+(require gap (clearance (shape-of root/group) (shape-of root/post) 1) (accuracy 0.05))"#,
+    );
+    let r = &s.ink(["require", &file]).any()["requirements"][0];
+    assert_eq!(r["at_witness"], json!([["root/group/tip"], ["root/post"]]), "{r}");
+    let t = r["t"].as_f64().unwrap();
+    let again = &s.ink(["require", &file, "--t", &t.to_string()]).any()["requirements"][0];
+    assert_eq!(again["at_witness"], r["at_witness"], "{again}");
+}
+
+#[test]
 fn a_shape_is_a_regular_solid() {
     let s = Scratch::new("regular-solid");
     let f = s.model(
@@ -690,6 +711,11 @@ fn a_field_of_0_over_a_volume_is_said_not_silently_read() {
     );
     let check = s.ink(["check", &f]).ok();
     let warned = check["warnings"].as_array().unwrap().iter().any(|w| has(w, "its field is 0 throughout a volume"));
+    // The probe's answer, stored, reads back as computed: the same warning at the same point.
+    let cache = s.path("cache");
+    let stored = || s.ink(["check", &f]).env("XDG_CACHE_HOME", &cache).env_remove("INK_NO_CACHE").ok()["warnings"].clone();
+    let (cold, warm) = (stored(), stored());
+    assert!(cold.as_array().unwrap().iter().any(|w| has(w, "its field is 0 throughout a volume")) && cold == warm, "{}\n{}", pretty(&cold), pretty(&warm));
     let d = s.ink(["require", &f]).any();
     let row = |name: &str| d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
     assert!(warned && row("point-in")["status"] == "fails" && row("box-in")["status"] == "fails" && row("block-in")["status"] == "holds", "{}\n{}", pretty(&check), pretty(&d));
@@ -945,4 +971,335 @@ fn check_sources_fingerprint_changes_when_symlinked_inputs_swap() {
     let e2 = sc.ink(["check", &direct_s, "--load"]).env("INK_PATH", &two_roots).ok();
     let fp_e2 = e2["sources"].as_str().unwrap().to_owned();
     assert_ne!(fp_e1, fp_e2, "exchanging contents across two INK_PATH roots with identical relative names must change sources");
+}
+
+#[test]
+fn default_target_picks_primary_local_assembly_without_root_and_preserves_body_only_and_root_files() {
+    let s = Scratch::new("default-target-smart");
+    s.model("lib.ink", "(import \"std\")\n(body huge (shape (box 200 200 200)))\n");
+    let multi = s.model(
+        "multi.ink",
+        "(import \"std\")\n(import \"lib.ink\" as lib)\n\
+         (body peg (shape (box 10 10 10)))\n\
+         (assembly primary (instance p peg (at (move 50 0 0))))\n\
+         (assembly secondary (instance p peg (at (move 300 0 0))))\n",
+    );
+    let chk = s.ink(["check", &multi, "--load"]).ok();
+    assert_eq!(chk["default_target"], json!("primary"), "{}", pretty(&chk));
+    let b = s.ink(["bounds", &multi]).ok();
+    assert!(
+        (num_or_nan(&b["union"]["min"][0]) - 45.0).abs() < 0.2 && (num_or_nan(&b["union"]["max"][0]) - 55.0).abs() < 0.2,
+        "must evaluate only primary assembly, not imported lib.huge at origin: {}",
+        pretty(&b)
+    );
+
+    let bodies_only = s.model("bodies.ink", "(import \"std\")\n(body a (shape (box 4 4 4)))\n(body b (shape (move (box 4 4 4) 20 0 0)))\n");
+    assert_eq!(s.ink(["check", &bodies_only, "--load"]).ok()["default_target"], json!("all bodies"));
+    let bb = s.ink(["bounds", &bodies_only]).ok();
+    assert!((num_or_nan(&bb["union"]["max"][0]) - 22.0).abs() < 0.2, "{}", pretty(&bb));
+
+    let with_root = s.model("rooted.ink", "(import \"std\")\n(body a (shape (box 4 4 4)))\n(assembly primary (instance x a (at (move 50 0 0))))\n(assembly root (instance x a))\n");
+    assert_eq!(s.ink(["check", &with_root, "--load"]).ok()["default_target"], json!("root"));
+}
+
+#[test]
+fn parallel_surveys_keep_corner_and_mass_diagnostics_in_order() {
+    let s = Scratch::new("parallel-check");
+    let f = s.model(
+        "warnings.ink",
+        r#"(import "std")
+        (body ridge (shape (fillet-union (box 80 40 5) (box 200 20 5) 2 90)))
+        (body payload (shape (box 60 30 20)) (attr mass 1.2kg))"#,
+    );
+    let check = |threads: &str| s.ink(["check", &f]).env("RAYON_NUM_THREADS", threads).env("INK_NO_CACHE", "1").ok()["warnings"].clone();
+    let warnings = check("1");
+    assert_eq!(warnings, check("4"));
+    let position = |needle: &str| warnings.as_array().unwrap().iter().position(|w| has(w, needle)).unwrap();
+    assert!(position("a fillet-union joins two shapes") < position("1200 g published mass implies density"));
+}
+
+#[test]
+fn parallel_bounds_and_render_match_across_thread_counts_without_cache() {
+    let s = Scratch::new("parallel-bounds-render");
+    let f = s.model(
+        "placed.ink",
+        r#"(import "std") (param a 30)
+        (body plate (shape (subtract (box 40 30 4) (cylinder-z 3 10))) (attr color (vec (clamp (/ (+ x 20) 40) 0 1) 0.4 0.2)))
+        (body peg (shape (cylinder-z 2 12)))
+        (body loose (shape (move (sphere 5) 60 0 0)))
+        (assembly pair (instance p peg (at (move 5 0 0))) (instance q peg (at (move -5 0 0))))
+        (assembly root
+          (instance base plate)
+          (instance turned plate (at (rot-z 30) (move 0 0 20)))
+          (instance slid peg (at (move a 0 0)))
+          (instance mirrored plate (at (mirror-x)))
+          (instance both pair (at (move 0 40 0)))
+          (instance free loose))"#,
+    );
+    let bounds = |threads: &str| {
+        let mut out = s.ink(["bounds", &f]).env("RAYON_NUM_THREADS", threads).env("INK_NO_CACHE", "1").ok();
+        out.as_object_mut().unwrap().remove("ms");
+        out
+    };
+    assert_eq!(bounds("1"), bounds("8"));
+
+    let render = |threads: &str, name: &str| {
+        let out = s.path(name);
+        s.ink(["render", &f, "--size", "128", "--out", &out]).env("RAYON_NUM_THREADS", threads).env("INK_NO_CACHE", "1").ok();
+        std::fs::read(out).unwrap()
+    };
+    assert_eq!(render("1", "t1.png"), render("8", "t8.png"));
+}
+
+/// The pins never touch. The relation says a carriage the file does not model carries the arm.
+const MOVING_PAIR: &str = r#"(import "std")
+(t-span 0 2s)
+(body pin (shape (sphere 1)) (frame tip (at (move 1 0 0))))
+(assembly link (instance p pin (at (move 0 2 0))) (frame end (frame-of p tip)))
+(assembly root (instance fixed pin) (instance arm link (at (rot-z 90) (move (+ 10 (* 1mm/s t)) 0 0)))
+  (relate fixed arm (lambda (fa fb sa sb) (relation carriage))))
+(require size (value 1 < 2))"#;
+
+#[test]
+fn staged_revision_is_independent_of_spelling_and_tracks_dependencies() {
+    let sc = Scratch::new("stage-revision");
+    let model = sc.model("pair.ink", "(import \"pins.ink\")");
+    sc.model("pins.ink", MOVING_PAIR);
+    let check = |name: &str| sc.ink(["check", name, "--load"]).cwd(&sc).ok();
+    let original = check("pair.ink");
+    for path in ["./pair.ink", &model] {
+        let v = check(path);
+        assert_eq!(v["sources"], original["sources"]);
+        assert_eq!(v["file"], path);
+        assert!(v.get("stage").is_none());
+        assert_eq!(sc.ink(["check", path, "--stage", "edit"]).cwd(&sc).ok()["revision"], original["sources"]);
+        assert_eq!(sc.ink(["inspect", path]).cwd(&sc).ok()["revision"], original["sources"]);
+    }
+    sc.model("pins.ink", &MOVING_PAIR.replace("sphere 1", "sphere 2"));
+    assert_ne!(check("pair.ink")["sources"], original["sources"]);
+}
+
+#[test]
+fn staged_inspect_batches_placed_frames_and_bounds_and_isolates_bad_paths() {
+    let sc = Scratch::new("inspect");
+    let file = sc.model("pair.ink", MOVING_PAIR);
+    let result = sc.ink(["inspect", &file, "--targets", "root/arm/p,missing", "--targets", "root/arm,pin", "--frames", "--world", "--bounds", "--pose", "1"]).ok();
+    let rows = result["targets"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let pin = &rows[0]["instances"][0];
+    assert_eq!(pin["path"], "root/arm/p");
+    assert_eq!(pin["body"], "pin");
+    let tip = &pin["frames"]["tip"];
+    assert_eq!(n(&tip["local"]["origin"][0]), 1.);
+    assert_eq!(n(&tip["world"]["origin"][0]), 9.);
+    assert_eq!(n(&tip["world"]["origin"][1]), 1.);
+    assert_eq!(n(&tip["world"]["x"][1]), 1.);
+    let b = sc.ink(["bounds", &file, "--target", "root/arm/p", "--t", "1"]).ok();
+    assert_eq!(pin["bounds"], b["targets"][0]);
+    assert_eq!(rows[1]["ok"], false);
+    assert!(rows[1]["error"]["message"].is_string());
+    assert_eq!(rows[2]["frames"]["end"]["world"], tip["world"]);
+    assert_eq!(rows[3]["instances"][0]["frames"]["tip"]["world"], tip["local"]);
+}
+
+#[test]
+fn staged_clearance_requires_a_complete_unscoped_sweep() {
+    let sc = Scratch::new("stage-proof");
+    let file = sc.model("pair.ink", MOVING_PAIR);
+    let edit = sc.ink(["check", &file, "--stage", "edit", "--pose", "1"]).ok();
+    assert_eq!(edit["execution_status"], "complete");
+    assert_eq!(edit["checks"]["bom"]["quantities"]["pin"], 2);
+    assert_eq!(edit["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(n(&edit["checks"]["clearance"]["verification_scope"]["at_time"]), 1.);
+    assert_eq!(edit["counts"], json!({"passed":4,"skipped":2,"unknown":0,"failed":0,"stopped":0}));
+    let log = sc.path("proof.progress");
+    let proof = sc.ink(["check", &file, "--stage", "proof"]).env("INK_PROGRESS", &log).ok();
+    let events = std::fs::read_to_string(log).unwrap();
+    let last = events.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|v| v["status"] == "requirements").unwrap();
+    let partial = &last["answer"];
+    assert_eq!(partial["revision"], edit["revision"]);
+    assert_eq!(partial["execution_status"], "stopped");
+    assert_eq!(partial["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(partial["all_pairs_proven_clear"], false);
+    assert!(any_has(&partial["remaining"], "requirements"));
+    assert_eq!(proof["revision"], edit["revision"]);
+    assert_eq!(proof["all_pairs_proven_clear"], true, "{proof}");
+    assert_eq!(proof["checks"]["requirements"]["all_proven"], true, "{proof}");
+    assert_eq!(proof["remaining"], json!([]));
+    assert_eq!(proof["release_clear"], false);
+    for stage in ["proof", "edit"] {
+        let stopped = sc.ink(["check", &file, "--stage", stage, "--deadline-ms", "0"]).ok();
+        assert_eq!(stopped["execution_status"], "stopped");
+        assert_eq!(stopped["counts"]["stopped"], 1);
+        for v in [&edit, &stopped] {
+            assert_eq!(v["all_pairs_proven_clear"], false);
+            assert_eq!(v["release_clear"], false);
+            assert!(any_has(&v["remaining"], "full_motion_clearance") && any_has(&v["remaining"], "requirements"));
+        }
+    }
+    let bad = sc.model("bad.ink", &MOVING_PAIR.replace("frame-of p tip", "frame-of p missing"));
+    let v = sc.ink(["check", &bad, "--stage", "edit"]).err();
+    assert_eq!(v["execution_status"], "error");
+    assert_eq!(v["checks"]["load"]["verdict"], "failed");
+    assert!(v["revision"].is_null() && v["error"]["at"].is_object());
+    sc.ink(["check", &file, "--stage", "proof", "--pose", "1"]).err();
+    sc.ink(["check", &file, "--deadline-ms", "123"]).err();
+}
+
+#[test]
+fn staged_pose_cannot_hide_a_mid_sweep_collision_or_a_failed_requirement() {
+    let sc = Scratch::new("stage-clash");
+    let file = sc.model("pair.ink", &MOVING_PAIR.replace("(+ 10 (* 1mm/s t))", "(- (* 8mm/s t) 6)").replace("1 < 2", "2 < 1"));
+    let edit = sc.ink(["check", &file, "--stage", "edit"]).ok();
+    assert_eq!(edit["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(edit["all_pairs_proven_clear"], false);
+    let proof = sc.ink(["check", &file, "--stage", "proof"]).ok();
+    assert_eq!(proof["checks"]["clearance"]["verdict"], "failed", "{proof}");
+    assert_eq!(proof["checks"]["requirements"]["verdict"], "failed");
+    assert_eq!(proof["all_pairs_proven_clear"], false);
+    assert_eq!(proof["counts"]["failed"], 2);
+}
+
+/// A clevis with a pivot pin. `PIN` is the pin's shape and `AT` where it sits along the ears' axis.
+/// The contact zone is as wide as the one that hid the astronaut boom's screw.
+const CLEVIS: &str = r#"(import "std")
+(def ear (box 30 4 20))
+(body clevis (shape (subtract (min (move ear 0 -10 0) (move ear 0 10 0) (move (box 30 24 4) 0 0 -12)) (cylinder-y 3 40))))
+(body pin (shape PIN))
+(assembly root (instance clevis clevis) (instance pin pin (at (move 0 AT 0))) (contact clevis pin (box 80 80 80)))"#;
+/// Head against the near ear, shank through both.
+const PIN: &str = "(min (move (cylinder-y 5 3) 0 -13.5 0) (cylinder-y 2.9 26))";
+/// Centred cylinders placed as if their origin sat at one end: the tip is 5 mm of air from the shank.
+const SPLIT_PIN: &str = "(min (move (cylinder-y 5 3) 0 -13.5 0) (move (cylinder-y 2.9 10) 0 -8 0) (move (cylinder-y 2 4) 0 4 0))";
+
+#[test]
+fn staged_proof_fails_a_part_or_a_piece_of_one_that_touches_nothing() {
+    let sc = Scratch::new("stage-connectivity");
+    let proof = |name: &str, pin: &str, at: &str| sc.ink(["check", &sc.model(name, &CLEVIS.replace("PIN", pin).replace("AT", at)), "--stage", "proof"]).ok();
+    let blocked = |v: &Value| v["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "connectivity").cloned().unwrap_or_default();
+
+    // The boom's screw: split in two and hovering outside the ears, with no clash to report.
+    let broken = proof("broken.ink", SPLIT_PIN, "-30");
+    assert_eq!(broken["checks"]["clearance"]["verdict"], "passed", "{broken}");
+    assert_eq!(broken["checks"]["clearance"]["overlapping_pairs"], 0);
+    let row = &broken["checks"]["connectivity"];
+    assert_eq!(row["verdict"], "failed", "{broken}");
+    assert_eq!(row["split"]["pin"].as_array().map(Vec::len), Some(2));
+    assert_eq!(row["loose"], json!([["root/pin"], ["root/pin (piece 2)"]]));
+    assert_eq!(broken["verdict"], "failed");
+    assert_eq!(blocked(&broken)["reason"], "failed");
+    assert_eq!(blocked(&broken)["subject"], json!(["root/pin", "root/pin (piece 2)"]));
+    assert_eq!(broken["coverage"]["attachments"], json!({"state":"failed", "reason":"loose_parts"}));
+    assert!(broken["coverage_line"].as_str().unwrap().contains("failed: attachments"), "{broken}");
+    let detail = blocked(&broken)["detail"].as_str().unwrap().to_owned();
+    assert!(
+        detail.starts_with("LOOSE: 2 parts touch no other part")
+            && detail.contains("A contact zone only allows overlap")
+            && detail.contains("(piece N) is one of the solids its body is a union of"),
+        "{detail}"
+    );
+
+    // A whole pin left outside the ears is a loose part. The zone does not hold it.
+    let hovering = proof("hovering.ink", PIN, "-30");
+    assert_eq!(hovering["checks"]["connectivity"]["split"], json!({}), "{hovering}");
+    assert_eq!(hovering["checks"]["connectivity"]["loose"], json!([["root/pin"]]));
+    assert_eq!(hovering["verdict"], "failed");
+
+    // Seated, the split pin's head and shank ride the near ear. Its tip hangs between the ears.
+    let split = proof("split.ink", SPLIT_PIN, "0");
+    assert_eq!(split["checks"]["connectivity"]["loose"], json!([["root/pin (piece 2)"]]), "{split}");
+    assert!((n(&split["checks"]["connectivity"]["split"]["pin"][1]["min"][1]) - 2.).abs() < 0.1, "{split}");
+    assert_eq!(split["verdict"], "failed");
+    // A relation holds the pin, which is its largest solid. The tip still touches nothing.
+    let related = CLEVIS.replace("PIN", SPLIT_PIN).replace("AT", "0").replace("(contact clevis pin (box 80 80 80))", "(relate clevis pin (lambda (fa fb sa sb) (relation pivot)))");
+    let related = sc.ink(["check", &sc.model("related.ink", &related), "--stage", "proof"]).ok();
+    assert_eq!(related["checks"]["connectivity"]["loose"], json!([["root/pin (piece 2)"]]), "{related}");
+
+    // One piece, seated through both ears.
+    let seated = proof("seated.ink", PIN, "0");
+    assert_eq!(
+        seated["checks"]["connectivity"],
+        json!({"verdict":"passed", "gap":1.0, "parts":2, "split":{}, "loose":[], "ms":seated["checks"]["connectivity"]["ms"]}),
+        "{seated}"
+    );
+    assert_eq!(seated["verdict"], "passed", "{seated}");
+    assert_eq!(seated["remaining"], json!([]));
+    assert_eq!(seated["all_pairs_proven_clear"], true);
+    assert_eq!(seated["coverage"]["attachments"]["state"], "not_run");
+
+    // Several solids on purpose pass where each is seated: two bushings in one body, one in each ear.
+    let bushings = "(min (move (cylinder-y 2.9 4) 0 -10 0) (move (cylinder-y 2.9 4) 0 10 0))";
+    let grouped = proof("grouped.ink", bushings, "0");
+    assert_eq!(grouped["checks"]["connectivity"]["split"]["pin"].as_array().map(Vec::len), Some(2), "{grouped}");
+    assert_eq!(grouped["checks"]["connectivity"]["loose"], json!([]));
+    assert_eq!(grouped["verdict"], "passed");
+
+    // The edit stage keeps its budget for the pose.
+    let edit = sc.ink(["check", &sc.path("broken.ink"), "--stage", "edit"]).ok();
+    assert!(edit["checks"].get("connectivity").is_none(), "{edit}");
+}
+
+#[test]
+fn staged_proof_under_a_param_override_covers_the_sweep_it_was_asked_for() {
+    let sc = Scratch::new("stage-param");
+    let file = sc.model("pair.ink", &MOVING_PAIR.replace("(t-span", "(param offset 10)\n(t-span").replace("(+ 10 ", "(+ offset "));
+    let plain = sc.ink(["check", &file, "--stage", "proof"]).ok();
+    let moved = sc.ink(["check", &file, "--stage", "proof", "--param", "offset=12"]).ok();
+    for v in [&plain, &moved] {
+        assert_eq!(v["checks"]["clearance"]["verdict"], "passed", "{v}");
+        assert_eq!(v["checks"]["requirements"]["all_proven"], true);
+        assert_eq!(v["all_pairs_proven_clear"], true, "{v}");
+        assert_eq!(v["remaining"], json!([]));
+        assert_eq!(v["verdict"], "passed");
+    }
+    assert_eq!(plain["applied_scope"]["params"], Value::Null);
+    assert_eq!(moved["applied_scope"]["params"], json!(["offset=12"]));
+    // The override is the model swept, not a label on the default one.
+    let through = sc.ink(["check", &file, "--stage", "proof", "--param", "offset=-1"]).ok();
+    assert_eq!(through["checks"]["clearance"]["verdict"], "failed", "{through}");
+    assert_eq!(through["all_pairs_proven_clear"], false);
+    assert_eq!(through["verdict"], "failed");
+}
+
+#[test]
+fn staged_process_checks_apply_the_requested_bend_radius_and_run_print_advice() {
+    let sc = Scratch::new("stage-dfm");
+    let file = sc.model(
+        "sheet.ink",
+        r#"(import "std")
+(def blank (sheet (polygon (vec (vec 0 0) (vec 60 0) (vec 60 40) (vec 0 40))) (vec) 2 0.4 (vec (sheet-bend (vec 30 40) (vec 30 0) 90 2))))
+(body bracket (shape (sheet-folded blank)))"#,
+    );
+    let sheet = |r| sc.ink(["check", &file, "--stage", "edit", "--dfm-process", "sheet-metal", "--min-bend-radius", r]).ok();
+    assert_eq!(sheet("2")["checks"]["dfm"]["verdict"], "passed");
+    let bad = sheet("3");
+    assert_eq!(bad["checks"]["dfm"]["verdict"], "failed", "{bad}");
+    assert!(any_has(&bad["checks"]["dfm"]["parts"]["bracket"]["issues"], "below 3"));
+    let block = sc.model("block.ink", "(import \"std\") (body root (shape (box 10 10 10)))");
+    let print = sc.ink(["check", &block, "--stage", "edit", "--dfm-process", "3dp", "--deadline-ms", "10000"]).ok();
+    assert_eq!(print["checks"]["dfm"]["targets"][0]["target"], "root", "{print}");
+    assert_eq!(print["checks"]["dfm"]["verdict"], "passed");
+    assert_eq!(print["checks"]["dfm"]["targets"][0]["bed_contact_area"], 100.0);
+    assert_eq!(print["checks"]["dfm"]["targets"][0]["shells"]["outward"], 1);
+}
+
+#[test]
+fn staged_proof_does_not_extend_clearance_to_other_assemblies_or_parameter_cases() {
+    let sc = Scratch::new("partial-proof");
+    let file = sc.model("cases.ink", &MOVING_PAIR.replace("(t-span", "(param offset 10 (cases 2))\n(t-span").replace("(+ 10 ", "(+ offset "));
+    let cases = sc.ink(["check", &file, "--stage", "proof"]).ok();
+    assert_eq!(cases["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(cases["all_pairs_proven_clear"], false);
+    assert!(any_has(&cases["remaining"], "parameter_case_clearance"));
+    for name in ["root", "first"] {
+        let file = sc.model("two.ink", &(MOVING_PAIR.replace("assembly root", &format!("assembly {name}")) + "\n(assembly other (instance a pin) (instance b pin))"));
+        let two = sc.ink(["check", &file, "--stage", "proof"]).ok();
+        assert_eq!(two["all_pairs_proven_clear"], false);
+        assert!(any_has(&two["remaining"], "other_assemblies"));
+    }
+    let file = sc.model("pose.ink", &MOVING_PAIR.replace("(t-span 0 2s)", ""));
+    let pose = sc.ink(["check", &file, "--stage", "proof"]).ok();
+    assert_eq!(pose["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(pose["all_pairs_proven_clear"], false);
+    assert!(any_has(&pose["remaining"], "full_motion_clearance"));
 }

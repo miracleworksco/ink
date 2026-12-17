@@ -1,5 +1,36 @@
 # Contributing to ink
 
+Each release updates `main` with a fresh export. Use a version tag to
+reproduce a particular release.
+
+## Run CI locally
+
+From the repository root on Ubuntu with rustup and Python 3.11 or newer,
+run the Linux checks with the oldest supported Rust version. CI also tests
+the kernel on stable Rust and macOS.
+
+```sh
+(
+  set -e
+  rustup toolchain install 1.95 --profile minimal --component rustfmt,clippy
+  export RUSTUP_TOOLCHAIN=1.95
+  cd kernel
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo build --release
+  cargo test
+  benchmarks/run.sh
+  cd ../sim
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+  ./cpu-test.sh --quick
+)
+```
+
+Run the commands below from `kernel/`.
+
 ## Build
 
 ```sh
@@ -20,14 +51,17 @@ Each layer is its own crate, none depending on a layer above it
 - **ink-lang** and **std/**: the `.ink` language and its standard
   library, written in ink.
 - **ink-mma**: a gradient optimizer, for packages (sim's topology).
+- **ink-claims**, **ink-formula** and **ink-ratings**: the facts, ratings
+  and requirements core (docs/CLAIMS.md).
 - **ink** bundles them as a library, with one package of its own (the
   printing and machining checks: thinnest wall, enclosed voids); **ink-cli** is the `ink` command and
   its MCP server.
 
 The simulation packages are in `../sim/`, a workspace of their own built on
-the kernel as a third party's would be: studies (**ink-sim**, on
-**ink-fem**), **ink-topology**, **ink-dynamics** (with **ink-carried**), and **ink-ext**,
-an `ink` with them. `../sim/cpu-test.sh` runs their tests.
+the kernel as a third party's would be: studies (**ink-sim**, **ink-study**, on
+**ink-fem**), flow (**ink-flow**, on **ink-lbm** and **ink-gpu-readback**),
+**ink-topology**, **ink-dynamics** (with **ink-carried** and **ink-effort**),
+and **ink-ext**, an `ink` with them. `../sim/cpu-test.sh` runs their tests.
 
 Also here: `examples/` (small focused models), `benchmarks/` (engineering
 tasks with hand calculations) and `conformance/` (an independent reference

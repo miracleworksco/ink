@@ -1,15 +1,21 @@
-use super::budget::{Budget, SAMPLED_PER_CELL, box_area, ladder, view_floor, work};
+use super::budget::{Budget, Refine, Rescue, SAMPLED_PER_CELL, afford, box_area, ladder, view_floor, work};
 use super::target::bounded_local;
 use crate::{Arc, Args, CliView, HashMap, InkError, Instant, Item, Mesh, Rigid, Session, Tape, V3, json, max_extent, measured, mesh, n, paint, union_bounds};
 use ink::lang::look::Look;
 use ink::view::Local;
 
+/// The most cells `--res` accepts across a target's bounding span.
+pub(super) const RES_CELLS: f64 = 20000.0;
+
 pub struct Meshed {
     pub label: String,
     pub mesh: Arc<Mesh>,
+    /// A colour for each of `paint_at`.
     pub colors: Arc<Vec<[f32; 3]>>,
     pub normals: Arc<Vec<[f32; 3]>>,
     pub paint_at: Arc<Vec<V3>>,
+    /// Each triangle's corners' places in `paint_at` (seen::Viewed::paint); empty: its vertices'.
+    pub paint: Arc<Vec<[u32; 3]>>,
     pub quality: Arc<Quality>,
     pub place: Option<Rigid>,
     pub off: f64,
@@ -22,13 +28,24 @@ pub struct Quality {
     pub moved: f64,
     pub deviation: Option<ink::simplify::Deviation>,
     pub unresolved: mesh::Unresolved,
+    /// The box it was meshed in, in its own frame (`Meshed::place` puts it in the world).
+    pub bounds: (V3, V3),
 }
 
 impl Meshed {
     pub(super) fn world(&self) -> Mesh {
-        match &self.place {
-            None => (*self.mesh).clone(),
-            Some(rg) => Mesh { verts: self.mesh.verts.iter().map(|&v| rg.apply(v)).collect(), tris: self.mesh.tris.clone() },
+        self.mapped(|p| self.world_point(p))
+    }
+
+    pub(super) fn mapped(&self, point: impl Fn(V3) -> V3) -> Mesh {
+        self.mapped_from(&self.mesh, point)
+    }
+
+    /// `mesh`, in this body's frame, as this placement winds it: a reflection turns each triangle over.
+    pub(super) fn mapped_from(&self, mesh: &Mesh, point: impl Fn(V3) -> V3) -> Mesh {
+        Mesh {
+            verts: mesh.verts.iter().copied().map(point).collect(),
+            tris: if self.place.is_some_and(|r| r.det() < 0.0) { mesh.tris.iter().map(|&[a, b, c]| [a, c, b]).collect() } else { mesh.tris.clone() },
         }
     }
 
@@ -45,6 +62,34 @@ pub struct MeshHow {
     pub by_area: bool,
     pub finest: f64,
     pub seen: bool,
+    /// Cut at paint steps, for what shows paint (GLB, 3MF, render); geometry alone (STL, print-check) is not.
+    pub paint: bool,
+}
+
+impl MeshHow {
+    pub(super) const PRINT: Self = Self { div: 256.0, tol_per_res: 1.0 / 30.0, measure: false, budget: 0.0, by_area: false, finest: 0.0, seen: false, paint: false };
+
+    // `cap`: the most triangles a mesh the rescue pays for may sample (Refine::cap); else INFINITY.
+    fn limit(&self, at_1: f64, h: f64, cap: f64) -> mesh::Limit {
+        let planned = at_1 / (h * h);
+        let most = self.budget.min(cap);
+        match self.seen {
+            true => mesh::Limit { bricks: mesh::Limit::bricks_for(most), search: mesh::Limit::samples_for(planned.min(most)) },
+            false => mesh::Limit { bricks: usize::MAX, search: mesh::Limit::samples_for(planned) },
+        }
+    }
+}
+
+#[test]
+fn refined_mesh_search_tracks_cell_area_until_capped() {
+    let view = MeshHow { seen: true, budget: 500.0, ..MeshHow::PRINT };
+    let coarse = view.limit(100.0, 1.0, f64::INFINITY);
+    let fine = view.limit(100.0, 0.5, f64::INFINITY);
+    assert_eq!(fine.search, coarse.search * 4.0);
+    assert_eq!(fine.bricks, coarse.bricks);
+    assert_eq!(view.limit(100.0, 0.25, 300.0).search, mesh::Limit::samples_for(300.0));
+    assert_eq!(view.limit(100.0, 0.25, f64::INFINITY).search, mesh::Limit::samples_for(500.0));
+    assert_eq!(MeshHow::PRINT.limit(100.0, 0.25, 300.0).search, mesh::Limit::samples_for(1600.0));
 }
 
 pub(super) fn mesh_items(s: &mut Session, a: &Args, items: &[Item], how: MeshHow) -> Result<(Vec<Meshed>, Option<Budget>), InkError> {
@@ -53,6 +98,7 @@ pub(super) fn mesh_items(s: &mut Session, a: &Args, items: &[Item], how: MeshHow
 }
 
 pub struct Plan {
+    pub playback: Playback,
     pub jobs: Vec<(Item, usize)>,
     pub boxes: Vec<(V3, V3, f64, Option<f64>)>,
     pub times: Vec<f64>,
@@ -66,6 +112,30 @@ pub struct Plan {
 }
 
 impl Plan {
+    // Keep the 3MF targets first so their palette indices stay unchanged. Only spatial paint
+    // changes the mesher's inputs. Give those jobs a bare copy for STL, shared across placements.
+    pub(super) fn add_stl(&mut self, s: &Session) {
+        let mut bare = HashMap::new();
+        for j in 0..self.jobs.len() {
+            let (it, k) = &self.jobs[j];
+            if spatial_paint(s, &it.attrs).next().is_some() {
+                bare.insert(j, self.jobs.len());
+                self.jobs.push((Item { attrs: Default::default(), ..it.clone() }, *k));
+                self.boxes.push(self.boxes[j]);
+                self.times.push(self.times[j]);
+            }
+        }
+        if !bare.is_empty() {
+            let n = self.targets.len();
+            self.targets.extend_from_within(..);
+            for (_, j, _, _) in &mut self.targets[n..] {
+                if let Some(&other) = bare.get(j) {
+                    *j = other;
+                }
+            }
+        }
+    }
+
     pub fn own(&self, lo: V3, hi: V3) -> f64 {
         let h = match self.seen {
             true => (box_area(lo, hi) / (6.0 * self.div * self.div)).sqrt(),
@@ -75,6 +145,25 @@ impl Plan {
     }
 }
 
+pub(super) fn moves(s: &Session, it: &Item) -> bool {
+    it.instance.as_ref().is_some_and(|(_, xf)| ink::claims::reads_t(s, &xf.r.iter().flatten().chain(&xf.t).copied().collect::<Vec<_>>()))
+}
+
+// Check the proper part R(t) F of a moving reflection with the same rigidity
+// test at every sample. Keep R itself for placement and export.
+fn moving_reflection(s: &mut Session, it: &Item, moments: &[ink::eval::Ctx]) -> Option<(String, Rigid)> {
+    let (_, xf) = it.instance.as_ref()?;
+    let at = s.numbers(xf)?;
+    if at.det() >= 0.0 || !moves(s, it) {
+        return None;
+    }
+    let mut proper = it.clone();
+    for row in &mut proper.instance.as_mut()?.1.r {
+        row[0] = s.doc.g.neg(row[0]);
+    }
+    s.rigid(&proper, moments).map(|(body, _)| (body, at))
+}
+
 pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> Result<Plan, InkError> {
     let res = a.cell("res")?;
     let coarsest = a.cell("max-res")?.unwrap_or(f64::INFINITY);
@@ -82,16 +171,26 @@ pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> 
     if tol.is_some_and(|t| !(t >= 0.0 && t.is_finite())) {
         return Err(InkError::msg("--accuracy must be 0 (uniform) or positive and finite"));
     }
-    let moves = |s: &Session, it: &Item| it.instance.as_ref().is_some_and(|(_, xf)| ink::claims::reads_t(s, &xf.r.iter().flatten().chain(&xf.t).copied().collect::<Vec<_>>()));
-    let moments = match how.seen && items.iter().any(|it| moves(s, it)) {
-        true => motion(s)?.1,
-        false => vec![],
-    };
+    if tol.is_some_and(|t| t > 0.0 && !(t / 4.0).is_normal()) {
+        return Err(InkError::msg("--accuracy is too small to measure a crossing"));
+    }
+    let mut playback = Playback::default();
+    if how.seen && items.iter().any(|it| moves(s, it)) {
+        playback.sample(s)?;
+    }
+    let moments = &playback.contexts;
     let locals: Vec<Option<(u32, Rigid, Option<Local>)>> = items
         .iter()
         .map(|it| {
             let local = bounded_local(s, it)?;
-            Ok(match (s.rigid(it, &moments), local) {
+            // Only GLB export reflects the corner normals and paint along with the mesh.
+            let rigid = s.rigid(it, moments).or_else(|| {
+                if moments.is_empty() || a.cmd == "render" {
+                    return None;
+                }
+                moving_reflection(s, it, moments)
+            });
+            Ok(match (rigid, local) {
                 (Some(_), Some(l)) => Some((l.shape, l.at, Some(l))),
                 (Some((body, rg)), None) if how.seen => {
                     let shape = s.doc.body(&body).unwrap().shape;
@@ -127,15 +226,12 @@ pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> 
     };
     let Some((ulo, uhi)) = union_bounds(&all) else { return Err(empty()) };
     let floor = if how.seen { 0.0 } else { max_extent(ulo, uhi) / (8.0 * how.div) };
-    let mut plan = Plan { jobs: Vec::new(), boxes: Vec::new(), times: Vec::new(), targets: Vec::new(), frames: None, res, coarsest, div: how.div, floor, seen: how.seen };
+    let mut plan = Plan { playback, jobs: Vec::new(), boxes: Vec::new(), times: Vec::new(), targets: Vec::new(), frames: None, res, coarsest, div: how.div, floor, seen: how.seen };
     let mut shared: HashMap<(String, u64), usize> = HashMap::new();
     for (k, ((it, b), l)) in items.iter().zip(&bounds).zip(&locals).enumerate() {
         let Some((lo, hi, _)) = *b else { continue };
         let h = res.unwrap_or(plan.own(lo, hi));
-        let cells = max_extent(lo, hi) / h;
-        if cells > 20000.0 {
-            return Err(InkError::msg(format!("--res {h} gives {cells:.0} cells across '{}'; the limit is 20000", it.label)));
-        }
+        ink::lang::command::too_fine("--res", h, max_extent(lo, hi), RES_CELLS, &format!("'{}'", it.label))?;
         if let Some((shape, rg, local)) = *l {
             let body = it.instance.as_ref().unwrap().0.clone();
             let Some((llo, lhi, _)) = s.bounds(shape) else { continue };
@@ -157,6 +253,42 @@ pub fn plan_meshes(s: &mut Session, a: &Args, items: &[Item], how: &MeshHow) -> 
     }
     plan.times = vec![1.0; plan.jobs.len()];
     Ok(plan)
+}
+
+fn thickness(lo: V3, hi: V3) -> f64 {
+    ink::v3::sub(hi, lo).into_iter().fold(f64::INFINITY, f64::min)
+}
+
+// Bounds are conservative and can be several cells wider than the material.
+// On a blank retry, find an interior plane along the shortest axis. This
+// lets even a large sheet cross the grid without refining its entire area.
+fn sheet_origin(tape: &Tape, ctx: &ink::eval::Ctx, mut lo: V3, hi: V3, how: &mut ink::seen::How) -> V3 {
+    let span = ink::v3::sub(hi, lo);
+    let axis = (0..3).min_by(|&i, &j| span[i].total_cmp(&span[j])).unwrap();
+    let points: [V3; 65] = std::array::from_fn(|k| std::array::from_fn(|i| lo[i] + span[i] * if i == axis { k as f64 / 64.0 } else { 0.5 }));
+    let mut values = Vec::new();
+    ink::eval::eval_points(tape, ctx, &points, &mut values);
+    if let Some((k, _)) = values.iter().enumerate().filter(|(_, v)| **v < 0.0).min_by(|a, b| a.1.total_cmp(b.1)) {
+        // Pad outward by less than one cell, leaving the clipping tape alone.
+        lo[axis] -= (lo[axis] - points[k][axis]).rem_euclid(how.res);
+        // Simplifying across both sides at once can make the whole sheet
+        // fail the crossing check and fall back to the unsimplified grid.
+        let inside = values[..k].iter().rev().take_while(|&&v| v < 0.0).count() + values[k..].iter().take_while(|&&v| v < 0.0).count();
+        let width = span[axis] * inside as f64 / 64.0;
+        if how.tol.is_none() && width < how.res {
+            how.tol = Some(width * how.tol_per_res);
+        }
+    }
+    lo
+}
+
+/// Print advice only needs the surface. For a proven box its twelve triangles
+/// are exact, including the bed footprint, at any sampling resolution.
+fn box_surface(bounds: [[f64; 2]; 3]) -> Mesh {
+    let verts = (0..8).map(|i: usize| std::array::from_fn(|k| bounds[k][(i >> k) & 1])).collect();
+    let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    let tris = faces.into_iter().flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]]).collect();
+    Mesh { verts, tris }
 }
 
 pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Result<(Vec<Meshed>, Option<Budget>), InkError> {
@@ -181,29 +313,51 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     let floor = if sized { view_floor(&parts) } else { 0.0 };
     if sized {
         for (b, p) in boxes.iter_mut().zip(&parts) {
-            b.2 = ladder(p.1.max(floor * p.2.cbrt())).min(coarsest);
+            let mut h = p.1.max(floor * p.2.cbrt());
+            if how.by_area {
+                // Don't let the assembly floor erase a small prototype. Aim for two
+                // cells through it, within the sampling cost of one ordinary part.
+                let thin = thickness(b.0, b.1);
+                let affordable = (p.0 / (SAMPLED_PER_CELL * 6.0 * div * div)).sqrt();
+                h = h.min((thin / 2.0).max(affordable).max(max_extent(b.0, b.1) / RES_CELLS));
+            }
+            b.2 = ladder(h).min(coarsest);
         }
     }
     let plan: Vec<(String, usize, Option<Rigid>, f64)> =
         targets.into_iter().map(|(label, j, place, local)| (label, j, place, local.map_or(0.0, |(l, lo, hi)| l.off(lo, hi, 2.0 * boxes[j].2)))).collect();
     let tapes: Vec<Arc<Tape>> = jobs.iter().zip(&boxes).map(|((it, _), &(lo, hi, h, _))| tape_of(s, it, lo, hi, h)).collect();
-    let paints: Vec<Vec<Arc<Tape>>> = jobs.iter().map(|(it, _)| paint_tapes(s, &it.attrs)).collect();
+    let paints: Vec<Vec<Arc<Tape>>> = jobs.iter().map(|(it, _)| if how.paint { paint_tapes(s, &it.attrs) } else { Vec::new() }).collect();
     let ctx = &s.ctx;
     let labels: Vec<&str> = jobs.iter().map(|(it, _)| it.label.as_str()).collect();
     let free = |j: usize| sized && tol.is_none() && boxes[j].2 < coarsest;
-    let limit = |j: usize| {
-        let planned = at_1[j] / (boxes[j].2 * boxes[j].2);
-        match how.seen {
-            true => mesh::Limit { bricks: mesh::Limit::bricks_for(how.budget), search: mesh::Limit::samples_for(planned.min(how.budget)) },
-            false => mesh::Limit { bricks: usize::MAX, search: mesh::Limit::samples_for(planned) },
-        }
+    // A GLB uses the view's sampling budget, but a mesh export still
+    // needs to check for crossings introduced by simplification.
+    let seen_how = |j: usize, h: f64, cap: f64| ink::seen::How {
+        res: h,
+        limit: how.limit(at_1[j], h, cap),
+        tol,
+        tol_per_res: how.tol_per_res,
+        bend: boxes[j].3,
+        export: !how.seen || a.cmd == "mesh",
     };
-    let seen_how = |j: usize, h: f64| ink::seen::How { res: h, limit: limit(j), tol, tol_per_res: how.tol_per_res, bend: boxes[j].3, export: !how.seen };
-    let mesh = |j: usize, h: f64| {
+    let mesh = |j: usize, h: f64, cap: f64, blank: bool| {
         let (lo, hi, _, _) = boxes[j];
-        let v = drawn(&tapes[j], &paints[j], ctx, lo, hi, seen_how(j, h), labels[j]);
+        if !how.seen
+            && !how.measure
+            && !how.paint
+            && tol.is_none()
+            && let Some(bounds) = ink::lang::axis_box(&s.doc.g, ctx, jobs[j].0.shape)
+        {
+            let m = box_surface(bounds);
+            let q = Quality { res: h, tol: 0., uniform_triangles: m.tris.len(), moved: 0., deviation: None, unresolved: Default::default(), bounds: (lo, hi) };
+            return ((m, vec![], q, vec![], vec![]), 0.);
+        }
+        let mut options = seen_how(j, h, cap);
+        let origin = if blank && how.by_area { sheet_origin(&tapes[j], ctx, lo, hi, &mut options) } else { lo };
+        let v = drawn(&tapes[j], &paints[j], ctx, origin, hi, options, labels[j]);
         let cost = work(&v);
-        let mut m = viewed(v);
+        let mut m = viewed(v, (lo, hi));
         if how.measure {
             measure(&m.0, &mut m.2, &tapes[j], ctx, lo);
         }
@@ -213,11 +367,16 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     if how.seen {
         ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
     }
-    let first: Vec<_> = (0..jobs.len()).into_par_iter().map(|j| mesh(j, boxes[j].2)).collect();
+    let first: Vec<_> = (0..jobs.len()).into_par_iter().map(|j| mesh(j, boxes[j].2, f64::INFINITY, false)).collect();
     let mut spent: f64 = first.iter().map(|m| m.1).sum();
+    let spent_first = spent;
     let mut own: Vec<f64> = first.iter().map(|m| m.1).collect();
-    let mut made: Vec<(Mesh, Vec<[f32; 3]>, Quality, Vec<V3>)> = first.into_iter().map(|m| m.0).collect();
-    if how.seen && res.is_none() && tol.is_none() {
+    let mut made: Vec<Made> = first.into_iter().map(|m| m.0).collect();
+    // A mesh that drew nothing leaves its body off the picture: when the view's budget is spent (the
+    // first meshes of a big assembly can spend it several times over), it may still spend up to one more.
+    let mut rescue = Rescue::new(how.budget);
+    if how.seen && (how.by_area || sized && tol.is_none()) {
+        let mut retries = vec![Some(0); jobs.len()];
         loop {
             let live: Vec<(usize, usize, usize, f64)> =
                 (0..jobs.len()).filter(|&j| times[j] > 1.0).map(|j| (j, made[j].2.uniform_triangles, made[j].0.tris.len(), own[j])).collect();
@@ -226,31 +385,60 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
                 _ => 0.0,
             };
             let mut room = how.budget - spent - frames;
-            let mut again: Vec<(usize, f64, f64, f64)> = (0..jobs.len())
+            let candidates: Vec<Refine> = (0..jobs.len())
                 .filter_map(|j| {
                     let q = &made[j].2;
                     let u = &q.unresolved;
-                    let h = ladder(u.thinnest.min(q.res) / 2f64.powf(0.25)).max(how.finest).max(ladder(max_extent(boxes[j].0, boxes[j].1) / 20000.0));
+                    let blank = made[j].0.tris.is_empty();
+                    let attempts = retries[j]?;
+                    let (lo, hi, _, _) = boxes[j];
+                    // An empty grid can miss all evidence of material, including
+                    // the thickness estimate. Retry per prototype even then.
+                    let next = if blank && how.by_area {
+                        if attempts >= 3 {
+                            return None;
+                        }
+                        let thin = thickness(lo, hi);
+                        let target = if thin > 0.0 { thin / 2.0 } else { q.res / 2.0 };
+                        let estimate = if u.thinnest > 0.0 { u.thinnest.min(q.res) } else { q.res };
+                        target.min(estimate / 2f64.powf(0.25)).max((at_1[j] / how.budget).sqrt())
+                    } else if free(j) && u.thinnest > 0.0 {
+                        u.thinnest.min(q.res) / 2f64.powf(0.25)
+                    } else {
+                        return None;
+                    };
+                    let h = ladder(next).max(how.finest).max(ladder(max_extent(lo, hi) / RES_CELLS));
                     let drawn = 2.0 * u.material as f64 * q.res * q.res;
-                    (free(j) && u.thinnest > 0.0 && u.refused == 0.0 && h < q.res).then(|| (j, h, (times[j] * own[j] * (q.res / h).powi(2)).max(at_1[j] / (h * h)), drawn))
+                    (u.refused == 0.0 && h < q.res).then(|| Refine {
+                        job: j,
+                        res: h,
+                        cost: (times[j] * own[j] * (q.res / h).powi(2)).max(at_1[j] / (h * h)),
+                        drawn,
+                        blank,
+                        rescued: false,
+                        cap: f64::INFINITY,
+                    })
                 })
                 .collect();
-            again.sort_by(|a, b| (a.2 / a.3).total_cmp(&(b.2 / b.3)));
-            again.retain(|&(_, _, more, _)| {
-                more <= room && {
-                    room -= more;
-                    true
-                }
-            });
+            let again = afford(candidates, &mut room, &mut rescue);
             if again.is_empty() {
                 break;
             }
             total += again.len();
             ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
-            let finer: Vec<_> = again.par_iter().map(|&(j, h, _, _)| (j, mesh(j, h))).collect();
-            for (j, (m, c)) in finer {
+            let finer: Vec<_> = again.par_iter().map(|r| (r, mesh(r.job, r.res, r.cap, r.blank))).collect();
+            for (r, (m, c)) in finer {
                 spent += c;
-                (made[j], own[j]) = (m, c);
+                if r.rescued {
+                    rescue.settle(r, c);
+                }
+                // A change of grid phase can also miss a previously visible part.
+                if !m.0.tris.is_empty() || r.blank {
+                    retries[r.job] = retries[r.job].map(|n| n + 1);
+                    (made[r.job], own[r.job]) = (m, c);
+                } else {
+                    retries[r.job] = None;
+                }
             }
         }
     }
@@ -263,13 +451,21 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         floor,
         boxes: boxes.clone(),
         spent,
+        first: spent_first,
+        rescued: rescue.spent,
     });
-    let made: Vec<(Arc<Mesh>, Arc<Vec<[f32; 3]>>, Arc<Vec<[f32; 3]>>, Arc<Vec<V3>>, Arc<Quality>)> = made
+    type Shared = (Arc<Mesh>, Arc<Vec<[f32; 3]>>, Arc<Vec<[f32; 3]>>, Arc<Vec<V3>>, Arc<Vec<[u32; 3]>>, Arc<Quality>);
+    let made: Vec<Shared> = made
         .into_iter()
         .zip(&jobs)
-        .map(|((m, normals, q, at), (it, k))| {
+        .enumerate()
+        .map(|(j, ((m, normals, q, at, paint), (it, k)))| {
+            let at = match paints[j].is_empty() {
+                true => at,
+                false => inward(&tapes[j], &s.ctx, boxes[j].0, boxes[j].2, &at, &m, &paint, &normals),
+            };
             let colors = s.colors(it, &at, *k);
-            (Arc::new(m), Arc::new(colors), Arc::new(normals), Arc::new(at), Arc::new(q))
+            (Arc::new(m), Arc::new(colors), Arc::new(normals), Arc::new(at), Arc::new(paint), Arc::new(q))
         })
         .collect();
     let palette = |k: usize| ink::lang::look::PALETTE[k % ink::lang::look::PALETTE.len()];
@@ -278,15 +474,120 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         plan.into_iter()
             .enumerate()
             .map(|(k, (label, j, place, off))| {
-                let (mesh, mut colors, normals, paint_at, quality) = made[j].clone();
+                let (mesh, mut colors, normals, paint_at, paint, quality) = made[j].clone();
                 if unpainted[j] {
                     colors = Arc::new(vec![palette(k); colors.len()]);
                 }
-                Meshed { label, mesh, colors, normals, paint_at, quality, place, off }
+                Meshed { label, mesh, colors, normals, paint_at, paint, quality, place, off }
             })
             .collect(),
         budget,
     ))
+}
+
+/// Paint is read at least this far into the material, mm: where two pieces of a paint end on one face
+/// (a heatsink cut by a shroud's cap, both topped at one height) or are tied there to within a few
+/// micrometres, a point on the face is as near both, and which piece the paint picks turns on the
+/// point's last digits, vertex to vertex. 4 µm in, it is in one and out of the other by twice that.
+/// As the viewport reads it (shade.wgsl `paint_inward`).
+pub const MIN_PAINT_INWARD: f64 = 0.004;
+
+/// How far a point reading paint on a seam's side (a vertex where a paint steps reads it once a side,
+/// just either side of the step) moves into its own side, in `MIN_PAINT_INWARD`s: a step leaning to the
+/// surface would otherwise be crossed going in. Enough, where its triangles are some 64 µm across or
+/// more (it moves at most a quarter of the way to them), for a step leaning up to about 60°.
+const SEAM_ASIDE: f64 = 4.0;
+
+/// `at`, where `tape`'s mesh `m` reads its paint (`Meshed::paint_at`, its corners' places in `paint`, their
+/// normals `normals`), each moved `MIN_PAINT_INWARD` into the material along the field's gradient (Newton),
+/// else along its corners' normal. A point on a seam moves first into its side, toward its triangles. In
+/// a wall thinner than twice the depth, half as far, and so on; a point that would leave the material
+/// stays where it was.
+fn inward(tape: &Arc<Tape>, ctx: &ink::eval::Ctx, lo: V3, h: f64, at: &[V3], m: &Mesh, paint: &[[u32; 3]], normals: &[[f32; 3]]) -> Vec<V3> {
+    use ink::v3::{add, cross, dot, norm, scale, sub, unit};
+    let d = MIN_PAINT_INWARD;
+    let corners = |f: usize| paint.get(f).copied().unwrap_or(m.tris[f]);
+    // Each point's normal (its corners'), and whether it is read on a seam's side.
+    let mut normal = vec![[0.0f64; 3]; at.len()];
+    let mut seam = vec![false; m.verts.len()];
+    for (f, t) in m.tris.iter().enumerate() {
+        for (c, (&w, i)) in t.iter().zip(corners(f)).enumerate() {
+            let n = normals.get(3 * f + c).map_or([0.0; 3], |n| n.map(f64::from));
+            normal[i as usize] = add(normal[i as usize], n);
+            seam[w as usize] |= i != w;
+        }
+    }
+    let normal: Vec<V3> = normal.iter().map(|&n| if norm(n) > 0.0 { scale(n, 1.0 / norm(n)) } else { n }).collect();
+    let mut toward = vec![([0.0f64; 3], [0.0f64; 3], 0usize); at.len()];
+    for (f, t) in m.tris.iter().enumerate().filter(|(_, t)| t.iter().any(|&w| seam[w as usize])) {
+        let mid = scale(add(add(m.verts[t[0] as usize], m.verts[t[1] as usize]), m.verts[t[2] as usize]), 1.0 / 3.0);
+        for (c, (&w, i)) in t.iter().zip(corners(f)).enumerate().filter(|(_, (w, _))| seam[**w as usize]) {
+            // Interior edges cancel in the fan for one paint read. The two
+            // boundary edges give the seam tangent even when a long, narrow
+            // triangle pulls the mean centroid almost parallel to the seam.
+            let edge = |j: usize| unit(sub(m.verts[t[(c + j) % 3] as usize], m.verts[w as usize]));
+            let e = &mut toward[i as usize];
+            *e = (add(e.0, mid), add(e.1, sub(edge(1), edge(2))), e.2 + 1);
+        }
+    }
+    let start: Vec<V3> = (0..at.len())
+        .map(|i| {
+            let (sum, tangent, k) = toward[i];
+            if k == 0 {
+                return at[i];
+            }
+            let to = sub(scale(sum, 1.0 / k as f64), at[i]);
+            let along = sub(to, scale(normal[i], dot(to, normal[i])));
+            let across = unit(cross(normal[i], tangent));
+            let width = dot(along, across);
+            let (dir, reach) = if width > 0.0 { (across, width) } else { (unit(along), norm(along)) };
+            add(at[i], scale(dir, (SEAM_ASIDE * d).min(0.25 * reach)))
+        })
+        .collect();
+    let local = ink::octree::Local::new(tape, ctx, lo, (8.0 * h).max(1e-3));
+    let grads = |p: &[V3]| -> Vec<[f64; 4]> { local.grads(p) };
+    let deep = |g: &[f64; 4]| {
+        let n = norm([g[1], g[2], g[3]]);
+        n > 0.0 && n.is_finite() && g[0] <= -0.9 * d * n
+    };
+    // Newton toward f = -d |grad f| (one step on a plane), kept where it lands deep enough and near.
+    let mut p = start.clone();
+    let mut done = vec![false; at.len()];
+    let mut todo: Vec<usize> = (0..at.len()).collect();
+    for step in 0..5 {
+        let g = grads(&todo.iter().map(|&i| p[i]).collect::<Vec<_>>());
+        todo = todo
+            .into_iter()
+            .zip(g)
+            .filter_map(|(i, g)| {
+                let n2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
+                if deep(&g) {
+                    done[i] = norm(sub(p[i], start[i])) <= 2.0 * d;
+                    return None;
+                }
+                if step == 4 || !(n2 > 0.0 && n2.is_finite()) {
+                    return None;
+                }
+                p[i] = sub(p[i], scale([g[1], g[2], g[3]], (g[0] + d * n2.sqrt()) / n2));
+                Some(i)
+            })
+            .collect();
+    }
+    // Else along the corners' normal, a thin wall's half as far, and so on.
+    for k in 0..4 {
+        let left: Vec<usize> = (0..at.len()).filter(|&i| !done[i] && norm(normal[i]) > 0.0).collect();
+        if left.is_empty() {
+            break;
+        }
+        let q: Vec<V3> = left.iter().map(|&i| sub(start[i], scale(normal[i], d / f64::from(1 << k)))).collect();
+        let g = grads(&q);
+        for ((&i, q), g) in left.iter().zip(q).zip(g) {
+            if g[0] < 0.0 {
+                (p[i], done[i]) = (q, true);
+            }
+        }
+    }
+    (0..at.len()).map(|i| if done[i] { p[i] } else { at[i] }).collect()
 }
 
 pub fn drawn(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &ink::eval::Ctx, lo: V3, hi: V3, how: ink::seen::How, label: &str) -> ink::seen::Viewed {
@@ -296,15 +597,21 @@ pub fn drawn(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &ink::eval::Ctx, lo: V3
     v
 }
 
-fn viewed(v: ink::seen::Viewed) -> (Mesh, Vec<[f32; 3]>, Quality, Vec<V3>) {
-    let q = Quality { res: v.res, tol: v.tol, uniform_triangles: v.uniform_triangles, moved: v.moved, deviation: None, unresolved: v.unresolved };
-    (Mesh { verts: v.verts, tris: v.tris }, v.normals, q, v.paint_at)
+/// A mesh, its corners' normals, how it was made, and where its paint is read by which corners.
+type Made = (Mesh, Vec<[f32; 3]>, Quality, Vec<V3>, Vec<[u32; 3]>);
+
+fn viewed(v: ink::seen::Viewed, bounds: (V3, V3)) -> Made {
+    let q = Quality { res: v.res, tol: v.tol, uniform_triangles: v.uniform_triangles, moved: v.moved, deviation: None, unresolved: v.unresolved, bounds };
+    (Mesh { verts: v.verts, tris: v.tris }, v.normals, q, v.paint_at, v.paint)
+}
+
+fn spatial_paint<'a>(s: &'a Session, attrs: &ink::lang::Attrs) -> impl Iterator<Item = u32> + 'a {
+    let spatial = move |f: u32| s.doc.g.depends_on(f, |v| matches!(v, ink::graph::Var::X | ink::graph::Var::Y | ink::graph::Var::Z));
+    Look::of(attrs).channels().into_iter().flatten().filter(move |&f| spatial(f))
 }
 
 pub fn paint_tapes(s: &Session, attrs: &ink::lang::Attrs) -> Vec<Arc<Tape>> {
-    let fs = Look::of(attrs).channels().iter().flatten().copied().collect::<Vec<_>>();
-    let spatial = |f: u32| s.doc.g.depends_on(f, |v| matches!(v, ink::graph::Var::X | ink::graph::Var::Y | ink::graph::Var::Z));
-    fs.into_iter().filter(|&f| spatial(f)).map(|f| Arc::new(Tape::new(&s.doc.g, f))).collect()
+    spatial_paint(s, attrs).map(|f| Arc::new(Tape::new(&s.doc.g, f))).collect()
 }
 
 pub fn looks(s: &Session, attrs: &ink::lang::Attrs, verts: &[V3]) -> Vec<[f32; 3]> {
@@ -322,7 +629,7 @@ fn measure(m: &Mesh, q: &mut Quality, tape: &Arc<Tape>, ctx: &ink::eval::Ctx, lo
     let h = q.res;
     let local = ink::octree::Local::new(tape, ctx, lo, 8.0 * h);
     let step = if q.tol > 0.0 { q.tol } else { h / 30.0 } / 4.0;
-    q.deviation = Some(ink::simplify::deviation(&|p: &[V3]| local.eval(p), &|p: &[V3]| local.grads(p), m, h, step, 2.0 * h));
+    q.deviation = Some(ink::simplify::deviation(&|p: &[V3]| local.eval(p), &|p: &[V3]| local.grads(p), &|b| local.eval_box(b), m, h, step, 2.0 * h));
 }
 
 pub static REPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -333,17 +640,162 @@ pub fn reported(what: &str, cached: bool, t: Instant) {
     ink::claims::progress(json!({"done": what, "status": status, "ms": n(t.elapsed().as_secs_f64() * 1e3)}));
 }
 
-const MOTION_RATE: f64 = 30.0;
-const MOTION_SAMPLES: (usize, usize) = (60, 1200);
-
 pub fn span_times(span: (f64, f64), n: usize, (lo, hi): (usize, usize), rate: f64) -> Vec<f64> {
     let len = span.1 - span.0;
     let n = ((rate * len).ceil() as usize).clamp(lo, hi).min(n).max(1);
     (0..=n).map(|i| span.0 + len * i as f64 / n as f64).collect()
 }
 
+/// One export's placement samples. Use the very poses that passed the
+/// rigidity check when writing the animation, including its brief events.
+#[derive(Default)]
+pub struct Playback {
+    pub times: Vec<f64>,
+    pub contexts: Vec<ink::eval::Ctx>,
+    pub warnings: Vec<String>,
+}
+
+impl Playback {
+    pub fn sample(&mut self, s: &Session) -> Result<(), InkError> {
+        if self.times.is_empty() {
+            *self = playback(s)?;
+        }
+        Ok(())
+    }
+}
+
+/// Sample poses only. Use [`Playback::sample`] to retain warnings about unchecked windows.
 pub fn motion(s: &Session) -> Result<(Vec<f64>, Vec<ink::eval::Ctx>), InkError> {
-    let times = span_times(s.doc.t_span.unwrap_or((0.0, 1.0)), usize::MAX, MOTION_SAMPLES, MOTION_RATE);
-    let ctxs = times.iter().map(|&t| s.doc.ctx(&s.overrides, t).map_err(|e| InkError::msg(format!("at t = {t}: {e}")))).collect::<Result<_, _>>()?;
-    Ok((times, ctxs))
+    let p = playback(s)?;
+    Ok((p.times, p.contexts))
+}
+
+fn playback(s: &Session) -> Result<Playback, InkError> {
+    let mut warnings = Vec::new();
+    let span = s.doc.t_span.unwrap_or((0.0, 1.0));
+    let mut roots: Vec<_> =
+        s.doc.assemblies.iter().flat_map(|a| &a.instances).flat_map(|i| i.at.r.iter().flatten().chain(&i.at.t)).copied().filter(|&i| s.doc.g.depends_on_t(i)).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let len = span.1 - span.0;
+    let n = ink::gltf::motion_intervals(len);
+    let frames = (0..=n).map(|i| span.0 + len * i as f64 / n as f64).collect();
+    let knots = if roots.is_empty() {
+        vec![]
+    } else {
+        let tape = Tape::from_roots(&s.doc.g, &roots);
+        let (knots, unchecked) = ink::motion::playback_events(&tape, &s.ctx.params, span, ink::stop::reached);
+        if unchecked > 0 {
+            warnings.push(format!("Motion event search left {unchecked} intervals unchecked. The animation may miss brief movements."));
+        }
+        knots
+    };
+    let times = ink::gltf::motion_times(frames, &knots);
+    let ctxs = times
+        .iter()
+        .map(|&t| {
+            if ink::stop::reached() {
+                return Err(InkError::time_limit("sampling motion"));
+            }
+            s.doc.ctx(&s.overrides, t).map_err(|e| InkError::msg(format!("at t = {t}: {e}")))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Playback { times, contexts: ctxs, warnings })
+}
+
+#[test]
+fn brief_lift_in_export_contexts() {
+    for (seconds, peak, height) in
+        [(150, 37.5625, 0), (150, 37.5, 3), (150, 37.5625, 3), (150, 37.625, 3), (150, 1.35, 3), (10, 1.35, 3), (10, 2.5, 3), (10, 0.954915028125263, 3), (10, 1.25, 3)]
+    {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 {seconds}s)
+            (def u (/ t 1s))
+            (def r (max 0 (- 1 (/ (abs (- u {peak})) 0.060))))
+            (def ztip (* {height} (* r r) (- 3 (* 2 r))))
+            (body tip (shape (box 2 2 2)))
+            (assembly root (instance pen tip (at (move (+ 10 u) 20 ztip))))"#
+        );
+        let doc = ink::load_str(&src, "lift.ink", std::path::Path::new(".")).unwrap();
+        let ctx = doc.ctx(&[], 0.).unwrap();
+        let z = Tape::new(&doc.g, doc.assemblies.last().unwrap().instances[0].at.t[2]);
+        let (times, contexts) = motion(&Session::new(doc, ctx)).unwrap();
+        let samples: Vec<_> = contexts.iter().map(|c| ink::eval::eval_point(&z, c, [0.; 3]) as f32).collect();
+        eprintln!("{seconds}s peak {peak}: {} frames", times.len());
+        assert!(times.len() <= (seconds * 30).min(1200) + 34);
+        for ms in -70..=70 {
+            let dt = ms as f64 / 1000.;
+            let t = (peak + dt) as f32;
+            let i = times.partition_point(|&x| (x as f32) < t);
+            let s = (t - times[i - 1] as f32) / (times[i] as f32 - times[i - 1] as f32);
+            let value = samples[i - 1] + s * (samples[i] - samples[i - 1]);
+            let r = (1. - dt.abs() / 0.060).max(0.);
+            assert!((value as f64 - height as f64 * r * r * (3. - 2. * r)).abs() < 0.01, "peak {peak}, offset {ms} ms: {value}");
+        }
+    }
+}
+
+#[test]
+fn coarse_glb_keeps_thin_prototypes_and_both_washer_placements() {
+    let src = r#"(import "std")
+(body frame (shape (box 300 300 20)))
+(body washer (shape (subtract (cylinder-z 3.5 0.5) (cylinder-z 1.6 2))))
+(body sheet (shape (box 200 150 0.5)))
+(body housing (shape (box 13 6 7)))
+(body blade (shape (box 16.7 4 0.6)))
+(assembly root (instance base frame) (instance left washer (at (move 20 0 11))) (instance right washer (at (move -20 0 11))) (instance shim sheet (at (move 0 0 12))) (instance switch housing (at (move 0 0 18))) (instance lever blade (at (move 0 0 22))))"#;
+    let doc = ink::load_str(src, "thin.ink", std::path::Path::new(".")).unwrap();
+    let ctx = doc.ctx(&[], 0.).unwrap();
+    let mut s = Session::new(doc, ctx);
+    let out = std::env::temp_dir().join(format!("ink-thin-{}.glb", std::process::id()));
+    let a = Args::parse(&["mesh", "thin.ink", "--res", "2", "--out", out.to_str().unwrap()].map(str::to_string));
+    let report = super::cmd_mesh(&mut s, &a).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    std::fs::remove_file(out).unwrap();
+    assert_eq!(report["watertight"], true);
+    assert_eq!(report["instances"], 6);
+    assert_eq!(report["distinct_meshes"], 5);
+    for part in report["objects"].as_array().unwrap() {
+        assert!(part["triangles"].as_u64().unwrap() > 0 && part["mesh_volume"].as_f64().unwrap() > 0. && part["shells"] == 1, "{part}");
+    }
+
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let glb: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    let nodes = glb["nodes"].as_array().unwrap();
+    let index = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap()["mesh"].as_u64().unwrap();
+    assert_eq!(index("root/left"), index("root/right"));
+    for (name, half) in [("root/left", [3.5, 3.5, 0.25]), ("root/shim", [100., 75., 0.25]), ("root/lever", [8.35, 2., 0.3])] {
+        let primitive = &glb["meshes"][index(name) as usize]["primitives"][0];
+        let pos = &glb["accessors"][primitive["attributes"]["POSITION"].as_u64().unwrap() as usize];
+        let body = glb["meshes"][index(name) as usize]["name"].as_str().unwrap();
+        let field = Tape::new(&s.doc.g, s.doc.body(body).unwrap().shape);
+        let view = &glb["bufferViews"][pos["bufferView"].as_u64().unwrap() as usize];
+        let offset = 28 + len + view["byteOffset"].as_u64().unwrap() as usize;
+        for xyz in bytes[offset..][..view["byteLength"].as_u64().unwrap() as usize].chunks_exact(12) {
+            let point = std::array::from_fn(|i| f32::from_le_bytes(xyz[i * 4..][..4].try_into().unwrap()) as f64);
+            assert!(ink::eval::eval_point(&field, &s.ctx, point).abs() < 0.05, "{name} {point:?}");
+        }
+        for (key, sign) in [("min", -1.), ("max", 1.)] {
+            for (i, extent) in half.iter().enumerate() {
+                let error = (pos[key][i].as_f64().unwrap() - sign * extent).abs();
+                assert!(error < if i == 2 { 1e-5 } else { 0.05 }, "{name} {key} axis {i}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_broad_sheet_can_be_thinner_than_the_finest_affordable_cell() {
+    let doc = ink::load_str(r#"(import "std") (body film (shape (box 1000 1000 0.2)))"#, "film.ink", std::path::Path::new(".")).unwrap();
+    let ctx = doc.ctx(&[], 0.).unwrap();
+    let mut s = Session::new(doc, ctx);
+    let a = Args::parse(&["mesh", "film.ink", "--out", "film.glb"].map(str::to_string));
+    let items = s.items(&a).unwrap();
+    let (made, _) = mesh_items(&mut s, &a, &items, MeshHow { div: 32., budget: 1e5, ..super::SEEN }).unwrap();
+    let sheet = &made[0];
+    let analysis = mesh::analyze(&sheet.mesh);
+    assert!(sheet.quality.res > 0.2);
+    assert_eq!((analysis.boundary_edges, analysis.nonmanifold_edges), (0, 0));
+    assert!((analysis.volume - 200_000.).abs() < 2_000., "{analysis:?}");
 }

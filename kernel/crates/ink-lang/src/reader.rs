@@ -154,6 +154,12 @@ impl<'a> Reader<'a> {
         self.doc.name_of(e)
     }
 
+    /// An instance path as the document names it: `root/a/b` written in a file imported as `dut` is
+    /// `dut.root/a/b`, as `items` and `relations_under` give that file's paths.
+    pub fn path(&self, e: &Sexp) -> R<String> {
+        self.doc.path_of(e)
+    }
+
     pub fn clauses(&mut self, clauses: &[Sexp]) -> R<Vec<Sexp>> {
         self.doc.expand_for(clauses)
     }
@@ -264,7 +270,7 @@ impl<'a> Reader<'a> {
         for it in &items {
             self.reads.fields.push(it.shape);
             if let Some((_, xf)) = &it.instance {
-                self.record_value(&Value::Frame(*xf));
+                self.record_value(&Value::Frame(*xf, Arc::from([])));
             }
             it.attrs.iter().for_each(|(_, v)| self.record_value(v));
             for j in it.links.iter().filter_map(|l| l.joint.as_ref()) {
@@ -276,11 +282,14 @@ impl<'a> Reader<'a> {
     }
 
     pub fn relations_under(&mut self, target: &str) -> Result<Vec<crate::PlacedRelation>, String> {
+        if let Some(draw) = &mut self.doc.drawing {
+            draw.relations_asked = true;
+        }
         let target = self.doc.resolve(target)?;
         let rs = self.doc.relations_under(&target);
         for r in &rs {
             r.kind.iter().flat_map(|k| &k.clauses).for_each(|c| self.record_clause(c));
-            self.record_value(&Value::Frame(r.at));
+            self.record_value(&Value::Frame(r.at, Arc::from([])));
         }
         Ok(rs)
     }
@@ -297,7 +306,7 @@ impl<'a> Reader<'a> {
         let cs = self.doc.clauses_under(&target, package);
         for c in &cs {
             self.record_clause(&c.clause);
-            self.record_value(&Value::Frame(c.at));
+            self.record_value(&Value::Frame(c.at, Arc::from([])));
         }
         Ok(cs)
     }
@@ -315,8 +324,8 @@ impl<'a> Reader<'a> {
 
     pub fn frame(&mut self, e: &Sexp, what: &str) -> R<Xf> {
         let mut env = self.env.clone();
-        let f = self.doc.frame_value(e, &mut env, what)?;
-        self.record_value(&Value::Frame(f));
+        let (f, on) = self.doc.frame_read(e, &mut env, what)?;
+        self.record_value(&Value::Frame(f, on));
         Ok(f)
     }
 
@@ -345,7 +354,9 @@ impl<'a> Reader<'a> {
         self.doc.params.iter().map(|p| p.name.clone()).collect()
     }
 
-    pub fn reloader(&self) -> Option<Reload> {
+    /// This load's source, to load it again: a form keeping it is no form a later load may start from (`warm`).
+    pub fn reloader(&mut self) -> Option<Reload> {
+        self.doc.holds_source = true;
         self.doc.reloader()
     }
 
@@ -379,7 +390,7 @@ impl<'a> Reader<'a> {
 
     pub fn worked(&self, f: NodeId, q: Quantity, at: &Sexp) -> Value {
         let unit = units::unit(q.unit()).expect("a quantity's unit is a unit");
-        Value::Field(f, Some(Rc::new(units::Said::worked(unit, None, None, &self.doc.file, at.line))))
+        Value::Field(f, Some(Arc::new(units::Said::worked(unit, None, None, &self.doc.file, at.line))))
     }
 
     pub fn err(&self, at: &Sexp, msg: impl Into<String>) -> InkError {

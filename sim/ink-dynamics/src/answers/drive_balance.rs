@@ -174,30 +174,69 @@ fn nearly_parallel_drives_cannot_pass_as_redundant() {
     assert!(cs.iter().all(|c| c.1 == Status::Unknown && c.2.contains("too close")), "{cs:?}");
 }
 
+/// An idler on a cart, its spin `angle` (radians) of the cart's coordinate s, s moving as `s`.
+fn idler_on_cart(slide: &str, angle: &str, s: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 -10m/s2 0) (t-span 0 12s)
+        (body cart (shape (box 25 25 25)) (attr mass 100g))
+        (body wheel (shape (cylinder-z 15 20)) (attr mass 100g))
+        (assembly (axis (s 0))
+          (instance cart cart (at) (slide y {slide}) (effort-limits -4N 4N))
+          (instance idler wheel (frame-of cart) (turn z (rad->deg {angle}))))
+        (assembly root (instance a (axis {s})))"#
+    )
+}
+
 #[test]
 fn a_cancelling_idler_partial_resolves_the_cart_rating() {
-    let src = r#"(import "std") (gravity 0 -10m/s2 0) (t-span 0 12s)
-        (body cart (shape (box 25 25 25)) (attr mass 100g))
-        (body wheel (shape (cylinder-z 15 20)) (attr mass 100g))
-        (assembly (axis (s 0))
-          (instance cart cart (at) (slide y s) (effort-limits -4N 4N))
-          (instance idler wheel (frame-of cart) (turn z (rad->deg (+ s (sqrt (square (- 100 s))))))))
-        (assembly root (instance a (axis (* 50 (sin (* 1rad/s t))))))"#;
-    claim_value(src, "effort-limits:root/a/cart", Status::Holds, 1.99, 1e-6);
+    let src = idler_on_cart("s", "(+ s (sqrt (square (- 100 s))))", SWING);
+    claim_value(&src, "effort-limits:root/a/cart", Status::Holds, 1.99, 1e-6);
 }
 
+/// The same idler on a cart at 0.02 s^2: its whole partial velocity is zero where the model is built.
 #[test]
 fn a_partial_zero_where_sampled_resolves_the_cart_rating() {
-    let src = r#"(import "std") (gravity 0 -10m/s2 0) (t-span 0 12s)
-        (body cart (shape (box 25 25 25)) (attr mass 100g))
-        (body wheel (shape (cylinder-z 15 20)) (attr mass 100g))
-        (assembly (axis (s 0))
-          (instance cart cart (at) (slide y (* 0.02 (square s))) (effort-limits -4N 4N))
-          (instance idler wheel (frame-of cart) (turn z (rad->deg (+ s (sqrt (square (- 100 s))))))))
-        (assembly root (instance a (axis (* 50 (sin (* 1rad/s t))))))"#;
-    claim_value(src, "effort-limits:root/a/cart", Status::Holds, 1.98, 1e-6);
+    let src = idler_on_cart("(* 0.02 (square s))", "(+ s (sqrt (square (- 100 s))))", SWING);
+    claim_value(&src, "effort-limits:root/a/cart", Status::Holds, 1.98, 1e-6);
 }
 
+const SWING: &str = "(* 50 (sin (* 1rad/s t)))";
+
+/// The spin's partial, 1 - 2 sqrt(s) / (2 sqrt(s)), rounds to 1.1e-16 beside a translation of 1 mm or 1e-9 mm
+/// per unit of s: it is judged by its own rounding, not against the translation (were it, the second ran
+/// out of steps, 4096 loose).
+#[test]
+fn a_cancelling_spin_partial_is_bounded_however_small_the_translation_beside_it() {
+    for k in ["1", "1e-9"] {
+        let src = idler_on_cart(&format!("(* {k} s)"), "(- s (* (sqrt s) (sqrt s)))", "(+ 60 (* 50 (sin (* 1rad/s t))))");
+        let steps = model(&src).steps((0.0, 12.0));
+        assert!(steps.loose.is_empty() && steps.ends.len() < 3000, "{k}: {} loose of {}", steps.loose.len(), steps.ends.len() - 1);
+        assert_eq!(asserts_at(&src, &[]).into_iter().find(|a| a.name == "effort-limits:root/a/cart").unwrap().check.status, Status::Holds, "{k}");
+    }
+}
+
+/// s + |s + 10|: its partial is 2 where the model is built (s = 0) and cancels where s < -10. Over a span
+/// inside that (s from -38 to -50 and back) the cancelling partial is found at the file's span's moments
+/// (were it not, 4096 loose).
+#[test]
+fn a_partial_cancelling_only_inside_the_span_asked_is_bounded() {
+    let m = model(&idler_on_cart("s", "(+ s (sqrt (square (- -10 s))))", SWING));
+    let steps = m.steps((4.0, 5.5));
+    assert!(steps.loose.is_empty() && steps.ends.len() < 1000, "{} loose of {}", steps.loose.len(), steps.ends.len() - 1);
+}
+
+/// The cancelling idler's spin read through an estimate on t: its speed and acceleration are sampled, not
+/// bounded, and rounding there (4e-13 deg/s) is zero, not a peak to resolve to 1% (3575 loose before).
+#[test]
+fn a_cancelling_spin_through_a_solve_on_t_resolves_the_cart_rating() {
+    let src = idler_on_cart("s", "(+ s (sqrt (square (- 100 s))) (estimate-when 0 (- 20s t) \"late\"))", SWING);
+    let steps = model(&src).steps((0.0, 12.0));
+    assert!(steps.loose.is_empty() && steps.ends.len() < 200, "{} loose of {}", steps.loose.len(), steps.ends.len() - 1);
+    claim_value(&src, "effort-limits:root/a/cart", Status::Holds, 1.99, 1e-6);
+}
+
+/// A partial real but 1e-20 of its part, peaking between the step choice's first moments: taken for the
+/// tighter bound, it is still resolved where it peaks.
 #[test]
 fn a_tiny_partial_with_a_real_load_peak_is_still_checked() {
     let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)

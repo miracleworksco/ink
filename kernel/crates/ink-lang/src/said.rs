@@ -17,7 +17,7 @@ impl Doc {
             if times != 1.0 {
                 let k = self.g.constant(times);
                 let u = units::unit(q.unit()).expect("a quantity's unit is a unit");
-                *v = Value::Field(self.g.mul(*f, k), Some(Rc::new(units::Said::worked(u, None, s.explicit_when, &s.file, s.line))));
+                *v = Value::Field(self.g.mul(*f, k), Some(Arc::new(units::Said::worked(u, None, s.explicit_when, &s.file, s.line))));
             }
             return Ok(());
         }
@@ -58,7 +58,7 @@ impl Doc {
                 if times != 1.0 {
                     let k = self.g.constant(times);
                     let unit = units::unit(q.unit()).expect("a quantity's unit is a unit");
-                    *v = Value::Field(self.g.mul(*f, k), Some(Rc::new(units::Said::worked(unit, None, s.explicit_when, &s.file, s.line))));
+                    *v = Value::Field(self.g.mul(*f, k), Some(Arc::new(units::Said::worked(unit, None, s.explicit_when, &s.file, s.line))));
                 }
             }
             Value::Vec(items) if !items.is_empty() => {
@@ -88,7 +88,7 @@ impl Doc {
         }
     }
 
-    pub(super) fn param_given(&mut self, name: &str, default: f64, said: Option<Rc<units::Said>>, at: &Sexp) -> R<Option<Rc<units::Said>>> {
+    pub(super) fn param_given(&mut self, name: &str, default: f64, said: Option<Arc<units::Said>>, at: &Sexp) -> R<Option<Arc<units::Said>>> {
         let Some((_, given)) = self.overrides.iter().find(|(k, _)| k == name) else { return Ok(said) };
         let Some(unit) = given.unit else {
             let inherited = said.as_deref().and_then(|s| units::UnitRequirement::carried(s, default));
@@ -97,7 +97,7 @@ impl Doc {
                 let zero = given.value == 0.0 && given.text.as_deref().is_none_or(|t| t.split(':').all(|e| e.trim().parse::<f64>() == Ok(0.0)));
                 rule.check(name, &format!("{name}={value}"), false, zero).map_err(|m| self.err(at, m))?;
             }
-            return Ok(said.map(|s| Rc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() })));
+            return Ok(said.map(|s| Arc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() })));
         };
         let v = given.value;
         if let Some(s) = &said
@@ -105,7 +105,7 @@ impl Doc {
         {
             return Err(self.err(at, format!("--param {name}: {name} is {}, written {}, but {} is {}", s.unit.quantity.name(), s.cite(), unit.name, unit.quantity.name())));
         }
-        Ok(Some(Rc::new(units::Said { explicit_when: None, unit, written: units::to(v, unit), file: std::sync::Arc::from(format!("--param {name}")), line: 0, powers: None })))
+        Ok(Some(Arc::new(units::Said { explicit_when: None, unit, written: units::to(v, unit), file: std::sync::Arc::from(format!("--param {name}")), line: 0, powers: None })))
     }
 
     pub(super) fn field_of(&mut self, e: &Sexp, q: Quantity, what: &str, env: &mut Env) -> R<NodeId> {
@@ -114,13 +114,13 @@ impl Doc {
         self.as_field(v, e)
     }
 
-    pub(super) fn said_of(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Rc<units::Said>>, f64)> {
-        let dims: Vec<Option<Option<([i32; 5], f64)>>> = args.iter().map(|a| if let Value::Field(_, Some(s)) = a { Some(s.dims()) } else { None }).collect();
-        if dims.iter().all(Option::is_none) {
+    pub(super) fn said_of(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, f64)> {
+        if !args.iter().any(|a| matches!(a, Value::Field(_, Some(_)))) {
             return Ok((None, 1.0));
         }
+        let dims: Vec<Option<Option<([i32; 5], f64)>>> = args.iter().map(|a| if let Value::Field(_, Some(s)) = a { Some(s.dims()) } else { None }).collect();
         let (file, line) = (self.file.clone(), at.line);
-        let lost = || Some(Rc::new(units::Said::worked(&units::OTHER, None, None, &file, line)));
+        let lost = || Some(Arc::new(units::Said::worked(&units::OTHER, None, None, &file, line)));
         Ok(match name {
             "*" | "/" | "square" | "sqrt" | "pow" => return self.product_said(name, args, at),
             "+" | "-" | "neg" | "abs" | "min" | "max" | "emax" | "floor" => (self.one_said(name, args, at)?, 1.0),
@@ -130,7 +130,7 @@ impl Doc {
                     let (left, right) = (self.explicit_unit(a), self.explicit_unit(b));
                     let which = if left == right { left } else { self.g.select(*condition, left, right) };
                     let explicit_when = (self.g.as_const(which) != Some(-1.0)).then_some(which);
-                    (Some(Rc::new(units::Said { explicit_when, ..(**s).clone() })), 1.0)
+                    (Some(Arc::new(units::Said { explicit_when, ..(**s).clone() })), 1.0)
                 } else {
                     (said, 1.0)
                 }
@@ -161,9 +161,9 @@ impl Doc {
         })
     }
 
-    pub(super) fn product_said(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Rc<units::Said>>, f64)> {
+    pub(super) fn product_said(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, f64)> {
         let operands = if name == "pow" { &args[..1] } else { args };
-        let saids: Vec<Option<&Rc<units::Said>>> = operands.iter().map(|a| if let Value::Field(_, s) = a { s.as_ref() } else { None }).collect();
+        let saids: Vec<Option<&Arc<units::Said>>> = operands.iter().map(|a| if let Value::Field(_, s) = a { s.as_ref() } else { None }).collect();
         if let Some(t) = saids.iter().flatten().find(|s| s.is_point()) {
             let why = format!(
                 "a temperature is a point on its scale, not an amount: {} cannot be multiplied, divided or raised, in K, degC or degF alike. A difference of two temperatures can",
@@ -177,7 +177,7 @@ impl Doc {
             return Err(self.err_hint(at, why, Some(how)));
         }
         let explicit_when = saids.iter().flatten().find_map(|s| s.explicit_when);
-        let other = |d: &Doc, powers| Rc::new(units::Said::worked(&units::OTHER, powers, explicit_when, &d.file, at.line));
+        let other = |d: &Doc, powers| Arc::new(units::Said::worked(&units::OTHER, powers, explicit_when, &d.file, at.line));
         let whole = match (name, args.get(1)) {
             ("pow", Some(Value::Field(n, None))) => self.g.as_const(*n).filter(|x| x.fract() == 0.0 && x.abs() < 64.0).map(|x| x as i32),
             _ => None,
@@ -203,7 +203,7 @@ impl Doc {
             }
             si *= f.powf(f64::from(up) / f64::from(under));
         }
-        let carriers: Vec<&Rc<units::Said>> = saids.iter().flatten().copied().collect();
+        let carriers: Vec<&Arc<units::Said>> = saids.iter().flatten().copied().collect();
         let Some(first) = carriers.first() else { return Ok((None, 1.0)) };
         if carriers.len() == 1 && first.unit.quantity != Quantity::Other && Some(dim) == first.dims().map(|d| d.0) && matches!(name, "*" | "/") {
             return Ok((Some((*first).clone()), 1.0));
@@ -216,7 +216,7 @@ impl Doc {
             return Ok((Some(other(self, Some((dim, base)))), si / base));
         };
         let unit = if quantity == Quantity::Temperature { &units::DIFFERENCE } else { units::unit(quantity.unit()).expect("a quantity's unit is a unit") };
-        Ok((Some(Rc::new(units::Said::worked(unit, None, explicit_when, &self.file, at.line))), si / units::dimension(quantity).1))
+        Ok((Some(Arc::new(units::Said::worked(unit, None, explicit_when, &self.file, at.line))), si / units::dimension(quantity).1))
     }
 
     pub(super) fn explicit_unit(&mut self, v: &Value) -> NodeId {
@@ -226,10 +226,10 @@ impl Doc {
         }
     }
 
-    pub(super) fn one_said(&mut self, what: &str, terms: &[Value], at: &Sexp) -> R<Option<Rc<units::Said>>> {
-        let said: Vec<&Rc<units::Said>> = terms.iter().filter_map(|v| if let Value::Field(_, Some(s)) = v { Some(s) } else { None }).collect();
+    pub(super) fn one_said(&mut self, what: &str, terms: &[Value], at: &Sexp) -> R<Option<Arc<units::Said>>> {
+        let said: Vec<&Arc<units::Said>> = terms.iter().filter_map(|v| if let Value::Field(_, Some(s)) = v { Some(s) } else { None }).collect();
         let Some(any) = said.first() else { return Ok(None) };
-        let known: Vec<&Rc<units::Said>> = said.iter().copied().filter(|s| s.dims().is_some()).collect();
+        let known: Vec<&Arc<units::Said>> = said.iter().copied().filter(|s| s.dims().is_some()).collect();
         if let Some(first) = known.first()
             && let Some(s) = known.iter().find(|s| s.dims().map(|d| d.0) != first.dims().map(|d| d.0))
         {
@@ -246,9 +246,9 @@ impl Doc {
             return Err(self.err_hint(at, m, hint));
         }
         if said.iter().any(|s| s.dims().is_none()) {
-            return Ok(Some(Rc::new(units::Said::worked(&units::OTHER, None, None, &self.file, at.line))));
+            return Ok(Some(Arc::new(units::Said::worked(&units::OTHER, None, None, &self.file, at.line))));
         }
-        let named: Vec<&Rc<units::Said>> = known.iter().copied().filter(|s| s.unit.quantity != Quantity::Other).collect();
+        let named: Vec<&Arc<units::Said>> = known.iter().copied().filter(|s| s.unit.quantity != Quantity::Other).collect();
         let Some(first) = named.first() else { return Ok(Some((*known.first().unwrap_or(any)).clone())) };
         let mut kept = *first;
         for s in &named {
@@ -306,10 +306,10 @@ impl Doc {
         }
         let explicit_when = (self.g.as_const(mask) != Some(-1.0)).then_some(mask);
         if difference {
-            return Ok(Some(Rc::new(units::Said::worked(&units::DIFFERENCE, None, explicit_when, &self.file, at.line))));
+            return Ok(Some(Arc::new(units::Said::worked(&units::DIFFERENCE, None, explicit_when, &self.file, at.line))));
         }
         if explicit_when != kept.explicit_when {
-            return Ok(Some(Rc::new(units::Said { explicit_when, ..(**kept).clone() })));
+            return Ok(Some(Arc::new(units::Said { explicit_when, ..(**kept).clone() })));
         }
         Ok(Some(kept.clone()))
     }

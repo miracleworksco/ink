@@ -258,6 +258,28 @@ fn a_study_is_offered_only_where_it_is_one_and_not_over_a_ranged_size() {
     assert!(sag.notes[0].contains("reads ranged 'tall'"), "{sag:?}");
 }
 
+/// two-loads.ink (on 2 mm cells, to be quick) imported under a namespace: its studies are `d.press` and
+/// `d.fallback`, and were once asked for as `press` and `fallback`, found by neither name, and left out of
+/// the bar's load cases unsaid.
+#[test]
+fn an_imported_parts_studies_are_its_load_cases_by_their_kept_names() {
+    let coarse = written("coarse-loads.ink", &include_str!("data/two-loads.ink").replace("(res 0.5)", "(res 2)"));
+    std::fs::copy(data("two-loads.json"), coarse.with_file_name("two-loads.json")).unwrap();
+    let wrapper = "(import \"std\")\n(import \"coarse-loads.ink\" as d)\n(assembly root (instance bar d.bar (at)))\n(require strong (within-ratings root))\n";
+    let mut view = view(&written("imported-loads.ink", wrapper));
+    let (design, tables) = ink_ratings::design(&mut view).unwrap();
+    let view = std::cell::RefCell::new(view);
+    let studies = ink_study::Studies::new(&view, "root");
+    let tools: &[&dyn Tool] = &[&tables, &studies];
+    let mut claims = Claims::new(&design, tools);
+    let stress = claims.answer(&about("max-stress", BAR));
+    // Both are solved, and each is named as the document keeps it, whichever of the two is the worst on these cells.
+    let named: Vec<&str> = ["d.press", "d.fallback"].into_iter().filter(|n| stress.from == format!("ink solve --study {n}")).collect();
+    let other = if named == ["d.press"] { "d.fallback" } else { "d.press" };
+    assert!(named.len() == 1 && stress.value.is_some_and(f64::is_finite) && studies.runs() == 2, "{stress:?}");
+    assert!(stress.notes.last().unwrap() == &format!("the worst of its 2 studies; the others: ink solve --study {other}"), "{stress:?}");
+}
+
 /// tests/data/two-loads.ink: studies at 1000 N (305 MPa, band across a 300 yield) and 500 N (152 MPa).
 #[test]
 fn a_parts_studies_are_its_load_cases_and_the_worst_answers() {

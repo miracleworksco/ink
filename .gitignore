@@ -2,3 +2,6 @@ __pycache__/
 node_modules/
 target/
 .venv/
+# Prebaked fit packs and projects' own fit caches: made, never kept.
+.fit-cache/
+.ink/cache/

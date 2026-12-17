@@ -8,6 +8,7 @@ use crate::{InkError, RESOLVED_RADIUS_CELLS, V3};
 
 type R<T> = Result<T, InkError>;
 
+mod conditioning;
 mod measure;
 mod outcome;
 mod parts;

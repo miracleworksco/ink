@@ -172,7 +172,7 @@ fn metric_claim_at(v: &mut ModelView, m: &FormMetric, c: Comparison, res: Option
                 refused = true;
                 let u = undecided.get_or_insert_with(Default::default);
                 if ink_kernel::stop::reached() {
-                    u.0.push(format!("{read_as} on cells of {h} mm, but the call's time limit passed before its coarser grids were checked: {why}"));
+                    u.0.push(format!("{read_as} on cells of {h} mm, but the call's time limit passed before its other grids were checked: {why}"));
                     u.1.push("run again with a larger timeout (--timeout / timeout_s); the cells already measured stay cached".to_string());
                 } else {
                     u.0.push(format!(

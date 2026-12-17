@@ -1,16 +1,23 @@
 use super::bounds::{bounds_quick, max_extent};
-use super::cover::{Cover, far};
-use super::proof::{Confirm, Ended, Verdict, box_samples, confirm_inside, contract, in_span, scope_shares, share, signed, worked};
-use crate::scope::{self, At};
+use super::cover::Cover;
+use super::proof::{Confirm, Ended, Verdict, in_span};
+use crate::scope::At;
 use crate::search;
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_point, eval_points};
+use ink_core::eval::Ctx;
 use ink_core::interval::I;
-use ink_core::sign::inside;
 use ink_core::tape::{BOTH, Tape};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+mod depth;
+mod helix;
+mod question;
+mod section;
+mod smear;
+
+use depth::deepen;
+pub(super) use smear::{reach, seams, shares_of};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Proof {
@@ -51,9 +58,15 @@ pub fn prove_empty(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>
     empty_now(tape, None, ctx, lo, hi, res, floor, tol).0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prove_empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Proof {
-    empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes).0
+    empty_within(tape, except, ctx, lo, hi, res, floor, tol, boxes, false).0
+}
+
+/// `prove_empty_within`, or `None` where its search would end on `boxes` rather than its own course: an answer
+/// given is the one any larger budget gives.
+pub fn prove_empty_unlimited_within(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> Option<Proof> {
+    let (proof, _, limited) = empty_within(tape, None, ctx, lo, hi, res, floor, tol, boxes, true);
+    (!limited).then_some(proof)
 }
 
 /// h = max(a, -b); h = 0 is such a point only where a < 0 (b reads 0 there, which is not inside b).
@@ -63,103 +76,219 @@ pub struct Except {
     pub b: Arc<Tape>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prove_empty_except(tape: &Arc<Tape>, except: &Except, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64) -> Proof {
     empty_now(tape, Some(except), ctx, lo, hi, res, floor, tol).0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn empty_now(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64) -> (Proof, usize) {
-    empty_within(tape, except, ctx, lo, hi, res, floor, tol, BOXES)
+    let (proof, tested, _) = empty_within(tape, except, ctx, lo, hi, res, floor, tol, BOXES, false);
+    (proof, tested)
 }
 
+/// The proof, the boxes tested, and whether the budget (`boxes`) ended the search. A `probe` asks only for an
+/// answer reached within the budget: once the budget ends the search, what it gives is no answer.
 #[allow(clippy::too_many_arguments)]
-fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize) -> (Proof, usize) {
+fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi: V3, res: Option<f64>, floor: f64, tol: f64, boxes: usize, probe: bool) -> (Proof, usize, bool) {
     assert!(floor > 0.0, "an emptiness search needs a positive floor to stop at");
+    let limit = crate::stop::Limit::current();
     let ctx = Arc::new(in_span(ctx));
     let proven = Proof { verdict: Verdict::Proven, res: max_extent(lo, hi) / 32.0, tol, exact: true, loose: Vec::new(), deepest: None };
     let held = except.map_or(tape, |e| &e.a);
-    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, lo, hi) else { return (proven, 0) };
+    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, lo, hi) else { return (proven, 0, false) };
     let (first, floor) = first_cells(max_extent(blo, bhi), res, floor);
-    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, blo, bhi) else { return (proven, 0) };
+    let Some((blo, bhi, _)) = bounds_quick(held, &ctx, blo, bhi) else { return (proven, 0, false) };
+    let unknown = |res, ended| {
+        let verdict = Verdict::Unknown { cells: 1, volume: f64::INFINITY, ended, cell: None, attained: None, hunt: None };
+        (Proof { verdict, res, tol, exact: false, loose: Vec::new(), deepest: None }, 0, false)
+    };
     let mut finest = first;
+    if !finest.is_finite() {
+        return unknown(finest, Ended::Limit);
+    }
     while finest > floor {
         finest *= 0.5;
     }
-    let Some(root) = lattice(blo, bhi, finest) else {
-        return (
-            Proof {
-                verdict: Verdict::Unknown { cells: 1, volume: f64::INFINITY, ended: Ended::Limit, cell: None, attained: None, hunt: None },
-                res: finest,
-                tol,
-                exact: false,
-                loose: Vec::new(),
-                deepest: None,
-            },
-            0,
-        );
-    };
+    let Some(root) = lattice(blo, bhi, finest) else { return unknown(finest, Ended::Limit) };
     let q = Empty::new(tol, (blo, bhi), (lo, hi), &ctx, tape, finest);
+    let mut tested = 0;
+    if except.is_none() && helix::holds(tape, &ctx, q.region, limit, boxes.min(section::SECTION_BOXES), &mut tested).is_some() {
+        return (Proof { res: first, ..proven }, tested, false);
+    }
+    // Search::new evaluates its roots before finish checks the budget. A spent
+    // probe must not get a second, potentially less exact answer from that root.
+    if limit.reached() {
+        return (unknown(finest, Ended::Stopped).0, tested, false);
+    }
+    let boxes = boxes - tested;
+    if boxes == 0 {
+        return (unknown(finest, Ended::Limit).0, tested, true);
+    }
     let state = (Kept::of(tape), Kept::of(tape), except.map(|e| (Kept::of(&e.a), Kept::of(&e.b))));
-    let (mut searched, s) = empty_run(&q, vec![search::Node { b: root, ctx: ctx.clone(), state }], finest, boxes);
+    let mut roots = vec![search::Node { b: root, ctx: ctx.clone(), state }];
+    if except.is_none()
+        && let Some((k, pieces)) = fold_pieces(tape, &ctx, q.region)
+    {
+        if pieces > boxes {
+            return (unknown(finest, Ended::Limit).0, tested, true);
+        }
+        while roots.len() < pieces {
+            if limit.reached() {
+                return (unknown(finest, Ended::Stopped).0, tested, false);
+            }
+            roots = roots
+                .into_iter()
+                .flat_map(|n| {
+                    let (a, b) = crate::scope::halves(&n.ctx, k);
+                    [a, b].map(|mut c| {
+                        c.p_spans.narrow(k, c.p_spans.get(k).unwrap());
+                        search::Node { b: root, ctx: Arc::new(c), state: n.state.clone() }
+                    })
+                })
+                .collect();
+        }
+    }
+    let (mut searched, s) = empty_run(&q, roots, finest, boxes, probe);
+    if s.limited() && probe {
+        return (searched, s.tested() + tested, true);
+    }
     if let Verdict::Disproven { witness, t, value, params } = &searched.verdict {
         let (mut at, mut deepest) = (*witness, *value);
-        deepen(tape, &ctx, (*t, params), &q, &mut at, &mut deepest);
+        deepen(tape, &ctx, (*t, params), &q, &mut at, &mut deepest, &|| limit.reached());
         searched.deepest = (deepest < *value).then_some(deepest);
     }
     let sections: usize = q.sections.lock().unwrap().values().flatten().map(|x| x.tested).sum();
-    (searched, s.tested() + sections)
+    (searched, s.tested() + tested + sections, s.limited())
 }
 
-fn deepen(tape: &Tape, ctx: &Ctx, (t, params): (f64, &[(u32, f64)]), q: &Empty, witness: &mut V3, value: &mut f64) {
-    let mut at = params.iter().fold(ctx.clone(), |c, &(k, x)| c.with_param(k, (x, x)));
-    (at.t, at.t_span) = (t, None);
-    let at = at.point();
-    let within = |p: V3| (0..3).all(|k| q.region[k].lo <= p[k] && p[k] <= q.region[k].hi && q.asked[k].lo <= p[k] && p[k] <= q.asked[k].hi);
-    let scale = (0..3).map(|k| q.region[k].hi - q.region[k].lo).fold(0.0f64, f64::max);
-    let mut step = value.abs().max(1e-6 * scale);
-    for _ in 0..DEEPEN_STEPS {
-        let g = eval_grads(tape, &at, &[*witness])[0];
-        let n = (g[1] * g[1] + g[2] * g[2] + g[3] * g[3]).sqrt();
-        if !(n > 0.0 && n.is_finite()) {
-            return;
+/// A folded profile sweeping many pitches through one point loses its phase
+/// across the whole spatial search. Estimate that sweep at the region centre
+/// only to choose the first splits. Each closed piece gets the ordinary local
+/// precision, all of them in one search with one budget.
+fn fold_pieces(tape: &Tape, ctx: &Ctx, region: [I; 3]) -> Option<(u32, usize)> {
+    use ink_core::graph::UnOp;
+    use ink_core::tape::Op;
+
+    let [k] = crate::scope::splittable(tape, ctx, crate::scope::PARAM_SPLITS)[..] else { return None };
+    let mut folds = tape.ssa.iter().filter(|i| matches!(i.op, Op::Un(UnOp::Floor))).peekable();
+    folds.peek()?;
+    let values = ink_core::eval::eval_interval_every(tape, ctx, region.map(|r| I::point(r.mid())));
+    // After a full turn the angular range is saturated: one fold's width
+    // says nothing about how many times the point went around. Leave those
+    // sweeps to the searches that recompute spatial bounds on shorter spans.
+    if tape.ssa.iter().any(|i| {
+        matches!(i.op, Op::Un(UnOp::Sin | UnOp::Cos)) && {
+            let angle = values[i.a as usize];
+            angle.hi - angle.lo >= std::f64::consts::TAU
         }
-        let ways: [V3; 7] = [[-g[1] / n, -g[2] / n, -g[3] / n], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
-        let deeper = loop {
-            if step < 1e-9 * scale {
-                return;
-            }
-            let found = ways.iter().find_map(|w| {
-                let x: V3 = std::array::from_fn(|k| witness[k] + step * w[k]);
-                let hi = ink_core::eval::eval_interval(tape, &at, x.map(I::point), None).hi;
-                (within(x) && hi < *value).then_some((x, hi))
-            });
-            if let Some(d) = found {
-                break d;
-            }
-            step *= 0.5;
-        };
-        (*witness, *value) = deeper;
-        step *= 2.0;
+    }) {
+        return None;
     }
+    let width = folds.map(|i| values[i.a as usize]).filter(|v| v.is_finite()).map(|v| v.hi - v.lo).fold(0.0, f64::max);
+    (width > 1.0).then(|| (k, (width.ceil().min(search::BATCH as f64) as usize).next_power_of_two()))
 }
 
-const DEEPEN_STEPS: usize = 256;
+/// Cover the parameter box by closed pieces. A midpoint search only proposes a
+/// witness. Its entire accuracy cube must be strictly inside over the piece.
+/// False means no proof, including if a limit stopped the search.
+pub fn overlaps_everywhere(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, witness: V3, opts: &crate::ranged::ProofOptions, stop: &dyn Fn() -> bool) -> bool {
+    use crate::scope;
+    use ink_core::eval::{eval_interval, eval_interval_scope_blur};
 
-fn empty_run(q: &Empty, roots: Vec<search::Node<Pieces>>, finest: f64, boxes: usize) -> (Proof, search::Search<Pieces, Witness>) {
+    let cube = |p: V3| if opts.tol == 0.0 { p.map(I::point) } else { super::proof::grow_box(p.map(I::point), opts.tol) };
+    let mut todo = vec![(ctx.clone(), witness)];
+    let mut boxes = opts.boxes;
+    let read = scope::read_params(tape, ctx);
+    let scale = max_extent(lo, hi);
+    // Keep the parameter work bounded independently of the spatial searches,
+    // which share one box budget across the whole cover.
+    const PIECES: usize = 4096;
+    for _ in 0..PIECES {
+        if stop() {
+            return false;
+        }
+        let Some((piece, seed)) = todo.pop() else { return true };
+        if boxes == 0 {
+            return false;
+        }
+        boxes -= 1;
+        if eval_interval(tape, &piece, cube(seed), None).all_inside() {
+            continue;
+        }
+        let mid = piece.param_mids();
+        let mut at = seed;
+        if !eval_interval(tape, &mid, cube(seed), None).all_inside() {
+            if boxes == 0 {
+                return false;
+            }
+            let focused = super::focus(tape, &mid, lo, hi);
+            let (proof, tested, _) = empty_within(&focused, None, &mid, lo, hi, opts.res, opts.floor(), opts.tol, boxes, true);
+            let Verdict::Disproven { witness, .. } = proof.verdict else { return false };
+            if tested > boxes || stop() {
+                return false;
+            }
+            boxes -= tested;
+            at = witness;
+        }
+        // A first collision can be shallow. Walk toward a smaller upper bound
+        // over the whole piece before deciding which parameter to split.
+        let upper = |p: V3| {
+            if (0..3).all(|k| lo[k] <= p[k] && p[k] <= hi[k]) { eval_interval(tape, &piece, cube(p), None).hi } else { f64::INFINITY }
+        };
+        let mut worst = upper(at);
+        depth::walk(tape, &mid, scale, &mut at, &mut worst, 0.0, upper, stop);
+        if stop() {
+            return false;
+        }
+        if worst < 0.0 {
+            continue;
+        }
+        let (r, blur) = eval_interval_scope_blur(tape, &piece, cube(at), None);
+        if r.all_inside() {
+            continue;
+        }
+        let (shares, _) = super::proof::scope_shares(&piece, &[(&blur, 1.0)]);
+        let share = |k| super::proof::share(&shares, k);
+        let Some(k) = scope::halvable(&read, &piece, opts.depth)
+            .into_iter()
+            .max_by(|&i, &j| share(i).total_cmp(&share(j)).then_with(|| scope::halvings(&piece, j).total_cmp(&scope::halvings(&piece, i))))
+        else {
+            return false;
+        };
+        let (a, b) = scope::halves(&piece, k);
+        todo.extend([(a, at), (b, at)]);
+    }
+    false
+}
+
+fn empty_run(q: &Empty, roots: Vec<search::Node<Pieces>>, finest: f64, boxes: usize, probe: bool) -> (Proof, search::Search<Pieces, Witness>) {
     // A side up to half as wide again is at the finest cells (its ends rounded).
     let mut s = search::Search::new(q, roots, search::Precision::holds(1.5 * finest));
+    if probe {
+        s.probing();
+    }
     let mut outcome = s.finish(q, boxes);
     let mut attained = None;
+    let given_up = |s: &search::Search<Pieces, Witness>| {
+        let verdict = Verdict::Unknown { cells: 0, volume: f64::INFINITY, ended: Ended::Limit, cell: None, attained: None, hunt: None };
+        (probe && s.limited()).then(|| Proof { verdict, res: finest, tol: q.tol, exact: false, loose: Vec::new(), deepest: None })
+    };
+    if let Some(p) = given_up(&s) {
+        return (p, s);
+    }
     if let search::Outcome::Unknown(u) = &outcome
         && !u.stopped()
     {
-        let a = q.attained(&s.left().collect::<Vec<_>>());
-        attained = Some(a);
-        if !(q.tol > 0.0 && a <= q.tol) {
+        // Only whether the depth is within the tolerance is read here (past it, a hunt follows and the depth
+        // is read again after it), so the depth is read only until it is past.
+        let a = if q.tol > 0.0 { q.attained(&s.left().collect::<Vec<_>>(), q.tol) } else { f64::INFINITY };
+        if a <= q.tol {
+            attained = Some(a);
+        } else {
             s.hunt();
             outcome = s.finish(q, boxes);
-            attained = None;
+            if let Some(p) = given_up(&s) {
+                return (p, s);
+            }
         }
     }
     let res = finest * (s.res() / finest).log2().round().exp2();
@@ -169,7 +298,7 @@ fn empty_run(q: &Empty, roots: Vec<search::Node<Pieces>>, finest: f64, boxes: us
         search::Outcome::Found((witness, at, value)) => Verdict::Disproven { witness, t: at.t, value, params: at.params },
         search::Outcome::Unknown(u) => {
             let left: Vec<&search::Node<Pieces>> = s.left().collect();
-            let attained = attained.or_else(|| (!u.stopped()).then(|| q.attained(&left)));
+            let attained = attained.or_else(|| (!u.stopped()).then(|| q.attained(&left, f64::INFINITY)));
             if attained.is_some_and(|a| q.tol > 0.0 && a <= q.tol) {
                 let loose = left.iter().filter_map(|n| Some(Loose::of(q.clip(n.b)?, &n.ctx))).take(LOOSE).collect();
                 return (Proof { verdict: Verdict::Proven, res, tol: q.tol, exact: false, loose, deepest: None }, s);
@@ -180,21 +309,6 @@ fn empty_run(q: &Empty, roots: Vec<search::Node<Pieces>>, finest: f64, boxes: us
         }
     };
     (Proof { verdict, res, tol: q.tol, exact: loose.is_empty(), loose, deepest: None }, s)
-}
-
-fn section_holds(section: &Arc<Tape>, ctx: &Arc<Ctx>, r: I, lead: f64, floor: f64) -> (bool, usize) {
-    let (lo, hi) = ([r.lo, 0.0, 0.0], [r.hi, 0.0, lead]);
-    let Some((blo, bhi, _)) = bounds_quick(section, ctx, lo, hi) else { return (true, 0) };
-    let mut finest = max_extent(blo, bhi) / 32.0;
-    while finest > floor {
-        finest *= 0.5;
-    }
-    let Some(root) = lattice(blo, bhi, finest) else { return (false, 0) };
-    let q = Empty::new(0.0, (blo, bhi), (lo, hi), ctx, section, finest);
-    let state = (Kept::of(section), Kept::of(section), None);
-    let mut s = search::Search::new(&q, vec![search::Node { b: root, ctx: ctx.clone(), state }], search::Precision::holds(1.5 * finest));
-    let held = matches!(s.finish(&q, SECTION_BOXES), search::Outcome::Proven);
-    (held, s.tested())
 }
 
 pub(super) fn lattice(lo: V3, hi: V3, h: f64) -> Option<[I; 3]> {
@@ -279,257 +393,6 @@ pub(super) struct Section {
     tested: usize,
 }
 
-const SECTION_FAILS: usize = 4;
-
-const SECTION_BOXES: usize = 1 << 14;
-
-impl search::Question for Empty {
-    type State = Pieces;
-    type Witness = Witness;
-
-    fn test(&self, n: &search::Node<Pieces>) -> search::Test<Pieces, Witness> {
-        use search::Test::{Found, Open, Settled};
-        let Some(b) = self.clip(n.b) else { return Settled };
-        let ctx = &*n.ctx;
-        let (from, given) = (n.state.0.tape(), n.state.1.tape());
-        let mut ch = vec![BOTH; from.len()];
-        let r = eval_interval(&from, ctx, b, Some(&mut ch));
-        let cell = std::cell::OnceCell::new();
-        let narrowed = || {
-            cell.get_or_init(|| {
-                n.state.2.as_ref().map(|(a, z)| {
-                    let (a, z) = (a.tape(), z.tape());
-                    let (mut cha, mut chz) = (vec![BOTH; a.len()], vec![BOTH; z.len()]);
-                    eval_interval(&a, ctx, self.grown(b), Some(&mut cha));
-                    eval_interval(&z, ctx, self.grown(b), Some(&mut chz));
-                    (Except { a: a.narrowed(&cha), b: z.narrowed(&chz) }, (a, cha), (z, chz))
-                })
-            })
-            .as_ref()
-        };
-        let except = || narrowed().map(|n| &n.0);
-        let by_h = std::cell::OnceCell::new();
-        let by_h = |x: [I; 3]| *by_h.get_or_init(|| Self::by_h(except(), ctx, x));
-        let shallow = std::cell::OnceCell::new();
-        let shallow = || *shallow.get_or_init(|| if n.state.2.is_none() { Allowed::Exact } else { self.shallow(except(), &by_h, ctx, b) });
-        let settled = |a: Allowed, at: [I; 3]| {
-            if a == Allowed::Loose {
-                self.keep_loose(r.lo, at, ctx);
-            }
-            Settled
-        };
-        if r.clear_of_surface() {
-            return Settled;
-        }
-        if r.none_inside() && shallow() != Allowed::No {
-            return settled(shallow(), b);
-        }
-        if r.hi <= 0.0
-            && let Some(w) = self.found_except(except(), r, ctx, b)
-        {
-            return Found(w);
-        }
-        let sub = from.narrowed(&ch);
-        if self.by_section(&sub, &n.ctx, b) && shallow() != Allowed::No {
-            return settled(shallow(), b);
-        }
-        let mut chw = vec![BOTH; given.len()];
-        let wide = match self.tol > 0.0 {
-            false => sub.clone(),
-            true if 2 * sub.len() <= given.len() => {
-                eval_interval(&given, ctx, self.grown(b), Some(&mut chw));
-                given.narrowed(&chw)
-            }
-            true => given.clone(),
-        };
-        let c: V3 = std::array::from_fn(|k| b[k].mid());
-        if r.all_inside() && (self.cube_fits(b, c) || self.deep(&sub, &wide, &mut Confirm::new(ctx), c)) {
-            return Found((c, At::of(ctx), eval_point(&sub, ctx, c)));
-        }
-        let Some(narrow) = contract(&sub, ctx, b) else { return Settled };
-        let mut signed = signed(&sub, ctx, narrow);
-        if narrow != b {
-            let rs = eval_interval(&signed, ctx, narrow, None);
-            if rs.clear_of_surface() {
-                return Settled;
-            }
-            if rs.none_inside() && shallow() != Allowed::No {
-                return settled(shallow(), narrow);
-            }
-        }
-        let b = narrow;
-        let (ps, ts) = (scope::splittable(&signed, ctx, scope::PARAM_SPLITS), scope::spans_t(&signed, ctx));
-        let held = |signed: &Tape, mid: &Ctx, shares: &[(u32, f64)]| -> Vec<u32> {
-            let gs = scope::groups(signed, ctx, &ps);
-            if gs.is_empty() {
-                return Vec::new();
-            }
-            let next =
-                |g: &[u32]| g.iter().copied().max_by(|&i, &j| share(shares, i).total_cmp(&share(shares, j)).then(scope::halvings(ctx, j).total_cmp(&scope::halvings(ctx, i))));
-            let halves = |g: &(Vec<u32>, Tape)| {
-                next(&g.0).is_some_and(|k| {
-                    let (lo, hi) = scope::halves(ctx, k);
-                    eval_interval(&g.1, &lo, b, None).lo >= 0.0 || eval_interval(&g.1, &hi, b, None).lo >= 0.0
-                })
-            };
-            let near = |g: &(Vec<u32>, Tape)| eval_interval(&g.1, mid, b, None).lo - g.0.iter().map(|&k| share(shares, k)).sum::<f64>();
-            let nearest = |only: &dyn Fn(&(Vec<u32>, Tape)) -> bool| {
-                gs.iter()
-                    .enumerate()
-                    .filter(|g| only(g.1))
-                    .map(|(j, g)| (j, near(g)))
-                    .fold(None, |a: Option<(usize, f64)>, (j, x)| if a.is_some_and(|a| !(x > a.1)) { a } else { Some((j, x)) })
-            };
-            let halvable = |k: usize| n.b[k].hi - n.b[k].lo > 1.5 * self.finest;
-            let space_narrows = gs.iter().any(|g| g.1.space_read().iter().enumerate().any(|(k, &r)| r && halvable(k)));
-            let best = nearest(&halves).or_else(|| if space_narrows { None } else { nearest(&|_| true) });
-            gs.iter().enumerate().filter(|&(j, _)| Some(j) != best.map(|x| x.0)).flat_map(|(_, g)| g.0.iter().copied()).collect()
-        };
-        let mid = (!ps.is_empty() || ts).then(|| scope::middle(ctx, ts));
-        let (mut params, mut t, mut rates, mut centred) = (Vec::new(), 0.0, None, false);
-        if let Some(mid) = &mid {
-            let m = eval_interval(&signed, mid, b, None);
-            if m.all_inside() && self.deep(&sub, &wide, &mut Confirm::new(mid), c) {
-                return Found((c, At::of(mid), eval_point(&sub, mid, c)));
-            }
-            if m.none_inside() {
-                let mut chp = vec![BOTH; signed.len()];
-                let (r1, blur) = ink_core::eval::eval_interval_scope_blur(&signed, ctx, b, Some(&mut chp));
-                if r1.none_inside() && shallow() != Allowed::No {
-                    return settled(shallow(), b);
-                }
-                signed = signed.narrowed(&chp);
-                if shallow() != Allowed::No && crate::centred::centred_at_least(&[(&signed, 0.0)], ctx, b, 0.0) {
-                    return settled(shallow(), b);
-                }
-                centred = true;
-                let (shares, tb) = scope_shares(ctx, &[(&blur, 1.0)]);
-                let held = held(&signed, mid, &shares);
-                params = ps.iter().filter(|k| !held.contains(k)).map(|&k| (k, share(&shares, k))).collect();
-                t = if ts { tb } else { 0.0 };
-                rates = Some(ink_core::eval::eval_interval_grad(&signed, ctx, b));
-            }
-        }
-        let still = signed.space_read().map(|r| !r);
-        let pts = box_samples(b, 4);
-        let mut v = Vec::new();
-        eval_points(&sub, ctx, &pts, &mut v);
-        let within = |k: usize| (0..3).all(|a| b[a].contains(pts[k][a]));
-        let mut below: Vec<usize> = (0..pts.len()).filter(|&k| inside(v[k]) && within(k)).collect();
-        below.sort_by(|&i, &j| v[i].total_cmp(&v[j]));
-        let tries = if self.tol == 0.0 { below.len() } else { DEEP_TRIES };
-        let mut confirm = (!below.is_empty()).then(|| Confirm::new(ctx));
-        if let Some(&k) = below.iter().take(tries).find(|&&k| confirm.as_mut().is_some_and(|c| self.deep(&sub, &wide, c, pts[k]))) {
-            return Found((pts[k], At::of(ctx), v[k]));
-        }
-        // A speed rule: skipping a bound never makes a wrong answer.
-        use crate::centred::Settles;
-        let bounded = below.is_empty() && !centred;
-        if bounded && ink_core::sign::air(&sub, ctx, b) {
-            if shallow() != Allowed::No {
-                return settled(shallow(), b);
-            }
-            if let Some(e) = except()
-                && Self::by_h(Some(e), ctx, b)
-                && let at @ (Allowed::Exact | Allowed::Loose) = self.at_edge(e, ctx, b, I::none_inside)
-            {
-                return settled(at, b);
-            }
-            if let Some(at) = self.in_b(except(), ctx, b) {
-                return settled(at, b);
-            }
-        }
-        let settles = match self.tol > 0.0 {
-            _ if shallow() == Allowed::No => Settles::No,
-            true => match crate::centred::centred_settles(&signed, ctx, b, self.tol, bounded) {
-                Settles::Covered if !by_h(self.grown(b)) => Settles::No,
-                s => s,
-            },
-            false if bounded && crate::centred::centred_at_least(&[(&signed, 0.0)], ctx, b, 0.0) => Settles::AtLeast,
-            false => Settles::No,
-        };
-        match settles {
-            Settles::AtLeast => return settled(shallow(), b),
-            Settles::Covered => return settled(self.in_b(except(), ctx, b).unwrap_or(Allowed::Loose), b),
-            Settles::No => {}
-        }
-        if bounded
-            && sub.ssa.iter().any(|x| matches!(x.op, ink_core::tape::Op::Select))
-            && (ink_core::eval::eval_interval_derivative_cases(&sub, ctx, b).is_some_and(I::none_inside) || ink_core::eval::eval_interval_cases(&sub, ctx, b).none_inside())
-            && shallow() != Allowed::No
-        {
-            return settled(shallow(), b);
-        }
-        let sides = b.map(|x| x.hi - x.lo);
-        let cover = Cover { still, ..self.cover() };
-        if cover.covered(&signed, &|| &wide, &|r, x, p| Self::out_at(except(), r, x, p), ctx, b, sides, &pts, &v) {
-            return settled(self.in_b(except(), ctx, b).unwrap_or(Allowed::Loose), b);
-        }
-        if let Some(mid) = mid.as_ref().filter(|_| params.is_empty() && t == 0.0)
-            && cover.covered(&signed, &|| &wide, &|r, x, p| Self::out_at(except(), r, x, p), mid, b, sides, &pts, &v)
-        {
-            let held = held(&signed, mid, &[]);
-            let halved = ps.iter().filter(|k| !held.contains(k)).map(|&k| (Some(k), scope::halvings(ctx, k))).chain(ts.then(|| (None, self.t_halvings(ctx))));
-            match halved.min_by(|x, y| x.1.total_cmp(&y.1)).map(|x| x.0) {
-                Some(Some(k)) => params.push((k, f64::INFINITY)),
-                Some(None) => t = f64::INFINITY,
-                None => {}
-            }
-        }
-        if !ps.is_empty() || !scope::read_params(&sub, ctx).is_empty() {
-            let mut order: Vec<usize> = (0..pts.len()).filter(|&k| within(k)).collect();
-            order.sort_by(|&i, &j| v[i].total_cmp(&v[j]));
-            for &k in order.iter().take(4) {
-                let Some((pushed, x)) = scope::pushed(&[&sub], ctx, pts[k]) else { continue };
-                if inside(x[0]) && self.deep(&sub, &wide, &mut Confirm::new(&pushed), pts[k]) {
-                    return Found((pts[k], At::of(&pushed), x[0]));
-                }
-            }
-        }
-        let hw: V3 = std::array::from_fn(|k| if still[k] { 0.0 } else { 0.5 * (n.b[k].hi - n.b[k].lo) });
-        let space = match &rates {
-            Some(g) if !(0..3).all(|k| ink_core::interval::mag(g.d[k]).is_finite()) && (t > 0.0 || params.iter().any(|p| !(p.1 <= 0.0))) => [0.0; 3],
-            Some(g) => {
-                let spread = (0..3).map(|k| ink_core::interval::mag(g.d[k]) * 0.5 * sides[k]).sum::<f64>();
-                hw.map(|h| h * spread / hw.iter().sum::<f64>())
-            }
-            None => hw,
-        };
-        let wide = if self.tol > 0.0 && 2 * wide.len() <= given.len() { Kept::after(&given, vec![chw]) } else { n.state.1.clone() };
-        let except = match cell.into_inner() {
-            Some(Some((_, (a, cha), (z, chz)))) => Some((Kept::after(&a, vec![cha]), Kept::after(&z, vec![chz]))),
-            _ => n.state.2.clone(),
-        };
-        Open { bound: 0.0, smear: search::Smear { space, params, t, still }, state: (Kept::after(&from, vec![ch]), wide, except) }
-    }
-
-    fn seek(&self, n: &search::Node<Pieces>) -> Option<Witness> {
-        let b = self.clip(n.b)?;
-        let ctx = &*n.ctx;
-        let (sub, wide) = (&n.state.0.tape(), &n.state.1.tape());
-        let pts = box_samples(b, 4);
-        let mut v = Vec::new();
-        eval_points(sub, ctx, &pts, &mut v);
-        let mut order: Vec<usize> = (0..pts.len()).collect();
-        order.sort_by(|&i, &j| v[i].total_cmp(&v[j]));
-        let inside = |p: &V3| (0..3).all(|a| b[a].contains(p[a]));
-        let mut confirm = Confirm::new(ctx);
-        order.into_iter().take(DEEP_TRIES).find_map(|k| {
-            let p = match self.tol {
-                0.0 => confirm_inside(sub, ctx, pts[k], max_extent(b.map(|x| x.lo), b.map(|x| x.hi))).filter(inside)?,
-                tol => {
-                    let [f, gx, gy, gz] = eval_grads(sub, ctx, &[pts[k]])[0];
-                    let g2 = gx * gx + gy * gy + gz * gz;
-                    let s = (f + 1.01 * 3f64.sqrt() * tol * g2.sqrt()) / g2;
-                    let p = [pts[k][0] - s * gx, pts[k][1] - s * gy, pts[k][2] - s * gz];
-                    (s.is_finite() && inside(&p) && self.deep(sub, wide, &mut confirm, p)).then_some(p)?
-                }
-            };
-            Some((p, At::of(ctx), eval_point(sub, ctx, p)))
-        })
-    }
-}
-
 impl Empty {
     fn new(tol: f64, (blo, bhi): (V3, V3), (lo, hi): (V3, V3), ctx: &Ctx, tape: &Tape, finest: f64) -> Self {
         Self {
@@ -551,134 +414,6 @@ impl Empty {
     fn cube_in_region(&self, p: V3) -> Option<[I; 3]> {
         let cube: [I; 3] = std::array::from_fn(|k| I::new((p[k] - self.tol).next_down(), (p[k] + self.tol).next_up()));
         (0..3).all(|k| self.region[k].lo <= cube[k].lo && cube[k].hi <= self.region[k].hi).then_some(cube)
-    }
-
-    pub(super) fn by_section(&self, sub: &Tape, ctx: &Arc<Ctx>, b: [I; 3]) -> bool {
-        use ink_core::graph::{BinOp, Var};
-        use ink_core::tape::Op;
-        if !sub.ssa.iter().any(|x| matches!(x.op, Op::Bin(BinOp::Atan2))) {
-            return false;
-        }
-        let radius = |x: f64, y: f64| x.hypot(y);
-        let near = |x: I| x.lo.max(-x.hi).max(0.0);
-        let far = |x: I| x.lo.abs().max(x.hi.abs());
-        let lo = radius(near(b[0]), near(b[1])) * (1.0 - 1e-15);
-        let hi = radius(far(b[0]), far(b[1])) * (1.0 + 1e-15);
-        if !(lo > 0.0 && hi.is_finite()) {
-            return false;
-        }
-        let Some(s) = ink_core::screw::screw(sub) else { return false };
-        let terms: Vec<(usize, bool)> = sub.conjuncts().into_iter().filter(|t| s.invariant(t.0)).map(|t| (t.0, t.1)).collect();
-        if terms.is_empty() {
-            return false;
-        }
-        let kept = sub.cone_terms(&terms);
-        let ys: Vec<(usize, f64)> = kept.ssa.iter().enumerate().filter(|x| matches!(x.1.op, Op::Var(Var::Y))).map(|x| (x.0, 0.0)).collect();
-        let section = Arc::new(kept.with_consts(&ys));
-        let key: String = section.ssa.iter().map(|x| format!("{:?} {} {} {};", x.op, x.a, x.b, x.c)).collect();
-        let r = I::new(lo, hi);
-        let wide = I::new(0.5 * lo, hi.max(radius(far(self.region[0]), far(self.region[1])) * (1.0 + 1e-15)));
-        let (known, tried) = {
-            let all = self.sections.lock().unwrap();
-            let mine: Vec<&Section> = all.get(&key).map_or(&[][..], |v| &v[..]).iter().filter(|x| Arc::ptr_eq(&x.ctx, ctx)).collect();
-            let within = |x: &Section, w: I| x.r.lo <= w.lo && w.hi <= x.r.hi;
-            let known = if mine.iter().any(|x| x.held && within(x, r)) {
-                Some(true)
-            } else if mine.iter().filter(|x| !x.held).count() >= SECTION_FAILS || mine.iter().any(|x| !x.held && r.lo <= x.r.lo && x.r.hi <= r.hi) {
-                Some(false)
-            } else {
-                None
-            };
-            (known, mine.iter().any(|x| within(x, wide)))
-        };
-        if let Some(k) = known {
-            return k;
-        }
-        let asked = |w: I| -> bool {
-            let floor = self.finest.min(s.lead.lo) / 64.0;
-            let (held, tested) = section_holds(&section, ctx, w, s.lead.hi, floor);
-            self.sections.lock().unwrap().entry(key.clone()).or_default().push(Section { ctx: ctx.clone(), r: w, held, tested });
-            held
-        };
-        (!tried && asked(wide)) || asked(r)
-    }
-
-    fn shallow(&self, except: Option<&Except>, by_h: &dyn Fn([I; 3]) -> bool, ctx: &Ctx, x: [I; 3]) -> Allowed {
-        let Some(e) = except else { return Allowed::Exact };
-        worked(&e.a);
-        if eval_interval(&e.a, ctx, x, None).none_inside() {
-            return Allowed::Exact;
-        }
-        let grown = self.grown(x);
-        worked(&e.b);
-        let sb = signed(&e.b, ctx, grown);
-        if !(sb.zeros_rise(&ink_core::eval::eval_interval_grad_every(&sb, ctx, grown)) || by_h(grown)) {
-            return Allowed::No;
-        }
-        self.at_edge(e, ctx, x, I::none_inside)
-    }
-
-    fn at_edge(&self, e: &Except, ctx: &Ctx, x: [I; 3], out: fn(I) -> bool) -> Allowed {
-        let faces = (0..3).flat_map(|k| [(k, self.asked[k].lo, x[k].lo <= self.asked[k].lo), (k, self.asked[k].hi, x[k].hi >= self.asked[k].hi)]);
-        let inside = faces.filter(|f| f.2).all(|(k, at, _)| {
-            let mut face = x;
-            face[k] = I::point(at);
-            worked(&e.a);
-            out(eval_interval(&e.a, ctx, face, None))
-        });
-        if inside {
-            Allowed::Exact
-        } else if self.tol > 0.0 {
-            Allowed::Loose
-        } else {
-            Allowed::No
-        }
-    }
-
-    fn in_b(&self, except: Option<&Except>, ctx: &Ctx, x: [I; 3]) -> Option<Allowed> {
-        let e = except.filter(|_| self.tol > 0.0)?;
-        worked(&e.b);
-        ink_core::sign::solid(&e.b, ctx, self.grown(x)).then(|| self.at_edge(e, ctx, x, I::clear_of_surface))
-    }
-
-    fn by_h(except: Option<&Except>, ctx: &Ctx, x: [I; 3]) -> bool {
-        fn parts(e: &Except, ctx: &Ctx, x: [I; 3], depth: u32) -> bool {
-            let e = &Except { a: e.a.clone(), b: signed(&e.b, ctx, x) };
-            let rb = eval_interval(&e.b, ctx, x, None);
-            if rb.clear_of_surface() || rb.all_inside() {
-                return true;
-            }
-            let g = ink_core::eval::eval_interval_grad(&e.b, ctx, x);
-            if (0..3).any(|k| g.d[k].lo > 0.0 || g.d[k].hi < 0.0) {
-                return true;
-            }
-            worked(&e.a);
-            let mut ch = vec![BOTH; if depth > 0 { e.a.len() } else { 0 }];
-            if eval_interval(&e.a, ctx, x, (depth > 0).then_some(&mut ch)).none_inside() {
-                return true;
-            }
-            if depth == 0 {
-                return false;
-            }
-            let e = Except { a: e.a.narrowed(&ch), b: e.b.clone() };
-            (0..8).all(|o: usize| parts(&e, ctx, std::array::from_fn(|k| if o >> k & 1 == 0 { I::new(x[k].lo, x[k].mid()) } else { I::new(x[k].mid(), x[k].hi) }), depth - 1))
-        }
-        except.is_none_or(|e| parts(e, ctx, x, 3))
-    }
-
-    fn out_at(except: Option<&Except>, r: I, ctx: &Ctx, p: [I; 3]) -> bool {
-        r.none_inside() && (r.clear_of_surface() || except.is_none_or(|e| eval_interval(&e.a, ctx, p, None).none_inside()))
-    }
-
-    fn found_except(&self, except: Option<&Except>, r: I, ctx: &Ctx, x: [I; 3]) -> Option<Witness> {
-        let e = except?;
-        if !(r.hi <= 0.0 && eval_interval(&e.a, ctx, x, None).all_inside()) {
-            return None;
-        }
-        let c: V3 = std::array::from_fn(|k| x[k].mid());
-        let deep = self.cube_fits(x, c)
-            || self.cube_in_region(c).is_some_and(|cube| eval_interval(&e.a, ctx, cube, None).all_inside() && eval_interval(&e.b, ctx, cube, None).none_inside());
-        deep.then(|| (c, At::of(ctx), eval_point(&e.a, ctx, c).max(-eval_point(&e.b, ctx, c))))
     }
 
     fn keep_loose(&self, lo: f64, b: [I; 3], ctx: &Ctx) {
@@ -719,61 +454,6 @@ impl Empty {
 
     fn cover(&self) -> Cover {
         Cover { tol: self.tol, region: self.region, asked: self.asked, sign: 1.0, read: self.read, still: self.read.map(|r| !r) }
-    }
-
-    fn to_faces(&self, b: [I; 3]) -> f64 {
-        use ink_core::interval::{add_up, mul_up};
-        (0..3)
-            .filter(|&k| self.read[k])
-            .map(|k| {
-                let (r, x) = (self.region[k], b[k]);
-                let half = mul_up(add_up(r.hi, -r.lo), 0.5);
-                add_up(x.hi, -r.lo).min(add_up(r.hi, -x.lo)).min(half).max(0.0)
-            })
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    fn depth(&self, n: &search::Node<Pieces>) -> f64 {
-        let Some(b) = self.clip(n.b) else { return 0.0 };
-        let (ctx, read) = (&*n.ctx, n.state.0.read());
-        let except = n.state.2.as_ref().map(|(a, z)| Except { a: a.read(), b: z.read() });
-        let Some(b) = contract(&read, ctx, b) else { return 0.0 };
-        let sub = signed(&read, ctx, b);
-        let still = sub.space_read().map(|r| !r);
-        let pts = box_samples(b, 4);
-        let half: V3 = b.map(|x| 0.125 * (x.hi - x.lo));
-        let mut v = Vec::new();
-        eval_points(&sub, ctx, &pts, &mut v);
-        let mut slots = Vec::new();
-        let within = |p: &V3| (0..3).all(|k| b[k].contains(p[k]));
-        let column = |p: V3| -> [I; 3] { std::array::from_fn(|k| if still[k] { b[k] } else { I::point(p[k]) }) };
-        let out: Vec<V3> = (0..pts.len())
-            .filter(|&k| {
-                let at = column(pts[k]);
-                !inside(v[k]) && within(&pts[k]) && Self::out_at(except.as_ref(), ink_core::eval::eval_interval_in(&sub, ctx, at, None, &mut slots), ctx, at)
-            })
-            .map(|k| pts[k])
-            .collect();
-        pts.iter()
-            .map(|&c| {
-                let around: [I; 3] = std::array::from_fn(|k| I::new((c[k] - half[k]).next_down().max(b[k].lo), (c[k] + half[k]).next_up().min(b[k].hi)));
-                out.iter().map(|&q| far(q, c, half, b, still)).fold(self.to_faces(around), f64::min)
-            })
-            .fold(0.0, f64::max)
-    }
-
-    fn attained(&self, left: &[&search::Node<Pieces>]) -> f64 {
-        let mut order: Vec<(f64, usize)> = left.iter().enumerate().map(|(i, n)| (self.clip(n.b).map_or(0.0, |b| self.to_faces(b)), i)).collect();
-        order.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-        let mut most = 0.0f64;
-        for chunk in order.chunks(search::BATCH) {
-            if chunk[0].0 <= most {
-                break;
-            }
-            let ds: Vec<f64> = chunk.par_iter().map(|&(f, i)| if f <= most { f } else { self.depth(left[i]) }).collect();
-            most = ds.into_iter().fold(most, f64::max);
-        }
-        most
     }
 }
 

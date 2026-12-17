@@ -1,0 +1,343 @@
+//! Native press-brake planning. Preserve the original bend numbers even
+//! though the section is sorted across the blank and the press order may
+//! differ from both. All lengths in mm, turns in degrees.
+mod polygon;
+mod rules;
+mod section;
+mod solid;
+mod sweep;
+mod tree;
+
+use crate::{Body, Ctx, Graph, Value};
+pub use rules::{CutClearance, CutKind, Rules};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+/// Geometry and assumptions shared by check and the drawing package.
+pub const TOOLING: &str = "Wilson 61228010 straight and 61086010 gooseneck, R1 mm. Nominal 30° V, 55 mm high, assumed 10 mm lands. Free flange margin 0.5 mm. Ram and bed envelopes assumed. Segmented punches span exactly the marked bend.";
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    StraightLeft,
+    StraightRight,
+    GooseneckLeft,
+    GooseneckRight,
+}
+
+impl Tool {
+    // The solver's left points toward decreasing X or Y. Report neck
+    // clearance looking along the directed mark, also on placed drawings.
+    fn along(self, b: &Bend) -> Self {
+        if b.to[0] > b.from[0] || b.to[1] < b.from[1] {
+            match self {
+                Self::StraightLeft => Self::StraightRight,
+                Self::StraightRight => Self::StraightLeft,
+                Self::GooseneckLeft => Self::GooseneckRight,
+                Self::GooseneckRight => Self::GooseneckLeft,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+impl std::fmt::Display for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StraightLeft => "STRAIGHT L",
+            Self::StraightRight => "STRAIGHT R",
+            Self::GooseneckLeft => "GOOSENECK L",
+            Self::GooseneckRight => "GOOSENECK R",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Bend {
+    pub bend: usize,
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub angle_deg: f64,
+    pub direction: &'static str,
+    pub inside_radius_mm: f64,
+    pub allowance_mm: f64,
+    pub k_factor: f64,
+    #[serde(skip)]
+    tab: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Step {
+    pub bend: usize,
+    /// Relief side looking from the mark’s start to its end.
+    pub tool: Tool,
+    /// A punch cut to the marked span. The die is continuous.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub segmented: bool,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.segmented {
+            f.write_str("SEGMENTED ")?;
+        }
+        self.tool.fmt(f)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct Report {
+    pub thickness_mm: f64,
+    pub opening_mm: f64,
+    pub bends: Vec<Bend>,
+    pub steps: Vec<Step>,
+    pub issues: Vec<String>,
+    /// The cutout-near-bend findings among `issues`, typed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cut_clearances: Vec<rules::CutClearance>,
+}
+
+impl Report {
+    /// A complete nominal tooling sequence with no design-rule findings.
+    /// This does not certify a machine setup or part extraction.
+    pub fn clear(&self) -> bool {
+        !self.steps.is_empty() && self.steps.len() == self.bends.len() && self.issues.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fold {
+    id: usize,
+    x: f64,
+    angle: f64,
+    radius: f64,
+    allowance: f64,
+}
+
+#[derive(Debug)]
+struct Strip {
+    thickness: f64,
+    length: f64,
+    bends: Vec<Fold>,
+    opening: f64,
+}
+
+#[derive(Clone, Debug)]
+struct Hit {
+    flange: usize,
+    obstacle: String,
+    uncertain: bool,
+}
+
+/// Returns None for a body without native bend data, including unbent stock.
+pub fn plan(g: &Graph, ctx: &Ctx, body: &Body, rules: &Rules) -> Option<Report> {
+    let sheet = body.sheet.as_ref()?;
+    let Value::Vec(rows) = sheet.get(4)? else { return None };
+    if rows.is_empty() {
+        return None;
+    }
+    let mut report = Report::default();
+    let (Some(thickness), Some(bends)) = (section::number(g, ctx, sheet.get(2)?), section::bends(g, ctx, rows)) else {
+        report.issues.push("Unverified: bend geometry and stock must be fixed at load time".into());
+        return Some(report);
+    };
+    report.bends = bends;
+    report.thickness_mm = thickness;
+    report.opening_mm = rules.opening_mm.unwrap_or(thickness * rules.opening_ratio);
+    if !report.opening_mm.is_finite() || report.opening_mm <= 0. {
+        report.issues.push("Invalid V-die opening".into());
+        return Some(report);
+    }
+    (report.issues, report.cut_clearances) = rules::check(g, ctx, sheet, rules, &report);
+    if report.bends.iter().any(|b| b.angle_deg >= 180. || b.inside_radius_mm <= 0.) {
+        report.issues.push("Unverified: hems and closed bends need a separate forming operation".into());
+    } else if report.bends.len() > 63 {
+        report.issues.push("Unverified: more than 63 bends".into());
+    } else if let Some(strip) = section::strip(g, ctx, sheet, &report) {
+        Blank::Strip(strip).sequence(&mut report);
+    } else {
+        // Axis-aligned profiles retain their exact half-plane fields.
+        // Oblique native polygons retain their pre-lowering vertices.
+        let tree = match body.sheet_outline.as_deref() {
+            Some(points) if report.bends.iter().all(|b| !b.tab) => {
+                let mut marks = report.bends.clone();
+                polygon::split(g, ctx, sheet, points, &mut marks).inspect(|_| report.bends = marks)
+            }
+            _ => tree::build(g, ctx, sheet, &report),
+        };
+        match tree {
+            Ok(tree) => {
+                let filled = matches!(sheet.get(1),Some(Value::Vec(holes)) if !holes.is_empty());
+                Blank::Panels(tree, filled).sequence(&mut report)
+            }
+            Err(issue) => report.issues.push(issue),
+        }
+    }
+    Some(report)
+}
+
+const TOOLS: [Tool; 4] = [Tool::StraightRight, Tool::StraightLeft, Tool::GooseneckLeft, Tool::GooseneckRight];
+
+enum Blank {
+    Strip(Strip),
+    Panels(tree::Tree, bool),
+}
+
+impl Blank {
+    fn sequence(&self, report: &mut Report) {
+        let mut path = Vec::new();
+        // First try all-straight orders. A gooseneck should not be prescribed
+        // simply because an inconvenient order happened to be tried first.
+        let mut sweeps = HashMap::new();
+        for tools in [&TOOLS[..2], &TOOLS[..]] {
+            let mut search = Search { sweeps: &mut sweeps, blank: self, report, tools, dead: HashSet::new(), budget: 4096, uncertain: false, witness: None };
+            if search.visit(0, &mut path) {
+                if matches!(self, Self::Panels(..)) {
+                    path.reverse();
+                }
+                report.steps = path;
+                return;
+            }
+            if tools.len() == 2 {
+                continue;
+            }
+            let Search { budget, uncertain, witness, .. } = search;
+            report.issues.push(
+                if budget == 0 {
+                    "Unverified: bend search budget exhausted"
+                } else if uncertain {
+                    "Unverified: could not establish clearance for a complete sequence"
+                } else {
+                    "No collision-free sequence with the modeled punches and V-die"
+                }
+                .into(),
+            );
+            if let Some((_, hits)) = witness {
+                report.issues.extend(hits);
+            }
+        }
+    }
+}
+
+struct Search<'a> {
+    sweeps: &'a mut HashMap<(u64, usize, Tool), Result<bool, Hit>>,
+    blank: &'a Blank,
+    report: &'a Report,
+    tools: &'a [Tool],
+    dead: HashSet<u64>,
+    budget: usize,
+    uncertain: bool,
+    witness: Option<(usize, Vec<String>)>,
+}
+
+impl Search<'_> {
+    // Every completed bend fixes a relative transform between adjacent panels.
+    // Re-clamping on the next line erases the path taken to this subset.
+    fn visit(&mut self, visited: u64, path: &mut Vec<Step>) -> bool {
+        if path.len() == self.report.bends.len() {
+            return true;
+        }
+        if self.dead.contains(&visited) {
+            return false;
+        }
+        let mut blocked = Vec::new();
+        let mut advanced = false;
+        for i in 0..self.report.bends.len() {
+            let id = match self.blank {
+                Blank::Strip(strip) => strip.bends[i].id,
+                Blank::Panels(..) => i + 1,
+            };
+            let bit = 1 << i;
+            if visited & bit != 0 {
+                continue;
+            }
+            // A box with trapped returns often has no possible last stroke.
+            // Search from the formed end, still testing each stroke forward.
+            let done = match self.blank {
+                Blank::Strip(_) => visited,
+                Blank::Panels(..) => ((1u64 << self.report.bends.len()) - 1) & !(visited | bit),
+            };
+            let mut chosen = None;
+            // An unresolved tool does not make this transition uncertain
+            // if a different tool demonstrably reaches the same state.
+            let mut unresolved = false;
+            for &tool in self.tools {
+                if self.budget == 0 {
+                    return false;
+                }
+                self.budget -= 1;
+                let result = self
+                    .sweeps
+                    .entry((done, i, tool))
+                    .or_insert_with(|| match self.blank {
+                        Blank::Strip(strip) => sweep::sweep(strip, done, i, tool).map(|()| false),
+                        Blank::Panels(tree, filled) => sweep::spatial::sweep(tree, self.report, done, i, tool).map_err(|mut hit| {
+                            // Interior holes are filled in the collision envelope.
+                            // A hit can therefore be inconclusive.
+                            hit.uncertain |= *filled;
+                            hit
+                        }),
+                    })
+                    .clone();
+                let tool = match self.blank {
+                    Blank::Strip(_) => tool.along(&self.report.bends[id - 1]),
+                    Blank::Panels(..) => tool,
+                };
+                match result {
+                    Ok(segmented) => {
+                        chosen.get_or_insert(Step { bend: id, tool, segmented });
+                        if !segmented {
+                            chosen = Some(Step { bend: id, tool, segmented });
+                            break;
+                        }
+                    }
+                    Err(hit) => {
+                        unresolved |= hit.uncertain;
+                        if self.tools.len() > 2 && !advanced {
+                            let earlier: Vec<_> = match self.blank {
+                                Blank::Strip(_) => path.iter().map(|s| s.bend).collect(),
+                                Blank::Panels(..) => (0..self.report.bends.len()).filter(|j| done >> j & 1 == 1).map(|j| j + 1).collect(),
+                            };
+                            let what = if hit.uncertain { "clearance unresolved" } else { "collision" };
+                            blocked.push(format!("Bend {} after {earlier:?}, {tool}: {what}, flange {} vs {}", id, hit.flange + 1, hit.obstacle));
+                        }
+                    }
+                }
+            }
+            if let Some(step) = chosen {
+                advanced = true;
+                path.push(step);
+                if self.visit(visited | bit, path) {
+                    return true;
+                }
+                path.pop();
+            } else {
+                self.uncertain |= unresolved;
+            }
+        }
+        if !advanced && self.witness.as_ref().is_none_or(|(depth, _)| path.len() > *depth) {
+            self.witness = Some((path.len(), blocked));
+        }
+        self.dead.insert(visited);
+        false
+    }
+}
+
+/// Report a sheet once even when the document has both a flat and a fold.
+/// Only the shared native value identifies them, never equality of shape.
+pub fn plans<'a>(doc: &'a crate::Doc, ctx: &Ctx, rules: &Rules, imports: bool) -> std::collections::BTreeMap<&'a str, Report> {
+    let mut seen = HashSet::new();
+    let excluded = if imports { Vec::new() } else { doc.imported_files() };
+    doc.bodies
+        .iter()
+        .filter(|b| !excluded.contains(&b.file.as_ref()))
+        .filter_map(|body| {
+            let sheet = body.sheet.as_ref()?;
+            if !seen.insert(std::sync::Arc::as_ptr(sheet)) {
+                return None;
+            }
+            Some((body.name.as_str(), plan(&doc.g, ctx, body, rules)?))
+        })
+        .collect()
+}

@@ -1,10 +1,11 @@
 [package]
 name = "ink-ext"
 version.workspace = true
+repository.workspace = true
 edition = "2024"
 rust-version.workspace = true
 license = "MIT"
-description = "ink with its simulation packages (studies and finite elements, dynamics, topology): the kernel's packages and these, and an `ink` binary of them"
+description = "ink with its simulation packages (studies and finite elements, dynamics, topology, flow): the kernel's packages and these, and an `ink` binary of them"
 
 [[bin]]
 name = "ink"
@@ -20,13 +21,13 @@ ink-effort = { path = "../ink-effort" }
 ink-study = { path = "../ink-study" }
 # The packages it holds, each declaring itself in its build script (build.rs):
 ink-dynamics = { path = "../ink-dynamics" }
+ink-flow = { path = "../ink-flow" }
 ink-sim = { path = "../ink-sim" }
 ink-topology = { path = "../ink-topology" }
-# withheld.rs: a refused command's answer type
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
 [dev-dependencies]
 rayon = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
 # The tests too slow for every change (./cpu-test.sh --slow).
 [features]

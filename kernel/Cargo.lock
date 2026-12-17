@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ink"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ink-core",
  "ink-io",
@@ -150,14 +150,14 @@ dependencies = [
 
 [[package]]
 name = "ink-claims"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ink-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ink",
  "ink-claims",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ink-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "libm",
  "num-rational",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ink-formula"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ink-claims",
  "serde_json",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "ink-io"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "ink-core",
@@ -198,15 +198,17 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "ink-kernel"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ink-core",
  "libm",
  "miniz_oxide",
+ "num-rational",
  "rayon",
  "serde",
  "serde_json",
@@ -214,12 +216,13 @@ dependencies = [
 
 [[package]]
 name = "ink-lang"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "harfrust",
  "ink-core",
  "ink-io",
  "ink-kernel",
+ "miniz_oxide",
  "rayon",
  "read-fonts",
  "serde",
@@ -230,11 +233,11 @@ dependencies = [
 
 [[package]]
 name = "ink-mma"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "ink-ratings"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ink-claims",
  "ink-formula",
@@ -250,9 +253,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libm"
@@ -437,9 +440,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "stable_deref_trait"

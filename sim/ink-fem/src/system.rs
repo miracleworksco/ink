@@ -1,8 +1,64 @@
+mod apply;
+mod bsr;
+mod kernels;
+mod stencil;
+#[cfg(test)]
+mod tests;
+
+use crate::GRAIN;
 use crate::cells::SimCell;
 use crate::multigrid::{Transfer, color_cells};
-use crate::numerics::dot;
-use crate::{CELL_GRAIN, GRAIN};
+use crate::numerics::{PAR_DOFS, dot};
+use bsr::{ExteriorBsr3, build_exterior_bsr3};
+pub(crate) use bsr::{chunked_rows, incident_cells, rows};
+use kernels::{by_columns, dispatch_by_columns_24};
 use rayon::prelude::*;
+use std::sync::OnceLock;
+use stencil::{InteriorStencil, build_interior_stencil};
+
+pub(crate) const PAR_CELLS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Simd {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+#[inline]
+pub(crate) fn simd_tier() -> Simd {
+    static TIER: OnceLock<Simd> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+                return Simd::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                return Simd::Avx2;
+            }
+        }
+        Simd::Scalar
+    })
+}
+
+/// The hybrid operator: a 27-point stencil at uniform interior nodes, assembled 3x3 blocks elsewhere.
+pub(crate) struct FastOp {
+    stencil: Option<InteriorStencil>,
+    bsr: ExteriorBsr3,
+}
+
+fn build_fast_op(sys: &System, nodes: usize) -> FastOp {
+    let stencil = if !sys.k_ref.is_empty() && nodes >= 64 { build_interior_stencil(sys, nodes) } else { None };
+    let (stencil, is_interior) = match stencil {
+        Some((st, mask)) => (Some(st), mask),
+        None => (None, vec![false; nodes]),
+    };
+    let bsr = build_exterior_bsr3(sys, nodes, &is_interior);
+    FastOp { stencil, bsr }
+}
 
 pub(crate) fn cells_at(cells: &[SimCell], cell_at: &[u32], dims: [i64; 3], idx: [i64; 3]) -> std::ops::Range<usize> {
     if (0..3).any(|a| !(0..dims[a]).contains(&idx[a])) {
@@ -23,18 +79,23 @@ pub(crate) struct System {
     pub(crate) ne: usize,
     pub(crate) cells: Vec<SimCell>,
     pub(crate) colors: Vec<Vec<u32>>,
-    k_ref: Vec<Vec<f64>>,
-    pub(crate) k_cut: Vec<Vec<f64>>,
+    pub(crate) k_ref: Vec<Vec<f64>>,
+    /// Flat contiguous cut-cell matrices, `n_cut * ne * ne` entries, column-major per cell.
+    k_cut: Vec<f64>,
     pub(crate) ndofs: usize,
     pub(crate) shift: Vec<f64>,
     /// The system gains w g g^T per term; restricted to coarse levels exactly, as P^T g.
     pub(crate) lowrank: Vec<(f64, Vec<f64>)>,
     pub(crate) runs: Vec<Vec<(u32, u32)>>,
+    /// Cells hanging on nodes past their grid cell (a taken sliver's on its taker's), in colours
+    /// whose cells write no dof in common.
+    pub(crate) loose: Vec<Vec<u32>>,
     /// A hanging node is no unknown: its dofs stay 0 in the system's vectors (`fold`, `expand`).
     pub(crate) hang_of: Vec<u32>,
     pub(crate) hang: Vec<Vec<(u32, f64)>>,
     pub(crate) scale: i64,
     pub(crate) across: Option<DofMatrix>,
+    pub(crate) fast: Option<FastOp>,
 }
 
 pub(crate) struct DofMatrix {
@@ -57,16 +118,59 @@ impl DofMatrix {
         DofMatrix { rows, cols: list.iter().map(|x| x.0.1).collect(), vals: list.iter().map(|x| x.1).collect() }
     }
 
+    pub(crate) fn from_triplets(n: usize, mut triplets: Vec<(u32, u32, u32, f64)>) -> DofMatrix {
+        triplets.par_sort_by_key(|&(r, c, g, _)| (r, c, g));
+        let mut rows = vec![0u32; n + 1];
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        let mut i = 0;
+        while i < triplets.len() {
+            let (r, c, _, mut sum) = triplets[i];
+            i += 1;
+            while i < triplets.len() && triplets[i].0 == r && triplets[i].1 == c {
+                sum += triplets[i].3;
+                i += 1;
+            }
+            rows[r as usize + 1] += 1;
+            cols.push(c);
+            vals.push(sum);
+        }
+        for r in 0..n {
+            rows[r + 1] += rows[r];
+        }
+        DofMatrix { rows, cols, vals }
+    }
+
+    /// Dof `r`'s row: its columns (ascending) and values.
+    pub(crate) fn row(&self, r: usize) -> (&[u32], &[f64]) {
+        let (s, e) = (self.rows[r] as usize, self.rows[r + 1] as usize);
+        (&self.cols[s..e], &self.vals[s..e])
+    }
+
     pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
         (0..self.rows.len() - 1).flat_map(move |r| (self.rows[r] as usize..self.rows[r + 1] as usize).map(move |e| (r, self.cols[e] as usize, self.vals[e])))
     }
 
     fn apply_add(&self, x: &[f64], y: &mut [f64]) {
-        y.par_iter_mut().with_min_len(GRAIN).enumerate().for_each(|(r, out)| {
-            for e in self.rows[r] as usize..self.rows[r + 1] as usize {
-                *out += self.vals[e] * x[self.cols[e] as usize];
+        if self.vals.is_empty() {
+            return;
+        }
+        let row = |(r, out): (usize, &mut f64)| {
+            let s = self.rows[r] as usize;
+            let e = self.rows[r + 1] as usize;
+            if s < e {
+                let mut sum = *out;
+                for idx in s..e {
+                    sum += self.vals[idx] * x[self.cols[idx] as usize];
+                }
+                *out = sum;
             }
-        });
+        };
+        if y.len() < PAR_DOFS {
+            y.iter_mut().enumerate().for_each(row);
+        } else {
+            y.par_iter_mut().with_min_len(GRAIN).enumerate().for_each(row);
+        }
     }
 
     pub(crate) fn coarsen(&self, t: &Transfer, ncoarse: usize, nd: usize) -> DofMatrix {
@@ -85,34 +189,101 @@ impl DofMatrix {
 
 impl System {
     /// `k_ref` and `k_cut` arrive by rows and are kept by columns. They are not symmetric to the bit,
-    /// so an entry's column is its own, not its row's.
-    pub(crate) fn new(ndof: usize, cells: Vec<SimCell>, mut k_ref: Vec<Vec<f64>>, mut k_cut: Vec<Vec<f64>>, nodes: usize, hang: &[(u32, Vec<(u32, f64)>)], scale: i64) -> System {
+    /// so an entry's column is its own, not its row's. `loose`: the cells whose hanging nodes hang
+    /// past their grid cell.
+    pub(crate) fn new(
+        ndof: usize,
+        cells: Vec<SimCell>,
+        mut k_ref: Vec<Vec<f64>>,
+        mut k_cut: Vec<f64>,
+        nodes: usize,
+        hang: &[(u32, Vec<(u32, f64)>)],
+        loose: &[u32],
+        scale: i64,
+        build_stiffness: bool,
+    ) -> System {
         let ne = 8 * ndof;
-        k_ref.par_iter_mut().chain(k_cut.par_iter_mut()).for_each(|k| transpose(k, ne));
-        let (colors, runs) = color_cells(&cells);
+        let stride = ne * ne;
         let mut hang_of = if hang.is_empty() { Vec::new() } else { vec![u32::MAX; nodes] };
         for (i, (n, _)) in hang.iter().enumerate() {
             hang_of[*n as usize] = i as u32;
         }
-        let hang = hang.iter().map(|h| h.1.clone()).collect();
-        System { ndof, ne, cells, colors, k_ref, k_cut, ndofs: nodes * ndof, shift: Vec::new(), lowrank: Vec::new(), runs, hang_of, hang, scale, across: None }
+        let hang: Vec<Vec<(u32, f64)>> = hang.iter().map(|h| h.1.clone()).collect();
+        let (colors, runs, loose) = if build_stiffness {
+            k_ref.iter_mut().for_each(|k| transpose(k, ne));
+            if k_cut.len() >= stride * PAR_CELLS {
+                k_cut.par_chunks_mut(stride).for_each(|k| transpose(k, ne));
+            } else {
+                k_cut.chunks_mut(stride).for_each(|k| transpose(k, ne));
+            }
+            let (colors, runs) = color_cells(&cells, loose);
+            (colors, runs, loose_colors(&cells, loose, &hang_of, &hang))
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let mut sys = System {
+            ndof,
+            ne,
+            cells,
+            colors,
+            k_ref,
+            k_cut,
+            ndofs: nodes * ndof,
+            shift: Vec::new(),
+            lowrank: Vec::new(),
+            runs,
+            loose,
+            hang_of,
+            hang,
+            scale,
+            across: None,
+            fast: None,
+        };
+        if build_stiffness {
+            sys.rebuild_fast_op();
+        }
+        sys
     }
 
+    pub(crate) fn rebuild_fast_op(&mut self) {
+        self.fast = None;
+        if self.ndof == 3 && !self.cells.is_empty() && self.ndofs >= 32 * 3 && (!self.colors.is_empty() || !self.runs.is_empty() || !self.loose.is_empty()) {
+            self.fast = Some(build_fast_op(self, self.ndofs / 3));
+        }
+    }
+
+    /// The assembled row of node `n` where it is not an interior stencil node: its row index.
+    pub(crate) fn exterior_row_of(&self, n: u32) -> Option<usize> {
+        self.fast.as_ref()?.bsr.row_of(n)
+    }
+
+    /// Exterior row `r`'s column nodes (ascending) and their 3x3 blocks of `K` (cells' terms alone), column-major.
+    pub(crate) fn exterior_row(&self, r: usize) -> (&[u32], &[f64]) {
+        self.fast.as_ref().expect("an exterior row is read from the fast operator").bsr.row(r)
+    }
+
+    #[inline]
     pub(crate) fn hangs(&self, c: &SimCell) -> bool {
         !self.hang_of.is_empty() && c.nodes.iter().any(|&n| self.hang_of[n as usize] != u32::MAX)
     }
 
-    pub(crate) fn weighted_dofs(&self, c: &SimCell) -> Vec<Vec<(u32, f64)>> {
-        let nd = self.ndof;
-        (0..self.ne)
-            .map(|i| {
-                let (n, d) = (c.nodes[i / nd], (i % nd) as u32);
-                match self.hang_of.get(n as usize) {
-                    Some(&h) if h != u32::MAX => self.hang[h as usize].iter().map(|&(m, w)| (m * nd as u32 + d, w)).collect(),
-                    _ => vec![(n * nd as u32 + d, 1.0)],
-                }
-            })
-            .collect()
+    #[inline]
+    pub(crate) fn node_masters<'a>(&'a self, n: u32, single: &'a mut [(u32, f64); 1]) -> &'a [(u32, f64)] {
+        match self.hang_of.get(n as usize) {
+            Some(&h) if h != u32::MAX => &self.hang[h as usize],
+            _ => {
+                single[0] = (n, 1.0);
+                single
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn k_cut_mut(&mut self, cut: u32) -> &mut [f64] {
+        self.fast = None;
+        let stride = self.ne * self.ne;
+        let off = cut as usize * stride;
+        &mut self.k_cut[off..off + stride]
     }
 
     pub(crate) fn fold(&self, v: &mut [f64], nd: usize) {
@@ -121,6 +292,18 @@ impl System {
                 let x = std::mem::take(&mut v[n * nd + d]);
                 for &(m, w) in &self.hang[h as usize] {
                     v[m as usize * nd + d] += w * x;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fold_abs(&self, v: &mut [f64], nd: usize) {
+        for (n, &h) in self.hang_of.iter().enumerate().filter(|(_, h)| **h != u32::MAX) {
+            for d in 0..nd {
+                let x = std::mem::take(&mut v[n * nd + d]);
+                for &(m, w) in &self.hang[h as usize] {
+                    let dst = &mut v[m as usize * nd + d];
+                    *dst = ink_core::interval::add_dir(*dst, ink_core::interval::mul_dir(w.abs(), x, true), true);
                 }
             }
         }
@@ -152,10 +335,11 @@ impl System {
         ye.copy_from_slice(&y[0][..ye.len()]);
     }
 
-    fn elements<const M: usize>(&self, c: &SimCell, ue: &[[f64; 24]; M], ye: &mut [[f64; 24]; M]) {
+    #[inline]
+    pub(crate) fn elements<const M: usize>(&self, c: &SimCell, ue: &[[f64; 24]; M], ye: &mut [[f64; 24]; M]) {
         let (k, s) = self.matrix(c);
         match self.ne {
-            24 => by_columns::<24, M>(k, s, ue, ye),
+            24 => dispatch_by_columns_24::<M>(k, s, ue, ye),
             8 => by_columns::<8, M>(k, s, ue, ye),
             ne => {
                 for (ue, ye) in ue.iter().zip(ye) {
@@ -177,78 +361,11 @@ impl System {
         d
     }
 
-    pub(crate) fn apply(&self, x: &[f64], y: &mut [f64]) {
-        self.applies([x], [y]);
-    }
-
-    pub(crate) fn applies<const M: usize>(&self, x: [&[f64]; M], mut y: [&mut [f64]; M]) {
-        let ne = self.ne;
-        for y in y.iter_mut() {
-            y.par_iter_mut().with_min_len(GRAIN).for_each(|v| *v = 0.0);
-        }
-        let yp: [Ptr; M] = std::array::from_fn(|v| Ptr(y[v].as_mut_ptr()));
-        for color in &self.colors {
-            color.par_iter().with_min_len(CELL_GRAIN).for_each(|&ci| {
-                let c = &self.cells[ci as usize];
-                let d = self.dofs(c);
-                let ue: [[f64; 24]; M] = std::array::from_fn(|v| std::array::from_fn(|i| if i < ne { x[v][d[i] as usize] } else { 0.0 }));
-                let mut ye = [[0.0; 24]; M];
-                self.elements(c, &ue, &mut ye);
-                for (p, ye) in yp.iter().zip(&ye) {
-                    for i in 0..ne {
-                        // SAFETY: cells of one colour share no nodes, so no two threads write the same dof.
-                        unsafe { *p.0.add(d[i] as usize) += ye[i] };
-                    }
-                }
-            });
-        }
-        for runs in &self.runs {
-            runs.par_iter().for_each(|&(a, b)| {
-                for c in &self.cells[a as usize..b as usize] {
-                    let mut ye = [[0.0; 24]; M];
-                    if !self.hangs(c) {
-                        let d = self.dofs(c);
-                        let ue: [[f64; 24]; M] = std::array::from_fn(|v| std::array::from_fn(|i| if i < ne { x[v][d[i] as usize] } else { 0.0 }));
-                        self.elements(c, &ue, &mut ye);
-                        for (p, ye) in yp.iter().zip(&ye) {
-                            for i in 0..ne {
-                                // SAFETY: runs of one colour are grid cells sharing no nodes, nor any their children hang on.
-                                unsafe { *p.0.add(d[i] as usize) += ye[i] };
-                            }
-                        }
-                        continue;
-                    }
-                    let dofs = self.weighted_dofs(c);
-                    let ue: [[f64; 24]; M] = std::array::from_fn(|v| std::array::from_fn(|i| dofs.get(i).map_or(0.0, |l| l.iter().map(|&(g, w)| w * x[v][g as usize]).sum())));
-                    self.elements(c, &ue, &mut ye);
-                    for (p, ye) in yp.iter().zip(&ye) {
-                        for (l, y) in dofs.iter().zip(ye) {
-                            for &(g, w) in l {
-                                // SAFETY: as above.
-                                unsafe { *p.0.add(g as usize) += w * y };
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        for (x, y) in x.into_iter().zip(y) {
-            if let Some(e) = &self.across {
-                e.apply_add(x, y);
-            }
-            if !self.shift.is_empty() {
-                y.par_iter_mut().with_min_len(GRAIN).zip(x).zip(&self.shift).for_each(|((y, x), s)| *y += s * x);
-            }
-            for (w, g) in &self.lowrank {
-                let c = w * dot(g, x);
-                y.par_iter_mut().with_min_len(GRAIN).zip(g).for_each(|(y, g)| *y += c * g);
-            }
-        }
-    }
-
     fn cell_diagonal(&self) -> Vec<f64> {
         let mut diag = vec![0.0; self.ndofs];
-        let ne = self.ne;
+        let (nd, ne) = (self.ndof, self.ne);
+        let mut s_a = [(0u32, 1.0)];
+        let mut s_b = [(0u32, 1.0)];
         for c in &self.cells {
             let (k, s) = self.matrix(c);
             if !self.hangs(c) {
@@ -258,13 +375,19 @@ impl System {
                 }
                 continue;
             }
-            let dofs = self.weighted_dofs(c);
-            for (i, a) in dofs.iter().enumerate() {
-                for (j, b) in dofs.iter().enumerate() {
-                    for &(g, w) in a {
-                        for &(g2, w2) in b {
-                            if g == g2 {
-                                diag[g as usize] += s * w * w2 * k[j * ne + i];
+            for (ni, &na) in c.nodes.iter().enumerate() {
+                let ma = self.node_masters(na, &mut s_a);
+                for (nj, &nb) in c.nodes.iter().enumerate() {
+                    let mb = self.node_masters(nb, &mut s_b);
+                    for &(ga, wa) in ma {
+                        for &(gb, wb) in mb {
+                            if ga == gb {
+                                let sw = s * wa * wb;
+                                for d in 0..nd {
+                                    let i = ni * nd + d;
+                                    let j = nj * nd + d;
+                                    diag[ga as usize * nd + d] += sw * k[j * ne + i];
+                                }
                             }
                         }
                     }
@@ -282,6 +405,9 @@ impl System {
     /// Holds unloaded free motions g by w h h^T, h = D g, w = 1 / g^T D g: the smoother's diagonal is left
     /// alone however far D ranges (a uniform weight swamped void cells' diagonal and stalled CG).
     pub(crate) fn hold(&mut self, motions: &[Vec<f64>]) {
+        if motions.is_empty() {
+            return;
+        }
         let d = self.cell_diagonal();
         for g in motions {
             let h: Vec<f64> = d.iter().zip(g).map(|(d, g)| d * g).collect();
@@ -302,8 +428,15 @@ impl System {
         diag
     }
 
+    #[inline]
     pub(crate) fn matrix(&self, c: &SimCell) -> (&[f64], f64) {
-        if c.cut == u32::MAX { (&self.k_ref[c.mat as usize], c.coef * c.mult) } else { (&self.k_cut[c.cut as usize], c.mult) }
+        if c.cut == u32::MAX {
+            (&self.k_ref[c.mat as usize], c.coef * c.mult)
+        } else {
+            let stride = self.ne * self.ne;
+            let off = c.cut as usize * stride;
+            (&self.k_cut[off..off + stride], c.mult)
+        }
     }
 }
 
@@ -315,21 +448,25 @@ fn transpose(k: &mut [f64], n: usize) {
     }
 }
 
-/// Each row's sum runs in order from -0.0: the same bits as the row's own `sum`.
-fn by_columns<const NE: usize, const M: usize>(k: &[f64], s: f64, ue: &[[f64; 24]; M], ye: &mut [[f64; 24]; M]) {
-    let columns: &[[f64; NE]; NE] = k.as_chunks::<NE>().0[..NE].try_into().expect("a cell's matrix");
-    let mut sum = [[-0.0; NE]; M];
-    for (j, column) in columns.iter().enumerate() {
-        for (sum, ue) in sum.iter_mut().zip(ue) {
-            let u = ue[j];
-            for (a, k) in sum.iter_mut().zip(column) {
-                *a += k * u;
+/// Greedy colours of the loose cells, by the nodes each writes: its own and its hanging nodes' masters.
+fn loose_colors(cells: &[SimCell], loose: &[u32], hang_of: &[u32], hang: &[Vec<(u32, f64)>]) -> Vec<Vec<u32>> {
+    let mut colors: Vec<(Vec<u32>, std::collections::HashSet<u32>)> = Vec::new();
+    for &ci in loose {
+        let writes: Vec<u32> = cells[ci as usize]
+            .nodes
+            .iter()
+            .flat_map(|&n| match hang_of.get(n as usize) {
+                Some(&h) if h != u32::MAX => hang[h as usize].iter().map(|m| m.0).collect(),
+                _ => vec![n],
+            })
+            .collect();
+        match colors.iter_mut().find(|c| writes.iter().all(|n| !c.1.contains(n))) {
+            Some(c) => {
+                c.0.push(ci);
+                c.1.extend(writes);
             }
+            None => colors.push((vec![ci], writes.into_iter().collect())),
         }
     }
-    for (ye, sum) in ye.iter_mut().zip(sum) {
-        for (y, a) in ye[..NE].iter_mut().zip(sum) {
-            *y = s * a;
-        }
-    }
+    colors.into_iter().map(|c| c.0).collect()
 }

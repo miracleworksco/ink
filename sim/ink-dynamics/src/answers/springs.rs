@@ -66,16 +66,27 @@ fn a_claim_reads_a_following_error() {
     assert!(why.contains("nothing under root states a stiffness"), "{why}");
 }
 
+fn sprung_block(span: &str, k: &str, extra_joint: &str, motion: &str, tail: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 {span})
+        (body b (shape (box 100 100 100)) (attr mass 1000g))
+        (assembly (axis (c 0)) (instance b b (at) (slide x c) (stiffness {k}) {extra_joint}))
+        (assembly root (instance a (axis {motion})))
+        (springs) (def lag (following-error root/a/b))
+        {tail}"#
+    )
+}
+
 #[test]
 fn a_late_settling_claim_is_undecided_where_the_ringing_is_damped_away() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 3s)
-        (body b (shape (box 100 100 100)) (attr mass 1000g))
-        (assembly (axis (c 0)) (instance b b (at) (slide x c) (stiffness 4430N/mm)))
-        (assembly root (instance a (axis (select (- (/ t 1s) 0.01) 1.5e-4 0))))
-        (springs) (def lag (following-error root/a/b))
-        (require late-under (value (select (- (/ t 1s) 2.5) 0 (abs lag)) < 1.02e-4))
-        (require late-over (value (select (- (/ t 1s) 2.5) 1 (abs lag)) > 1.2e-4))"#;
-    let a = asserts_at(src, &[]);
+    let src = sprung_block(
+        "3s",
+        "4430N/mm",
+        "",
+        "(select (- (/ t 1s) 0.01) 1.5e-4 0)",
+        "(require late-under (value (select (- (/ t 1s) 2.5) 0 (abs lag)) < 1.02e-4)) (require late-over (value (select (- (/ t 1s) 2.5) 1 (abs lag)) > 1.2e-4))",
+    );
+    let a = asserts_at(&src, &[]);
     for n in ["late-under", "late-over"] {
         let c = &a.iter().find(|x| x.name == n).unwrap().check;
         assert!(c.status == Status::Unknown && format!("{:?}", c.evidence).contains("following-error:root/a/b"), "{n}: {:?} {:?}", c.status, c.evidence);
@@ -84,14 +95,8 @@ fn a_late_settling_claim_is_undecided_where_the_ringing_is_damped_away() {
 
 #[test]
 fn a_claim_inside_a_commands_jump_is_undecided() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-        (body b (shape (box 100 100 100)) (attr mass 1000g))
-        (assembly (axis (c 0))
-          (instance b b (at) (slide x c) (stiffness 3947841.760435743N/mm)))
-        (assembly root (instance a (axis (select (- (/ t 1s) 0.1) 0.00035 0))))
-        (springs) (def lag (following-error root/a/b))
-        (require bad (value lag < 0.00018))"#;
-    let status = |span| asserts_in(src, &[], Some(span)).into_iter().find(|x| x.name == "bad").unwrap().check;
+    let src = sprung_block("1s", "3947841.760435743N/mm", "", "(select (- (/ t 1s) 0.1) 0.00035 0)", "(require bad (value lag < 0.00018))");
+    let status = |span| asserts_in(&src, &[], Some(span)).into_iter().find(|x| x.name == "bad").unwrap().check;
     let inside = status((0.100000000001, 0.1000000000011));
     assert_eq!(inside.status, Status::Unknown, "{:?}", inside.evidence);
     let after = status((0.1001, 0.1002));
@@ -100,12 +105,8 @@ fn a_claim_inside_a_commands_jump_is_undecided() {
 
 #[test]
 fn a_springs_effort_claim_reads_its_spring() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.1s)
-        (body b (shape (box 100 100 100)) (attr mass 1000g))
-        (assembly (axis (c 0)) (instance b b (at) (slide x c) (stiffness 100N/mm) (effort-limits -15N 15N)))
-        (assembly root (instance a (axis (* 0.1 (- 1 (cos (* (sqrt 100000) (/ t 1s))))))))
-        (springs) (def lag (following-error root/a/b))"#;
-    let a = asserts_at(src, &[]);
+    let src = sprung_block("0.1s", "100N/mm", "(effort-limits -15N 15N)", "(* 0.1 (- 1 (cos (* (sqrt 100000) (/ t 1s)))))", "");
+    let a = asserts_at(&src, &[]);
     let e = &a.iter().find(|x| x.name == "effort-limits:root/a/b").unwrap().check;
     let v = match e.evidence {
         Evidence::Value(v) => v,
@@ -113,7 +114,7 @@ fn a_springs_effort_claim_reads_its_spring() {
     };
     assert!(e.status == Status::Fails && v < 0.0, "{:?} {v}", e.status);
     assert!(e.inexact.notes.iter().any(|n| n.contains("its spring's force")), "{:?}", e.inexact.notes);
-    let peak = crate::simulation(&doc(src)).unwrap().unwrap().springs().joints[0].effort.unwrap();
+    let peak = crate::simulation(&doc(&src)).unwrap().unwrap().springs().joints[0].effort.unwrap();
     assert!((peak - 149.31).abs() < 0.05, "{peak} N");
     let status = |limits: f64, rms: &str| {
         let a = asserts_at(
@@ -127,7 +128,9 @@ fn a_springs_effort_claim_reads_its_spring() {
     assert_eq!(status(peak - 0.005, "63.8874"), (Status::Unknown, Status::Unknown));
     assert_eq!(status(peak + 0.05, "63.92"), (Status::Holds, Status::Holds));
     let measured = |limits: f64| {
-        let src = src.replace("(attr mass 1000g)", "(attr density 1g/cm3)").replace("(effort-limits -15N 15N)", &format!("(effort-limits -{limits}N {limits}N)"));
+        let src = src
+            .replace("(box 100 100 100)) (attr mass 1000g)", "(sphere 62.035)) (attr density 1g/cm3)")
+            .replace("(effort-limits -15N 15N)", &format!("(effort-limits -{limits}N {limits}N)"));
         asserts_at(&src, &[]).into_iter().find(|x| x.name == "effort-limits:root/a/b").unwrap().check.status
     };
     assert_eq!((measured(peak + 0.05), measured(peak + 1.6)), (Status::Unknown, Status::Holds));
@@ -153,7 +156,7 @@ fn springs_enter_a_simulation_where_a_following_error_is_read() {
     let src = |extra: &str| {
         format!(
             r#"(import "std") (import "../tests/fixtures/dynamics/stepper.ink" as m) (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-            (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
+            (body bar (shape (move (rounded-box 20 300 10 2) 0 150 0)) (attr density 2.7g/cm3))
             (body cart (shape (box 100 100 100)) (attr mass 2kg))
             (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
             (assembly (axis (x 0)) (instance c cart (at (move 200 0 0)) (slide x x)) (instance motor (m.drive (* x 9))))
@@ -237,16 +240,10 @@ fn a_sprung_drives_eased_limit_dipping_is_not_held() {
 
 #[test]
 fn a_command_leaving_and_coming_back_inside_a_step_is_bounded() {
-    for command in ["(select (- (/ t 1s) 0.1) 0 (select (- (/ t 1s) 0.1000000001) -0.00035 0))", "(select (- (/ t 1s) 0.1) 0 (+ -0.00035 (* 600000 (- (/ t 1s) 0.1))))"] {
-        let src = format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-            (body b (shape (box 100 100 100)) (attr mass 1000g))
-            (assembly (axis (c 0))
-              (instance b b (at) (slide x c) (stiffness 3947841.760435743N/mm) (effort-limits -1000N 1000N)))
-            (assembly root (instance a (axis {command})))
-            (springs) (def lag (following-error root/a/b))
-            (require bad (value lag < 0.00018)) (require roomy (value (abs lag) < 0.01))"#
-        );
+    let pulse = "(select (- (/ t 1s) 0.1) 0 (select (- (/ t 1s) 0.1000000001) -0.00035 0))";
+    for command in [pulse, "(select (- (/ t 1s) 0.1) 0 (+ -0.00035 (* 600000 (- (/ t 1s) 0.1))))"] {
+        let src =
+            sprung_block("1s", "3947841.760435743N/mm", "(effort-limits -1000N 1000N)", command, "(require bad (value lag < 0.00018)) (require roomy (value (abs lag) < 0.01))");
         let status = |span, name: &str| asserts_in(&src, &[], Some(span)).into_iter().find(|x| x.name == name).unwrap().check;
         let inside = (0.100000000001, 0.1000000000011);
         for name in ["bad", "effort-limits:root/a/b"] {
@@ -255,17 +252,10 @@ fn a_command_leaving_and_coming_back_inside_a_step_is_bounded() {
         }
         assert_eq!(status(inside, "roomy").status, Status::Holds, "{command}");
     }
-    let src = |claim: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-            (body b (shape (box 100 100 100)) (attr mass 1000g))
-            (assembly (axis (c 0))
-              (instance b b (at) (slide x c) (stiffness 3947841.760435743N/mm) (effort-limits -1000N 1000N)))
-            (assembly root (instance a (axis (select (- (/ t 1s) 0.1) 0 (select (- (/ t 1s) 0.1000000001) -0.00035 0)))))
-            (springs) (def lag (following-error root/a/b)) {claim}"#
-        )
+    let over = |claim: &str, name: &str| {
+        let src = sprung_block("1s", "3947841.760435743N/mm", "(effort-limits -1000N 1000N)", pulse, claim);
+        asserts_in(&src, &[], None).into_iter().find(|x| x.name == name).unwrap().check
     };
-    let over = |claim: &str, name: &str| asserts_in(&src(claim), &[], None).into_iter().find(|x| x.name == name).unwrap().check;
     for (claim, name) in [("(require bad (value lag < 0.00018))", "bad"), ("", "effort-limits:root/a/b")] {
         let c = over(claim, name);
         assert_eq!(c.status, Status::Unknown, "{name} {:?}", c.evidence);
@@ -278,15 +268,7 @@ fn a_rate_inside_a_switch_is_its_bounds_not_the_quintics() {
     for (command, claim) in
         [("(select (- (/ t 1s) 0.1) 0.00035 0)", "(value (diff lag t) > 1000)"), ("(select (- (/ t 1s) 0.1) 0 (* 100 (- (/ t 1s) 0.1)))", "(value (diff lag t) > 10)")]
     {
-        let src = format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-            (body b (shape (box 100 100 100)) (attr mass 1000g))
-            (assembly (axis (c 0))
-              (instance b b (at) (slide x c) (stiffness 3947841.760435743N/mm)))
-            (assembly root (instance a (axis {command})))
-            (springs) (def lag (following-error root/a/b))
-            (require fast {claim})"#
-        );
+        let src = sprung_block("1s", "3947841.760435743N/mm", "", command, &format!("(require fast {claim})"));
         let c = asserts_in(&src, &[], Some((0.100000000001, 0.1000000000011))).into_iter().find(|x| x.name == "fast").unwrap().check;
         assert_eq!(c.status, Status::Fails, "{command}: {:?}", c.evidence);
     }

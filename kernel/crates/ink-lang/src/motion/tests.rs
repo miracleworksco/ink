@@ -1,22 +1,79 @@
 use super::*;
 
-fn view(src: &str, span: (f64, f64)) -> ModelView {
+mod frames;
+mod riding;
+mod scopes;
+
+pub(super) fn load(src: &str) -> crate::Doc {
     static CORE: crate::Registry = crate::Registry::new(&[]);
-    let doc = crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
+    crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap()
+}
+
+pub(super) fn view(src: &str, span: (f64, f64)) -> ModelView {
+    let doc = load(src);
     let (ctx, _) = doc.ctx_at(&[], span.0).unwrap();
     ModelView::new(doc, ctx)
 }
 
-fn field(v: &ModelView, name: &str) -> u32 {
+pub(super) fn field(v: &ModelView, name: &str) -> u32 {
     let crate::Value::Field(f, _) = v.doc.def(name).unwrap().clone() else { panic!("{name} is no field") };
     f
+}
+
+/// The model's asserts, checked with t ranged over its span.
+pub(super) fn asserted(src: &str) -> Vec<claims::AssertResult> {
+    let mut v = view(src, (0.0, 1.0));
+    v.set_motion(v.doc.t_span).unwrap();
+    claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts
+}
+
+/// A solve of param 0, named, read along t or not, and its value at a moment.
+#[derive(Clone)]
+pub(super) struct Solve(pub(super) &'static str, pub(super) bool, pub(super) fn(f64) -> f64);
+
+impl crate::Form for Solve {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn provider(&self, _: &crate::Doc) -> Option<std::sync::Arc<dyn crate::ParamProvider>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+}
+
+impl crate::ParamProvider for Solve {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn owns(&self) -> &[usize] {
+        &[0]
+    }
+    fn uses_t(&self) -> bool {
+        self.1
+    }
+    fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, crate::Refused> {
+        params[0] = (self.2)(t);
+        Ok(None)
+    }
+}
+
+/// A view of src with t ranged over 0..1, the param probed given by the solve.
+pub(super) fn solved(src: &str, probed: &str, solve: Option<Solve>) -> ModelView {
+    let mut doc = load(src);
+    if let Some(solve) = solve {
+        let form = crate::parse(&format!("(probe {probed})")).unwrap().remove(0);
+        doc.keep_form("probe", "probe", &form, std::sync::Arc::new(solve), crate::Reads::default()).unwrap();
+    }
+    let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
+    let mut v = ModelView::new(doc, ctx);
+    v.set_motion(Some((0.0, 1.0))).unwrap();
+    v
 }
 
 fn tooth(src: &str) -> Option<f64> {
     let mut v = view(src, (0.0, 1.0));
     let (a, b) = (field(&v, "sa"), field(&v, "sb"));
     let k = v.t_param();
-    let d = drive(&mut v, &[a, b], (0.0, 1.0), k)?;
+    let d = drive(&mut v, &Claim::Disjoint(a, b), &[a, b], (0.0, 1.0), k, None)?;
     Some(10.0 * (d.window.1 - d.window.0) / d.travel)
 }
 
@@ -47,9 +104,15 @@ fn a_drive_repeats_by_the_teeth_it_turns() {
     assert!(near(tooth(&tilted), 1.0 / 12.0), "{:?}", tooth(&tilted));
     let off = format!("{head}(assembly root (instance g g12 (at) (turn x drive)) (instance p post (at (move 9 0 2.5))))\n(def sa (shape-of root/g))\n(def sb (shape-of root/p))");
     assert!(near(tooth(&off), 1.0), "{:?}", tooth(&off));
+    // A fold whose pitch is worked out from a param is a fold of a number at the param's value.
+    let folded = "(import \"std\")\n(t-span 0 1s)\n(param blades 7)\n(def sector (/ (* 2 pi) blades))\n\
+                  (def off (- (mod (+ (atan2 y x) (* 0.5 sector)) sector) (* 0.5 sector)))\n\
+                  (body fan (shape (max (- (abs (* (len2 x y) off)) 0.3) (- (len2 x y) 9) (- (abs z) 2))))\n(body post (shape (box 2 2 5)))\n\
+                  (assembly root (instance g fan (at) (turn z (* 360 (/ t 1s)))) (instance p post (at (move 12 0 2.5))))\n(def sa (shape-of root/g))\n(def sb (shape-of root/p))";
+    assert!(near(tooth(folded), 10.0 / 7.0), "{:?}", tooth(folded));
     let mut v = view("(t-span 0 1s)\n(def a (* 3600000000 (square (/ t 1s))))\n(def f (+ (sin (deg->rad a)) (cos (deg->rad a))))", (0.0, 1.0));
     let (f, k) = (field(&v, "f"), v.t_param());
-    let d = drive(&mut v, &[f], (0.0, 1.0), k).expect("a drive");
+    let d = drive(&mut v, &Claim::Empty(f), &[f], (0.0, 1.0), k, None).expect("a drive");
     assert!((1e7 * (d.window.1 - d.window.0) / d.travel - 1.0).abs() < 1e-9, "{:?}", d.window);
     let mut v = view(
         "(t-span 0 1s)\n(def a (* 3600000000 (square (/ t 1s))))\n(def b (* 1000000000 (+ (sin a) (cos (deg->rad a)))))\n\
@@ -57,8 +120,46 @@ fn a_drive_repeats_by_the_teeth_it_turns() {
         (0.0, 1.0),
     );
     let (f, k) = (field(&v, "f"), v.t_param());
-    let d = drive(&mut v, &[f], (0.0, 1.0), k).expect("a drive");
+    let d = drive(&mut v, &Claim::Empty(f), &[f], (0.0, 1.0), k, None).expect("a drive");
     assert!(d.window.1 - d.window.0 < 1e-6 * d.travel, "{:?}", d.window);
+}
+
+/// 2 pi / 21 as a float overruns the circle: the fold has no turn symmetry and its
+/// drive no period short of a whole turn. Its cover repeats by a blade, and the
+/// claim, asked of it first, is shown over one blade's turn.
+#[test]
+fn a_fold_that_overruns_the_circle_repeats_by_a_blade_in_its_cover() {
+    let src = "(import \"std\")\n(t-span 0 1s)\n(param blades 21)\n(def sector (/ (* 2 pi) blades))\n\
+               (def off (- (mod (+ (atan2 y x) (* 0.5 sector)) sector) (* 0.5 sector)))\n\
+               (body fan (shape (max (- (abs (* (len2 x y) off)) 0.3) (- (len2 x y) 9) (- (abs z) 2))))\n(body post (shape (box 2 2 5)))\n\
+               (assembly root (instance g fan (at) (turn z (* 360 (/ t 1s)))) (instance p post (at (move 12 0 2.5))))\n(def sa (shape-of root/g))\n(def sb (shape-of root/p))";
+    assert!(tooth(src).is_none_or(|w| w > 9.99), "{:?}", tooth(src));
+    let mut v = view(src, (0.0, 1.0));
+    let claim = Claim::Disjoint(field(&v, "sa"), field(&v, "sb"));
+    let (cover, covers) = covered(&mut v, &claim).expect("a cover");
+    let k = v.t_param();
+    // Read as it is, the cover is a shape with no turn symmetry; placed as a cover, one
+    // of the fold's.
+    assert!(drive(&mut v, &cover, &cover.fields(), (0.0, 1.0), k, None).is_none_or(|d| d.window.1 - d.window.0 > 0.99 * d.travel));
+    v.covers = covers;
+    let d = drive(&mut v, &cover, &cover.fields(), (0.0, 1.0), k, None).expect("a drive");
+    v.covers.clear();
+    assert!((21.0 * (d.window.1 - d.window.0) / d.travel - 1.0).abs() < 1e-9 && d.slack > 0.0 && d.slack < 1e-12, "{:?} {}", d.window, d.slack);
+    let Ok(Ranged::Decided(c)) = ranged(&mut v, &claim, None, (0.0, 1.0), ClaimOptions::default(), None) else { panic!("decided") };
+    assert!(c.status == Status::Holds && c.note == Some(DRIVE), "{c:?}");
+}
+
+#[test]
+fn an_integer_pitch_shortens_an_authored_drive_over_ten_seconds() {
+    let span = (0.0, 10.0);
+    for rate in [360, 1000] {
+        let mut v = view(&format!("(import \"std\")\n(t-span 0 10s)\n(def d (* {rate} (/ t 1s)))\n(def r (mod d 3))"), span);
+        let (r, d, k) = (field(&v, "r"), field(&v, "d"), v.t_param());
+        let dr = drive(&mut v, &Claim::Empty(r), &[r], span, k, Some(d)).expect("an exact three-unit period");
+        assert_eq!(dr.node, d);
+        assert_eq!(dr.range, (0.0, 10.0 * f64::from(rate)));
+        assert!(dr.window.0 == 0.0 && (3.0..=3.0_f64.next_up()).contains(&dr.window.1));
+    }
 }
 
 #[test]
@@ -69,7 +170,7 @@ fn a_drive_is_found_in_a_few_readings() {
     let (f, k) = (field(&v, &format!("a{n}")), v.t_param());
     let tries = tries(&v, &[f], k).expect("t is read");
     assert!(tries.len() <= 2, "{} readings", tries.len());
-    assert!(drive(&mut v, &[f], (0.0, 1.0), k).is_none());
+    assert!(drive(&mut v, &Claim::Empty(f), &[f], (0.0, 1.0), k, None).is_none());
 }
 
 #[test]
@@ -82,7 +183,7 @@ fn a_drive_repeats_at_the_authored_gear_ratios() {
     );
     let f = field(&v, "f");
     let k = v.t_param();
-    let d = drive(&mut v, &[f], span, k).expect("a common period for the two ratios");
+    let d = drive(&mut v, &Claim::Empty(f), &[f], span, k, None).expect("a common period for the two ratios");
     assert!((2160.0..=2160.0 + 1e-10).contains(&(d.window.1 - d.window.0)), "{:?}", d.window);
 
     let opts = ClaimOptions { in_pieces: true, ..ClaimOptions::default() };
@@ -130,7 +231,7 @@ fn a_periodic_drive_witness_is_confirmed_at_a_moment() {
     let claim = Claim::Disjoint(field(&v, "sa"), field(&v, "sb"));
     let roots = v.doc.claim_roots(&claim);
     let k = v.t_param();
-    let d = drive(&mut v, &roots, span, k).expect("one period of the drive");
+    let d = drive(&mut v, &claim, &roots, span, k, None).expect("one period of the drive");
     assert_ne!(d.node, v.doc.g.var(Var::T));
     assert!(!matches!(ranged_whole(&mut v, &claim, None, span, opts, None).unwrap(), Ranged::Decided(c) if c.status == Status::Fails));
     let claim = Claim::Overlaps(field(&v, "sa"), field(&v, "sb"));
@@ -149,7 +250,7 @@ fn a_drive_overlap_reports_a_world_moment() {
     );
     let claim = Claim::Overlaps(field(&v, "a"), field(&v, "b"));
     let k = v.t_param();
-    let d = drive(&mut v, &claim.fields(), span, k).expect("a drive window");
+    let d = drive(&mut v, &claim, &claim.fields(), span, k, None).expect("a drive window");
     assert!(d.window.0 > span.1, "{:?}", d.window);
     let opts = ClaimOptions { in_pieces: true, ..ClaimOptions::default() };
     let Ranged::Decided(c) = ranged_whole(&mut v, &claim, None, span, opts, None).unwrap() else { panic!("the drive must confirm the overlap") };
@@ -171,7 +272,7 @@ fn a_point_claim_falls_back_to_time_from_a_drive_witness() {
     let claim = v.doc.asserts[0].claim.clone();
     assert!(matches!(claim, Claim::Point { inside: true, .. }));
     let k = v.t_param();
-    let d = drive(&mut v, &claim.fields(), span, k).expect("a drive window");
+    let d = drive(&mut v, &claim, &claim.fields(), span, k, None).expect("a drive window");
     assert_ne!(d.node, v.doc.g.var(Var::T));
     let Ranged::Decided(c) = ranged_whole(&mut v, &claim, None, span, ClaimOptions::default(), None).unwrap() else { panic!("the time search must find the point outside") };
     assert_eq!(c.status, Status::Fails, "{c:?}");
@@ -256,490 +357,256 @@ fn a_sampled_failure_is_a_guarantee_only_once_its_own_claim_fails_at_the_moment(
 }
 
 #[test]
-fn a_loop_closed_joint_is_searched_about_its_pivot() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/motion/loop-closed-pin.ink")).unwrap();
-    let src = format!(
-        "{src}\n(def pin (max (shape-of root/rocker rocker-pin) (slab-z 11 15)))\n(def in-eye (shape-of root/coupler eye))\n(def in-far (shape-of root/long far-eye))\n\
-         (def coupler-w (shape-of root/coupler))\n(def rocker-w (shape-of root/rocker))\n(def with-wall (min (shape-of root/coupler eye) (move (box 1 1 1) 100 0 0)))"
-    );
-    let mut v = view(&src, (0.0, 1.0));
-    let [pin, in_eye, in_far, coupler, rocker, with_wall] = ["pin", "in-eye", "in-far", "coupler-w", "rocker-w", "with-wall"].map(|n| field(&v, n));
-    let charge = |v: &mut ModelView, c: Claim| moving_frame(v, &c, (0.0, 1.0), Some(0.05)).expect("a moving frame").2;
-    let seated = charge(&mut v, Claim::Subset(pin, in_eye));
-    assert!(seated > 0.0 && seated < 1e-3, "{seated}");
-    let clear = charge(&mut v, Claim::Clearance(coupler, rocker, 0.05));
-    assert!(clear > 0.0 && clear < 2e-3, "{clear}");
-    let far = charge(&mut v, Claim::Subset(pin, in_far));
-    assert!(far > 0.0 && far < 1e-3, "{far}");
-    assert_eq!(charge(&mut v, Claim::Disjoint(pin, with_wall)), 0.0);
-    assert_eq!(charge(&mut v, Claim::Subset(pin, in_eye)), seated);
-}
-
-#[test]
-fn a_charged_hold_is_never_outright() {
-    let src = "(import \"std\")\n(t-span 0 1s)\n(body a (shape (cylinder-z 1 2)))\n(body b (shape (cylinder-z 1 2)))\n\
-               (def shift (- 2.01 (* 0.02 (cos (deg->rad (* 360 (/ t 1s)))))))\n\
-               (assembly root (instance a a (at (rot-z (* 360 (/ t 1s))))) (instance b b (at (rot-z (* 720 (/ t 1s))) (move shift 0 0) (rot-z (* 360 (/ t 1s))))))\n\
-               (require apart (disjoint (shape-of root/a) (shape-of root/b)))";
-    let gears = "(import \"std\")\n(t-span 0 1s)\n(def drive (* 3600 (square (/ t 1s))))\n(fn gear (n) (extrude-z (involute-gear-2d n 1 20 0.05) 0 5))\n\
-                 (body g15 (shape (gear 15)))\n(body g45 (shape (gear 45)))\n\
-                 (assembly root (instance p g15 (at) (turn z drive)) (instance w g45 (at (move (+ 2 (mesh-distance 15 45 1)) 0 0)) (turn z (mesh-turn 15 45 0 drive))))\n\
-                 (require apart (disjoint (shape-of root/p) (shape-of root/w)))";
-    let held = |src: &str| {
-        let mut v = view(src, (0.0, 1.0));
-        v.set_motion(v.doc.t_span).unwrap();
-        let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-        r.asserts[0].check.clone()
-    };
-    for src in [src, gears] {
-        let c = held(src);
-        assert!(c.holds_guaranteed() && matches!(c.held, Some(claims::Held::ToAccuracy { .. })), "{c:?}");
-    }
-    let mut v = view(src, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-    let plan = crate::interfere::plan(&mut v, items, target.as_ref(), None, None).unwrap();
-    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
-    let crate::interfere::Answer::Moving { check } = &pairs[0].answer else { panic!("a moving pair") };
-    assert!(check.holds_guaranteed() && matches!(check.held, Some(claims::Held::ToAccuracy { .. })), "{check:?}");
-}
-
-#[test]
-fn an_estimates_guard_on_t_is_shown_at_each_moment_over_the_ranges() {
-    let src = "(t-span 0 1s)\n(param q 1 (tol -.1 .1))\n(param w 5 (tol -.1 .1))
-               (def time-only (estimate-when 2 (> (+ .5 (/ t 1s)) 0) \"positive\"))
-               (def both (estimate-when 2 (> (+ q (/ t 1s)) .905) \"above 0.905\"))";
-    let mut v = view(src, (0.0, 1.0));
-    let (q, w) = (v.doc.param_index("q").unwrap(), v.doc.param_index("w").unwrap());
-    v.set_param_spans(&[(q, (0.9, 1.1)), (w, (4.9, 5.1))]).unwrap();
-    let (a, b) = (field(&v, "time-only"), field(&v, "both"));
-    v.want(&[a]).unwrap();
-    let refused = v.want(&[b]).expect_err("q = 0.9 at t = 0");
-    assert!(refused.message.contains("above 0.905"), "{refused:?}");
-    for (t, holds) in [(0.25, true), (1.0, true), (0.004, false), (0.006, true), (0.0, false)] {
-        v.set_moment(t).unwrap();
-        assert!(v.refusal(&[a]).is_none(), "{t}");
-        match v.refusal(&[b]) {
-            None => assert!(holds, "{t}: q + t > 0.905 fails at q = 0.9"),
-            Some(e) => assert!(!holds && e.message.contains("above 0.905"), "{t}: {e:?}"),
-        }
-    }
-}
-
-#[test]
-fn a_guard_says_the_same_at_a_moment_however_it_is_reached() {
-    let src = "(t-span 0 1s)\n(param w 5 (tol -.1 .1))
-               (def e (estimate-when 2 (> (- (+ 1e16 (* 2 (/ t 1s))) 1e16) 1.75) \"rounding\"))";
-    let mut v = view(src, (0.75, 1.0));
-    let w = v.doc.param_index("w").unwrap();
-    v.set_param_spans(&[(w, (4.9, 5.1))]).unwrap();
-    let e = field(&v, "e");
-    let first = v.want(&[e]).is_ok();
-    v.set_moment(1.0).unwrap();
-    v.set_moment(0.75).unwrap();
-    let stepped = v.refusal(&[e]).is_none();
-    let again = v.want(&[e]).is_ok();
-    assert!(first == stepped && stepped == again, "want {first}, set_moment {stepped}, want again {again}");
-}
-
-#[test]
-fn a_wanted_guard_on_t_takes_a_scope_over_its_range_and_a_motion() {
-    let src = "(t-span 0 1s)\n(param q 1 (tol -.1 .1))
-               (def holds (estimate-when 2 (> (+ q (/ t 1s)) 0) \"positive\"))
-               (def corner (estimate-when 2 (> (+ q (/ t 1s)) .905) \"above 0.905\"))";
-    let mut v = view(src, (0.0, 1.0));
-    let q = v.doc.param_index("q").unwrap();
-    let (a, b) = (field(&v, "holds"), field(&v, "corner"));
-    v.want(&[a, b]).unwrap();
-    let scope = crate::view::ClaimScope { motion: Some((0.0, 1.0)), by_file: false, spans: vec![(q, (0.9, 1.1))] };
-    v.set_claim_scope(&scope).unwrap();
-    assert!(v.refusal(&[a]).is_none());
-    assert!(v.refusal(&[b]).is_some_and(|e| e.message.contains("above 0.905")), "q = 0.9 at t = 0");
-    v.want(&[a]).unwrap();
-    assert!(v.want(&[b]).is_err_and(|e| e.message.contains("above 0.905")));
-    v.set_moment(0.5).unwrap();
-    assert!(v.refusal(&[a]).is_none() && v.refusal(&[b]).is_none());
-}
-
-#[test]
-fn moving_items_are_boxed_alike_side_by_side_and_alone() {
-    let src = "(import \"std\")\n(t-span 0 1s)\n(def drive (* 90 (/ t 1s)))\n\
-               (body wheel (shape (move (box 4 1 1) 2 0 0)))\n(body post (shape (box 1 1 1)))\n\
-               (body belt (shape (box (+ 2 (* 20 (/ t 1s))) 2 2)))\n\
-               (assembly root (instance a wheel (at) (turn z drive)) (instance b wheel (at (move 0 0 5)) (turn z drive))\n\
-               (instance c wheel (at (rot 0.57735 0.57735 0.57735 120) (move 0 0 10)) (turn z (/ drive 9))) (instance d belt (at (move 0 20 0)))\n\
-               (instance e wheel (at (rot 1 (/ t 1s) 0 30) (move 0 0 -10))) (instance p post (at (move 9 9 9))))";
-    let planned = || {
-        let mut v = view(src, (0.0, 1.0));
-        v.set_motion(Some((0.0, 1.0))).unwrap();
-        let items = v.doc.items("root").unwrap();
-        (v, items)
-    };
-    let shown = |b: &[ItemBox]| format!("{b:?}");
-    let on = |threads: usize| {
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let (mut v, items) = planned();
-            item_boxes(&mut v, &items)
-        })
-    };
-    let (one, four) = (on(1), on(4));
-    assert_eq!(shown(&one), shown(&four));
-    let (mut v, items) = planned();
-    let alone: Vec<ItemBox> = (0..items.len()).flat_map(|k| item_boxes(&mut v, &items[k..=k])).collect();
-    assert_eq!(shown(&one), shown(&alone));
-    let label = |k: usize| items[k].label.rsplit('/').next().unwrap().to_string();
-    let by: std::collections::HashMap<String, &ItemBox> = (0..items.len()).map(|k| (label(k), &one[k])).collect();
-    assert!(!by["a"].2.is_empty() && !by["b"].2.is_empty() && !by["c"].2.is_empty(), "{by:?}");
-    assert!(by["e"].2.is_empty() && by["e"].0.is_some() && by["d"].0.is_some_and(|b| b.1[0] >= 11.0), "{by:?}");
-    assert!(by["p"].2.is_empty() && by["p"].0.is_some(), "{by:?}");
-}
-
-#[test]
-fn a_turn_about_a_tilted_axis_under_another_is_swept() {
-    let src = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
-               (assembly arm (instance r roller (at (rot 0.57735 0.57735 0.57735 120) (move 20 0 0)) (turn z (* 720 (/ t 1s)))))\n\
-               (assembly root (instance a arm (at (rot 1 1 0 30) (move 0 0 5)) (turn z (* 90 (/ t 1s)))))";
-    let mut v = view(src, (0.0, 1.0));
-    v.set_motion(Some((0.0, 1.0))).unwrap();
-    let items = v.doc.items("root").unwrap();
-    let (_, at) = items[0].instance.clone().unwrap();
-    assert!(Isometry::over(&v.doc.g, &at.r, &at.t, &Ctx { t_span: Some((0.0, 1.0)), ..v.ctx.clone() }).is_none());
-    let (b, whole, pieces) = item_boxes(&mut v, &items).remove(0);
-    assert!(whole && b.is_some() && !pieces.is_empty());
-    let entries: Vec<Tape> = at.r.iter().flatten().chain(&at.t).map(|&n| Tape::new(&v.doc.g, n)).collect();
-    let f = v.doc.placed_field(&items[0]);
-    let field = Tape::new(&v.doc.g, f);
-    for &((t0, t1), (lo, hi)) in &pieces {
-        assert!((0..3).all(|k| hi[k] - lo[k] <= 12.0), "{lo:?} {hi:?}");
-        for u in [0.0, 0.3, 0.5, 0.7, 1.0] {
-            let c = Ctx { t: t0 + u * (t1 - t0), t_span: None, ..v.ctx.clone() };
-            let e: Vec<f64> = entries.iter().map(|x| ink_core::eval::eval_point(x, &c, [0.0; 3])).collect();
-            let moved = |q: V3| -> V3 { std::array::from_fn(|j| e[9 + j] + (0..3).map(|k| e[3 * j + k] * q[k]).sum::<f64>()) };
-            for corner in 0..8 {
-                let p = moved(std::array::from_fn(|k| if corner >> k & 1 == 1 { [6.0, 1.0, 1.0][k] } else { [0.0, -1.0, -1.0][k] }));
-                assert!((0..3).all(|k| lo[k] <= p[k] && p[k] <= hi[k]), "t {}: {p:?} outside {lo:?} {hi:?}", c.t);
-            }
-            assert!(ink_core::eval::eval_point(&field, &c, moved([3.0, 0.0, 0.0])) < -0.9, "t {}", c.t);
-        }
-    }
-}
-
-#[test]
-fn cad_roller_clear_and_far_are_proven_and_hits_fails() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/motion/cad-roller.ink")).unwrap();
-    let mut v = view(
-        &format!("{src}\n(def tube (shape-of root/s/l/tube))\n(def far-tube (shape-of root/f/l/tube))\n(def post-c (shape-of root/clear))\n(def post-f (shape-of root/far-clear))"),
-        (0.0, 1.0),
-    );
-    let [tube, far_tube, post_c, post_f] = ["tube", "far-tube", "post-c", "post-f"].map(|n| field(&v, n));
-    let (_, _, c_near) = moving_frame(&mut v, &Claim::Disjoint(tube, post_c), (0.0, 1.0), Some(0.1)).expect("clear frame");
-    let (_, _, c_far) = moving_frame(&mut v, &Claim::Disjoint(far_tube, post_f), (0.0, 1.0), Some(0.1)).expect("far frame");
-    assert!(c_near > 3e-4 && c_near < 1e-3, "clear charge {c_near}");
-    assert!(c_far > 0.02 && c_far < 0.025, "far charge {c_far}");
-
-    let mut v = view(&src, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts.len(), 3);
-    let by: std::collections::HashMap<&str, &Check> = r.asserts.iter().map(|a| (a.name.as_str(), &a.check)).collect();
-    for name in ["clear", "far"] {
-        let c = by[name];
-        assert!(c.holds_guaranteed(), "{name}: {c:?}");
-        assert!(matches!(c.held, Some(claims::Held::ToAccuracy { .. })), "{name} must not hold outright: {c:?}");
-        assert!(c.motion.as_ref().is_some_and(|m| m.ranged), "{name} should be proven with t ranged: {c:?}");
-    }
-    let hits = by["hits"];
-    assert!(hits.status == Status::Fails && hits.accuracy.is_some(), "hits: {hits:?}");
-}
-
-#[test]
-fn eccentric_or_tilted_collision_never_falsely_holds() {
-    let ecc = r#"(import "std")
-(t-span 0 1s)
-(body roller (shape (cylinder-z 12 30)))
-(body post (shape (cylinder-z 0.5 40)))
-(assembly line (instance tube roller (at (move 0.15 0 0))))
-(assembly root
-  (instance l line (at) (turn z (* 3600deg/s t)))
-  (instance p post (at (move 12.55 0 0))))
-(require strict (disjoint (shape-of root/l/tube) (shape-of root/p)) (accuracy 0.05))
-"#;
-    let mut v = view(ecc, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_ne!(r.asserts[0].check.status, Status::Holds, "{:?}", r.asserts[0].check);
-
-    let ecc_deep = ecc.replace("12.55", "12.50");
-    let mut v = view(&ecc_deep, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts[0].check.status, Status::Fails, "{:?}", r.asserts[0].check);
-
-    let ecc_sub_tol = ecc.replace("0.15", "0.08").replace("12.55", "12.25").replace("(accuracy 0.05)", "(accuracy 0.10)");
-    let mut v = view(&ecc_sub_tol, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts[0].check.status, Status::Fails, "{:?}", r.asserts[0].check);
-
-    let tilted = r#"(import "std")
-(t-span 0 1s)
-(body roller (shape (cylinder-z 10 200)))
-(body post (shape (move (cylinder-z 0.5 10) 0 10.55 95)))
-(assembly line (instance tube roller (at (rot 1 0 0 0.15))))
-(assembly root
-  (instance l line (at) (turn z (* 3600deg/s t)))
-  (instance p post))
-(require hit (disjoint (shape-of root/l/tube) (shape-of root/p)) (accuracy 0.05))
-"#;
-    let mut v = view(tilted, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts[0].check.status, Status::Fails, "{:?}", r.asserts[0].check);
-}
-
-#[test]
-fn non_orthogonal_matrix_is_rejected_or_soundly_charged() {
-    let mut v = view("(import \"std\")\n(t-span 0 1s)\n(body b (shape (cylinder-z 10 20)))", (0.0, 1.0));
-    let f = v.doc.body("b").unwrap().shape;
-    let over = Ctx { t_span: Some((0.0, 1.0)), ..v.ctx.clone() };
-    let t_var = v.doc.g.var(Var::T);
-    let k = v.doc.g.constant(std::f64::consts::TAU);
-    let a = v.doc.g.mul(k, t_var);
-    let (c, s, z, o) = (v.doc.g.un(UnOp::Cos, a), v.doc.g.un(UnOp::Sin, a), v.doc.g.constant(0.0), v.doc.g.constant(1.0));
-    let ns = v.doc.g.neg(s);
-    let ideal = Xf { r: [[c, ns, z], [s, c, z], [z, z, o]], t: [z, z, z] };
-    let mat_mul_const = |g: &mut ink_core::graph::Graph, r: [[u32; 3]; 3], m: [[f64; 3]; 3]| -> [[u32; 3]; 3] {
-        std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                let mut acc = g.constant(0.0);
-                for kk in 0..3 {
-                    let mc = g.constant(m[kk][j]);
-                    let p = g.bin_real(BinOp::Mul, r[i][kk], mc);
-                    acc = g.bin_real(BinOp::Add, acc, p);
-                }
-                acc
-            })
-        })
-    };
-    let sheared = Xf { r: mat_mul_const(&mut v.doc.g, ideal.r, [[1.0, 0.05, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), t: [z, z, z] };
-    assert!(placement_error(&mut v, f, None, &sheared, &ideal, &over, 0.1).is_none());
-    let scaled_big = Xf { r: mat_mul_const(&mut v.doc.g, ideal.r, [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), t: [z, z, z] };
-    assert!(placement_error(&mut v, f, None, &scaled_big, &ideal, &over, 100.0).is_none());
-    let reflected = Xf { r: mat_mul_const(&mut v.doc.g, ideal.r, [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), t: [z, z, z] };
-    assert!(placement_error(&mut v, f, None, &reflected, &ideal, &over, 100.0).is_none());
-    let eps_scale = 1.0002f64;
-    let scaled_tiny = Xf { r: mat_mul_const(&mut v.doc.g, ideal.r, [[eps_scale, 0.0, 0.0], [0.0, eps_scale, 0.0], [0.0, 0.0, eps_scale]]), t: [z, z, z] };
-    let delta = placement_error(&mut v, f, None, &scaled_tiny, &ideal, &over, 0.1).expect("tiny scale certified");
-    let true_disp = (10.0f64 * 10.0 + 10.0 * 10.0 + 10.0 * 10.0).sqrt() * (1.0 - 1.0 / eps_scale);
-    assert!(delta >= true_disp && delta < 0.05, "delta {delta} vs true {true_disp}");
-}
-
-#[test]
-fn unbounded_body_never_gets_fabricated_charge() {
-    let unbounded = r#"(import "std")
-(t-span 0 1s)
-(body inf-cyl (shape (- (len2 x y) 12)))
-(body fin-cyl (shape (cylinder-z 12 30)))
-(body post (shape (cylinder-z 0.5 40)))
-(assembly line (instance tube inf-cyl (at (move 0.001 0 0) (rot 1 0 0 0.001))))
-(assembly root
-  (instance l line (at) (turn z (* 3600deg/s t)))
-  (instance p post (at (move 20 0 0))))
-(def sa (shape-of root/l/tube))
-(def sb (shape-of root/p))
-"#;
-    let mut v = view(unbounded, (0.0, 1.0));
-    let (a, b) = (field(&v, "sa"), field(&v, "sb"));
-    let (map, _, c) = moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.1)).expect("exact full frame of spinning tube");
-    assert_eq!(c, 0.0, "unbounded body must never get a fabricated placement charge");
-    let mapped_b = v.doc.g.replace(b, &map);
-    assert!(v.doc.g.depends_on(mapped_b, |x| x == Var::T), "unbounded cylinder must not snap to static in world frame");
-    let over = Ctx { t_span: Some((0.0, 1.0)), ..v.ctx.clone() };
-    let ideal = v.doc.identity();
-    let offset = Xf { r: ideal.r, t: [v.doc.g.constant(0.001), v.doc.g.constant(0.0), v.doc.g.constant(0.0)] };
-    let inf_f = v.doc.body("inf-cyl").unwrap().shape;
-    let fin_f = v.doc.body("fin-cyl").unwrap().shape;
-    assert!(placement_error(&mut v, inf_f, None, &offset, &ideal, &over, 0.1).is_none());
-    let delta = placement_error(&mut v, fin_f, None, &offset, &ideal, &over, 0.1).expect("bounded cylinder certifies");
-    assert!((0.001..0.01).contains(&delta), "delta {delta}");
-}
-
-#[test]
-fn large_tilt_declines_and_cad_arm_and_arbitrary_phase_roller_hold() {
-    let big_tilt = r#"(import "std")
-(t-span 0 1s)
-(body roller (shape (cylinder-z 12 30)))
-(body post (shape (cylinder-z 0.5 40)))
-(assembly line (instance tube roller (at (rot 1 0 0 2))))
-(assembly root
-  (instance l line (at) (turn z (* 3600deg/s t)))
-  (instance p post (at (move 20 0 0))))
-(def sa (shape-of root/l/tube))
-(def sb (shape-of root/p))
-"#;
-    let mut v = view(big_tilt, (0.0, 1.0));
-    let (a, b) = (field(&v, "sa"), field(&v, "sb"));
-    let (map_tight, _, c_tight) = moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.1)).expect("exact full frame of tilted roller");
-    assert_eq!(c_tight, 0.0, "large tilt must not snap when charge >= tol");
-    let mapped_b = v.doc.g.replace(b, &map_tight);
-    assert!(v.doc.g.depends_on(mapped_b, |x| x == Var::T), "declined tilt must leave post moving in roller frame");
-    let (map_loose, _, c_loose) = moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(1.0)).expect("same tilt certifies when tol > error");
-    assert!(c_loose > 0.5 && c_loose < 1.0, "charge {c_loose}");
-    let mapped_a = v.doc.g.replace(a, &map_loose);
-    let mapped_b = v.doc.g.replace(b, &map_loose);
-    assert!(!v.doc.g.depends_on(mapped_a, |x| x == Var::T) && !v.doc.g.depends_on(mapped_b, |x| x == Var::T), "certified tilt must eliminate motion");
-
-    let riding = r#"(import "std")
-(t-span 0 1s)
-(body a (shape (move (box 4 4 4) 100 0 0)))
-(body b (shape (move (box 4 4 4) 100 4.02 0)))
-(assembly arm (instance a a) (instance b b))
-(assembly wrist (instance w arm (at (rot 0.57735 0.57735 0.577351 120) (move 50 0 0)) (turn z (* 36000deg/s t))))
-(assembly root (instance s wrist (at) (turn z (* 60deg/s t))))
-(def sa (shape-of root/s/w/a))
-(def sb (shape-of root/s/w/b))
-(require clear (disjoint (shape-of root/s/w/a) (shape-of root/s/w/b)) (accuracy 0.02))
-"#;
-    let mut v = view(riding, (0.0, 1.0));
-    let (ra, rb) = (field(&v, "sa"), field(&v, "sb"));
-    assert!(
-        matches!(ranged_exact_only(&mut v, &Claim::Disjoint(ra, rb), (0.0, 1.0), ClaimOptions { accuracy: Some(0.02), ..Default::default() }).unwrap(), Ranged::Left(..)),
-        "riding case must genuinely defeat exact/world ranged search before exercising charged near-rigid framing"
-    );
-    let mut v = view(riding, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    let c = &r.asserts[0].check;
-    assert!(c.holds_guaranteed() && c.motion.as_ref().is_some_and(|m| m.ranged), "{c:?}");
-    assert!(matches!(c.held, Some(claims::Held::ToAccuracy { .. })), "charged CAD arm must not hold outright: {c:?}");
-
-    let arb_phase = r#"(import "std")
-(t-span 0 1s)
-(body roller (shape (place (subtract (cylinder-z 12 30) (cylinder-z 10 31)) (at (rot 0.57735 0.57735 0.57735 120)))))
-(body post (shape (cylinder-z 0.5 40)))
-(assembly line (instance tube roller (at (rot 0.684791 -0.249244 0.684791 152.009109))))
-(assembly swing (instance l line (at (move 100 0 0)) (turn z (* 3600deg/s t))))
-(assembly root
-  (instance s swing (at) (turn z (* 60deg/s t)))
-  (instance p post (at (move 97.860871 56.5 0))))
-(require clear (disjoint (shape-of root/s/l/tube) (shape-of root/p)) (accuracy 0.1))
-"#;
-    let mut v = view(arb_phase, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert!(r.asserts[0].check.holds_guaranteed() && r.asserts[0].check.motion.as_ref().is_some_and(|m| m.ranged), "{:?}", r.asserts[0].check);
-}
-
-#[test]
-fn cad_roller_tight_accuracy_collision_proves_fails() {
+fn continuous_mesh_over_a_long_rack_stroke() {
     let src = r#"(import "std")
 (t-span 0 1s)
-(body roller (shape (place (move (cylinder-z 12.0 30.0) -50.4 16.1 0) (at (rot 0.57735 0.57735 0.57735 120)))))
-(body post (shape (cylinder-z 0.5 60)))
-(assembly line (instance tube roller (at (move 0 50.44 -16.1) (rot 0.57735 0.57735 0.577351 240))))
-(assembly swing (instance l line (at (move 100 0 0)) (turn z (* 3600.0deg/s t))))
+(def shift (* 40 (- (/ t 1s) 0.5)))
+(body rack (shape (min (subtract (cylinder-x 18 96) (cylinder-x 15.95 150))
+                       (max (move (extrude-z (involute-rack-2d 1.25 20 .05) -4 4) 0 23 0)
+                            (box-bounds -48 48 17 26 -4 4)))))
+(body wheel (shape (subtract (extrude-z (involute-gear-2d 20 1.25 20 .05) -3.75 3.75) (cylinder-z 2.525 12))))
 (assembly root
-  (instance s swing (at) (turn z (* 60.0deg/s t)))
-  (instance p post (at (move 107.43097684642163 33.46102314673485 0))))
-(def sa (shape-of root/s/l/tube))
-(def sb (shape-of root/p))
-(require c (disjoint (shape-of root/s/l/tube) (shape-of root/p)) (accuracy 0.001))
+  (instance r rack (at) (slide x shift))
+  (instance w wheel (at (move 0 35.5 0)) (turn z (+ 9 (rad->deg (/ shift 12.5))))))
+(def sa (shape-of root/w))
+(def sb (shape-of root/r))
 "#;
-    let mut v = view(src, (0.0, 1.0));
-    let (a, b) = (field(&v, "sa"), field(&v, "sb"));
-    assert!(moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.001)).is_none(), "no synthetic frame beats world motion when eccentricity >= tol");
-
-    let mut v = view(src, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    let c = &r.asserts[0].check;
-    assert_eq!(c.status, Status::Fails, "{c:?}");
-    assert!(c.accuracy.is_some() && c.motion.as_ref().is_some_and(|m| m.ranged), "expected proven ranged failure: {c:?}");
+    let span = (0.0, 1.0);
+    let mut v = view(src, span);
+    let claim = Claim::Disjoint(field(&v, "sa"), field(&v, "sb"));
+    v.search_boxes = ink_kernel::query::BOXES / 8;
+    let opts = ClaimOptions { res: Some(0.03), accuracy: Some(0.05), ..Default::default() };
+    let Ranged::Decided(c) = ranged_exact_only(&mut v, &claim, span, opts).unwrap() else { panic!("the full stroke must settle in one search") };
+    assert!(c.status == Status::Holds && c.motion.as_ref().is_some_and(|m| m.ranged), "{c:?}");
 }
 
 #[test]
-fn cad_rotated_arm_riding_boxes_prove_outright_and_near_frame_has_tiny_charge() {
+fn a_planets_spin_must_track_the_carrier_to_repeat() {
+    let span = (0.0, 2.0);
+    let model = r#"(import "std")
+(t-span 0 2s)
+(def angle (* 30rpm t))
+(body wheel (shape (extrude-z (involute-gear-2d 24 2 20 .1) -5 5)))
+(assembly root
+  (instance sun wheel)
+  (instance planet wheel (at (move (* 48 (cos angle)) (* 48 (sin angle)) 0))
+    (turn z (* SCALE (mesh-turn 24 24 angle 0)))))
+(def sa (shape-of root/sun))
+(def sb (shape-of root/planet))
+"#;
+    let period = |scale: &str| {
+        let mut v = view(&model.replace("SCALE", scale), span);
+        let (a, b, k) = (field(&v, "sa"), field(&v, "sb"), v.t_param());
+        drive(&mut v, &Claim::Disjoint(a, b), &[a, b], span, k, None)
+    };
+    let d = period("1").expect("one tooth stands for the orbit");
+    assert!((span.1 / 24.0..span.1 / 23.0).contains(&d.window.1) && d.slack > 0.0 && d.slack < 0.1);
+    // The nearest whole ratio is still two, but the extra rotation accumulates.
+    assert!(period("1.001").is_none());
+}
+
+#[test]
+fn a_chain_must_stay_inside_with_every_link_and_its_allowance() {
+    let span = (0., 1.);
     let src = r#"(import "std")
-(t-span 0 1s)
-(body a (shape (box 4 4 4)))
-(body b (shape (move (box 4 4 4) 4.01 0 0)))
-(assembly arm (instance a a) (instance b b))
-(assembly root (instance s arm (at (rot 0.57735 0.57735 0.5775 120) (move 50 0 0)) (turn z (* 60deg/s t))))
-(def sa (shape-of root/s/a))
-(def sb (shape-of root/s/b))
-(require c01 (disjoint (shape-of root/s/a) (shape-of root/s/b)) (accuracy 0.1))
-(require c001 (disjoint (shape-of root/s/a) (shape-of root/s/b)) (accuracy 0.01))
-"#;
-    let mut v = view(src, (0.0, 1.0));
-    let (a, b) = (field(&v, "sa"), field(&v, "sb"));
-    assert!(exact_moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.01)).is_none());
-    for tol in [0.1, 0.01] {
-        let r = ranged_exact_only(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), ClaimOptions { accuracy: Some(tol), ..Default::default() }).unwrap();
-        let Ranged::Decided(c) = r else { panic!("exact/world ranged should settle at tol {tol}") };
-        assert!(matches!(c.held, Some(claims::Held::Outright)), "tol {tol}: {c:?}");
-    }
-    let (_, _, charge) = moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.01)).expect("projected CAD arm frame");
-    assert!(charge > 0.0 && charge < 1e-6, "expected tiny whole-span charge, got {charge}");
+        (t-span 0 1s)
+        (param lift 0)
+        (def route (roller-chain-path 10 12 12 60))
+        (def shift (* 120 (/ t 1s)))
+        (body link (shape (cylinder-z 2 4)))
+        (body pin (shape (cylinder-z 1 6)))
+        (assembly chain
+            (instance a link (path-link-at route shift 10))
+            (instance b pin (at (path-link-at route (- shift 10) 10) (move 0 0 lift))))
+        (assembly root (instance loop chain (at (rot-x 90))))
+        (require fits (within (shape-of root/loop) (-200 -4 -200) (200 4 200)))
+        (require proud (within (shape-of root/loop) (-200 -2.5 -200) (200 2.5 200)))"#;
+    let mut v = view(src, span);
+    v.set_motion(Some(span)).unwrap();
+    let fits = v.doc.asserts[0].claim.clone();
+    let proud = v.doc.asserts[1].claim.clone();
+    let k = v.doc.param_index("lift").unwrap();
+    v.doc.allowances.push((k, 0.1));
+    let c = rollers::clear(&mut v, &fits, span).expect("the whole chain fits");
+    assert_eq!(c.held, Some(claims::Held::Outright));
+    assert!(c.motion.unwrap().ranged);
+    assert!(rollers::clear(&mut v, &proud, span).is_none());
+    v.doc.allowances[0].1 = 2.;
+    assert!(rollers::clear(&mut v, &fits, span).is_none());
 
-    let mut v = view(src, (0.0, 1.0));
-    v.set_motion(v.doc.t_span).unwrap();
-    let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts.len(), 2);
-    for a in &r.asserts {
-        let c = &a.check;
-        assert!(c.holds_guaranteed() && c.motion.as_ref().is_some_and(|m| m.ranged), "{}: {c:?}", a.name);
-        assert!(matches!(c.held, Some(claims::Held::Outright)), "{} must hold outright: {c:?}", a.name);
-    }
+    // The pin fits at both endpoints, but rises through the slab halfway.
+    let mut v = view(&src.replace("(move 0 0 lift)", "(move 0 0 (* 2 (sin (* pi (/ t 1s)))))"), span);
+    v.set_motion(Some(span)).unwrap();
+    let fits = v.doc.asserts[0].claim.clone();
+    assert!(rollers::clear(&mut v, &fits, span).is_none());
 }
 
 #[test]
-fn nested_cad_arm_proves_outright_and_never_overflows_2mib_stack() {
-    let nested_w0 = r#"(import "std")
-(t-span 0 1s)
-(body a (shape (move (box 4 4 4) 20 0 0)))
-(body b (shape (move (box 4 4 4) 27.0 0 0)))
-(body p (shape (cylinder-z 1 80)))
-(assembly inner (instance a a))
-(assembly outer (instance i inner (at (rot 0.57735 0.57735 0.5775 120)) (turn z (* 720deg/s t))) (instance b b))
-(assembly root (instance s outer (at (rot 0.57735 0.57735 0.5775 120) (move 50 0 0)) (turn z (* 60deg/s t)))
-  (instance p p (at (move 72.61535390454438 7.524443153164712 0))))
-(def sa (shape-of root/s/i/a))
-(def sp (shape-of root/p))
-(require w0 (disjoint (shape-of root/s/i/a) (shape-of root/p)) (accuracy 0.1))
-"#;
-    let nested_io = r#"(import "std")
-(t-span 0 1s)
-(body a (shape (move (box 4 4 4) 20 0 0)))
-(body b (shape (move (box 4 4 4) 24.01 0 0)))
-(assembly inner (instance a a))
-(assembly outer (instance i inner (at (rot 0.57735 0.57735 0.5775 120)) (turn z (* 720deg/s t))) (instance b b))
-(assembly root (instance s outer (at (rot 0.57735 0.57735 0.5775 120) (move 50 0 0)) (turn z (* 60deg/s t))))
-(def sa (shape-of root/s/i/a))
-(def sb (shape-of root/s/b))
-(require io (disjoint (shape-of root/s/i/a) (shape-of root/s/b)) (accuracy 0.1))
-"#;
+fn a_roller_pair_subset_needs_strict_clearance_outside_the_wheel() {
+    let span = (0., 1.);
+    let run = |profile| {
+        let mut v = view(
+            &format!(
+                r#"(import "std")
+            (t-span 0 1s)
+            (def route (roller-chain-path 10 12 12 60))
+            (def rim (- (len2 x y) (+ 8 (cos (* 12 (atan2 x y))))))
+            (body wheel (shape {profile}))
+            (body pin (shape (box .4 .4 .4)))
+            (assembly root
+                (instance w wheel (at (rot-z (* 360 (/ t 1s)))))
+                (instance p pin (path-link-at route (* 60 (/ t 1s)) 10)))
+            (require clear (subset (shape-of root/p) (neg (shape-of root/w))))"#
+            ),
+            span,
+        );
+        v.set_motion(Some(span)).unwrap();
+        let claim = v.doc.asserts[0].claim.clone();
+        rollers::clear(&mut v, &claim, span).is_some()
+    };
+    assert!(run("(max rim (slab-z -2 2))"));
+    // Same negative material, zero rather than positive everywhere else.
+    assert!(!run("(min 0 (max rim (slab-z -2 2)))"));
+}
 
-    let handle = std::thread::Builder::new()
-        .name("nested-cad-2mib".into())
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            for (label, src) in [("w0", nested_w0), ("io", nested_io)] {
-                let mut v = view(src, (0.0, 1.0));
-                v.set_motion(v.doc.t_span).unwrap();
-                let r = claims::run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-                assert_eq!(r.asserts.len(), 1);
-                let c = &r.asserts[0].check;
-                assert!(c.holds_guaranteed() && c.motion.as_ref().is_some_and(|m| m.ranged), "{label}: {c:?}");
-                assert!(matches!(c.held, Some(claims::Held::Outright)), "{label} must hold outright: {c:?}");
-            }
-            let mut v = view(nested_w0, (0.0, 1.0));
-            let (a, p) = (field(&v, "sa"), field(&v, "sp"));
-            let _ = moving_frame(&mut v, &Claim::Disjoint(a, p), (0.0, 1.0), Some(0.1));
+#[test]
+fn a_belt_tooth_crosses_a_change_of_pitch_with_its_probe() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (def route (vec (vec 0 0 14.323945 1) (vec 97.20386 0 19.098593 1)))
+        (def P (belt-loop-path route))
+        (def shift (- (* 600 (square (/ t 1s))) 80))
+        (def s (sync-belt-around-station htd-5m route 60 shift))
+        (body belt (shape (sync-belt-around htd-5m route 60 9 shift))
+                   (frame tooth (path-link-at P s 5)))
+        (body hub (shape (cylinder-z 10 10)))
+        (assembly root
+            (instance band belt (at (rot-x 90)))
+            (instance pulley hub (at (rot-x 90)) (turn z (* 4 shift))))
+        (def probe-shape (move (box .2 .2 .2) 2.5 1.6 0))
+        (require mesh (subset (place probe-shape (frame-of root/band tooth))
+                              (max (shape-of root/band) (neg (shape-of root/pulley)))))"#;
+    let ok = &asserted(src)[0].check;
+    assert!(ok.holds_guaranteed() && ok.motion.as_ref().unwrap().ranged && ok.note.is_some_and(|s| s.contains("each probe")), "{ok:?}");
+    let bad = &asserted(&src.replace("2.5 1.6 0", "2.5 3.5 0"))[0].check;
+    assert_eq!(bad.status, Status::Fails, "{bad:?}");
+}
 
-            let mut v = view(nested_io, (0.0, 1.0));
-            let (a, b) = (field(&v, "sa"), field(&v, "sb"));
-            let _ = moving_frame(&mut v, &Claim::Disjoint(a, b), (0.0, 1.0), Some(0.1));
-        })
-        .expect("spawn 2 MiB stack thread");
-    handle.join().expect("nested CAD arm must not overflow 2 MiB stack");
+#[test]
+fn a_tilting_pin_must_fit_the_entire_opening() {
+    let span = (0., 1.);
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (param offset 0)
+        (def phase (* 2 pi (/ t 1s)))
+        (def travel (* 100 (cos phase)))
+        (def tilt (* 15 (sin phase)))
+        (def a (deg->rad tilt))
+        (def axis (vec (sin a) 0 (cos a)))
+        (def pivot (+ (vec travel 0 0) (* 380 axis)))
+        (body pin (shape (move (cylinder-z 3.575 14) 0 0 -6.5)))
+        (body socket (shape (subtract (sphere 10)
+            (min (sphere 6.54) (max z (- (len2 x y) (- 3.8 (* .325 z))))))))
+        (assembly root
+            (instance p pin (at (move (+ travel offset) 0 0)))
+            (instance s socket (at (move 0 0 -380) (axes (origin pivot) (x 0 1 0) (z axis)))))
+        (require fits (disjoint (shape-of root/p) (shape-of root/s)))"#;
+    let run = |src: &str, allowance: f64| {
+        let mut v = view(src, span);
+        v.set_motion(Some(span)).unwrap();
+        let claim = v.doc.asserts[0].claim.clone();
+        if allowance > 0. {
+            v.doc.allowances.push((v.doc.param_index("offset").unwrap(), allowance));
+        }
+        (v, claim)
+    };
+    let (mut v, claim) = run(src, 0.);
+    let c = over_span(&mut v, claim, None, span, ClaimOptions::default(), None).unwrap().wait(&mut v).unwrap();
+    assert_eq!(c.held, Some(claims::Held::Outright));
+    assert!(c.motion.unwrap().ranged);
+
+    // All 17 sampled poses fit. At 1/32 s the neck tilts into the lip.
+    let bad = src.replace("15 (sin phase)", "30 (sin (* 8 phase))");
+    let mut pose = view(&bad, span);
+    pose.set_moment(1. / 32.).unwrap();
+    let hit = pose.doc.asserts[0].claim.clone();
+    assert_eq!(claims::check(&mut pose, hit, None, ClaimOptions::default()).unwrap().status, Status::Fails);
+    for (model, allowance) in [
+        (bad, 0.),
+        (src.replace("(sphere 6.54)", "(sphere 1)"), 0.),
+        (src.replace("(len2 x y)", "(len2 x (* 2 y))"), 0.),
+        (src.replace("travel offset", "travel 2"), 0.),
+        (src.to_owned(), 2.),
+    ] {
+        let (mut v, claim) = run(&model, allowance);
+        assert!(sockets::clear(&mut v, &claim, span).is_none(), "{model}");
+    }
+}
+
+/// The OSH Cut stage's velocity identities: a belt's speed
+/// against a wheel's through its ratio and back took 2.57 million pieces of the span
+/// each, every run, where one reading of the sum term by term shows what cancels.
+#[test]
+fn a_speed_and_the_same_speed_through_a_ratio_cancel_over_the_whole_span() {
+    let stage = |claims: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 10s)\n(def stroke 200) (def pitch 2) (def teeth 20)\n\
+             (fn advance (time) (* 0.5 stroke (- 1 (cos (* pi (/ time 5s))))))\n\
+             (fn station (time) (neg (advance time)))\n(def travel (advance t))\n(def shift (station t))\n\
+             (fn degrees (s) (* 360 (/ s (* teeth pitch))))\n(def angle (+ 90 (degrees (station t))))\n{claims}"
+        )
+    };
+    let pieces = |a: &claims::AssertResult| match &a.check.evidence {
+        Evidence::ValueSpan(s) => s.pieces,
+        other => panic!("{}: {other:?}", a.name),
+    };
+    let held = asserted(&stage(
+        "(require drive (value (abs (+ (diff travel t) (* (diff angle t) (/ (* pitch teeth) 360)))) < 1e-9))\n\
+         (require belt (value (abs (+ (diff travel t) (diff shift t))) < 1e-9))\n\
+         (require halves (value (abs (- (* 0.5 (+ travel travel)) travel)) < 1e-9))\n\
+         (require thirds (value (abs (- (/ (* 3 travel) 3) travel)) < 1e-9))",
+    ));
+    for a in &held {
+        assert!(a.check.holds_guaranteed() && pieces(a) == 1, "{}: {:?}", a.name, a.check);
+    }
+    // What does not cancel is still found: a ratio off by one part in ten million, a speed over its cap.
+    let failed = asserted(&stage(
+        "(require slip (value (abs (+ (diff travel t) (* 1.0000001 (diff shift t)))) < 1e-9))\n\
+         (require ratio (value (abs (+ (diff travel t) (* (diff angle t) (/ (* pitch 21) 360)))) < 1e-9))\n\
+         (require cap (value (abs (diff travel t)) < 62))",
+    ));
+    for a in &failed {
+        assert_eq!(a.check.status, Status::Fails, "{}: {:?}", a.name, a.check);
+    }
+}
+
+/// Terms cancel only between numbers: a logarithm at 0 is no number, and twice it
+/// less itself twice is not shown to be 0 by reading the sum.
+#[test]
+fn a_term_without_finite_bounds_cancels_nothing() {
+    let src = "(import \"std\")\n(t-span 0 1s)\n(def u (/ t 1s))\n\
+               (def wild (abs (- (+ (ln u) (ln u)) (* 2 (ln u)))))\n\
+               (def tame (abs (- (+ (ln (+ u 1)) (ln (+ u 1))) (* 2 (ln (+ u 1))))))\n";
+    let mut v = view(src, (0.0, 1.0));
+    v.ctx.t_span = Some((0.0, 1.0));
+    let (wild, tame) = (field(&v, "wild"), field(&v, "tame"));
+    assert!(combined::value_range(&v, wild).is_none_or(|r| !(r.hi < 1e-9)), "{:?}", combined::value_range(&v, wild));
+    assert!(combined::value_range(&v, tame).is_some_and(|r| r.lo >= 0.0 && r.hi < 1e-9), "{:?}", combined::value_range(&v, tame));
+}
+
+/// Fixed arithmetic has the same meaning at a point and across a range.
+#[test]
+fn a_ranged_value_reads_its_fixed_numbers_as_they_are_written() {
+    let src = "(param big 1e16)\n(param u 0.5)\n(require one (value (+ (- (+ big 1) big) (* 0.01 u)) < 0.5))\n\
+               (require lower (value (+ (- (+ big 1) big) (* 0.01 u)) > 0.5))";
+    let mut v = view(src, (0.0, 1.0));
+    let claim = v.doc.asserts[0].claim.clone();
+    let at_point = claims::decide(&mut v, claim.clone(), ClaimOptions::default()).unwrap();
+    assert_eq!(at_point.status, Status::Fails, "1 + 0.005 is not under 0.5: {at_point:?}");
+    let u = v.doc.param_index("u").unwrap() as u32;
+    v.ctx.p_spans = v.ctx.p_spans.clone().with_band(u, (0.0, 1.0));
+    let ranged = claims::decide(&mut v, claim, ClaimOptions::default()).unwrap();
+    assert_eq!(ranged.status, Status::Fails, "nor is 1 + 0.01 u, for u in 0..1: {ranged:?}");
+    let lower = v.doc.asserts[1].claim.clone();
+    assert!(claims::decide(&mut v, lower, ClaimOptions::default()).unwrap().holds_guaranteed());
 }

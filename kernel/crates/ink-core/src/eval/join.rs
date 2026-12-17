@@ -1,9 +1,85 @@
+//! Whether a select's branches meet on its seam (`meet`, by exact forms) and
+//! whether an expression is continuous across a time span (`continuous`, by
+//! exact one-sided limits).
+
+mod forms;
+mod piece;
+#[cfg(test)]
+mod rounding_tests;
+#[cfg(test)]
+mod tests;
+
+pub(super) use piece::continuous;
+
 use super::context::{Ctx, eval_fixed, fixed};
-use super::seam::{int, quarter_turn};
+use super::range::eval_interval;
+use super::seam::{float, int, zero};
 use crate::graph::{BinOp, UnOp, Var};
+use crate::interval::I;
 use crate::tape::{Op, Tape};
 use num_rational::BigRational as Q;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// Follows `k` down a sign-stable chain (`Neg`/`Abs`/`Square`/`Mul(a, a)`,
+/// through `Tag`/`Real`), each step bit-exactly determined by its operand
+/// in IEEE, to the first SSA `stop` accepts or the first off the chain.
+fn chain_end(tape: &Tape, mut k: usize, stop: impl Fn(usize) -> bool) -> usize {
+    loop {
+        if stop(k) {
+            return k;
+        }
+        let ins = tape.ssa[k];
+        match ins.op {
+            Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Square) | Op::Tag(_) | Op::Real => k = ins.a as usize,
+            Op::Bin(BinOp::Mul) if ins.a == ins.b => k = ins.a as usize,
+            _ => return k,
+        }
+    }
+}
+
+/// A tape SSA whose f64 value stays bit-exactly determined by the Vars its
+/// chain reads: `Var`, `Const`, or a chain of `Neg`/`Abs`/`Square`/`Mul(a, a)`
+/// (all sign-only or deterministic unary in IEEE) over one. Two trusted SSAs
+/// whose `Forms`-atoms match on the seam f64-agree too, so they safely share
+/// an `Atom::Un`/`Atom::Bin` identity; untrusted SSAs stay their own
+/// `Atom::Ins`. `Mul(a, a)` is accepted because both operands read the same
+/// SSA (one f64 value), so `a * a` equals `rn(a^2)` bit-exactly like
+/// `UnOp::Square`.
+fn trusted(tape: &Tape, k: usize) -> bool {
+    matches!(tape.ssa[chain_end(tape, k, |_| false)].op, Op::Var(_) | Op::Const(_))
+}
+
+/// True when `operand`'s f64 value is bit-exactly 0 wherever the switch SSA
+/// is 0 in f64. A `Neg`/`Abs`/`Square`/`Mul(a, a)` chain preserves 0, so the
+/// leaf has to be either the switch SSA itself (0 in f64 on the seam) or a
+/// `Const(0.0)` (0 everywhere). Lossy rational cancellations like
+/// `((2^54 + y) - 2^54) - y` cannot reach the leaf through this chain, so
+/// they are rejected even when their rational form is 0.
+fn zero_on_switch(tape: &Tape, operand: usize, switch_ssa: usize) -> bool {
+    let end = chain_end(tape, operand, |k| k == switch_ssa);
+    end == switch_ssa || matches!(tape.ssa[end].op, Op::Const(0.0))
+}
+
+/// True when an atom represents a continuous function of its inputs, so
+/// substituting its value across the seam is sound. Atom::Ins at a tape SSA
+/// whose op is discontinuous (floor, tan, ln, atan2, pow, Select, or a Div
+/// whose divisor is not tape-fixed) is not continuous: its left and right
+/// limits at the seam differ, so a pivot value picked from it would carry
+/// one limit instead of the branches' actual f64 values.
+fn continuous_atom(a: &Atom, tape: &Tape) -> bool {
+    match a {
+        Atom::Var(_) | Atom::Un(_, _) | Atom::Bin(_, _, _) => true,
+        Atom::Ins(k) => matches!(
+            tape.ssa[*k].op,
+            Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg)
+                | Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax)
+                | Op::Var(_)
+                | Op::Const(_)
+                | Op::Tag(_)
+                | Op::Real
+        ),
+    }
+}
 
 const BUDGET: usize = 256;
 
@@ -12,365 +88,245 @@ fn small(q: &Q) -> bool {
 }
 
 fn fixed_q(tape: &Tape, ctx: &Ctx, i: usize, memo: &mut HashMap<usize, f64>) -> Option<Q> {
-    eval_fixed(tape, ctx, i, memo, None).and_then(Q::from_float)
+    eval_fixed(tape, ctx, i, memo, None).and_then(float)
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Line(Q, Q);
+/// The SSAs the `roots` read, each root included; a fixed SSA is read whole,
+/// its arguments not.
+fn needed(tape: &Tape, ctx: &Ctx, roots: &[u32]) -> Vec<bool> {
+    let top = roots.iter().max().map_or(0, |&r| r as usize + 1);
+    let mut need = vec![false; top];
+    roots.iter().for_each(|&r| need[r as usize] = true);
+    for k in (0..top).rev() {
+        if need[k] && !fixed(tape, ctx, k) {
+            let (args, na) = tape.ssa[k].args();
+            args[..na].iter().for_each(|&a| need[a as usize] = true);
+        }
+    }
+    need
+}
 
-struct At<'a> {
+/// True when `pred` holds for every non-fixed SSA in `root`'s cone, stopping
+/// immediately on the first failing SSA without expanding its dependencies.
+fn cone_all(tape: &Tape, ctx: &Ctx, root: usize, mut pred: impl FnMut(usize) -> bool) -> bool {
+    let mut need = vec![false; root + 1];
+    need[root] = true;
+    for k in (0..=root).rev() {
+        if !need[k] || fixed(tape, ctx, k) {
+            continue;
+        }
+        if !pred(k) {
+            return false;
+        }
+        let (args, na) = tape.ssa[k].args();
+        args[..na].iter().for_each(|&a| need[a as usize] = true);
+    }
+    true
+}
+
+/// A value on a select's seam: a rational constant plus rational multiples of
+/// atoms, each a variable, an instruction kept whole, or an operation of forms.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Form {
+    c: Q,
+    terms: BTreeMap<u32, Q>,
+}
+
+impl Form {
+    fn constant(c: Q) -> Self {
+        Self { c, terms: BTreeMap::new() }
+    }
+
+    fn value(&self) -> Option<&Q> {
+        self.terms.is_empty().then_some(&self.c)
+    }
+
+    /// self + k o.
+    fn plus(mut self, k: &Q, o: &Form) -> Self {
+        self.c += k * &o.c;
+        for (&a, q) in &o.terms {
+            let x = self.terms.entry(a).or_insert_with(|| int(0));
+            *x += k * q;
+            if *x == *zero() {
+                self.terms.remove(&a);
+            }
+        }
+        self
+    }
+
+    fn scale(&self, k: &Q) -> Self {
+        Form::default().plus(k, self)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Atom {
+    Var(Var),
+    /// Opaque to the meet: a specific tape SSA, matched only by site. Floor,
+    /// Atan2, a select's switch value, a division by something that may be 0
+    /// and anything else whose limit does not follow from substituting the
+    /// pivot through continuous steps alone take this form, so the same real
+    /// value computed at two SSA sites is not treated as the same jump.
+    Ins(usize),
+    Un(UnOp, Form),
+    Bin(BinOp, Form, Form),
+}
+
+/// Forms of a tape's values, an atom `pivot` replaced by its value where the
+/// condition is 0.
+struct Forms<'a> {
     tape: &'a Tape,
     ctx: &'a Ctx,
-    time: Line,
+    /// Box the meet runs over. A region-dependent side condition (the
+    /// `sqrt(u^2) = |u|` f64 identity needs `u^2` normal, not a subnormal
+    /// underflow nor an overflow to infinity) reads it.
+    b: [I; 3],
     fixed: HashMap<usize, f64>,
-    budget: usize,
+    atoms: HashMap<Atom, u32>,
+    by_id: Vec<Atom>,
+    pivot: Option<(u32, Form)>,
+    /// Outward-rounded bound of each SSA, as `eval_interval` on its cone.
+    bounds: HashMap<usize, Option<I>>,
+    /// The SSA of the enclosing select's switch condition. Used by
+    /// `sqrt_operand_as_square` to require a `trusted` seam when stripping
+    /// zero-form Add/Sub partners.
+    switch_ssa: usize,
 }
 
-impl At<'_> {
-    fn read(&mut self, i: u32) -> Option<Line> {
-        let line = self.expression(i)?;
-        // Bounds the cost of repeated squaring.
-        (small(&line.0) && small(&line.1)).then_some(line)
+/// Where select i's condition is 0 its branches are equal, shown exactly: the
+/// condition's form solved for one atom, that substituted throughout, the
+/// branches' forms the same. A real-valued identity (`sqrt(u^2) == |u|`,
+/// `|-u| == |u|`) is used only when its f64 side condition holds on the box,
+/// and the pivot is a continuous atom (Var), so the result reads the box
+/// bounds, time, and param spans alongside the instruction.
+pub(super) fn meet(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool {
+    let mut key = vec![i as u64, u64::MAX, 0, 0];
+    // The select, including its condition and both branches, may depend only on motion.
+    for x in if tape.axes_read(i) == 0 { [I::point(0.0); 3] } else { b } {
+        key.push(x.lo.to_bits());
+        key.push(x.hi.to_bits());
     }
-
-    fn expression(&mut self, i: u32) -> Option<Line> {
-        self.budget = self.budget.checked_sub(1)?;
-        let ins = self.tape.ssa[i as usize];
-        let constant = |q| Some(Line(int(0), q));
-        match ins.op {
-            Op::Var(Var::T) => Some(self.time.clone()),
-            Op::Tag(_) | Op::Real => self.read(ins.a),
-            _ if fixed(self.tape, self.ctx, i as usize) => constant(fixed_q(self.tape, self.ctx, i as usize, &mut self.fixed)?),
-            Op::Un(UnOp::Neg) => {
-                let Line(m, b) = self.read(ins.a)?;
-                Some(Line(-m, -b))
-            }
-            Op::Un(UnOp::Square) => {
-                let Line(m, b) = self.read(ins.a)?;
-                if m != int(0) {
-                    return None;
-                }
-                constant(&b * &b)
-            }
-            Op::Bin(op) => {
-                let (Line(m, a), Line(n, b)) = (self.read(ins.a)?, self.read(ins.b)?);
-                match op {
-                    BinOp::Add => Some(Line(m + n, a + b)),
-                    BinOp::Sub => Some(Line(m - n, a - b)),
-                    BinOp::Mul if m == int(0) || n == int(0) => Some(Line(m * &b + n * &a, a * b)),
-                    BinOp::Div if n == int(0) && b != int(0) => Some(Line(m / &b, a / b)),
-                    _ => None,
-                }
-            }
-            Op::Select => {
-                let Line(m, b) = self.read(ins.a)?;
-                if m != int(0) {
-                    return None;
-                }
-                if b == int(0) {
-                    // At a coincident switch a point value need not be either limit: both
-                    // continuations must agree.
-                    let left = self.read(ins.b)?;
-                    return (left == self.read(ins.c)?).then_some(left);
-                }
-                self.read(if b < int(0) { ins.b } else { ins.c })
-            }
-            _ => None,
-        }
+    // The `safe_sqrt_of_square` and other `bound_ins` checks read the box;
+    // `eval_fixed` and the Form's constants read `ctx.t`, `ctx.t_span`, and
+    // every ranged param's span and band. Every variable-length section is
+    // length-prefixed so sections of one `Ctx` can never fuse into a
+    // different `Ctx`'s sections and share a key (see the regression test
+    // `meet_cache_key_domain_separates_params_from_param_spans`).
+    key.push(ctx.t.to_bits());
+    key.push(ctx.t_span.is_some() as u64);
+    if let Some((a, b)) = ctx.t_span {
+        key.push(a.to_bits());
+        key.push(b.to_bits());
     }
+    key.push(ctx.p_spans.iter().count() as u64);
+    for s in ctx.p_spans.iter() {
+        key.push(ctx.params.get(s.k as usize).copied().unwrap_or(f64::NAN).to_bits());
+        key.push(s.span.0.to_bits());
+        key.push(s.span.1.to_bits());
+        key.push(s.band.0.to_bits());
+        key.push(s.band.1.to_bits());
+        key.push(s.derived as u64);
+    }
+    super::seam::kept_keyed(tape, ctx, &key, || vec![branches_meet(tape, ctx, i, b).is_some()])[0]
 }
 
-pub(super) fn equal(tape: &Tape, ctx: &Ctx, i: usize) -> Option<()> {
-    let select = tape.ssa[i];
-    if ctx.t_span.is_none() || tape.fixed[select.a as usize] {
+fn branches_meet(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> Option<()> {
+    let ins = tape.ssa[i];
+    // Before picking any pivot, require every non-fixed node feeding the
+    // switch to be continuous. The per-atom `continuous_atom` only sees the
+    // outermost SSA an atom carries, so a seemingly continuous atom like the
+    // `Sqrt` in `sqrt(t/t) - 0.5` or the `Var` in `t + floor(t) + 0.5` could
+    // be picked as a pivot even though a discontinuous operation (Div, Floor,
+    // Tan, Ln, Atan2, Pow, Select) hides in its SSA cone. Substituting a
+    // single value for such an atom would carry one side's limit through the
+    // branches and falsely meet across a real jump.
+    if !switch_continuous(tape, ctx, b, ins.a as usize) {
         return None;
     }
-    let mut at = At { tape, ctx, time: Line(int(1), int(0)), fixed: HashMap::new(), budget: BUDGET };
-    let Line(m, c) = at.read(select.a)?;
-    if m == int(0) {
-        return None;
-    }
-    at.time = Line(int(0), -c / m);
-    let (Line(_, left), Line(_, right)) = (at.read(select.b)?, at.read(select.c)?);
-    (left == right).then_some(())
+    let mut forms = Forms { tape, ctx, b, fixed: HashMap::new(), atoms: HashMap::new(), by_id: Vec::new(), pivot: None, bounds: HashMap::new(), switch_ssa: ins.a as usize };
+    let mut c = forms.of(&[ins.a])?.pop()?;
+    // Solve `c = 0` for a continuous atom only. An atom tied to a
+    // discontinuous SSA (`floor`, `tan`, `ln`, `atan2`, `pow`, a select, or
+    // a non-constant-divisor division) jumps between its left and right
+    // limits, so substituting a single value for it would carry a false
+    // limit through the branches — see `select(t/t - 0.5, t/t - 0.5, 0)`,
+    // where `t/t` jumps 0 → 1 at 0. An opaque `Ins` at a continuous op
+    // (e.g. `sqrt` or `Mul` whose operands were not trusted) is fine as a
+    // pivot: its value, if known, carries through the branches cleanly.
+    let (p, k) = c.terms.iter().rev().find(|&(&id, _)| continuous_atom(&forms.by_id[id as usize], tape)).map(|(&id, q)| (id, q.clone()))?;
+    c.terms.remove(&p);
+    forms.pivot = Some((p, c.scale(&-k.recip())));
+    let bd = forms.of(&[ins.b, ins.c])?;
+    (bd[0] == bd[1]).then_some(())
 }
 
-/// Degree conversion keeps pi exact; sine and cosine at quarter turns give
-/// rationals back.
-#[derive(Clone, PartialEq, Eq)]
-struct Exact {
-    q: Q,
-    pi: i16,
+/// True when SSA `root` depends on no coordinates, time, or ranged params
+/// (only constants, fixed params, and exact arithmetic / `Real` / `Tag`), so
+/// its rational `Form` value is a genuine constant across the entire domain.
+fn exact_real_const(tape: &Tape, ctx: &Ctx, root: usize) -> bool {
+    cone_all(tape, ctx, root, |k| match tape.ssa[k].op {
+        Op::Const(_)
+        | Op::Tag(_)
+        | Op::Real
+        | Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Square)
+        | Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Min | BinOp::Max) => true,
+        Op::Var(Var::Param(p)) => ctx.p_spans.get(p).is_none(),
+        _ => false,
+    })
 }
 
-impl Exact {
-    fn new(q: Q, pi: i16) -> Self {
-        let pi = if q == int(0) { 0 } else { pi };
-        Self { q, pi }
-    }
-
-    fn integer(n: i128) -> Self {
-        Self::new(int(n), 0)
-    }
-
-    fn bin(&self, op: BinOp, b: &Self) -> Option<Self> {
-        let (p, q) = (&self.q, &b.q);
-        Some(match op {
-            BinOp::Add | BinOp::Sub if *q == int(0) => self.clone(),
-            BinOp::Add if *p == int(0) => b.clone(),
-            BinOp::Sub if *p == int(0) => Self::new(-q, b.pi),
-            BinOp::Add if self.pi == b.pi => Self::new(p + q, self.pi),
-            BinOp::Sub if self.pi == b.pi => Self::new(p - q, self.pi),
-            BinOp::Mul => Self::new(p * q, self.pi.checked_add(b.pi)?),
-            BinOp::Div if *q != int(0) => Self::new(p / q, self.pi.checked_sub(b.pi)?),
-            _ => return None,
-        })
-    }
-
-    fn un(&self, op: UnOp) -> Option<Self> {
-        let a = &self.q;
-        Some(match op {
-            UnOp::Neg => Self::new(-a, self.pi),
-            UnOp::Abs => Self::new(if *a < int(0) { -a } else { a.clone() }, self.pi),
-            UnOp::Square => self.bin(BinOp::Mul, self)?,
-            UnOp::Rad => Self::new(a / int(180), self.pi.checked_add(1)?),
-            UnOp::Deg => Self::new(a * int(180), self.pi.checked_sub(1)?),
-            UnOp::Sin | UnOp::Cos if *a == int(0) || self.pi == 1 => Self::integer(quarter_turn(a, op == UnOp::Cos)?.into()),
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Clone)]
-struct Limits {
-    ends: [Option<Exact>; 2],
-    affine: bool,
-}
-
-impl Limits {
-    fn constant(x: Exact) -> Self {
-        Self { ends: [Some(x.clone()), Some(x)], affine: true }
-    }
-
-    fn constant_value(&self) -> Option<&Exact> {
-        let a = self.ends[0].as_ref()?;
-        (self.affine && self.ends[1].as_ref() == Some(a)).then_some(a)
-    }
-
-    fn affine_ends(&self) -> Result<[&Exact; 2], Unproved> {
-        match &self.ends {
-            [Some(a), Some(b)] if self.affine => Ok([a, b]),
-            _ => Err(Unsupported),
+/// True when every non-fixed SSA in `root`'s cone is a continuous operation
+/// with strictly finite interval bounds on the box, so pivot substitution
+/// across the whole switch stays sound. The check is a strict allowlist —
+/// every `Op` variant is named, and anything that is not provably continuous
+/// (`Floor`, `Tan`, `Ln`, `Atan2`, `Pow`, any `Select`, any `Div` whose divisor
+/// is not a finite nonzero tape-fixed constant, `CornerReach`, grid/read
+/// lookups, derivatives, `Within`, Lipschitz-tagged opaques) is refused. A
+/// denylist with a `_ => true` wildcard quietly admits every new op the kernel
+/// grows, which is how `CornerReach` first slipped past; the exhaustive match
+/// forces a re-read next time.
+///
+/// The finite-bounds gate catches `±inf` propagation that an otherwise
+/// continuous cone can suffer. E.g. `max(-2, min(0, square(t) - square(2*t)))`
+/// at t = 2^512 has `square(t) = inf`, `square(2*t) = inf`, and the kernel's
+/// `defined` turns `inf - inf = NaN` into `0`; just below 2^512 the clamp
+/// stays at `-2`, so the switch jumps by 2 — a discontinuity that pivot
+/// substitution would silently cross. Requiring every non-fixed SSA to have
+/// finite interval bounds rules it out.
+fn switch_continuous(tape: &Tape, ctx: &Ctx, b: [I; 3], root: usize) -> bool {
+    cone_all(tape, ctx, root, |k| {
+        let cone = tape.cone(k);
+        let v = eval_interval(&cone, ctx, b, None);
+        if !v.lo.is_finite() || !v.hi.is_finite() {
+            return false;
         }
-    }
-
-    fn bin_ends(&self, op: BinOp, b: &Self) -> [Option<Exact>; 2] {
-        std::array::from_fn(|k| {
-            let (a, b) = (self.ends[k].as_ref(), b.ends[k].as_ref());
-            // Even an unknown limit here is finite: the open piece is built only from
-            // finite, continuous operations.
-            if op == BinOp::Mul && a.into_iter().chain(b).any(|x| x.q == int(0)) {
-                return Some(Exact::integer(0));
-            }
-            a?.bin(op, b?)
-        })
-    }
-}
-
-enum Unproved {
-    Split(Q),
-    Unsupported,
-}
-
-use Unproved::{Split, Unsupported};
-
-/// The open run takes the branch inside the interval even where an end takes
-/// another.
-struct Piece<'a> {
-    tape: &'a Tape,
-    ctx: &'a Ctx,
-    time: &'a [Q; 2],
-    seen: Vec<Option<Limits>>,
-    fixed: &'a mut HashMap<usize, f64>,
-    budget: &'a mut usize,
-    /// Only at a switch can the point value differ from the open limit.
-    checks: [bool; 2],
-}
-
-impl<'a> Piece<'a> {
-    fn new(tape: &'a Tape, ctx: &'a Ctx, time: &'a [Q; 2], fixed: &'a mut HashMap<usize, f64>, budget: &'a mut usize) -> Self {
-        Self { tape, ctx, time, seen: vec![None; tape.ssa.len()], fixed, budget, checks: [false; 2] }
-    }
-
-    fn read(&mut self, i: u32) -> Result<Limits, Unproved> {
-        let i = i as usize;
-        if let Some(v) = &self.seen[i] {
-            return Ok(v.clone());
-        }
-        *self.budget = self.budget.checked_sub(1).ok_or(Unsupported)?;
-        let mut v = self.expression(i)?;
-        // An end too large to compare is dropped, not the piece: a switch or check
-        // there then fails as unproved.
-        for end in &mut v.ends {
-            if end.as_ref().is_some_and(|x| !small(&x.q)) {
-                *end = None;
-                v.affine = false;
-            }
-        }
-        self.seen[i] = Some(v.clone());
-        Ok(v)
-    }
-
-    fn negative(&mut self, v: &Limits) -> Result<bool, Unproved> {
-        let [left, right] = v.affine_ends()?;
-        let (a, b) = (&left.q, &right.q);
-        let z = int(0);
-        if (a < &z && b > &z) || (a > &z && b < &z) {
-            if left.pi != right.pi {
-                return Err(Unsupported);
-            }
-            return Err(Split(&self.time[0] + (&self.time[1] - &self.time[0]) * a / (a - b)));
-        }
-        self.checks[0] |= a == &z && b != &z;
-        self.checks[1] |= b == &z && a != &z;
-        Ok(a < &z || b < &z)
-    }
-
-    fn expression(&mut self, i: usize) -> Result<Limits, Unproved> {
-        let ins = self.tape.ssa[i];
+        let ins = tape.ssa[k];
         match ins.op {
-            Op::Var(Var::T) => Ok(Limits { ends: self.time.clone().map(|q| Some(Exact::new(q, 0))), affine: true }),
-            Op::Tag(_) | Op::Real | Op::Deriv(3) => self.read(ins.a),
-            _ if fixed(self.tape, self.ctx, i) => Ok(Limits::constant(Exact::new(fixed_q(self.tape, self.ctx, i, self.fixed).ok_or(Unsupported)?, 0))),
-            Op::Un(op) => {
-                let v = self.read(ins.a)?;
-                if op == UnOp::Floor {
-                    let [a, b] = v.affine_ends()?;
-                    if a.pi != 0 || b.pi != 0 {
-                        return Err(Unsupported);
-                    }
-                    let floor = (&a.q).min(&b.q).floor();
-                    let next = Exact::new(&floor + int(1), 0);
-                    let ends = v.ends.map(|x| x?.bin(BinOp::Sub, &next));
-                    self.negative(&Limits { ends, affine: true })?;
-                    return Ok(Limits::constant(Exact::new(floor, 0)));
-                }
-                let affine = match op {
-                    UnOp::Neg | UnOp::Rad | UnOp::Deg => v.affine,
-                    UnOp::Abs | UnOp::Square | UnOp::Sin | UnOp::Cos => v.constant_value().is_some(),
-                    _ => return Err(Unsupported),
-                };
-                Ok(Limits { ends: v.ends.map(|x| x?.un(op)), affine })
-            }
-            Op::Bin(op) => {
-                let (a, b) = (self.read(ins.a)?, self.read(ins.b)?);
-                let affine = a.affine && b.affine;
-                if matches!(op, BinOp::Min | BinOp::Max) {
-                    let ends = a.bin_ends(BinOp::Sub, &b);
-                    let below = self.negative(&Limits { ends, affine })?;
-                    return Ok(if below == (op == BinOp::Min) { a } else { b });
-                }
-                let affine = match op {
-                    BinOp::Add | BinOp::Sub => affine,
-                    BinOp::Mul => a.constant_value().is_some() && b.affine || b.constant_value().is_some() && a.affine,
-                    BinOp::Div if b.constant_value().is_some_and(|x| x.q != int(0)) => a.affine,
-                    _ => return Err(Unsupported),
-                };
-                let ends = a.bin_ends(op, &b);
-                Ok(Limits { ends, affine })
-            }
-            Op::Select => {
-                let c = self.read(ins.a)?;
-                let branch = if self.negative(&c)? { ins.b } else { ins.c };
-                self.read(branch)
-            }
-            _ => Err(Unsupported),
-        }
-    }
-}
-
-/// Compares the exact left limit, point value and right limit of the whole
-/// expression wherever its formula switches.
-pub(super) fn continuous(tape: &Tape, ctx: &Ctx, span: (f64, f64)) -> Option<()> {
-    let mut time = vec![[Q::from_float(span.0)?, Q::from_float(span.1)?]];
-    let mut fixed = HashMap::new();
-    let mut budget = 4 * BUDGET;
-    let roots = || std::iter::once(tape.ssa.len() as u32 - 1).chain(tape.ssa.iter().filter(|ins| matches!(ins.op, Op::Deriv(3))).map(|ins| ins.b));
-    while let Some(ends) = time.pop() {
-        let mut open = Piece::new(tape, ctx, &ends, &mut fixed, &mut budget);
-        match roots().map(|i| open.read(i)).collect::<Result<Vec<_>, _>>() {
-            Ok(limits) => {
-                let checks = open.checks;
-                for (k, t) in ends.iter().enumerate() {
-                    if !checks[k] {
-                        continue;
-                    }
-                    let point = [t.clone(), t.clone()];
-                    let mut at = Piece::new(tape, ctx, &point, &mut fixed, &mut budget);
-                    for (i, limit) in roots().zip(&limits) {
-                        if at.read(i).ok()?.ends[0].as_ref()? != limit.ends[k].as_ref()? {
-                            return None;
-                        }
+            Op::Const(_) | Op::Var(_) | Op::Tag(_) | Op::Real | Op::Frame => true,
+            Op::Un(op) => match op {
+                UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square | UnOp::Exp | UnOp::Sin | UnOp::Cos | UnOp::Rad | UnOp::Deg => true,
+                UnOp::Floor | UnOp::Tan | UnOp::Ln => false,
+            },
+            Op::Bin(op) => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax => true,
+                BinOp::Div => {
+                    // Division is continuous where the divisor stays finite
+                    // and strictly bounded away from 0 across the box. For a
+                    // fixed divisor (skipped by the loop), check its exact
+                    // fixed value; for a non-fixed divisor (such as `(real c)`
+                    // or a continuous expression), require a strictly finite
+                    // nonzero interval bound over the box (its own cone is
+                    // still walked by the loop).
+                    if fixed(tape, ctx, ins.b as usize) {
+                        eval_fixed(tape, ctx, ins.b as usize, &mut HashMap::new(), None).is_some_and(|q| q.is_finite() && q != 0.0)
+                    } else {
+                        let dv = eval_interval(&tape.cone(ins.b as usize), ctx, b, None);
+                        dv.lo.is_finite() && dv.hi.is_finite() && (dv.lo > 0.0 || dv.hi < 0.0)
                     }
                 }
-            }
-            Err(Split(t)) if small(&t) => time.extend([[ends[0].clone(), t.clone()], [t, ends[1].clone()]]),
-            Err(_) => return None,
+                BinOp::Atan2 | BinOp::Pow => false,
+            },
+            Op::Select | Op::Grid(..) | Op::Read | Op::Lipschitz | Op::Deriv(_) | Op::Within(_) | Op::CornerReach(..) => false,
         }
-    }
-    Some(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::graph::Graph;
-
-    #[test]
-    fn a_fractional_clamped_stroke_has_continuous_speed() {
-        let mut g = Graph::new();
-        let t = g.var(Var::T);
-        let zero = g.constant(0.0);
-        let one = g.constant(1.0);
-        let three = g.constant(3.0);
-        let quarter = g.constant(0.25);
-        let half = g.constant(0.5);
-        let negative_half = g.constant(-0.5);
-        let scale = g.constant(450.0);
-        let third = g.bin(BinOp::Div, one, three);
-        let s1 = g.sub(t, quarter);
-        let s2 = g.sub(s1, third);
-        let s3 = g.sub(s2, third);
-        let [c1, c2, c3] = [s1, s2, s3].map(|s| {
-            let lo = g.bin(BinOp::Max, s, zero);
-            g.bin(BinOp::Min, lo, third)
-        });
-        let c1_squared = g.un(UnOp::Square, c1);
-        let c3_squared = g.un(UnOp::Square, c3);
-        let [a, b, c, d] = [(half, c1_squared), (third, c2), (third, c3), (negative_half, c3_squared)].map(|(x, y)| g.mul(x, y));
-        let ab = g.add(a, b);
-        let abc = g.add(ab, c);
-        let stroke = g.add(abc, d);
-        let stroke = g.mul(scale, stroke);
-        let speed = g.derivative(stroke, Var::T);
-        let tape = Tape::new(&g, speed);
-        let ctx = Ctx::new(0.0, vec![]);
-        for span in [(0.5828857421875, 0.58349609375), (1.2493896484375, 1.25), (1.2493896484375, 1.2506103515625)] {
-            assert!(continuous(&tape, &ctx, span).is_some(), "{span:?}");
-        }
-    }
-
-    #[test]
-    fn a_fractional_select_clamp_is_continuous() {
-        let mut g = Graph::new();
-        let t = g.var(Var::T);
-        let one = g.constant(1.0);
-        let three = g.constant(3.0);
-        let third = g.bin(BinOp::Div, one, three);
-        let cond = g.sub(t, third);
-        let clamped = g.select(cond, t, third);
-        let tape = Tape::new(&g, clamped);
-        let ctx = Ctx::new(0.0, vec![]);
-        assert!(continuous(&tape, &ctx, (0.33, 0.34)).is_some());
-    }
+    })
 }

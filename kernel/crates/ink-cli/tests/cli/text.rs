@@ -52,7 +52,7 @@ fn a_text_not_allowed_is_refused_saying_what_is() {
     let e = m(s.ink(["check", &f, "--param", "name=ABCDEFGHIJKLMNOPQ"]).err());
     assert!(e.contains("holds 17 characters; name holds 1 to 16"), "{e}");
     let d = s.ink(["check", &f, "--param", "w=Grace"]).err();
-    assert!(m(d.clone()).contains("unknown unit 'Grace'") && d["error"]["hint"].as_str().is_some_and(|h| h.contains("w is a number param")), "{}", pretty(&d));
+    assert!(m(d.clone()).contains("'Grace' is not a number") && d["error"]["hint"].as_str().is_some_and(|h| h.contains("w is a number param")), "{}", pretty(&d));
 }
 
 #[test]
@@ -165,6 +165,7 @@ fn a_case_reading_another_param_is_its_value_at_each_combination() {
     );
     let d = s.ink(["require", &f]).any();
     assert!(claim(&d, "fits")["status"] == "fails" && d["cases"].as_array().is_some_and(|c| c.contains(&json!({"maxlen": 2.0, "name": "AA"}))), "{}", pretty(&d));
+    assert_eq!(claim(&d, "fits")["covers"], json!({"maxlen": 2, "name": 2}));
 }
 
 #[test]
@@ -321,18 +322,28 @@ const SLOW_CASES: &str = "(import \"std\")\n(param fine 1 (cases 0.15 0.14 0.13 
 (def g (fold min inf (map (lambda (k) (redistance (extrude-z (- (lettering-2d L) (* k 0.01)) 0 2) (res fine))) (range 4))))\n\
 (body sign (shape g))\n(require tall (value 20 > 1))\n";
 
+// Retry only if a busy host stopped the load before the work under test.
+fn stop_during_load(at: f64, call: impl Fn() -> Ink, begun: impl Fn(&Value) -> bool) -> (Value, f64) {
+    for seconds in [at, at * 2.0, at * 4.0] {
+        let (limit, stop) = stop_at(seconds);
+        let (d, cpu) = call().env("INK_NO_CACHE", "1").env("INK_DEADLINE", limit).cpu_past(stop);
+        assert_eq!(d["stopped"], true, "completed before {seconds}s: {d}");
+        if begun(&d) {
+            return (d, cpu);
+        }
+        assert!(seconds < at * 4.0, "never reached the load in {seconds}s: {d}");
+    }
+    unreachable!()
+}
+
 #[test]
 fn a_slow_load_stops_at_the_time_limit() {
     let s = Scratch::new("text-load-limit");
     let f = s.model("slow.ink", SLOW_CASES);
-    let (at, (e, cpu)) = once_the_work_runs(0.5, |at| {
-        let (limit, stop) = stop_at(at);
-        let (e, cpu) = s.ink(["require", &f, "--param", "fine=0.12"]).env("INK_NO_CACHE", "1").env("INK_DEADLINE", limit).cpu_past(stop);
-        (e["error"]["at"]["line"].as_u64().is_some_and(|l| l >= 4), (e, cpu))
-    });
+    let (e, cpu) = stop_during_load(0.5, || s.ink(["require", &f, "--param", "fine=0.12"]), |e| e["error"]["at"]["line"].as_u64().is_some_and(|l| l >= 4));
     assert!(
         cpu < PAST_CPU_S && e["ok"] == false && e["stopped"] == true && e["error"]["message"].as_str().is_some_and(|m| m.contains("time limit")) && e["error"]["at"]["line"] == 4,
-        "{cpu:.2} CPU s past the stop at {at} s: {}",
+        "{cpu:.2} CPU s past the stop: {}",
         pretty(&e)
     );
 }
@@ -383,11 +394,7 @@ const STOP_SHARES: [f64; 2] = [0.15, 0.25];
 fn cases_past_the_time_limit_are_not_loaded_and_said() {
     let s = Scratch::new("text-cases-limit");
     let f = s.model("slow.ink", SLOW_CASES);
-    let (at, (d, cpu)) = once_the_work_runs(2.0, |at| {
-        let (limit, stop) = stop_at(at);
-        let (d, cpu) = s.ink(["require", &f]).env("INK_NO_CACHE", "1").env("INK_DEADLINE", limit).cpu_past(stop);
-        (d["ok"] == true, (d, cpu))
-    });
+    let (d, cpu) = stop_during_load(2.0, || s.ink(["require", &f]), |d| d["ok"] == true);
     let tall = claim(&d, "tall");
     let cases = tall["cases"].as_array().map_or(&[][..], Vec::as_slice);
     assert!(
@@ -397,7 +404,7 @@ fn cases_past_the_time_limit_are_not_loaded_and_said() {
             && tall["status"] == "unknown"
             && d["all_yes"] == false
             && cases.iter().any(|c| c["hint"].as_str().is_some_and(|h| h.contains("time limit"))),
-        "{cpu:.2} CPU s past the stop at {at} s: {}",
+        "{cpu:.2} CPU s past the stop: {}",
         pretty(&d)
     );
 }

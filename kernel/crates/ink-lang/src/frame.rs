@@ -31,7 +31,7 @@ pub(crate) fn in_frame(v: &mut ModelView, f: &Placed, gs: &[Option<u32>]) -> Opt
     if !(inv_det.lo > 0.0 && inv_det.hi.is_finite()) {
         return None;
     }
-    if slack > 1e-9 && gs.iter().flatten().any(|&g| v.doc.g.depends_on(g, |x| matches!(x, Var::X | Var::Y | Var::Z))) {
+    if slack > 1e-9 && gs.iter().flatten().any(|&g| v.doc.g.depends_on_spatial(g)) {
         return None;
     }
     let mut entry = |n: u32| match ink_kernel::rigid::constant_over(&v.doc.g, n, &v.ctx) {

@@ -67,15 +67,7 @@ impl Coef {
     }
     /// None where a factor of pi is left: no float is it.
     fn value(&self) -> Option<I> {
-        let mut v = I::point(if self.neg { -1.0 } else { 1.0 });
-        for f in &self.factors {
-            v = match *f {
-                Factor::Num(x, false) => interval::mul_o(v, I::point(f64::from_bits(x))),
-                Factor::Num(x, true) => interval::div_o(v, I::point(f64::from_bits(x))),
-                Factor::Pi(_) => return None,
-            };
-        }
-        Some(v)
+        (!self.factors.iter().any(|f| matches!(f, Factor::Pi(_)))).then(|| self.bound())
     }
     fn bound(&self) -> I {
         let pi = I::new(std::f64::consts::PI, std::f64::consts::PI.next_up());
@@ -170,10 +162,7 @@ pub fn screw(tape: &Tape) -> Option<Screw> {
             Op::Grid(..) | Op::Read | Op::Deriv(_) | Op::Real | Op::Within(_) | Op::CornerReach(..) => Class::No,
             _ if args[..k].iter().all(|&a| matches!(class[a as usize], Class::Inv)) => Class::Inv,
             Op::Un(op) => match (op, of(0).clone()) {
-                (UnOp::Neg, Class::Lin(l)) => Class::Lin(l.negated()),
-                (UnOp::Neg, Class::Squares(t)) => Class::Squares(t.into_iter().map(|(s, l)| (!s, l)).collect()),
-                (UnOp::Neg, Class::Axial(c)) => Class::Axial(c.negated()),
-                (UnOp::Neg, Class::Phase(a, z)) => Class::Phase(a.negated(), z.map(Coef::negated)),
+                (UnOp::Neg, c) => negate(c),
                 (UnOp::Square, Class::Lin(l)) => Class::Squares(vec![(false, l)]),
                 (UnOp::Floor, Class::Phase(..)) => Class::Floor(ins.a as usize),
                 (UnOp::Deg | UnOp::Rad, cl @ (Class::Axial(_) | Class::Phase(..))) => {

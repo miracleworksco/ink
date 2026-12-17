@@ -1,13 +1,13 @@
-use super::contour::{EDGES, REFINE_STEPS, face_center, face_key, faces, patches, qef, refine_crossings};
+use super::contour::{EDGES, Saddle, face_center, face_key, faces, patches, qef, refine_crossings};
 use super::proof::{CROSSED, Proofs, unshown};
 use super::report::Ran;
+use super::samples::Samples;
 use crate::octree::{Cell, Grid};
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_points};
+use ink_core::eval::{Ctx, eval_grads, eval_interval};
 use ink_core::interval::I;
-use ink_core::sign::{drawn, inside};
+use ink_core::sign::inside;
 use ink_core::tape::{Pass, Tape};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -18,6 +18,7 @@ pub(super) struct Brick {
     pub(super) i0: [i64; 3],
     pub(super) vals: Vec<f64>,
     pub(super) patches: Vec<([i64; 3], u16, V3, V3)>,
+    pub(super) saddles: Vec<Saddle>,
     pub(super) open: Vec<(u16, u8)>,
     pub(super) zeros: Vec<V3>,
     pub(super) thin: Vec<f64>,
@@ -35,7 +36,13 @@ pub(super) fn cell_of(i0: [i64; 3], k: u16) -> [i64; 3] {
     [i0[0] + (k % b) as i64, i0[1] + (k / b % b) as i64, i0[2] + (k / (b * b)) as i64]
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Use identical endpoints when narrowing a tape and checking its domain later.
+/// Adding the cell size to a rounded world position can give a different last bit.
+pub(super) fn padded_box(grid: &Grid, cell: Cell) -> [I; 3] {
+    let pad = 0.5 * grid.h;
+    grid.cell_box(cell).map(|i| I::new(i.lo - pad, i.hi + pad))
+}
+
 pub(super) fn brick(
     tape: &Arc<Tape>,
     whole: &Tape,
@@ -56,12 +63,6 @@ pub(super) fn brick(
         let simplified = if Arc::ptr_eq(&near, tape) { 0 } else { tape.simplify_work(&near) };
         _ = ran.map(|r| r.boxes.fetch_add(tape.work(Pass::Box) + simplified, Relaxed));
         near
-    };
-    let count = |points: usize, grads: usize, t: &Tape| _ = ran.map(|r| r.points.fetch_add(points * t.work(Pass::Point) + grads * t.work(Pass::Gradient), Relaxed));
-    let zeros_ran = |vals: &[f64]| {
-        let z = vals.iter().filter(|v| **v == 0.0).count();
-        count(2 * z, z, tape);
-        _ = ran.map(|r| r.boxes.fetch_add(4 * z * tape.work(Pass::Box), Relaxed));
     };
     let i0 = c.i;
     let mut pts = Vec::with_capacity(N * N * N);
@@ -89,12 +90,9 @@ pub(super) fn brick(
     }
     let taken: Vec<V3> = at.iter().map(|&q| pts[q]).collect();
     let mut got = Vec::new();
-    eval_points(&near, ctx, &taken, &mut got);
-    count(taken.len(), 0, &near);
-    let held: [I; 3] = std::array::from_fn(|a| I::new(pts[0][a] - 0.5 * grid.h, pts[pts.len() - 1][a] + 0.5 * grid.h));
-    let within = Some((held, whole));
-    zeros_ran(&got);
-    let mut zeros = drawn(tape, ctx, &taken, &mut got, within);
+    let padded_domain = padded_box(grid, c);
+    let samples = Samples::new(&near, whole, ctx, own, ran).with_padded(tape, padded_domain);
+    let mut zeros = samples.drawn(&taken, &mut got);
     if !check {
         zeros.clear();
     }
@@ -103,7 +101,9 @@ pub(super) fn brick(
         vals[q] = v;
     }
     let mut mixed: Vec<([usize; 3], [bool; 8])> = Vec::new();
-    let mut face_keys: HashMap<([i64; 3], usize), usize> = HashMap::new();
+    // Each face of the brick's cells by its axis and lower corner, where a centre is read: its place in `centers`.
+    let mut face_at = vec![u32::MAX; 3 * N * N * N];
+    let face_slot = |(g, axis): ([i64; 3], usize)| axis * N * N * N + vidx((g[0] - i0[0]) as usize, (g[1] - i0[1]) as usize, (g[2] - i0[2]) as usize);
     let mut centers: Vec<V3> = Vec::new();
     for k in 0..B as usize {
         for j in 0..B as usize {
@@ -120,10 +120,11 @@ pub(super) fn brick(
                     let r = f.ring.map(|c| ins[c]);
                     if r[0] == r[2] && r[1] == r[3] && r[0] != r[1] {
                         let key = face_key([i0[0] + i as i64, i0[1] + j as i64, i0[2] + k as i64], f);
-                        face_keys.entry(key).or_insert_with(|| {
+                        let at = &mut face_at[face_slot(key)];
+                        if *at == u32::MAX {
+                            *at = centers.len() as u32;
                             centers.push(face_center(grid, key));
-                            centers.len() - 1
-                        });
+                        }
                     }
                 }
                 mixed.push(([i, j, k], ins));
@@ -147,44 +148,78 @@ pub(super) fn brick(
     }
     if mixed.is_empty() {
         thin.resize(open.len(), 0.0);
-        return (!open.is_empty() || !zeros.is_empty()).then(|| Brick { i0, vals: Vec::new(), patches: Vec::new(), open, zeros, thin, tape: searched, untried });
+        return (!open.is_empty() || !zeros.is_empty()).then(|| Brick {
+            i0,
+            vals: Vec::new(),
+            patches: Vec::new(),
+            saddles: Vec::new(),
+            open,
+            zeros,
+            thin,
+            tape: searched,
+            untried,
+        });
     }
     let mut center_vals = Vec::new();
-    eval_points(&near, ctx, &centers, &mut center_vals);
-    count(centers.len(), 0, &near);
-    zeros_ran(&center_vals);
-    let open_centres = drawn(tape, ctx, &centers, &mut center_vals, within);
+    let open_centres = samples.drawn(&centers, &mut center_vals);
     if check {
         zeros.extend(open_centres);
     }
 
+    let mut saddles = Vec::new();
     let mut owners: Vec<([i64; 3], u16, usize, usize)> = Vec::new();
+    // Adjacent patches share the same grid edge, bracket, and normal.
+    let mut edge_ids = vec![usize::MAX; 3 * N * N * N];
+    let mut crossings = Vec::new();
     let mut brackets: Vec<(V3, f64, V3, f64)> = Vec::new();
     for ([i, j, k], ins) in &mixed {
         let cell = [i0[0] + *i as i64, i0[1] + *j as i64, i0[2] + *k as i64];
         let corner = |c: usize| vidx(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
-        let fc = |fi: usize| inside(center_vals[face_keys[&face_key(cell, &faces()[fi])]]);
+        let fc = |fi: usize| inside(center_vals[face_at[face_slot(face_key(cell, &faces()[fi]))] as usize]);
         for mask in patches(ins, fc) {
-            let start = brackets.len();
+            let start = crossings.len();
             for (e, &(a, b)) in EDGES.iter().enumerate() {
                 if mask & (1 << e) == 0 {
                     continue;
                 }
+                let axis = (a ^ b).trailing_zeros() as usize;
                 let (a, b) = (corner(a), corner(b));
-                let (pa, va, pb, vb) = (pts[a], vals[a], pts[b], vals[b]);
-                brackets.push(if inside(va) { (pa, va, pb, vb) } else { (pb, vb, pa, va) });
+                let id = &mut edge_ids[3 * a + axis];
+                if *id == usize::MAX {
+                    *id = brackets.len();
+                    let (pa, va, pb, vb) = (pts[a], vals[a], pts[b], vals[b]);
+                    brackets.push(if inside(va) { (pa, va, pb, vb) } else { (pb, vb, pa, va) });
+                }
+                crossings.push(*id);
             }
-            owners.push((cell, mask, start, brackets.len() - start));
+            // A loop visiting a face twice needs at least six crossings.
+            // Save its two arcs on the positive side only, including across bricks.
+            if mask.count_ones() >= 6 {
+                for axis in 0..3 {
+                    let fi = 2 * axis + 1;
+                    let f = &faces()[fi];
+                    if f.covered(mask) {
+                        let edges = f.edges.map(|e| crossings[start + (mask & ((1 << e) - 1)).count_ones() as usize]);
+                        saddles.push((cell, axis, edges, fc(fi) == ins[f.ring[0]]));
+                    }
+                }
+            }
+            owners.push((cell, mask, start, crossings.len() - start));
         }
     }
-    let (cross, steps) = refine_crossings(&near, Some((own, whole)), ctx, &mut brackets);
+    let (cross, steps) = refine_crossings(&samples, &mut brackets);
     if check {
         zeros.extend(steps);
     }
+    let saddles = saddles.into_iter().map(|(cell, axis, edges, matches_zero)| Saddle::new(cell, axis, edges.map(|id| cross[id]), matches_zero)).collect();
     let grads = eval_grads(&near, ctx, &cross);
-    count(brackets.len() * REFINE_STEPS, cross.len(), &near);
+    if let Some(ran) = ran {
+        ran.points.fetch_add(cross.len() * near.work(Pass::Gradient), Relaxed);
+    }
+    let cross: Vec<_> = crossings.iter().map(|&edge| cross[edge]).collect();
+    let grads: Vec<_> = crossings.iter().map(|&edge| grads[edge]).collect();
     let placed: Vec<(V3, V3)> = owners.iter().map(|&(cell, _, s, n)| qef(&cross[s..s + n], &grads[s..s + n], grid.pos(cell), grid.h)).collect();
     let patches = owners.iter().zip(placed).map(|(&(cell, mask, _, _), (v, q))| (cell, mask, v, q)).collect();
     thin.resize(open.len(), 0.0);
-    Some(Brick { i0, vals, patches, open, zeros, thin, tape: searched, untried })
+    Some(Brick { i0, vals, patches, saddles, open, zeros, thin, tape: searched, untried })
 }

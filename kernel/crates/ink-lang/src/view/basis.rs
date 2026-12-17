@@ -1,28 +1,11 @@
 // Residual threshold in ULPs above column-scaled rounding (keeps near-cancelling opposing loads).
 const SPANNED_ULPS: f64 = 16.0;
-const MOVED_SLACK: f64 = 1e-6;
-pub(super) const PROBED: f64 = 1.0 + 2.0 * MOVED_SLACK;
 
 fn max_abs(r: &[f64]) -> f64 {
     r.iter().map(|x| x.abs()).fold(0.0, f64::max)
 }
 
-pub(super) fn probe_step(largest_load: f64, rate: &[f64]) -> Option<Option<f64>> {
-    let most = max_abs(rate);
-    let by = if largest_load > 0.0 { largest_load } else { 1.0 } / most;
-    (most > 0.0).then_some(by.is_finite().then_some(by))
-}
-
-pub(super) fn moved_along(first: &[f64], loads: &[f64], rate: &[f64], step: f64) -> bool {
-    step != 0.0
-        && step.is_finite()
-        && loads.iter().zip(first).zip(rate).all(|((l, f), r)| {
-            let want = step * r;
-            want.is_finite() && (*r == 0.0 || want != 0.0) && ((l - f) - want).abs() <= want.abs() * MOVED_SLACK
-        })
-}
-
-pub(super) fn spanning(rows: &[&[f64]], one: bool) -> (Vec<usize>, Vec<Vec<f64>>) {
+fn propose(rows: &[&[f64]], one: bool) -> (Vec<usize>, Vec<Vec<f64>>) {
     let n = rows.first().map_or(0, |r| r.len());
     let most: Vec<f64> = (0..n).map(|j| rows.iter().map(|r| r[j].abs()).fold(0.0, f64::max)).collect();
     let mut left: Vec<Vec<f64>> = rows.iter().map(|r| (0..n).filter(|&j| most[j] > 0.0).map(|j| r[j] / most[j]).chain(one.then_some(1.0)).collect()).collect();
@@ -76,22 +59,77 @@ pub(super) fn spanning(rows: &[&[f64]], one: bool) -> (Vec<usize>, Vec<Vec<f64>>
     (picked, weights)
 }
 
+pub(super) struct Basis {
+    pub picked: Vec<usize>,
+    pub weights: Vec<Vec<f64>>,
+    /// Independent errors in original load units, to pay for with unit-load solves.
+    pub residuals: Vec<Vec<(usize, f64)>>,
+}
+
+/// Certify the proposed weights componentwise. A small residual relative to
+/// the applied forces can be the entire net force. Where no load band can
+/// account for it, solve that moment directly.
+pub(super) fn basis(rows: &[&[f64]], one: bool, can_bound: impl Fn(usize) -> bool) -> Basis {
+    use ink_core::interval::{I, add_o, mag, mul_o, sub_o};
+    let (mut picked, mut weights) = propose(rows, one);
+    let count = picked.len();
+    let mut residuals = vec![Vec::new(); rows.len()];
+    for (i, w) in weights.iter_mut().enumerate() {
+        let own = picked.iter().position(|&p| rows[p] == rows[i]);
+        if own.is_none() {
+            let reconstruct = |value: &dyn Fn(usize) -> f64| {
+                picked[..count].iter().zip(w.iter()).fold(I::point(0.0), |sum, (&p, &weight)| add_o(sum, mul_o(I::point(weight), I::point(value(p)))))
+            };
+            if !one || reconstruct(&|_| 1.0) == I::point(1.0) {
+                let differences: Vec<_> = rows[i]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &v)| {
+                        let error = mag(sub_o(I::point(v), reconstruct(&|p| rows[p][j])));
+                        (error != 0.0).then_some((j, error))
+                    })
+                    .collect();
+                if differences.is_empty() || (!one && can_bound(i) && differences.iter().all(|(_, d)| d.is_finite())) {
+                    residuals[i] = differences;
+                    continue;
+                }
+            }
+        }
+        let k = own.unwrap_or_else(|| {
+            picked.push(i);
+            picked.len() - 1
+        });
+        w.clear();
+        w.resize(k + 1, 0.0);
+        w[k] = 1.0;
+    }
+    for w in &mut weights {
+        w.resize(picked.len(), 0.0);
+    }
+    Basis { picked, weights, residuals }
+}
+
+pub(super) fn spanning(rows: &[&[f64]], one: bool) -> (Vec<usize>, Vec<Vec<f64>>) {
+    let b = basis(rows, one, |_| false);
+    (b.picked, b.weights)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{moved_along, probe_step, spanning};
+    use super::spanning;
 
     fn check(rows: &[Vec<f64>], one: bool, want: usize) {
         let refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+        let (directions, _) = super::propose(&refs, one);
+        assert_eq!(directions.len(), want, "{directions:?}");
         let (picked, weights) = spanning(&refs, one);
-        assert_eq!(picked.len(), want, "{picked:?}");
         for (r, w) in rows.iter().zip(&weights) {
             for j in 0..r.len() {
                 let sum: f64 = picked.iter().zip(w).map(|(&p, w)| w * rows[p][j]).sum();
-                let most = rows.iter().map(|r| r[j].abs()).fold(0.0, f64::max);
-                assert!((sum - r[j]).abs() <= 1e-8 * most, "row {r:?} column {j}: {sum}");
+                assert_eq!(sum, r[j], "row {r:?} column {j}");
             }
             if one {
-                assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-8, "{w:?}");
+                assert_eq!(w.iter().sum::<f64>(), 1.0, "{w:?}");
             }
         }
     }
@@ -141,20 +179,9 @@ mod tests {
     }
 
     #[test]
-    fn a_step_lost_in_one_load_refuses_the_probe() {
-        let (g, rate) = (10.0, [1e7, 1.0]);
-        let first = [0.0, 1e18];
-        assert!(!moved_along(&first, &[1e7 * g, (1e18 + g) - 1e18 + 1e18], &rate, g));
-        let first = [0.0, 1e3];
-        assert!(moved_along(&first, &[1e7 * g, 1e3 + g], &rate, g));
-        assert!(!moved_along(&[1.0, 2.0], &[1.0 + g, 2.0 + 1e-9], &[1.0, 0.0], g));
-        assert!(!moved_along(&[0.0, 2.0], &[1e-200, 2.0], &[1.0, 1e-300], 1e-200));
-    }
-
-    #[test]
-    fn a_step_that_overflows_is_refused() {
-        assert_eq!(probe_step(1e300, &[1e-300, 0.0]), Some(None));
-        assert_eq!(probe_step(0.0, &[0.0, 0.0]), None);
-        assert_eq!(probe_step(10.0, &[2.0, -5.0]), Some(Some(2.0)));
+    fn affine_basis_keeps_a_unit_difference_in_large_opposing_loads() {
+        let f = 2f64.powi(50);
+        let (picked, _) = spanning(&[&[f, f], &[f, f - 1.0]], true);
+        assert_eq!(picked.len(), 2);
     }
 }

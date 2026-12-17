@@ -10,6 +10,62 @@ pub struct Reach {
     pub stopped: bool,
 }
 
+/// Prove that the nonpositive set is a product of bounded axis intervals.
+/// An enclosing box alone would silently fill holes and reliefs.
+pub fn axis_box<const N: usize>(g: &Graph, ctx: &Ctx, root: NodeId) -> Option<[[f64; 2]; N]> {
+    // Intersect axis half-planes, including the abs slabs of rect-2d.
+    // Each item asks for sign * field <= limit.
+    use crate::graph::Node;
+    let scalar = |id| fixed_number(g, ctx, id);
+    let mut bounds = [[f64::NEG_INFINITY, f64::INFINITY]; N];
+    let mut stack = vec![(root, 1., 0.)];
+    let mut remaining = 128;
+    while let Some((id, sign, limit)) = stack.pop() {
+        remaining -= 1;
+        if remaining == 0 {
+            return None;
+        }
+        match g.nodes[id as usize] {
+            Node::Lipschitz(a, ..) | Node::Tag(_, a) => stack.push((a, sign, limit)),
+            Node::Bin(BinOp::Max | BinOp::Emax, a, b) if sign > 0. && limit == 0. => stack.extend([(a, sign, limit), (b, sign, limit)]),
+            Node::Un(UnOp::Neg, a) => stack.push((a, -sign, limit)),
+            Node::Un(UnOp::Abs, a) if sign > 0. => stack.extend([(a, 1., limit), (a, -1., limit)]),
+            Node::Bin(BinOp::Sub, a, b) => {
+                if let Some(c) = scalar(b) {
+                    stack.push((a, sign, limit + sign * c));
+                } else {
+                    stack.push((b, -sign, limit - sign * scalar(a)?));
+                }
+            }
+            Node::Bin(BinOp::Add, a, b) => {
+                if let Some(c) = scalar(b) {
+                    stack.push((a, sign, limit - sign * c));
+                } else {
+                    stack.push((b, sign, limit - sign * scalar(a)?));
+                }
+            }
+            Node::Var(v) => {
+                let [lo, hi] = bounds.get_mut(v.axis()?)?;
+                if sign > 0. {
+                    *hi = hi.min(limit);
+                } else {
+                    *lo = lo.max(-limit);
+                }
+            }
+            _ => return None,
+        }
+    }
+    bounds.iter().all(|[a, b]| a < b && (b - a).is_finite()).then_some(bounds)
+}
+
+pub(crate) fn fixed_number(g: &Graph, ctx: &Ctx, id: NodeId) -> Option<f64> {
+    if !g.fixed_scalar(id) {
+        return None;
+    }
+    let x = g.as_const(id).unwrap_or_else(|| crate::eval_point(&crate::Tape::new(g, id), ctx, [0.; 3]));
+    x.is_finite().then_some(x)
+}
+
 impl Reach {
     pub fn require_whole(&self, target: &str) -> Result<(), InkError> {
         self.check_stopped(target)?;
@@ -103,33 +159,53 @@ pub fn plane_reach(g: &ink_core::graph::Graph, window: (V3, V3), slab: NodeId, c
 
 const REACH_PIECES: u32 = 6;
 
+fn reads_t(tape: &Tape) -> bool {
+    tape.ssa.iter().any(|i| matches!(i.op, ink_core::tape::Op::Var(Var::T)))
+}
+
 fn extent_in_pieces(tape: &std::sync::Arc<Tape>, ctx: &Ctx, window: (V3, V3), depth: u32, limit: Limit) -> Extent {
     if limit.reached() {
         return Extent::Stopped;
     }
-    let ks: Vec<u32> = ctx
-        .p_spans
-        .iter()
-        .filter(|s| !s.derived && s.span.0 < s.span.1 && tape.ssa.iter().any(|i| matches!(i.op, ink_core::tape::Op::Var(Var::Param(k)) if k == s.k)))
-        .map(|s| s.k)
-        .collect();
-    let Some(&k) = ks.iter().max_by(|&&a, &&b| {
-        let w = |k: u32| ctx.p_spans.get(k).map_or(0.0, |s| s.1 - s.0);
-        w(a).total_cmp(&w(b))
-    }) else {
-        return Extent::Unbounded;
-    };
     if depth == 0 {
         return Extent::Unbounded;
     }
-    let (lo, hi) = ctx.p_spans.get(k).expect("a ranged param");
+    enum Split {
+        Param(u32, (f64, f64)),
+        Time((f64, f64)),
+    }
+    let best_param = ctx
+        .p_spans
+        .iter()
+        .filter(|s| !s.derived && s.span.0 < s.span.1 && tape.ssa.iter().any(|i| matches!(i.op, ink_core::tape::Op::Var(Var::Param(k)) if k == s.k)))
+        .max_by(|a, b| (a.span.1 - a.span.0).total_cmp(&(b.span.1 - b.span.0)))
+        .map(|s| (s.k, s.span));
+    let t_split = ctx.t_span.filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo < hi && reads_t(tape));
+    let split = match (best_param, t_split) {
+        (Some((k, ps)), Some(ts)) => {
+            if (ts.1 - ts.0) > (ps.1 - ps.0) {
+                Split::Time(ts)
+            } else {
+                Split::Param(k, ps)
+            }
+        }
+        (Some((k, ps)), None) => Split::Param(k, ps),
+        (None, Some(ts)) => Split::Time(ts),
+        (None, None) => return Extent::Unbounded,
+    };
+    let (lo, hi) = match split {
+        Split::Param(_, span) | Split::Time(span) => span,
+    };
     let m = ink_core::eval::span_mid((lo, hi));
     if !(lo < m && m < hi) {
         return Extent::Unbounded;
     }
     let mut out = Extent::Empty;
     for half in [(lo, m), (m, hi)] {
-        let c = ctx.with_param(k, half);
+        let c = match split {
+            Split::Param(k, _) => ctx.with_param(k, half),
+            Split::Time(_) => Ctx { t: ink_core::eval::span_mid(half), t_span: Some(half), ..ctx.clone() },
+        };
         let e = match crate::query::extent_with_limit(tape, &c, window, limit) {
             Extent::Unbounded => extent_in_pieces(tape, &c, window, depth - 1, limit),
             e => e,
@@ -151,9 +227,16 @@ fn extent_in_pieces(tape: &std::sync::Arc<Tape>, ctx: &Ctx, window: (V3, V3), de
 fn finest_piece_extent(tape: &std::sync::Arc<Tape>, ctx: &Ctx, window: (V3, V3), depth: u32, limit: Limit) -> Extent {
     let mut c = ctx.clone();
     let mut any = false;
+    let scale = 2f64.powi(-(depth as i32));
     for s in ctx.p_spans.iter().filter(|s| !s.derived && s.span.0 < s.span.1 && tape.ssa.iter().any(|i| matches!(i.op, ink_core::tape::Op::Var(Var::Param(k)) if k == s.k))) {
         let (lo, hi) = s.span;
-        c = c.with_param(s.k, (lo, lo + (hi - lo) * 2f64.powi(-(depth as i32))));
+        c = c.with_param(s.k, (lo, lo + (hi - lo) * scale));
+        any = true;
+    }
+    if let Some((lo, hi)) = ctx.t_span.filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo < hi && reads_t(tape)) {
+        let half = (lo, lo + (hi - lo) * scale);
+        c.t = ink_core::eval::span_mid(half);
+        c.t_span = Some(half);
         any = true;
     }
     if any { crate::query::extent_with_limit(tape, &c, window, limit) } else { Extent::Unbounded }

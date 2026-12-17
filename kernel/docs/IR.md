@@ -109,6 +109,14 @@ A wrong placement passes check, so claim where each part must be
 overlap, at rest or moving) and `mesh --out FILE.stl` (or .3mf, .glb). A parts catalog,
 installed apart from ink, adds parts: `(import "parts/FAMILY/NAME.ink" as
 b)` names its bodies `b.NAME` and its record `b.spec` (Top-level forms: Libraries).
+Point `INK_PATH` at the directory that holds the catalog's `parts/`, not
+at `parts/` itself, then load a model that imports one of its parts:
+
+<!-- not run: it needs a parts catalog, which ink does not ship -->
+```sh
+export INK_PATH=/path/to/catalog   # the directory holding parts/
+ink check model.ink --load         # its "parts/..." imports now resolve
+```
 
 ## Units
 
@@ -295,6 +303,28 @@ inertia      g*mm2 kg*m2 lb*in2
   param's, wherever the param goes: checked against its default's quantity
   and every form that uses it, at every value a run tries. `--points` and
   `--rays` are mm.
+
+Worked imperial example — native length and angle units flow directly through
+user-defined helpers, `std` geometry and motion drives with no `(inch ...)`
+conversion wrappers:
+
+```lisp
+(import "std")
+(t-span 0 1s)
+(def width 10.5in) (def thick 0.5in) (def pitch-r 0.75in)
+(fn bracket (w th) (subtract (box-bounds 0 w (- th) th 0 2in) (rod-z 0.1in -1in 3in (* 0.5 w) 0)))
+(body arm (shape (bracket width thick)) (attr material "aluminum-6061") (frame tip (face-at +z width 0 2in)))
+(body drum (shape (schematic-pulley pitch-r 0.5in)) (attr material "steel"))
+(def spin (* 90deg/s t))
+(assembly root
+  (instance d drum (at +x) (turn z spin))
+  (instance a arm (at (move 0 2in 0)) (slide z (* pitch-r (/ spin 1rad)))))
+(require reach (value (nth (get (frame-of root/a tip) "origin") 2) >= 2in))
+```
+
+Notice `(* pitch-r (/ spin 1rad))`: dividing the angle `spin` by `1rad` gives a
+pure number (radians), so multiplying by `pitch-r` (`0.75in`) yields a length
+directly accepted by `(slide z ...)`.
 
 Answers are in the same units and don't name them: areas are mm²,
 volumes mm³, inertia g mm², angles deg, and a joint's values deg (a turn)
@@ -483,7 +513,13 @@ derivative on the branch its value took, by the chain rule, and agree bit
 for bit. At an exact tie (`min` or `max` of equal values, `abs` at 0) a
 derivative is the average of both sides. `select`'s is its branch's,
 `floor`'s 0. Proofs bound a derivative over a region by its
-formula's range (Resolution: where a slope switches branch).
+formula's range (Resolution: where a slope switches branch). That formula
+is each branch's own slope, and says nothing of a jump between branches: a
+`select` stepping 80 mm reads 0 either side. So a claim that bounds
+`(diff f p)` over a range of the param `p` is not settled where `f` may
+jump within the range (a `select`'s branches parting, a `floor` stepping,
+or a switch ink cannot place, as one two ranged params set together);
+branches that meet, and a range clear of the switch, are bounded as ever.
 
 ## Values
 
@@ -493,11 +529,14 @@ formula's range (Resolution: where a slope switches branch).
   an error (write a path with `/`).
 - **vec**: `(vec a b ...)` of any values; `(nth v i)` picks one.
 - **data**: `(data ...)`, opaque structured data kept verbatim as JSON
-  (symbols become strings, lists arrays).
+  (symbols become strings, lists arrays); `(data KEY VALUE ...)`, bare-name
+  keys, is a record of the values (constants, strings, vecs, records), read
+  by `get`.
 - **frame**: a rigid placement, an origin and unit x, y, z axes. A point,
   an axis (its z line) and a plane (its xy plane) are all frames.
   - `(at step ...)` builds one. Steps: `(move dx dy dz)`, `(rot-x deg)`,
-    `(rot-y deg)`, `(rot-z deg)`, `(rot ax ay az deg)`, or any frame.
+    `(rot-y deg)`, `(rot-z deg)`, `(rot ax ay az deg)`, `(mirror-x)`,
+    `(mirror-y)`, `(mirror-z)`, or any frame.
     `(at)` is the identity. Steps may read params, t and local names, never
     x, y or z. Each moves what is placed about the outer axes and origin,
     first step first. `(at (rot-x -90) (move 0 6 20))` turns a part, then
@@ -506,7 +545,11 @@ formula's range (Resolution: where a slope switches branch).
     So turn first, then move, unless the turn should carry the offset (a
     bolt circle: `(at (move 20 0 0) (rot-z 60))`). Likewise `(at (move 0 0
     5) F)` is 5 mm along F's own z; `(at F (move 0 0 5))` is F moved along
-    the outer z.
+    the outer z. `(mirror-x)`, `(mirror-y)` and `(mirror-z)` reflect an
+    instance or subassembly across that plane (`(instance left right-sub
+    (at (mirror-x)))`), carrying its shapes, frames and contact zones;
+    use std's `(right-handed F)` when mounting an un-mirrored catalog part
+    onto a reflected frame.
   - `(axes (origin ox oy oz) (x xx xy xz) (z zx zy zz))` writes one by its
     origin and directions, in any order, as `ink check` prints it. z keeps
     its direction (a face's normal). x is made square to it (x along z is
@@ -516,8 +559,11 @@ formula's range (Resolution: where a slope switches branch).
   - Convention: a frame where parts touch sits on the touching face, z out
     of the part. x is the part's reference direction (a bolt pattern, a
     rail), as its family states.
-  - `(frame-of PATH [NAME])`: frame NAME of the body or assembly PATH ends
-    at, placed (Assemblies). Without NAME, PATH's placement.
+  - `(frame-of PATH [NAME] [STEP ...])`: frame NAME of the body or assembly
+    PATH ends at, placed (Assemblies); without NAME, PATH's placement. Any
+    trailing `at` steps apply in that frame's local coordinates, so
+    `(frame-of part anchor (rot-z 90) (move 0 0 5))` is equivalent to
+    `(at (rot-z 90) (move 0 0 5) (frame-of part anchor))`.
   - `(attr-of PATH NAME)`: attribute NAME of the body PATH ends at, as
     written, read at load time (a catalog part's record: `(attr-of
     root/screw spec)`).
@@ -538,7 +584,7 @@ builds it is small and functional:
 
 ```
 (vec a b ...)                  a list of any values (Values)
-(data ...)                     structured data kept as JSON (Values)
+(data ...)                     structured data kept as JSON; (data KEY VALUE ...) a record (Values)
 (material NAME)                a material's record: its properties and their evidence (Bodies)
 (lambda (a b) body)            function value; captures local names; (lambda (a rest ...) body)
                                takes the arguments after a as the vec rest
@@ -858,26 +904,32 @@ can be set), or is asked at worst cases the file names (Cases).
 
 ### Cases
 
-`(cases v ...)` after a param's default (a number param's numbers, a
-text param's texts) names other values `ink require` asks every claim at:
-a count or a variant read while the file loads, the widest name a sign
-takes. A claim holds where it holds at the param's value and at every
-case, each param at its value or a case (every combination, at most
-256), fails where it fails at one, else is unknown. Its row is its
-answer at the values, its `status` and `accuracy` the worst of all, and
-`cases` each case's answer, `case` the values there; each case is its
-expression's value there, every param set (one may read another); the
-answer lists the combinations asked (`cases`), and those not, where a
-text param does not allow the text it takes there, its default too
-(`cases_not_allowed`), and those not loaded before the call's time
-limit (`cases_not_loaded`: every claim unknown there). Cases go on
-params every combination declares, as many at each (their values may
-differ): on one a `for` over a param makes at some alone, they are
-refused (it takes its value there), as are cases a combination declares
-more or fewer of; a claim made at some alone is reported of those
-(`at_values` false). A param
-`--param` sets is asked at that value alone. Cases are values checked, not a proof over the values between
-them: a range a proof covers is a tolerance or a `(ranged lo hi)`.
+Add `(cases v ...)` to a numeric or text parameter to have `ink require`
+check alternatives such as peg counts or sign text. It tries every
+combination of the given values and alternatives, up to 256 combinations
+besides the given inputs. Each case can read other parameters. Setting
+a parameter with `--param` fixes it for the run. For a continuous range
+use a tolerance or `(ranged lo hi)`.
+
+A requirement applies wherever the file declares it, including a rating
+introduced in an alternative. One failure suffices.
+A pass needs every applicable case to pass. Otherwise the answer is unknown.
+`--name` selects declarations at the given inputs. Without a selection the
+report also includes requirements declared only in alternatives
+(`at_values` is false). Each row's `covers` counts distinct values where the
+requirement applied. A count of 1 can cover every applicable case.
+The text `"one value"` means only one value of a range was checked.
+The row gives the worst `status` and `accuracy`, and
+`cases` lists individual answers with their overrides in `case`. If the
+selected failure has a different expression, its `claim` follows the
+failure and `at_values_result` keeps the original answer.
+
+The report lists combinations checked in `cases`, invalid text combinations
+in `cases_not_allowed` and combinations that timed out before loading in
+`cases_not_loaded`. Unloaded cases leave every requirement unknown there.
+Each parameter with alternatives must exist in every combination and
+declare the same number of alternatives. Their values can vary. If two
+cases read different revisions of the same file, the run returns an error.
 
 ```lisp
 (import "std")
@@ -914,6 +966,32 @@ published `(attr mass 199g)` in place of a density, and an assembly the
 published mass of the bodies it places (Assemblies). A body with none of
 these has no mass: `ink mass` says so, and a claim reading its `(attr
 density)` is an error naming it.
+
+**Making and buying.** Tools that list what to make and buy (ink.build's
+`ink bom` and `ink buy`) read the attributes below, beside `material` and
+`mass`; ink's own checks ignore them. A part to make names its material
+and process (`process`: `"cnc"`, `"turn"`, `"laser"`, `"sheet-metal"` or
+`"3d-print"`).
+A bought part drawn as its envelope says so, and where to buy it: an
+unknown vendor or SKU is listed as unknown, never guessed. A body tagged
+`(attr role "reference")` stays in the model and its checks, and out of
+the lists.
+
+```lisp
+(import "std")
+(body deck                                ; made
+  (shape (box 80 40 6))
+  (attr material "aluminum-6061")
+  (attr process "cnc"))
+(body belt                                ; bought, as its envelope
+  (shape (box 680 6 1.4))
+  (attr process "buy")
+  (attr supplier "VENDOR")                ; the seller, as its catalog names it
+  (attr sku "VENDOR-SKU")                 ; the seller's part number
+  (attr manufacturer "MAKER")
+  (attr mpn "MAKER-PART-NUMBER")
+  (attr mass 12g))
+```
 
 Material names resolve to the grades and conditions in `std/materials.ink`;
 accepted legacy aliases are listed in `std/README.md`. `(material NAME)`
@@ -974,8 +1052,10 @@ arguments, and their `frame-of` paths start from the top level. See
   (instance NAME CHILD WHERE [CFRAME] [MOTION] [(limits LO HI)] [(speed-limits LO HI)] [CLAUSE ...])  ; CLAUSE: a package's
   (instance NAME (CHILD ARG ...) ...)         ; a body or an assembly given arguments
   (frame FNAME F)                             ; a frame, in this assembly's coordinates
-  (contact A B ZONE)                          ; overlap of A and B inside ZONE is intended
+  (contact A B ZONE)                          ; overlap of A and B inside ZONE (in A's local frame) is intended
   (relate A B KIND)                           ; what A and B are to each other: a zone, claims, data
+  (bolt-pattern NAME FRAMES-OR-STACK (bolt B [CF]) [(nut N [GRIP [PITCH]] [CF])] [(nylock [M])] [(contact [T] Z)])
+  (drive NAME MEMBER STATION ... OPTION ...)   ; one belt, chain or cable drive: its body, its runs' couplings, its wheels' turns, its claims
   (attr mass 280g))                           ; the published mass of the bodies it places
 ```
 
@@ -993,6 +1073,253 @@ own axes line up with WHERE: `(instance n c (at (rot-z 90) (move 10 0
 names a frame the child declares, met face to face with WHERE, exactly:
 origin on origin, z opposite z, x along x. An assembly exports a frame by
 declaring one, usually `(frame tip (frame-of l2 tip))`.
+
+**Bolt patterns.** `(bolt-pattern NAME FRAMES-OR-STACK (bolt BOLT [CFRAME])
+[(nut NUT [GRIP [PITCH]] [CFRAME])] [(nylock [MARGIN])] [(contact [TARGET]
+ZONE)])` expands a list of bolt-head face frames — or a `std`
+`(fastener-stack frames grip hole-r [pitch [depth]])` — into `NAME-bolt-0` ..
+`NAME-bolt-k` (mated via `CFRAME`, defaulting to `seat` when declared),
+optional properly flipped in-phase `NAME-nut-0` .. `NAME-nut-k` at distance
+`GRIP` along each bolt's shank, and per-fastener contact zones. A `PITCH`
+not written (nor given the stack) is the catalog nut's or bolt's record's
+(`dimensions` `pitch` or `p`), so a catalog pair's threads mesh in phase; a
+nut and bolt of different pitches, or a stack's pitch not theirs, is an
+error. When a nut
+body tags `nylon-insert` (all catalog nylock nuts), `(bolt-pattern ...)`
+automatically attaches the `nylock-zone` contact (`margin` default `0.1 mm`)
+between each nut and bolt unless an explicit `(nylock [MARGIN])` or
+`(contact ...)` is given.
+
+#### Drives
+
+`(drive NAME MEMBER STATION ... OPTION ...)` is one whole drive by a
+belt, a roller chain or a cable, written once, after the wheels it runs
+round. Its stations are instances already placed, in the order the member
+meets them: their frames give its path, so no centre, wrap or phase is
+typed twice. MEMBER says which:
+
+- `(timing-belt PROFILE WIDTH)`, a synchronous belt on pulleys;
+- `(chain STANDARD)`, a roller chain on sprockets;
+- `(cable DIAMETER ROPE)` (or `tendon`), a wire rope or cord on sheaves
+  and capstans, whose axes need not be parallel.
+
+A belt and a chain run in one plane, every wheel square to it. Never draw
+any of them as a slab, a ring or a tube laid where it should run: the
+drive makes the body and proves it fits.
+
+##### A timing belt
+
+```lisp fragment
+(drive belt (timing-belt gt2-2mm 6)             ; MEMBER: a belt profile and its width
+  (pulley motor-pulley 20)                      ; a toothed wheel and its teeth
+  (pulley driven 60)
+  (idler tensioner 8)                           ; a smooth wheel of radius 8 on the belt's back
+  (teeth 140)                                   ; the loop bought: it must close on them
+  (tension 15lbf 0.95)                          ; each run a coupling at this tension, this efficient
+  (attr density 1.31g/cm3) (attr sku "..."))    ; the belt body's attributes
+```
+
+From it come:
+
+- **the belt**, a body placed as the instance NAME: its shape, and
+  `(attr carried ...)`, the same profile along the same path, for what
+  bends one mesh along it (Paths and power transmission);
+- **a coupling a run**, `(relate A B (belt-span ...))` from each station
+  to the next at the tension given, the runs' ends the exact tangent
+  points (with `(tension ...)`; an ink with no dynamics package refuses
+  couplings, as it does a written one);
+- **each free wheel's turn**: a wheel the design leaves still is turned
+  with the belt, as `(turn z ...)` would, so place what rides it (a shaft
+  in a pulley) below the drive, on `(frame-of WHEEL)`;
+- **its claims**, `drive:ASSEMBLY/NAME/...`: `closure` (a loop's path is
+  its teeth's length, an open belt's its `(length MM)`, within `(fit MM)`,
+  0.01 mm unless given; its answer gives `path`, `belt` and their `gap`), `mesh-PATH` for each pulley the design turns
+  itself (a motor's pulley on its shaft: its teeth stay in the belt's
+  over the whole motion, so a carriage written to travel wrongly fails),
+  `in-plane-PATH` (a pulley's origin within half the belt's width of its
+  plane) and `clamp-PATH` (a loop's clamp stays on its run);
+- `(attr drive ...)` on the belt's body: the solved drive as data (its
+  stations, runs, length and plane).
+
+Stations: `(pulley PATH TEETH)`, a toothed wheel, read where the belt
+runs: a rim without TEETH lands at the belt's pitch (a slab, a wrong
+count) is an error; `(idler PATH RADIUS)`, a smooth wheel on the belt's
+back; `(clamp PATH POINT)`, the belt held on PATH at POINT, a frame of
+PATH's or `(vec x y z)` in its coordinates. A wheel turns about its
+frame's z. An open belt runs from a clamp to a clamp and states
+`(length MM)`; any other is a loop and states `(teeth N)`, a positive whole number.
+A parameterized count gets its own requirement, independent of the fit
+allowance. The count cannot read time. One clamp may hold the loop
+(a carriage on a strand), whose material then follows the clamp. A free loop circulates by `(advance MM)`, which may read t. Its
+teeth start where the first pulley the design turns puts them, or at
+`(phase MM)`.
+
+What stays the design's to write:
+
+- **The belt's motion.** A motor turns its pulley; a free loop follows
+  only by `(advance MM)`, the same coordinate times the pulley's pitch
+  radius a radian: `(advance (* (sync-pitch-r 2 20) (deg->rad a)))` for a
+  motor at `a` degrees. Without it `mesh-PATH` fails by the slip it
+  finds. Pass the stage one coordinate, not an angle and an advance in
+  step: `ink effort` refuses a coupling whose two ends move by different
+  arguments.
+- **Where the loop closes.** `closure` reports `gap = path - belt`, its
+  path round the stations as placed less the belt's own length. Two
+  pulleys close at `(sync-belt-center-distance PITCH TA TB TEETH)`; with
+  an idler, solve the one position left free from `(path-length
+  (belt-loop-path CIRCLES))` (CIRCLES as `ink std --section
+  belt-loop-path` gives them) and state the number found by its digits:
+  a claim reading the iteration itself, or a centre that is a `param`,
+  is not settled.
+- **The mesh as contact.** `(drive ...)` declares the mesh contact band
+  for each wheel it runs on (a pulley's tooth zone, an idler's drum face,
+  a sprocket's tooth ring) from the belt profile or chain standard, so
+  `ink interfere` proves valid meshing clear over the motion while still
+  catching flange or hub collisions outside the band and wrong ratios or
+  phases via `mesh-PATH`. A custom `(contact WHEEL MEMBER ZONE)` written
+  by hand still unions with the drive's band.
+- **What rides a wheel.** A wheel the drive turns stands where the
+  belt's teeth put it, so a part placed on `(frame-of WHEEL)` takes that
+  angle too: read it (`ink inspect FILE --targets root/WHEEL --frames
+  --world --pose 0`) and clock the part against it.
+- **What is bought.** The belt's `(attr sku ...)` is not read against
+  `(teeth N)`: check the loop ordered is the loop drawn.
+
+##### A roller chain
+
+```lisp fragment
+(drive chain (chain ANSI-25)                    ; MEMBER: a chain standard
+  (sprocket motor-sprocket 16)                  ; a sprocket and its teeth
+  (sprocket driven 32)
+  (sprocket tensioner 13 idler)                 ; one that passes no power; (... back) on the chain's back
+  (links 54)                                    ; the loop bought: it must close on them
+  (tension 0N 0.98)                             ; each run a coupling: slack side none, 98% efficient
+  (connecting-link master.part)                 ; the link that closes it, as a part on the chain
+  (attr sku "WCP-0764"))
+```
+
+STANDARD is a chain standard's record: std's `ANSI-25`, `ANSI-35`,
+`ANSI-40`, `ANSI-50`, `ANSI-60` (ASME B29.1) and `ISO-04B` to `ISO-10B`
+(ISO 606), or a catalog's (`(ch.chain-size "25")`). From the drive come:
+
+- **the chain**, a body placed as the instance NAME: every link drawn,
+  inner and pin links in turn, plates, pins, bushes and rollers, each
+  rigid, a chord of the pitch polygon round a sprocket (pitch radius
+  `p / (2 sin (180 / N))`). Its mass is its standard's a metre unless the
+  drive gives `(attr mass ...)` or a density;
+- **a coupling a run** with `(tension T0 MORE ...)`, `(relate A B
+  (chain-span ...))` on the chain's mean line, where a sprocket of N
+  teeth passes N pitches a turn: the ratio of two sprockets is their
+  teeth's, exactly. T0 is `0N` for a chain hung slack (the tight side
+  carries the load) or `(held T0)` under a sprung tensioner; a chain
+  drive is about 98% efficient (Renold);
+- **each free wheel's turn**, as a belt's;
+- **its claims**: `closure` (the loop round its sprockets is its links
+  long, within `(fit MM)`, 0.01 mm unless given; `(slack MM)` lets it be
+  that much shorter, a chain hung slack on fixed centres), `mesh-PATH`
+  (a sprocket the design turns keeps its gaps under the chain's pins),
+  `wrap-PATH` (a sprocket that passes power holds 120 degrees of chain or
+  more, Tsubaki's and Martin's minimum) and `in-plane-PATH` (its teeth
+  between the chain's inner plates). A wheel with a moving axis also
+  claims `axis-PATH` (it stays square to the drive plane);
+- **what is bought**, on the body: `links` (one short of the loop, which
+  a connecting link closes), `process "buy"` and a `description` saying
+  both, unless given; `(connecting-link PART)` places that link, a part
+  from the catalog, on the chain as the instance NAME-connecting-link.
+
+It is refused when the model loads if: a sprocket's rim, read on its
+pitch circle where the chain runs, has not TEETH gaps a pitch apart (a
+slab, a disc, a wrong count, another pitch's sprocket); its gaps are
+narrower than the chain's rollers (another standard's sprocket of the
+same pitch); a sprocket has fewer than 7 teeth (the fewest cut: Martin);
+the links are not a whole, even number (an odd loop needs an offset
+link, which is not drawn). A centre distance that does not close on
+whole links fails `closure`: move a sprocket to
+`(roller-chain-center-distance STANDARD ta tb links)`, or add an idler
+sprocket where it takes up the difference. Makers advise 17 teeth or more
+on the small sprocket at speed, and centres 30 to 50 pitches apart.
+
+Stations: `(sprocket PATH TEETH)`, inside the loop; `(sprocket PATH TEETH
+idler)`, one that passes no power (its wrap is not claimed); `(sprocket
+PATH TEETH back)`, an idler on the chain's back, outside the loop;
+`(idler PATH RADIUS)`, a smooth roller on the plates' edges, outside. A
+sprocket's tooth plane is its frame's z = 0, as the catalog's are.
+`(roller-sprocket-2d STANDARD TEETH)` is a sprocket's teeth for a body of
+the design's own.
+
+##### A cable or tendon
+
+```lisp fragment
+(drive tendon (cable 0.6 wire-rope-7x19)        ; MEMBER: its diameter and what rope it is
+  (anchor drum (vec 0 9 0))                     ; an end, fixed on drum at that point of it
+  (capstan drum 9)                              ; a wheel that grips it, tread radius 9, wrapped counter-clockwise
+  (sheave idler -8)                             ; a free wheel, wrapped clockwise about its own z
+  (fairlead guide eye 3)                        ; a fixed guide it turns round at its frame eye, radius 3
+  (anchor link tip)                             ; the other end, at link's frame tip
+  (tension 20N 0.97)                            ; each run a coupling at this tension
+  (attr density 7.85g/cm3))
+```
+
+A cable runs from wheel to wheel in space: each wheel turns about its own
+frame's z, in its own plane, and the planes need not be parallel (a
+tendon over the joints of an arm, a wrist, a gimbal). ROPE is a record of
+what it may be bent round, std's `wire-rope-7x19`, `wire-rope-7x7`,
+`wire-rope-7x49` and `braided-rope` (Dyneema and other braids), or the
+design's own from its maker's sheet: `(data name "..." min-sheave-ratio 25
+max-fleet-angle 4)`. From the drive come:
+
+- **the cable**, a body placed as the instance NAME: a round section
+  swept along its path, straight between the wheels and tangent to each
+  where it leaves and meets it, wrapped round each from the one point to
+  the other; and `(attr carried ...)`, the same along the same path;
+- **a coupling a run** with `(tension T0 MORE ...)`, `(relate A B
+  (cable-span ...))`: a line that pulls and never pushes. Two tendons
+  pulling one joint against each other are two drives, each at the
+  tension it is installed at;
+- **each sheave's turn**: a sheave that is an instance of this assembly
+  with no joint of its own turns on its mount as the cable passes (place
+  what rides it below the drive). A capstan the design leaves still is
+  turned the same way;
+- **its claims**: `closure` (it keeps its length over the whole motion,
+  within `(fit MM)`: a tendon's joints move as its wraps and runs let
+  them, so a joint written to turn further than its drum winds fails),
+  `bend-PATH` (a wheel's tread diameter over the cable's, D/d, is the
+  rope's `min-sheave-ratio` or more; a fairlead's its
+  `min-surface-ratio` where it has one), `fleet-PATH` (it meets and
+  leaves each wheel within the fleet angle of the wheel's plane, the
+  rope's `max-fleet-angle` or `(fleet DEG)`) and `grip-PATH` (a capstan
+  the design holds or turns does not slip);
+- **what is bought**, on the body: `cut-length-mm`, its routed length,
+  `process "buy"` and a `description` of the rope, its diameter and that
+  length, unless given.
+
+Stations: `(anchor PATH POINT)`, an end fixed on PATH at POINT, a frame
+of PATH's or `(vec x y z)` in its coordinates; `(sheave PATH RADIUS)`, a
+wheel free on its mount; `(capstan PATH RADIUS)`, a wheel that grips the
+cable (a motor's drum, a joint's pulley); `(fairlead PATH POINT RADIUS)`
+(or `eyelet`), a fixed guide: the path's corner at POINT, rounded to
+RADIUS. RADIUS is to the groove's tread, where the cable lies: above 0
+the cable wraps the wheel counter-clockwise about its z, below 0
+clockwise. A wheel's groove is at its origin, square to its z; `(sheave
+PATH RADIUS FRAME)` and `(capstan PATH RADIUS FRAME)` put it at a frame
+of the part instead, so one drum carries a groove for each of two
+tendons. An anchor written beside a wheel of the same PATH ends the
+cable on that wheel: its wrap starts at the anchor's angle and winds on
+or off as the wheel turns (a drum, a joint's pulley the tendon is fixed
+to). With two anchors, first and last, the cable is open and its
+material follows them; with none it is a loop, which circulates by
+`(advance MM)`. `(length MM)` states a positive, fixed cut length. Without it, the length is as
+routed where the model loads.
+
+Between two wheels whose axes are not parallel the tangent is found by
+taking each end's from the other in turn until neither moves; it is
+refused where a point lies inside the circle the cable wraps, or two
+wheels are too near to run between. On a moving run, `tangent-N` checks
+that the last iteration still gives a common tangent. At a fairlead,
+`run-N` checks that rounding the corner leaves room for the straight
+run. Runs are numbered from 1 in station order, including seated ends.
+A cable is not drawn wound more than
+once round a wheel: a wrap is under a turn.
 
 ### Facts and requirements
 
@@ -1069,9 +1396,10 @@ an answer better than the model's.
 
 **What a yes covers.** A requirement of ratings never answers a bare yes
 while anything is uncovered, assumed or unchecked: its `headline` says
-what its verdict is of (`YES, estimated, at 142 values of t from 0 to 2:
-for the 10 ratings checked; 1 thing not covered; placement not checked;
-not all yes`), an open one why. Its row and the answer say what it did
+what its verdict is of, and a yes that leaves anything not covered is
+`INCOMPLETE` (`INCOMPLETE, estimated, at 142 values of t from 0 to 2: all
+10 ratings checked hold, but 1 thing is not covered (below); placement not
+checked`), a no how many of its ratings fail, an open one why. Its row and the answer say what it did
 not cover:
 
 - `parts`: those under the path carrying a rating (`rated`); those the
@@ -1100,10 +1428,17 @@ not cover:
 **Placement.** Where a file asks ratings and states a motion, `ink
 require` first checks the start pose as `ink interfere` does: parts that
 overlap in solid are not covered and the file is not all yes
-(`placement`); parts nothing outside their group comes within 1 mm of
-and no relation joins are named (`placement.loose`) and change no
-verdict. It is skipped, saying why, for a file of over 60 parts, with no
-motion, or with no root; the rest of the motion is `ink interfere`'s.
+(`placement`). A catalog fastener's contact that `ink interfere` allows
+is no clash here either: the answer then says "no unallowed clashes (N
+fastener contacts accepted)" rather than that no two parts overlap, and
+`placement.auto_fastener_contact` lists each accepted `pair` with its
+`allowed_overlap` (`placement.auto_fastener_contact_pairs` counts them).
+Parts nothing outside their group comes within 1 mm of
+and no relation or joint joins are named (`placement.loose`) and change
+no verdict. Over 60 parts only the loose parts are found and the clashes
+are left to `ink interfere`, saying so (`placement.clashes_not_checked`,
+no `placement.clashes`); a file with no motion or no root is not checked,
+saying why. The rest of the motion is `ink interfere`'s.
 
 A life asked at a still pose is refused: a life is of a duty. Not yet: a
 fact about no single part (a bolted joint's preload); a formula on
@@ -1215,14 +1550,32 @@ the claim is refused, as for any solve); `ink mass` and `ink check`
 report at M's value.
 
 **Contact.** `(contact A B ZONE)`: A and B are instance names or paths
-into sub-assemblies (`left/shelf-l`); ZONE is a field in A's own
-coordinates. `interfere` leaves overlap of A with B inside ZONE out of
-their pair's proof, as for a screw's thread in a nut: `(contact s1 n1
-(shape-of screw thread))`. A zone that is A's own feature (a tag, or an
-offset of one) leaves out exactly that feature, at no cost. Any other
-zone must hold all of the overlap with margin: use a simple shape clearly
-larger than the overlap, clipped to it, `(contact s1 plate (max
-(cylinder-z 2 30) (- z 1)))`.
+into sub-assemblies (`left/shelf-l`); **ZONE is evaluated in instance A's
+own local coordinates** (the coordinates of A's body before A's placement
+or motion — never assembly/world coordinates and never B's coordinates).
+Because ZONE is attached to A (the first argument), it moves and rotates
+with A automatically: if A is placed at `(move 40 0 15)` or turned with
+`(rot-y 90)`, write ZONE around A's own origin and axes, not at `(40, 0,
+15)`. Reversing the arguments to `(contact B A ZONE)` attaches ZONE to
+B's local frame instead.
+
+`interfere` (and any plugin that reads contact zones) leaves overlap of A
+with B inside ZONE out of their pair's proof, as for a screw's thread in a
+nut or a press-fit pinion on a splined shaft. A zone that is A's own feature (a
+tag, or an offset of one) leaves out exactly that feature, at no cost.
+Any other zone must hold all of the overlap with margin: use a simple
+bounded shape clearly larger than the overlap, clipped to it.
+
+```lisp fragment
+(assembly drive
+  (instance motor x60 (at (move 40 0 0) (rot-y 90)))
+  (instance pinion gear16 (frame-of motor shaft))
+  ; ZONE is in `pinion`'s local coordinates (bore along pinion's z in [0, 12.7]),
+  ; NOT assembly coordinates — it follows `pinion`'s placement and rotation.
+  (contact pinion motor/rotor (extrude-z (circle-2d 4.6) -0.2 12.9))
+  ; Or clip a tagged feature of the first instance `bolt` in `bolt`'s own frame:
+  (contact bolt plate (max (shape-of screw thread) (slab-z -10 0.5))))
+```
 
 Keep zones tight: a zone hides any clash inside it. It must be proven
 bounded at every moment and every value of the ranged params.
@@ -1263,9 +1616,12 @@ value: a run ranging it refuses the relation's claims), strings, lists
 and data; any other attribute is an error. A number that is not known at
 load (a colour painted by x y z, a density solved from a published mass)
 is text there saying why, so a kind reading it as a number is refused and
-one reading only other keys is not. An
-end written `(PATH FRAME)` is read at FRAME, a frame its part declares or
-one written there. A relation never places or moves anything.
+one reading only other keys is not. An end written `(PATH FRAME [STEP ...])` is read at FRAME (a frame its part
+declares, with optional local `at` steps, or an inline frame/steps in the
+part's coordinates), so couplings such as `(cord ...)` and `(chain-drive ...)`
+attach directly at named frames (`(relate (idler sprocket) (stage1 clamp-tie)
+(cord rs 0.98))`) without wrapper assemblies. A relation never places or moves
+anything.
 
 `(relation NAME [(zone WHAT ZA [ZB])] (claim CNAME VALUE LO HI
 [(accuracy x)]) ... [(data KEY VALUE ...)] [CLAUSE ...])` is what the
@@ -1283,16 +1639,43 @@ kind returns:
 `ink check` lists an assembly's relations; `interfere` names them in the
 pair's row with what a zone left unproven (`"skipped"`).
 
-**Held parts.** Nothing checks that a part is held: a part touching
-nothing passes check, require and interfere. Where holding matters, place
-it on the frame of what holds it and claim it, `(touches a b)`.
+**Held parts.** A part touching nothing passes check, require and
+interfere (require and interfere name one proven more than 1 mm from the
+rest, `loose`, and pass it). `ink check --stage proof` fails it
+(`checks.connectivity`). There a `(contact ...)` zone holds nothing, since
+it only allows overlap: a part is held by what comes within 1 mm of it, by
+a joint, or by a `(relate ...)`. A body written as a union of solids whose
+boxes stand apart is asked solid by solid (`split` boxes them, largest
+first). The largest keeps the part's name, joint and relations, and each
+of the rest (`root/screw (piece 2)`) must come within 1 mm of something:
+a screw's detached tip fails while inserts seated in their bores pass. A
+part severed another way (a cut through it) is not seen: claim
+`(single-solid (shape-of part) > 0)`. Where what holds a part is not in
+the file, say so: `(relate base arm (lambda (fa fb sa sb) (relation
+carriage)))`. Solids that something outside the file holds apart are two
+bodies with such a relation, not one.
 
-**Interference.** `ink interfere` claims that no two instances overlap
-outside declared contact zones, each pair a `disjoint` claim to its
+#### Interference
+
+`ink interfere` claims that no two instances overlap outside declared or
+automatic contact zones, each pair a `disjoint` claim to its
 parts' accuracy as a claim's (Claims), or to `--accuracy x`, the
 answer's `accuracy`. A pair passing only by that allowance says how deep
 it came (`held`, `near`). Without root it checks every body, unless an
 assembly places one: then it refuses; name one with `--target`.
+
+**Read `all_pairs_proven_clear` for the result.** Exit 0 and `ok: true`
+mean Ink answered. Only `all_pairs_proven_clear: true` means every pair
+in `verification_scope` was proven clear outside declared and automatic
+contact zones, to the accuracy asked for that pair. Check the selected
+`target`, `instances`, `at_time` or `t_span`, and any `param_spans`.
+A pose covers only that moment. Loose parts are a separate check.
+
+A proof needs every pair accounted for by proven bounding boxes or a
+guaranteed hold. An overlap, an unknown, an estimate (including estimated
+boxes), a missing pair or a stopped call makes the result false.
+MCP grouping and filtering change which rows you see. The result still
+covers the whole requested scope.
 
 `pairs` lists the pairs whose bounding boxes overlap, those failing
 first, then those unknown, each row the answer of its `disjoint` claim
@@ -1305,6 +1688,38 @@ If the deadline stops planning before the pairs can be listed, the answer
 has `planning_incomplete: true`, an empty `pairs` list and no summary counts.
 After planning, pairs left unchecked by the deadline are listed as unknown
 and included in `undecided_pairs`.
+
+`auto_fastener_contact_pairs` counts pairs that hold only because their
+overlap falls inside an automatic contact zone for a catalog fastener.
+Each such row has `auto_fastener_contact: true`, and `allowed_overlap`
+keeps what the allowance covers: a `witness` point inside both bare
+solids and its `depth`. Declared contacts do
+not count. Over a `--t-span`, a pair keeps its allowance only where both
+parts ride one rigid carrier: the same moving instances, with nothing
+between them that reads `t`. The overlap is then shown inside the zone
+once, in the carrier's frame, and the row carries `rigid_carrier_proof`,
+a number for everything that proof depends on. A pair that moves any
+other way is asked over the whole motion and gets no allowance. When the
+count is positive, `auto_fastener_contact_note`
+explains how to check the full shapes. For example, a screw out of phase
+with its tap can overlap inside the zone even when `overlapping_pairs`
+and `near_pairs` are both zero. Use the two instance paths from the row
+and the accuracy you need, then run `ink require FILE --name fit`.
+
+```lisp fragment
+(require fit (disjoint (shape-of root/plate) (shape-of root/screw)) (accuracy .005))
+```
+
+After the pairs, `loose` lists, as require's `placement.loose` does, the
+groups of parts nothing outside the group comes within 1 mm of and no
+relation joins, nor a turn or slide whose WHERE gives a frame made from
+another's (a frame read and left unused joins nothing), at the start of
+the motion (`loose_note` says them in words); it changes no count. It is
+asked of a whole design (no `--target`, or one naming a top-level
+assembly nothing places, by name or with arguments), not of a part of
+one. Where the
+deadline comes first or it cannot be asked, `loose` is left out and
+`loose_note` says why; the pairs stand.
 
 `ink check` lists each body's and assembly's frames (origin and axes at
 the current params and t) and each instance's joint (kind, axis, drive as
@@ -1510,8 +1925,8 @@ arithmetic on one is an error: use `place`.
 - `(touches a b)`: parts that sit against each other, a nut on its
   washer. It holds where they overlap no deeper than the accuracy and
   come within it of each other (`contact`), and fails where they overlap
-  deeper or float off. Over ranged params it and `overlaps`
-  only fail or stay `unknown` (Tolerances).
+  deeper or float off. See Motion for sliding contact and Tolerances
+  for ranged parameters.
 - `(range f lo hi region)` bounds a field. Slopes and normals (a moulded
   part's draft) are a `range` of `(diff f z)` or a `grad` component,
   right where the field is an exact distance. Overhangs are read by signs
@@ -1533,14 +1948,23 @@ arithmetic on one is an error: use `place`.
                        (weight (attr density)) < 0))            ; over a 80 x 60 footprint
   ```
 
-  Integrals, means and volumes are estimates (`"accuracy": null`),
+  Integrals, means and volumes are estimates. The `accuracy` field describes
+  the comparison and gives no error bar for the estimate. Estimates are
   measured as `ink mass` measures a mass (Geometric queries), or at cells
   `(res r)` sets. Over ranged params they are estimated at evenly spaced values
   (`sampled_values`) and fail where one fails (`params`). A body not
-  proven bounded is not integrated: `unknown`, `unbounded`.
+  proven bounded is not integrated and returns `unknown`, `unbounded`.
+  A row's `value` is the estimate where the search stopped. The interval
+  `value_bounds` encloses the result at that resolution. The same bounds
+  appear beside each `integral` or `mean` estimate and the mean's `weight`
+  has its own bounds. The search can stop as soon as the comparison is
+  decided, so the interval may be much wider than the one from `ink mass`.
+  Outward rounding can extend the published interval across the limit.
+  Motion and sampled parameter ranges omit these intervals.
 - `(METRIC FORM < v)`: a package's metric of one of its forms, or of a
-  shape: `(min-thickness part > t)`, `(cavities part < n)` (Manufacturing
-  checks). The form must come before the claim. After the bound, in
+  shape such as `(min-thickness part > t)`, `(single-solid part > 0)`
+  or `(cavities part < n)` (Manufacturing checks). The form must come
+  before the claim. After the bound, in
   either order: `(of NAME)`, the part of the form it is of, where the
   package's form names parts for that metric (a flow's drag of one piece,
   `(drag tunnel < 5N (of car))`; a name it lacks is an error listing
@@ -1575,7 +1999,11 @@ reach (value angle < 90) (accuracy 0.01))` holds where `angle - 0.01 <
 90` everywhere. Generated value claims (`limits`, `speed-limits`, a
 relation's `claim`) take one too. An exact value claim that meets its bound (a joint at
 its limit) over a motion or a ranged param may stay `unknown`; with an
-accuracy it decides. A value claim on constants is decided in real
+accuracy it decides. Where a value of the range fails only in its floats
+(54.05 + 1 - 50.15 - 4.5 against 0.4, its numbers as written meeting the
+limit) that is no violation: a violation either side of it is still found
+and given, and with none the claim stays `unknown`, `on_limit` saying
+where it sits on its limit. A value claim on constants is decided in real
 numbers, not by their floats: a decimal and a unit written as one are
 exact fractions, and their sums, differences, products and quotients
 stay exact (`(value (/ 1ft 12in) > 1)` is a proven no, `(value (+ 0.1
@@ -1621,15 +2049,16 @@ Its other fields say what the answer rests on:
 | field | when | meaning |
 |---|---|---|
 | `witness`, `witness_pair` | a shape claim fails, except by being apart (a failing `overlaps`, or a `touches` too far off, has none) | the violating point (or pair). For an emptiness claim (the `depth` row's), every point within the accuracy of `witness` violates the claim. A failing clearance guarantees only its pair: two points, one in each shape, `gap` apart. A probe's is `point` |
-| `at_witness` | a shape claim or a probe fails at a point | for each shape it compares (its first, then its second), the placed bodies there, each by the path of the instance placing it: those whose shape holds the witness (a clearance: the nearest to each point of its pair). Which bodies meet, where the point itself moves whenever the proof does: compare an expected failure by it |
-| `value` | fails; a number claim | what the claim measured: a clearance's `gap`; a shape claim's field at the witness, negative (`-depth`); a value, volume, metric, integral or mean claim's number (a mass is an integral). Of several fields, each is under `integrals` or `means`, with its status |
-| `gap` | a clearance fails | the distance between `witness_pair`: the first pair found closer than the clearance, so the smallest gap may be smaller (`ink distance` measures it) |
+| `at_witness` | a shape claim or a probe fails at a point | Instance paths of bodies containing the witness, in operand order. Compare these paths when the exact point can move. For clearance, each side uses its own point at the reported time. A side can be empty, as when a subset witness lies outside the second body. |
+| `value` | fails; a number claim | a positive clearance's witness distance rounded up for a conservative upper bound, a shape claim's field at the witness, negative (`-depth`), or a value, volume, metric, integral or mean claim's number (a mass is an integral). Of several fields, each is under `integrals` or `means`, with its status |
+| `gap`, `gap_note` | a positive clearance fails | `gap` estimates the distance between the points in `witness_pair` and can round down. The search stops as soon as one pair violates the clearance. Only `value` rounds up to bound the minimum separation from above. Even a positive gap can occur during overlap. Neither `gap` nor `value` measures penetration depth. `gap_note` explains how to get distance bounds at the witness pose. |
 | `depth` | an emptiness claim fails (`empty`, `disjoint`, `subset`, `range`, a clearance of 0) | how deep `witness` lies in what violates the claim (inside both shapes for disjoint; inside a and outside b for subset), as the fields measure distance, walked down the field as deep as it leads: the overlap is at least this deep (two blocks overlapping 2.5 mm: 1.25) |
 | `held`, `near` | an emptiness claim holds, guaranteed (over a motion, with t ranged; an `interfere` pair as placed, with its zones) | `held`: `outright` (nothing violates it) or `to the accuracy` (some cells held only by its allowance). Then `near`, where measured: `depth`, the deepest violating point found in those cells, by bounds of the field as placed there at one moment and value of the ranged params (to a µm: seated faces read 0), and where above 0 `at` and `params`, those values (t's over a motion) |
 | `params`, `t` | fails over ranged params or a motion | the params' values and the moment there |
 | `hint` | unknown, where it can say; measured over a motion | what would decide it: a smaller `(accuracy x)`, a finer `(res r)`, a probe. Over a motion, why ranging t did not, and that search's hint (`motion.t_ranged`) |
 | `undecided_cells`, `undecided_volume`, `undecided_cell` | unknown, by a search that kept them | how many cells it left undecided, their total volume, and one of them (the cell that ended the proof, where one did): `centre` and `size` |
 | `hunt` | unknown, after a hunt | the cells (a value's pieces) searched for a violation once the proof ended, none found (`cells`), and what stopped it (`stopped_by`): `cap` (as many as the proof tested), `budget`, `time limit`, or `refinement limit` (every cell left at it) |
+| `on_limit` | unknown, a value claim over ranged params | `params` and `value` where the claim's numbers as written meet its limit and only their floats miss it: it sits on its limit there |
 | `accuracy_asked` | unknown | the accuracy it was undecided at |
 | `accuracy_attained` | unknown shape claim, where found | the accuracy it does hold to: `(clearance a b 0.29)` unknown with 0.003 means `(clearance a b 0.287)` holds. `accuracy_attained_in_window` where only the window was examined |
 | `unbounded`, `in_window` | a shape not proven bounded | only the window was examined, and what was settled there |
@@ -1657,10 +2086,17 @@ stated) and `counts` by verdict. A declared limit that a package could not check
 `unknown` row and appears in `not_checked`, with the reason in
 `not_checked_note`. When ratings ask for a placement check, a clash or
 `placement.incomplete: true` makes `all_yes` false. An interrupted
-placement check is reported in `not_checked_here`.
+placement check is reported in `not_checked_here`. Placement covers the
+start pose at the given inputs only. Ratings use the assembly's motion
+in each applicable case, even when an imported claim has its own span.
 When declared cases are run, each default row keeps
 its original status and accuracy in `at_values_result` alongside the
-overall verdict and the individual case results.
+overall verdict and the individual case results. If the same name has
+different declarations, each case includes its own `claim`. When the worst
+case uses a different claim, its measurements accompany it in the summary
+row and `at_values_result` keeps the default answer. A pass carries the
+weakest strength across cases. A failure carries the strength of its
+counterexample. An open answer has no strength.
 The list covers the requested claims across all allowed cases. Any such
 limit, or a case the time limit prevented loading, makes both summary
 fields false and the exit status 3. An empty request gives null for both
@@ -1675,13 +2111,41 @@ in `imported_not_run`, and asked too with `--imports`. `--name NAME` asks
 one requirement; given again (`--name a --name b`), each named, the file
 loaded once.
 
+The `sources` fingerprint identifies the model at the given inputs, as in
+`ink check`. When loading other cases reaches additional files, `case_sources`
+maps their paths to content keys, with null for an unavailable file.
+Keep an answer only while both the model and those files still match.
+A case that fails to load also reports the paths it tried so an editor
+can retry after a repair. The error carries no verdict.
+
 `ink check` lists what the file defines, each def with its value
 (shortened where long), and each import in brief (`--imports`: all they
 define). `has_cases: true` means a parameter in the loaded design declares
 cases, including in an import. `--name NAME` gives one def's value whole: to see a value, def
 it. Given again, each named def's, in `values`. Warnings cover every body, imported or
 not. `ink check --load` skips surveying the bodies' surfaces: a quick
-look at a large model.
+look at a large model. `--stage edit` checks one pose (`--pose`, alias
+`--t`, default 0; default budget `--deadline-ms 2000`, optional
+`--dfm-process sheet-metal|3dp` and `--min-bend-radius MM`); `--stage
+proof` runs the declared motion, requirements and loose-part check
+(adding `--readiness` runs offline attachment, sheet-bend and order
+preflight and reports scope in `coverage` and `coverage_line`).
+
+`ink inspect FILE` inspects named bodies, assemblies and instance paths
+(`--targets`, repeatable or comma-separated) at one pose (`--pose`,
+default 0): `--frames` includes local frames, `--world` adds world
+frames, and `--bounds` adds placed outer bounds in mm.
+
+For interactive motion, `ink check --load --imports` also reports when
+an instance's placement follows a joint through `frame-of`. On the
+instance, `"parent_joint": "pan/rotor"` names the nearest such joint
+relative to the containing assembly, before the instance's own turn or
+slide. Prefix it with the path of each occurrence of that assembly.
+Follow the links through fixed joints too. An absent field inherits the
+assembly's motion. A null means no single local parent was resolved,
+as with a frame passed from outside the assembly, a choice of supports,
+or a move in outer coordinates after a moving frame. The placements
+and joint anchors are still in the containing assembly's coordinates.
 
 Each claim `ink check` lists has `cost_estimate`, what `ink require` will
 spend on it, said before it runs: `basis`, the work counted (cells, and
@@ -1705,7 +2169,12 @@ that computes its answer: an unchanged question is answered from the cache
 whatever else changed (`cached`), by any ink built from that code; a build
 that changes that code computes it again.
 It is kept to 8 GB, the least recently used out first; `INK_CACHE_MB=n`
-keeps it to n megabytes. `INK_NO_CACHE=1` disables it.
+keeps it to n megabytes. `INK_NO_CACHE=1` disables it. A process that
+loads a file again (the viewer, the engine) starts the load from where the
+last load of that file left it after its last `import`, when the file up to
+there, its params and import directories, and every file read by then are
+as they were, byte for byte: what it makes is what a load from the start
+makes. `INK_NO_CACHE=1` turns that off too.
 
 **Time limits.** `--timeout S` (seconds, or a time such as `2min`) stops
 searches after `S` seconds so a long command (`ink interfere`, `ink
@@ -1716,9 +2185,29 @@ When `ink interfere` stops during planning, it also marks
 `planning_incomplete` and omits the pair summary counts.
 The same call with a larger `--timeout` goes on from the cache.
 
-**`ink mcp`.** The MCP server offers every command but `mcp` as two tools:
-`ink_write` runs a call that writes a file (mesh, share, or a file option
-such as `out`), `ink` any other, and each refuses the other's.
+**`ink mcp`.** The MCP server (MCP 2.0 `2026-07-28` via `server/discover` and
+per-request `_meta`, plus `initialize` for `2025-11-25` back to `2024-11-05`)
+lists by default (`--tools=default`) a compact set of common tools
+(`ink_help`, `ink_inspect`, `ink_check`, `ink_render`, `ink_run` for
+specialist reads, and `ink_write` for file-writing or state-changing
+operations, plus catalog lookup tools when a parts package is installed).
+`--tools=full` lists the generic pair (`ink` for reads and
+`ink_write` for file-writing calls, each refusing the other's), Shop
+Profile tools, and a typed `ink_` tool for each command of ink's and its
+packages' (not a plugin's: `ink_require`, `ink_print_check`), taking
+`file` and the command's options as typed arguments beside it
+(`{"file": "plate.ink", "param": ["hole=6.2"]}`). `--tools=minimal` lists
+only `ink` and `ink_write` while still routing `ink_*` calls. On `2025-06-18` and newer, JSON answers
+also carry `structuredContent` and file-writing calls attach `resource_link`
+blocks for their written artifacts. Clients advertising the `2026-07-28`
+`io.modelcontextprotocol/tasks` extension get async task handles (`tasks/get`,
+`tasks/update`, `tasks/cancel`) for slow commands (`mesh`, `require`,
+`interfere`, `solve`, `topology`, `sensitivity`, `effort`). `server/discover`
+also advertises the MCP Apps extension (`io.modelcontextprotocol/ui`,
+`text/html;profile=mcp-app`) and serves `ui://ink/viewer`, `ui://ink/bom`,
+`ui://ink/topper`, and dynamic `ui://ink/artifact/<id>` views for written HTML
+artifacts via `resources/list` and `resources/read`, attaching
+`_meta.ui.resourceUri` alongside standard `content` fallbacks.
 A call stopped at its `timeout_s` answers with what finished, marked
 `stopped`; the same call with a larger `timeout_s` goes on from the
 cache. A load it stops (sampling a grid: `redistance`, `grid-bake`) is
@@ -1803,9 +2292,14 @@ half-space cut by a ball, proves outright. A union is bounded by its
 members' bounds, an intersection by its cheapest member's. To limit a
 claim to a region, intersect with it.
 
-A z twist preserves height and distance from its axis. Ink can use a
-cylinder enclosing the source to prove the twisted part fits the window.
-If the cylinder is too wide, a tighter containing shape can help.
+A twist keeps height along its axis and distance from it, so a twisted
+part is bounded wherever the part untwisted is: by the cylinder round the
+untwisted part, between its ends. That holds at any size and with the axis
+moved or turned (`(twist-z (sphere 1800) 1)`, a twist of a leaning bar, one
+twist inside another). It needs the untwisted part to read a point through
+the two turned coordinates and one more, and the angle to stay finite
+wherever the part is solid: an angle that overflows there reads sin and
+cos as 0, and the part has no bound.
 
 On a shape not proven bounded, `ink bounds` and `ink mass` say
 `unbounded`; `ink distance` proves a lower bound only where a target is
@@ -1853,16 +2347,25 @@ fake a proof or a witness (CORE.md).
 ## Geometric queries
 
 Each but `ink distance` (which takes `--a` and `--b`) takes `--target`:
-a body, assembly, def or instance path. The default is root, else every
-body (`ink render`: else the first assembly none places). `ink help`
+a body, assembly, def or instance path. The default is root, else the
+first top-level assembly with instances, else every body. `ink help`
 gives each command's options.
 
 - `ink bounds`: each target's proven box (`min`, `max`, `size`) and the
-  size of the cells its search ended on (`cell`).
+  size of the cells its search ended on (`cell`). The box is an outer
+  envelope, as `envelope` says in the answer: it encloses a bounded target
+  and stands off it (a 30 x 30 x 4 plate reads 30.03 x 30.03 x 4.15 on
+  0.12 mm cells). `cell` is the search's resolution, not the padding: a
+  face may stand a cell or several off the part (a sweep's, a part turned
+  in its place). It is not a dimension to cut or order by: measure a face
+  with `ink ray`, or see `ink mesh`'s `mesh_extents` for the exported
+  dimensions.
 - `ink eval --points '[[x,y,z], ...]'`: at each point, the field's value,
-  inside, gradient and rates (along t and each param), the undefined
-  cases met (`undefined`), and attributes `--keys` names (`attrs.color`,
-  `attrs.spec.mechanical`).
+  inside, gradient and rates (along t, and each param that moves it at
+  one of the points: `d_dparams`, a param it does not move left out
+  unless `--keys` names it, `d_dparams.w`, or `--all-params` asks for
+  every one), the undefined cases met (`undefined`), and attributes
+  `--keys` names (`attrs.color`, `attrs.spec.mechanical`).
 - `ink ray --from '[x,y,z]' --dir '[dx,dy,dz]'` (or `--rays '[[[o],[d]],
   ...]'`, many in parallel): where each ray first enters material, none
   skipped: the point, distance, normal (null where the field has no
@@ -1882,15 +2385,28 @@ gives each command's options.
   is confirmed (a target with no inside). `lower_proven` is what the
   search proves: 0 where neither target is proven bounded, or they read
   inexact inputs. Overlapping targets report distance 0 with an overlap
-  witness.
-- `ink slice [--axis x|y|z] [--at VALUE] [--accuracy MM]`: the loops
+  witness. To investigate a failed clearance, use the same two shapes as
+  targets (give inline expressions names with `def`). Match the witness
+  time with `--t T` and each named input with `--param NAME=VALUE`.
+  This measures one configuration. Other moments or parameter values
+  may bring the shapes closer.
+- `ink slice [--axis x|y|z] [--at VALUE] [--accuracy MM] [--cut-only]`: the loops
   where the plane (default: through the middle of all targets) cuts each
   target, each with its kind (`outer`, counter-clockwise in `plane_axes`,
-  or `hole`), area, perimeter and bounds. `--keys kind,points` gives their
+  or `hole`), area, perimeter and bounds. `--cut-only` omits marks and
+  requires resolved, closed cutting contours. `--keys kind,points` gives their
   points, simplified to `--accuracy` (default half the cell). `--out
   FILE.dxf` writes the loops as an outline to cut (DXF R12, mm, a layer
   per target), and the targets' marks (kind `mark`, Bodies) dashed on
-  their own layers. A sharp corner is cut across by up to a cell.
+  their own layers. Each closed loop is drawn to the exact section: sharp
+  corners where the section's faces meet, and a side that would leave
+  material where there is none (a chord across a hole) moved into the
+  material, so a cut narrows no opening; a side straying past
+  `--accuracy` is split (not below an eighth of a cell). Each closed loop
+  and the whole report `max_inward_intrusion_mm` (material left where the
+  section has none) and `max_outward_deviation_mm` (material cut away),
+  and `warnings` names a loop that still leaves any material or cuts past
+  `--accuracy`, as one finer than the cell can (give a finer `--res`).
   `unresolved` (where there are any): samples reading exactly 0 that
   nothing near them decides (no surface crossing them, no air beside
   them by bounds, and not material all round them on a 0 of no volume,
@@ -1949,7 +2465,8 @@ argument. Every JSON command takes `--compact` and `--timeout`.
 `-o FILE` is `--out FILE`, after a flag too; given no file, it is
 refused. What `--out` writes is its extension's format
 (`mesh`: .stl, .3mf or .glb; `slice`: .dxf; `render`: .png); there is no
-`--format`. `ink spec` and `ink std` take no model file.
+`--format`. `ink spec`, `ink std`, `ink shop`, `ink plugins`, `ink doctor`
+and `ink capabilities` take no model file.
 
 ## Meshes
 
@@ -1957,9 +2474,22 @@ refused. What `--out` writes is its extension's format
 a triangle mesh of each target. A mesh approximates the field, and its
 report says how far to trust it.
 
-- **Sampling.** The field is sampled on a grid of cells `--res` wide and
-  meshed watertight, sharp edges and corners kept, a thin wall's two
-  sides apart. A feature thinner than res can go missing, and the report
+- **Export checks.** `ink mesh` returns `ok: true` when it writes the file.
+  Check `watertight` and `warnings` before using the mesh. Each file report
+  counts `boundary_edges` (one incident triangle), `nonmanifold_edges`
+  (more than two) and `non_watertight_instances` (placements with either
+  defect). Totals count each placement. A warning names the first affected
+  placement of a shared mesh and says how many others share the defect.
+  Edge counts in the warning are per placement. The check uses the mesh
+  before file rounding. A closed mesh can still miss detail.
+  Add `--strict` (or `"strict": true` on `ink_mesh`) to reject an export
+  if any mesh has either edge defect or omits confirmed material
+  (`unresolved.material > 0`). A failed check leaves all output files
+  untouched, including paired STL and 3MF destinations. Strict exports
+  use the same file replacement rules as paired exports. Other warnings,
+  including closed gaps and undecided cells, remain advisory.
+- **Sampling.** The field is sampled on a grid of cells `--res` wide.
+  A feature thinner than res can go missing, and the report
   says where: each cell bounds do not show holds nothing the mesh leaves
   out is searched finer while a budget allows, and counted: those holding
   material or a gap the mesh leaves out (`material`; `thinnest` across),
@@ -2011,7 +2541,39 @@ report says how far to trust it.
     mesh strays there, or two solids meet face to face.
 
   The STL header (`ink NAME: res R dev D (sampled)`) and the 3MF's
-  metadata say the same.
+  metadata give the resolution and sampled deviation.
+- **Both print files.** `ink mesh part.ink -o part.stl -o part.3mf`
+  selects and places the targets once. The two reports in `outputs` follow
+  argument order and share one `mesh_ms`. Read each file's own dimensions
+  and quality. The 3MF may have different triangles along colour boundaries.
+  With `ink_mesh`, pass `"out": ["part.stl", "part.3mf"]` to get both file links.
+  Use writable regular files without links for both paths. If a path uses
+  `..`, the preceding directory must exist. Ink stages both before replacing either,
+  then replaces them in order. If the second replacement fails, the error
+  names the first file already written.
+- **Print dimensions** (STL and 3MF only). Each object's `mesh_extents`
+  gives the `min` and `max` XYZ of its exported triangles in mm, including
+  file rounding and placement at `--t`. For example, `--target lid` uses
+  the body's own coordinates and `--target root/lid` uses its assembled
+  position. Subtract min from max for the mesh size along each axis.
+  This measures the approximation at the chosen resolution. An object
+  with no triangles has `mesh_extents: null`.
+- **Print advice.** Add `--print-check` to an STL or 3MF export
+  (`"print-check": true` on `ink_mesh`). Each file's `print_check.targets`
+  uses its exported triangles, rounded and placed, with +z up and a bed
+  at each part's lowest point. The FDM settings and checks are the same
+  as for `ink print-check`, including surface normals from the model.
+  Overhangs include bridges. A slicer loads a multi-part STL as one
+  object. File warnings flag checked parts that start more than one
+  layer above the lowest checked part. Check their support in the slicer
+  or export them separately.
+  - `status` is `issues` for FDM findings, `unchecked` for incomplete
+    analysis, `review` for detail warnings alone, or `clear` when neither
+    check flags anything. These are advisory. Export still succeeds.
+  - `detail` reports `loss_detected` for missed material or closed gaps,
+    `unverified` for uncertainty, or `no_loss_detected`. See the matching
+    object's `unresolved` regions. A sampled deviation above the
+    simplification setting alone does not show lost detail.
 - **GLB** (`--out FILE.glb`): the assembly, moving, for a person to view
   in any glTF viewer (three.js, Blender).
   - One mesh per body in its own frame; one node per instance, named by
@@ -2030,26 +2592,33 @@ report says how far to trust it.
   - Views are labelled (`TOP: FROM +Z`). Lines mark silhouettes, creases
     over 30 degrees and steps in depth.
   - It draws meshes for seeing, each body's res by its box (a GLB's by
-    its surface). `legend` gives each target's res. Where a mesh may leave
-    material out or close a gap (thinner than its res, or undecided), the
-    picture draws a magenta box round each such region, with a caption
-    under each view, and `left_out` lists each target and what it may
-    leave out (`ink mesh`'s GLB carries the same list in its scene's
-    `extras.ink.left_out`); `warnings` say it too.
+    its surface). `legend` gives each target's res (`--verbose` expands
+    each entry's `unresolved.regions` in full). The PNG is clean by
+    default: where a mesh may leave material out or close a gap (thinner
+    than its res, or undecided), `left_out` lists the first affected
+    target per mesh, the number of `instances` when shared and what each
+    may leave out (`ink mesh`'s GLB carries the same list in its scene's
+    `extras.ink.left_out`), and `warnings` say it too.
     Naming no target, it names the assemblies it left out
     (`other_assemblies`).
   - `transmission` is drawn as surface transparency, without refraction.
+  - `--at-time S` sets the moment to render in seconds (alias for `--t`;
+    cannot be combined with `--t`).
   - `--cut AXIS[=AT]` cuts every target by the plane AXIS = AT (default
     the middle) and removes the half toward the camera (`cut` says which).
     Cut faces show in the part's colour, not hatched.
+  - `--only NAME` (repeatable) draws only an instance and what is under
+    it, named as `--hide` names; `--hide` then leaves out of those, and
+    the views frame what is drawn.
   - `--hide NAME` (repeatable) leaves out an instance and what is under
     it. A whole path (`root/top/lid`) takes precedence over a path from
     the target drawn (`top/lid`). A single name matches every instance
     so named or of that body. Each selector is read against every target
     drawn, so their order does not matter. `hidden` lists what they left out.
-  - `--clean` omits the magenta boxes. Where space allows, each view's
-    caption counts the regions where the mesh may leave out features.
-    `left_out` and `warnings` still list them.
+  - `--show-unresolved` (alias `--diagnostics`) draws a magenta box round
+    each region where the mesh may miss material and a caption counting
+    them. `--clean` is the default, kept for older callers (cannot be
+    combined with `--show-unresolved` or `--diagnostics`).
   - `--highlight-overhangs` draws in red the faces `ink print-check`
     counts as overhangs: leaning past `--max-overhang` (default 45 deg
     from vertical) and above the first layer of the lowest part drawn
@@ -2071,20 +2640,29 @@ answer may be.
 | undercuts from a set of directions | `(empty (hidden part stock (clear-air part stock lo) views))` | guaranteed for undercuts deeper than lo plus twice the accuracy |
 | overhangs, printed along +z | `(empty (overhangs part z0 a h))` | proven to the claim's physical distance accuracy `δ` (below) |
 | bridges at most l long | `(empty (unbridged part z0 a h l w))` | continuous span `<= l` and bearings `>= w` wide, `h` deep, to accuracy `δ`. Along x or y, or not settled; `unbridged-along` takes a direction and can fail (below) |
+| one connected part | `(single-solid (shape-of lid) > 0)` | proven to the accuracy, or unknown (below) |
 | enclosed voids | `(cavities part < 1)` | proven to the accuracy, or unknown (below) |
 | a flat outline to cut | `ink slice --out FILE.dxf` | its loops (Geometric queries) |
 
 examples/machining-access.ink, mould-undercut.ink, print-checks.ink and
 sls-hollow.ink show each holding and failing.
 
-`ink print-check` is fast advice, not proof: each target's print mesh
-(as `ink mesh` writes an STL) as placed, +z up, read for an FDM printer
+`ink print-check` makes its own unrounded mesh for each target, as
+placed, +z up. Its FDM checks give advice, not proof
 (`--max-overhang` deg, `--layer-height` and `--bead-width` mm; default
 45, 0.2, 0.4). Each target gives `bed_contact_area` (flat underside in
 the first layer), `overhang_area` and its largest `overhang_clusters`,
 `floating_islands` (outlines starting in mid-air), `floating_rings` (a
 hole whose rim starts over air), a `lifted_face` (a plate held off the
 bed by something small), `issues` in words and `printable` (none found).
+
+Within each target, `shells` counts outward and inward surfaces joined
+along exact edges. Inward cavity walls do not count as extra pieces.
+Several outward shells prompt a check for detached material, even when
+all pieces sit on the bed. The example point is on the second largest
+outward shell. A null count means the surface could not be classified.
+Check for intersections and gaps hidden by meshing before relying on
+a joint. Plain STL and 3MF exports give a per-object `hint` for a split.
 
 - **Walls.** `(min-thickness f > t)`, a metric of the shape package:
   rays along the inward normal from surface samples; `value` is
@@ -2197,6 +2775,25 @@ bed by something small), `issues` in words and `printable` (none found).
     checked in turn). A pass does not trace a continuous load path all
     the way to the build plate. Use the bridge region as the argument to
     `empty`.
+- **One solid.** `(require one-piece (single-solid (shape-of lid) > 0))`
+  checks a bounded 3D shape. The metric is 1 for exactly one connected
+  component of material at the requested accuracy, 0 for none (including
+  an empty part) or several. A hollow part can be one solid. A path must
+  run through the interior. Faces flush over an area can join pieces.
+  Edge or point contact cannot. A region of constant zero is air.
+  - As for cavities below, a component that contains a closed ball of
+    radius δ cannot be ignored. A cube of half-side δ inside it suffices
+    to establish depth. A thinner detached piece can be set aside, so
+    lower `(accuracy x)` to check smaller pieces. A bridge can connect
+    even when thinner than 2δ. This check imposes no minimum wall.
+  - Interval bounds on the field decide the claim independently of mesh
+    shells. Proving at least two separate components suffices to fail.
+    Unresolved gaps, seams or depth, or reaching the cell or time limit
+    before the bounds decide, give `unknown`. A finer `(res r)` can
+    resolve a gap. The field needs a certified finite slope bound over
+    the search box so that a jump across a sheet cannot fake a gap.
+    Without that bound, for planar or unbounded shapes, or for ranged
+    parameters read by this metric, the result is `unknown`.
 - **Enclosed voids.** `(cavities f < n)` counts f's enclosed voids, air
   no path leads out of (trapped powder or resin), with air deeper than
   the accuracy δ (a length, as for shapes: Claims). A shape metric of the
@@ -2286,9 +2883,12 @@ what the claim reads has no value (a solve that does not solve) makes it
 
 A hold at every sampled moment is never a yes by itself: each step
 between two of the moments is then asked with t ranged over it, halved
-where undecided, within a fixed budget, the same on every machine. Every
-step held: the estimate stands (`motion.not_ranged` says so). A witness
-in a step: a failure, as any t ranged gives. A step left: the claim is
+where undecided, within a fixed budget, the same on every machine. When
+every interval holds, `motion.how` is `t ranged` and `motion.intervals`
+counts the intervals covering the span, excluding parents that were split.
+The least accurate interval sets the accuracy. If any interval is an
+estimate, the whole result stays an estimate. A witness in a step gives
+a failure, as any t ranged gives. A step left: the claim is
 `unknown` (not settled), `motion.loose` the steps and the `hint` where
 and why, and `ink require` exits 3. `ink interfere` asks its moving pairs
 the same once every pair has an answer. A claim read at a package's own
@@ -2302,16 +2902,21 @@ moves) is asked with t ranged over each step, the part moving about that
 moment as the package says it does: a witness there is a failure, and a
 step not shown is not settled.
 
-An overlap is shown over a range (of t, of a toleranced param) by a
-point: one found in both shapes that is in both at every value of the
-range, by interval bounds of the fields there, in the frame the first
-shape rests in. A point in both at one value alone says nothing of the
-rest.
-Not shown over any step, so not settled over a motion where its fields
-change: a contact (`touches`: claim what can hold at every moment, a
-clearance or an overlap); a metric, integral or mean of a shape that
-changes with t (it deforms, or its parts move apart), or of a body but
-as below; a value a package sets on t that chooses no steps.
+For an overlap over time or a tolerance band, Ink can split the range
+and find a witness cube for each piece. Interval bounds must put the
+whole cube inside both shapes for every value in that piece, including
+its ends. A collision at one moment alone says nothing of the rest.
+
+For sliding contact (`touches`), Ink checks the overlap over the whole
+span and looks for two points closer than the accuracy in a moving
+frame. Interval bounds must keep a box around each point inside its
+part for the whole span or piece, including both ends. For example,
+a point on a washer can follow the solid strip beside a slot.
+
+Metrics, integrals and means stay unsettled when the shape deforms or
+its parts move apart. For rigid bodies the exceptions are listed below.
+A value that a package sets from t also stays unsettled if the package
+chooses no steps.
 
 A body that only moves rigidly is asked in its own frame: its field is a
 shape that reads no t, put where it is by placements and warps (`move`,
@@ -2319,9 +2924,9 @@ shape that reads no t, put where it is by placements and warps (`move`,
 translation at every moment of the span (a turn through a fixed angle of
 floats is no rotation exactly, nor a mirror or a stretch). Its `motion`
 says `how`: `rigid`.
-- A thickness (`min-thickness`) or a count of voids (`cavities`), the
-  same however the body is turned or moved, is asked once, at a moment of
-  the span; its answer, an estimate or a proof, is every moment's.
+- Thickness (`min-thickness`), connectivity (`single-solid`) and the
+  count of voids (`cavities`) stay the same however the body moves.
+  Each answer at one moment covers the entire span.
 - An integral or a mean whose weight reads no t (and, of a body that
   moves, no x, y or z) and whose integrand is affine in x, y and z (`1`,
   a density, `x`, a direction's dot with the point; its coefficients may
@@ -2466,10 +3071,15 @@ flagged `outside_band` by the others.
 - By claim kind:
   - shape claims, ranges and values hold for every value
     (`(value (square p) >= 0.25)` over p in [-1, 1] fails at p = 0);
-  - `overlaps` and `touches` fail where apart at every value (`touches`
-    also where too deep at one), else are `unknown`: a contact found at
-    one value says nothing of the others, so claim a fit by its sizes,
-    `(value (- pin-d hole-d) > 0)`;
+  - `overlaps` can use a different witness on each piece of the range.
+    Its accuracy cube must fit inside both shapes throughout that piece.
+    The reported witness is one example at the listed parameter values.
+    The claim fails only if the shapes are apart at every value. A mix
+    of overlap and separation gives `unknown`.
+  - `touches` fails where apart at every value or too deep at one.
+    A moving frame can prove contact across the band (Motion).
+    A pair at just one value leaves it `unknown`. For a fit, check the sizes with
+    `(value (- pin-d hole-d) > 0)`.
   - volumes, integrals and means are estimated at evenly spaced values;
   - shape and package metrics whose form reads one are `unknown`: check
     them at one size (`--param name=v:v`, or `--nominal`).
@@ -2506,9 +3116,38 @@ Sections: scalar helpers (`clamp`, `mix`, `blend`, `atan`,
 `acos`, `asin`); combination (`subtract`, smooth blends, fillets,
 chamfers, shells); appearance (`paint`, `color-map`); warps (`move`,
 `rotate-z`, `scale`, `twist-z`, `extrude-z`, mirrors,
-repeats and patterns, thread frames); primitives (2D and 3D, exact
-distances); lattices; manufacturing; printing; sheet metal; paths; belts
-and chains; power transmission (gears, threads, pulleys).
+repeats and patterns, thread frames); assembly & CAD helpers (`+x`/`-x`/`+y`/`-y`/`+z`/`-z`,
+`face-at`, `offset-frame`, `offset-frames`, `frames-at`, `flip-z`/`-x`/`-y`,
+`mate-face`, `right-handed`, `angle-frame`, `angle-bar`, `angle-at`,
+`gusset-x`/`-y`/`-z`); FRC box tubing (`frc-tube`, `box-tube-2x1`, `box-tube-1x1`,
+`tube-face-frame`, `tube-hole-frame`, `tube-hole-frames`); bolted joints
+(`hole-frame`, `drill-holes`, `nut-frame`, `nylock-zone`, `fastener-stack`,
+`stack-drill`, `stack-cutter`, `stack-nut-frames`, `stack-at`, `stack-offset`,
+`fastener-min-length`, `fastener-pick-length`, `schematic-bolt`,
+`schematic-nut`); schematic mechanisms (`schematic-gear`, `gear-pair-distance`,
+`gear-pair-turn`, `schematic-pulley`, `schematic-belt-path`, `schematic-belt-run`,
+`rope-span`, `rope-path`, `cascade-rope-visual`); primitives (2D and 3D, exact
+distances including `box-bounds`, `rod-x`/`-y`/`-z`); lattices; manufacturing;
+printing; sheet metal; paths; belts and chains; power transmission (gears,
+threads, pulleys).
+
+Common std conventions to watch:
+
+- `extrude-x` and `extrude-y` use cyclic right-handed axis permutations:
+  `extrude-x` maps 2D `(x, y)` to world `(y, z)`; `extrude-y` maps 2D
+  `(x, y)` to world `(z, x)` (2D width becomes world height `z`, 2D height
+  becomes world width `x`; for an XZ wall cutout with width along `x` and
+  height along `z`, swap `(rect-2d height width)` or use
+  `(rotate-x (extrude-z g ...) 90)`, noting that `rotate-x 90` maps `+z`
+  extrusion to `-y`).
+- `extrude-z-chamfer` and `extrude-z-round` shape only the `z1` (top) edge;
+  the `z0` edge stays sharp. Use `extrude-z-chamfer-ends` to bevel `z0` or
+  both ends.
+- `smooth-union` bulges up to `k/4` mm past flush/coplanar flat faces within
+  `k` of the seam; use `corner-fillet` / `fillet-union` or clip with a
+  half-space where flat mating faces must stay crisp.
+- `loft-z` blends 2D field values linearly in place without translating
+  centres, so profiles with offset centres can pinch at mid-height.
 
 ### Lettering
 
@@ -2523,7 +3162,7 @@ cut, emboss or engrave: `ink std --section lettering`.
   fills.
 - `(lettering text F h)`: a layout, cap height h, centred;
   `(lettering-styled text F h tracking leading align)` sets the spacing,
-  lines (`"\n"`) and alignment. The text is shaped as HarfBuzz sets it
+  lines and alignment. The text is shaped as HarfBuzz sets it
   in that font: ligatures, a script font's joining forms, accents composed
   or placed on their letters, kerning. `(lettering-2d L)` is its letters,
   a 2D profile as `polygon` is (each glyph's lines and arcs within 4e-4 em
@@ -2556,16 +3195,17 @@ cut, emboss or engrave: `ink std --section lettering`.
   format it does not read): ask such texts as cases. A specimen of them all,
   `(lettering-styled chars F h h 1 0.5)`, is every letter at once.
   examples/name-ornament.ink.
-- A line runs in one direction, as the Unicode bidirectional algorithm
-  orders it: left to right, or right to left where its letters are of a
-  right-to-left script (Hebrew, Arabic), with the spaces and punctuation
-  among them. A line it cuts into runs of both directions (a number or a
-  Latin word in Hebrew, Arabic-Indic digits after Arabic letters) or
-  holding a direction control or a paragraph's end is an error: set each
-  direction as a lettering of its own. Brackets are not resolved as a
-  pair, so a few lines of one direction are refused as both (`(١)٢`).
-  `(glyph-metrics F a b)` of two characters of opposite directions kerns
-  by 0. No vertical text.
+- A line is ordered as the Unicode bidirectional algorithm (UAX #9)
+  orders it, bracket pairs as one: the letters of a right-to-left script
+  (Hebrew, Arabic) right to left, a number or a Latin word among them left
+  to right, each run shaped in its own script (Arabic after Hebrew joined)
+  and a bracket in a right-to-left run mirrored. Marks of direction (LRM,
+  RLM, ALM) and explicit embeddings, overrides and isolates
+  (U+202A..U+202E, U+2066..U+2069) are followed and draw nothing, not even
+  tracking. Each Unicode paragraph break (Bidi_Class B, including `"\n"`
+  and U+2029) starts a new line with its own direction. CRLF counts as one
+  break. Empty lines are preserved. `(glyph-metrics F a b)` of two characters of
+  opposite directions kerns by 0. No vertical text.
 
 The glyph forms, in ems:
 
@@ -2589,21 +3229,23 @@ The glyph forms, in ems:
   - `(vec u v b r)`: the corner rounded to radius r.
 
   Its numbers are read at load time (a param in them is baked, not
-  ranged). Its value is 1-Lipschitz, never over the distance. The profile
-  must be simple: edges that meet other than at a shared corner are
-  refused, saying where. It is exactly its corners, arcs and rounds (a
-  circle's centre and radius known within bounds of their rounding, near
-  1e-14 of the circle, where a claim is unknown): a corner is dropped only
-  exactly on the line between its neighbours, and edges that touch are
-  refused. Except: an arc of half a turn or more, one whose triangle of
-  its chord and end tangents meets another edge, one whose circle would
-  need a number outside ink's range, or a round whose centre or tangent
-  points ink cannot bound (inside its edges), makes the whole
-  profile read by its allowance: a corner or an arc's bulge within 1e-9
-  of its points' bounding-box diagonal of the line that would replace it
-  is dropped, and that line used (drops in a row add up); beside a shared
-  corner, a meeting whose sliver between the two edges is within 100
-  times 1e-9 of the diagonal (a tangent joint's rounded data) is allowed.
+  ranged). Its value is 1-Lipschitz, never over the distance. A flat,
+  simple polygon with up to 96 corners and all edges along the axes
+  takes no allowance when its field matches the original loop in every
+  cell between and beyond the edge lines. Otherwise it keeps the polygon
+  allowance. Some concave outlines are rebuilt as unions of rectangles.
+  Their exterior field then gives Euclidean distance. This can change
+  raw values away from the boundary and thus the shape of `(- f d)`.
+  For geometric growth use `offset-shape` (Fields).
+
+  The profile must be simple. Before checking crossings, the general
+  solver merges corners within 1e-9 of the bounding-box diagonal.
+  It drops a corner or an arc's bulge within that tolerance of the line
+  that would replace it (drops in a row add up). A crossing hidden by
+  this simplification can pass validation, but the original loop must
+  also pass an exact intersection check to drop the allowance. At a
+  shared corner the solver permits a sliver within 100 times that
+  tolerance to accommodate rounded data at tangent joints.
   The shape so read carries that allowance as a band: a claim on it, or
   a value read at a point, holds or fails proven where it does so over
   all of the band, and is not settled where the band could change it,
@@ -2645,7 +3287,7 @@ profile from x = 0; the axis is inside where the profile touches it.
   c <= 0 (its coefficients proven, not rounded), or k x + c, c >= 0,
   negated. Such terms are left out of the profile's maxes (and their
   negations out of its mins), read through names, `lipschitz`, `neg`,
-  `min`, `max`, multiplying or dividing by a positive constant, and
+  `min`, `max`, `emax`, multiplying or dividing by a positive constant, and
   `select`. So `polygon`, a moved or scaled one, `polygon-distance` and
   `subtract`s of them read inside along the axis. Every sign off the axis
   is the profile's; only values inside, near an edge left out, change
@@ -2668,7 +3310,18 @@ body and flat pattern agree.
   thickness, K-factor, bends).
 - `(sheet-bend a b angle r)`: the material left of a -> b folds by angle
   toward +z at inside radius r. At an angle to an edge, a and b lie past
-  it, so the bend spans the material.
+  it, so the bend spans the material. Its flange is all the flat beyond
+  its zone.
+- `(sheet-tab a b angle r)`: a bend whose flange is only the flat abreast
+  of a -> b, so one of two tabs on an edge folds and the other stays. Put
+  a and b at the tab's sides; slots at least th wide cut it free.
+- `(sheet-lance a b angle r l)`: a tab folded out of a plate's interior,
+  its flange ending l past its line, where the holes (a U-shaped slot)
+  cut it free.
+- `(sheet-hem a b angle r)`: a fold of 180 to under 360 degrees: an open
+  hem (r > 0), a closed hem (r 0, its return pressed on the sheet), a
+  teardrop or curl past 180.
+- `(sheet-k B k)`: bend B with its own K-factor (so its own allowance).
 - `(sheet-folded S)`: the folded part. `(sheet-flat S)`: the flat pattern
   (`ink slice --out FILE.dxf` is its cut file). `(sheet-bend-lines S)`:
   each bend's centre line, a to b within the outline, a body's marks:
@@ -2679,8 +3332,8 @@ body and flat pattern agree.
   `sheet-holes-near-bends`, `sheet-unrelieved`, `sheet-collisions`; and
   `(value (sheet-min-radius S) >= th)`. `ink std --section 'sheet metal'`
   gives each rule's source.
-- Not built: crossing bends, closed corners, flattened hems (a hem is a
-  180 degree bend of r > 0). A bend runs straight across its flange.
+- Not built: crossing bends, closed corners, formed features (louvers,
+  beads, embosses). A bend runs straight; a jog is two opposite bends.
 
 ```lisp
 (import "std")
@@ -2695,6 +3348,115 @@ body and flat pattern agree.
 ```
 
 See examples/sheet-metal.ink.
+
+#### Press brake
+
+`ink check` reports `press_brake.parts` for bodies whose shape directly calls
+`sheet-folded` or `sheet-flat` on a named sheet. A folded part and flat sharing
+that value appear once, under the first body. Bend numbers start at 1 in
+declaration order. Looking from `from` to `to` on the flat, bend the left side
+by `angle_deg` from flat. UP moves toward +Z. Read `steps` in sequence.
+For both punches, left/right names the relieved side looking along that same line.
+A candidate order can have design findings. Always read `issues` too.
+
+Use `--brake-profile oshcut-5052` for the recorded 0.063 inch 5052-H32
+stock (0.039 inch inside radius, K = 0.4). The standard profile asks for
+an inside radius of at least one thickness. Both use a nominal V opening
+of eight thicknesses, a shop assumption. Pass `--die-opening 10` to test
+a specific 10 mm die. A smaller die may change the radius or forming force.
+The straight and gooseneck sections come from
+[OSH Cut’s punch profiles](https://www.oshcut.com/design-guide/brake-sheet-metal-tooling).
+Ink models a 30° V, a 55 mm die with assumed 10 mm lands, and 0.5 mm
+clearance for free flanges. A clash with an assumed machine envelope
+is inconclusive. OSH Cut's public
+[design guide](https://www.oshcut.com/design-guide/metal-bending-design-rules)
+explains lost die support and relief. Their actual die selection and allowed
+loss of support are unknown. Ink checks both sides to half the opening,
+2.5 thicknesses of flat to a hole and four to a slot running along the
+bend. Relief extends one thickness beyond the end and one thickness plus
+the radius past the bend zone. These are design checks, not vendor approval.
+
+For parallel full-width bends on a rectangular blank the planner sweeps a
+cross-section. On a polygon it splits the blank at straight bend zones.
+Each zone joins two faces along their tangent edges. At each press step,
+Ink aligns that mark with the die and follows the face tree in both
+directions. Previously formed zones turn through their signed angles at
+the specified radius. Unformed zones still occupy their flat allowance.
+The two sides of the active bend rotate toward the punch. Ink checks
+thick panels and curved zones against the opposite side, the measured
+punch sections extruded along the mark, and a continuous V-die. It
+subdivides the stroke until clearance exceeds the possible motion plus
+the chord error and free flange margin, or reports unresolved clearance.
+
+Read `steps` in press order. Each `bend` indexes the original `bends`
+array starting at 1, where the angle, UP/DOWN and inside radius are
+given. L/R is the punch relief side looking along the directed mark.
+When a full-length punch cannot be cleared, `segmented: true` calls for
+a punch spanning exactly the marked segment. Confirm available segment
+lengths and holder clearance with the shop. The search tries straight
+punches before adding goosenecks. Failed moves give the preceding bends,
+tool and obstruction. Flanges count from 1 in increasing X or Y on a strip
+and in polygon split order on a tree.
+
+A blocked result applies only to this tooling. Unsupported geometry,
+unresolved clearance and search limits are unverified. The check covers
+nominal parameter values and forming motion. It excludes springback,
+tonnage, backgauge, handling and extraction. Relief checks cover geometric
+clearance. They do not predict cracking or material failure.
+
+### Mechanical features
+
+Holes, moulded features, frame members and shaft features, each exact
+where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
+
+- **Hole cutters**, subtracted from a part whose face is at z = 0, axis
+  on z, running on above the face at their widest; depth inf is through:
+  - `(drill-hole d depth tip)`: tip the drill's point angle (118), 0 flat;
+  - `(counterbore-hole d depth cb-d cb-depth)`, and of any 2D sections
+    `(counterbored g depth gb cb-depth)` (a counterbored slot);
+  - `(countersink-hole d depth cs-d angle)`: 90 (ISO 15065) or 82;
+  - `(slot-hole w l depth)`, `(slot-2d w l)`, `(pocket g depth)`;
+  - sizes: `(iso273-clearance d "medium")` (also `"fine"`, `"coarse"`).
+
+  The round and slot cutters — and `pocket` / `counterbored` when given
+  profiles with exact exterior distances — are unions of exact pieces:
+  exact outside, so the part reads its exact distance to the hole's walls
+  and growing the cutter (shrinking the part at the hole wall) is exact;
+  inside the hole, the field is a distance bound short of the true
+  distance near a step's re-entrant edge, so eroding the cutter (growing
+  the part into the hole) can over-fill there.
+- **Moulded features** stand on a floor whose top is z = 0, their walls
+  drafted in by draft degrees as they rise: `(boss od id height draft)`
+  (its bore blind at the floor), `(rib len height thickness draft)` along
+  x, any `(drafted-column-2d w h draft)` turned or extruded.
+  `(on-floor floor features fillet-r draft)` joins them, filleting their
+  roots. `(cantilever-snap length base-th tip-th width hook-h hook-len)`
+  is a tapered snap-fit beam along x with its hook: its retention face
+  hook-h deep, its entry ramp to the tip. An enclosure's halves meet at
+  z = 0 on `(enclosure-lip g wall lip-w lip-h)` and the rebate cut by
+  `(enclosure-groove g wall lip-w lip-h clearance)`, clearance clear on
+  every side, g the outline's exact 2D distance.
+- **Frame members**, a 2D profile along z: `(miter-cut g len a b)`, its
+  ends at z = x tan a and z = len - x tan b (two 45s close a corner
+  flush); `(cope-tube g len target-r angle)`, fish-mouthed to sit on a
+  cylinder whose axis crosses its own at the origin at angle degrees.
+- **Shafts**: `(stepped-shaft (vec (vec d len [c0 c1]) ...))` up z from
+  0, chamfered c0 and c1; `(keyway d w t1 len)` and `(hub-keyway d w t2)`
+  with `(din6885-key d)`, (vec b h t1 t2); `(retaining-ring-groove
+  groove-d width)` (DIN 471); `(spline-2d n d D b)`, an ISO 14
+  straight-sided spline.
+
+```lisp
+(def base (move (box 60 40 3) 0 0 -1.5))
+(def housing
+  (subtract (on-floor base (min (move (boss 8 3 10 1) -20 0 0) (move (rib 16 8 2 1) -17 0 0)) 0.8 1)
+            (move (counterbore-hole (iso273-clearance 4 "medium") inf 8 4.4) 20 0 0)))
+(def shaft (subtract (stepped-shaft (vec (vec 20 30 1 0) (vec 25 40 0 1)))
+                     (move (keyway 25 8 4 25) 0 0 40)
+                     (move (retaining-ring-groove 19 1.3) 0 0 25)))
+(body housing (shape housing))
+(body shaft (shape shaft))
+```
 
 ### Paths and power transmission
 
@@ -2711,13 +3473,28 @@ See examples/sheet-metal.ink.
     `(path-repeat F P PITCH SHIFT)` places F whole at every station
     k PITCH + SHIFT (a belt's teeth).
 - `(attr carried (carried PROFILE P LENGTH SHIFT))` marks a body that is
-  a profile carried along a path (a belt, a hose), so a viewer may bend
-  one mesh along the moving path.
+  a profile carried along a path (a belt, a chain, a hose), so a viewer
+  may bend one mesh along the moving path and a dynamics package counts
+  its moving material (Dynamics: Carried bodies).
+- **A belt, chain or cable drive** is `(drive NAME MEMBER STATION ...
+  OPTION ...)` in an assembly (Assemblies: Drives), MEMBER `(timing-belt
+  PROFILE WIDTH)`, `(chain STANDARD)` or `(cable DIAMETER ROPE)`: its
+  body, its runs' couplings, its wheels' turns and its claims from the
+  stations it lists. The forms below are what it is built from.
 - **Belts and chains**: `(belt-along b P width side shift)`, a
-  synchronous belt of any tooth profile along any planar pitch path. Its
+  synchronous belt of any tooth profile along any planar pitch path;
+  std's profiles `gt2-2mm`, `gt2-3mm`, `htd-3m`, `htd-5m`, `htd-8m`. Its
   paths: two pulleys (`sync-belt-path`); wheels and back-side idlers
   (`belt-loop-path`, `sync-belt-around`); an open route (`belt-route`); a
   roller chain (`roller-chain-path`). `ink std --section belt`.
+- **Roller chains**: `(roller-chain-around r circles links shift)`, a
+  chain of standard r (`ANSI-25` ... `ISO-10B`) round any sprockets,
+  every link drawn; `roller-sprocket-2d`, `roller-chain-center-distance`,
+  `roller-chain-phase`. `ink std --section "roller chain round"`.
+- **Cables**: `(cable-along d P)`, a round section along a path in space;
+  `cable-run`, the tangent between two wheels on any axes; ropes
+  `wire-rope-7x19`, `wire-rope-7x7`, `wire-rope-7x49`, `braided-rope`.
+  `ink std --section cable`.
 - **Gears**: `(involute-gear-2d z module pressure-angle backlash)`,
   `involute-gear-shifted-2d`, `involute-rack-2d`,
   `straight-bevel-gear`. A negative z is an internal gear's (a ring's)
@@ -2751,9 +3528,11 @@ See examples/sheet-metal.ink.
     angle, so a wrong ratio or phase is a clash. It reads no tooth's
     shape: a body that declares no numbers meets the mesh's only there.
 - **Belt and screw relations**: `belt-drive`, `chain-drive`,
-  `belt-span`, `cord`, `lead-screw`, `held`, `tensile-stiffness`: couplings read
-  by a dynamics package; an ink without one refuses them (Data for other
-  packages).
+  `belt-span`, `cord`, `lead-screw`, `shaft-coupling`, `held`, `tensile-stiffness`,
+  `share`: couplings read by a dynamics package; an ink without one refuses
+  them (Data for other packages). Pass `(share WEIGHT)` on parallel couplings
+  (such as twin left/right ropes or parallel belts) to split load proportionally
+  to their positive weights.
 - **Threads**: `(thread-iso d p)`, an ISO metric external thread along
   +z. Its field is the distance to the profile, so `(- (thread-iso d p)
   clearance)` is a tapped hole's void. Pulley grooves

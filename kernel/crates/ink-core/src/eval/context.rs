@@ -379,11 +379,33 @@ pub fn span_mid((t0, t1): (f64, f64)) -> f64 {
 
 pub(super) fn input_at(ctx: &Ctx, var: Var, at: f64) -> Ctx {
     let mut c = ctx.clone();
+    set_input(&mut c, var, at);
+    c
+}
+
+pub(super) fn set_input(c: &mut Ctx, var: Var, at: f64) {
     match var {
         Var::T => (c.t, c.t_span) = (at, None),
         Var::Param(k) => {
             c.params[k as usize] = at;
             c.p_spans.list.iter_mut().filter(|s| s.k == k).for_each(|s| s.span = (at, at));
+        }
+        _ => unreachable!("an input of the scope"),
+    }
+}
+
+/// The input within part of its span; what is derived from it keeps its bounds
+/// over the whole.
+pub(super) fn input_in(ctx: &Ctx, var: Var, part: (f64, f64)) -> Ctx {
+    if part.0 == part.1 {
+        return input_at(ctx, var, part.0);
+    }
+    let mut c = ctx.clone();
+    match var {
+        Var::T => (c.t, c.t_span) = (span_mid(part), Some(part)),
+        Var::Param(k) => {
+            c.params[k as usize] = span_mid(part);
+            c.p_spans.set_span(k, part);
         }
         _ => unreachable!("an input of the scope"),
     }
@@ -527,13 +549,21 @@ pub(super) fn eval_fixed(tape: &Tape, ctx: &Ctx, i: usize, memo: &mut std::colle
 }
 
 /// A param sharing only a ranged one's pmask bit (64 apart) stays in floats.
-#[inline]
+#[inline(always)]
 pub(crate) fn fixed(tape: &Tape, ctx: &Ctx, i: usize) -> bool {
     tape.fixed[i] && (tape.pmask[i] & ctx.p_spans.mask == 0 || tape.params_of(i).iter().all(|&k| ctx.p_spans.get(k).is_none()))
 }
 
+/// Recovers the scalar value stored in a `fixed` slot (`I::point(v)`): `I::point(NaN)` maps to
+/// `I::ENTIRE` (`[-inf, +inf]`), whose `.lo` is `-inf`, not `NaN`.
+#[inline(always)]
+pub(crate) fn fixed_slot(iv: I) -> f64 {
+    if iv.lo == iv.hi { iv.lo } else { f64::NAN }
+}
+
 /// Params are fixed per query, so such an expression's bound is this point, not
 /// an enclosure widening through long chains (or atan2 and floor near a cut).
+#[inline(always)]
 pub(crate) fn fixed_value(ins: &crate::tape::Ins, arg: impl Fn(u32) -> f64, ctx: &Ctx) -> f64 {
     match ins.op {
         Op::Const(v) => v,

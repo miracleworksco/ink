@@ -1,5 +1,5 @@
 use ink_core::V3;
-use ink_core::v3::{cross, dot, norm};
+use ink_core::v3::{cross, dot, norm, normal, sub};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -11,14 +11,18 @@ pub(super) struct Solid {
 
 impl Solid {
     pub(super) fn new(verts: &[V3], tris: &[[u32; 3]], s: f64) -> Option<Solid> {
-        let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(3 * tris.len());
+        if tris.is_empty() {
+            return None;
+        }
+        let mut edges: Vec<u64> = Vec::with_capacity(3 * tris.len());
         for t in tris {
             for e in 0..3 {
                 let (a, b) = (t[e], t[(e + 1) % 3]);
-                *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+                edges.push(((a.min(b) as u64) << 32) | a.max(b) as u64);
             }
         }
-        if tris.is_empty() || edges.values().any(|&n| n != 2) {
+        edges.par_sort_unstable();
+        if !edges.len().is_multiple_of(2) || (0..edges.len()).step_by(2).any(|i| edges[i] != edges[i + 1] || (i > 0 && edges[i] == edges[i - 1])) {
             return None;
         }
         let (mut squares, mut cubes): (HashMap<[i64; 2], Vec<u32>>, HashMap<[i64; 3], Vec<u32>>) = (HashMap::new(), HashMap::new());
@@ -73,7 +77,7 @@ impl Solid {
         let c = p.map(|x| (x / self.s).floor() as i64);
         (0..27).any(|q| {
             let key = [c[0] + q % 3 - 1, c[1] + q / 3 % 3 - 1, c[2] + q / 9 - 1];
-            self.cubes.get(&key).is_some_and(|ks| ks.iter().any(|&k| norm(sub3(closest_on_triangle(p, tris[k as usize].map(|i| verts[i as usize])), p)) <= r))
+            self.cubes.get(&key).is_some_and(|ks| ks.iter().any(|&k| norm(sub(closest_on_triangle(p, tris[k as usize].map(|i| verts[i as usize])), p)) <= r))
         })
     }
 }
@@ -82,7 +86,7 @@ fn cubes_of(p: [V3; 3], s: f64, mut f: impl FnMut([i64; 3])) {
     let at = |x: f64| (x / s).floor() as i64;
     let lo: V3 = std::array::from_fn(|a| p[0][a].min(p[1][a]).min(p[2][a]));
     let hi: V3 = std::array::from_fn(|a| p[0][a].max(p[1][a]).max(p[2][a]));
-    let n = cross(sub3(p[1], p[0]), sub3(p[2], p[0]));
+    let n = normal(p);
     let w = (0..3).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).unwrap();
     let (u, v) = ((w + 1) % 3, (w + 2) % 3);
     let cell = |iu: i64, iv: i64, iw: i64| {
@@ -126,20 +130,16 @@ fn cubes_of(p: [V3; 3], s: f64, mut f: impl FnMut([i64; 3])) {
     }
 }
 
-fn sub3(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
 /// Ericson, Real-Time Collision Detection, 5.1.5.
 fn closest_on_triangle(p: V3, t: [V3; 3]) -> V3 {
     let [a, b, c] = t;
-    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
     let at = |u: f64, v: f64| -> V3 { std::array::from_fn(|k| a[k] + u * ab[k] + v * ac[k]) };
     let (d1, d2) = (dot(ab, ap), dot(ac, ap));
     if d1 <= 0.0 && d2 <= 0.0 {
         return a;
     }
-    let bp = sub3(p, b);
+    let bp = sub(p, b);
     let (d3, d4) = (dot(ab, bp), dot(ac, bp));
     if d3 >= 0.0 && d4 <= d3 {
         return b;
@@ -148,7 +148,7 @@ fn closest_on_triangle(p: V3, t: [V3; 3]) -> V3 {
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         return at(d1 / (d1 - d3), 0.0);
     }
-    let cp = sub3(p, c);
+    let cp = sub(p, c);
     let (d5, d6) = (dot(ab, cp), dot(ac, cp));
     if d6 >= 0.0 && d5 <= d6 {
         return c;
@@ -184,12 +184,15 @@ pub(super) fn untangle(verts: &mut [V3], safe: &[V3], tris: &[[u32; 3]], h: f64)
 }
 
 pub fn crossing(verts: &[V3], tris: &[[u32; 3]], s: f64) -> Vec<u32> {
-    let bounds = |t: &[u32; 3]| {
-        let p = t.map(|i| verts[i as usize]);
-        let lo: V3 = std::array::from_fn(|a| p[0][a].min(p[1][a]).min(p[2][a]));
-        let hi: V3 = std::array::from_fn(|a| p[0][a].max(p[1][a]).max(p[2][a]));
-        (lo, hi)
-    };
+    let aabb: Vec<(V3, V3)> = tris
+        .par_iter()
+        .map(|t| {
+            let p = t.map(|i| verts[i as usize]);
+            let lo: V3 = [p[0][0].min(p[1][0]).min(p[2][0]), p[0][1].min(p[1][1]).min(p[2][1]), p[0][2].min(p[1][2]).min(p[2][2])];
+            let hi: V3 = [p[0][0].max(p[1][0]).max(p[2][0]), p[0][1].max(p[1][1]).max(p[2][1]), p[0][2].max(p[1][2]).max(p[2][2])];
+            (lo, hi)
+        })
+        .collect();
     let mut placed: Vec<([i64; 3], u32)> = tris
         .par_iter()
         .enumerate()
@@ -201,34 +204,49 @@ pub fn crossing(verts: &[V3], tris: &[[u32; 3]], s: f64) -> Vec<u32> {
         .collect();
     placed.par_sort_unstable();
     let through = |p: V3, q: V3, t: [V3; 3]| {
-        let n = cross(sub3(t[1], t[0]), sub3(t[2], t[0]));
-        let (s1, s2) = (dot(sub3(p, t[0]), n), dot(sub3(q, t[0]), n));
+        let n = normal(t);
+        let (s1, s2) = (dot(sub(p, t[0]), n), dot(sub(q, t[0]), n));
         if s1 * s2 >= 0.0 {
             return false;
         }
         let f = s1 / (s1 - s2);
         let x: V3 = std::array::from_fn(|a| p[a] + (q[a] - p[a]) * f);
-        let side = |a: V3, b: V3| dot(cross(sub3(b, a), sub3(x, a)), n);
+        let side = |a: V3, b: V3| dot(cross(sub(b, a), sub(x, a)), n);
         let (u, v, w) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
         (u > 0.0 && v > 0.0 && w > 0.0) || (u < 0.0 && v < 0.0 && w < 0.0)
     };
-    let cells: Vec<Vec<u32>> = placed.chunk_by(|a, b| a.0 == b.0).map(|r| r.iter().map(|p| p.1).collect()).collect();
+    let cells: Vec<&[([i64; 3], u32)]> = placed.chunk_by(|a, b| a.0 == b.0).filter(|r| r.len() > 1).collect();
     let mut out: Vec<u32> = cells
         .par_iter()
         .flat_map_iter(|ks| {
             let mut found = Vec::new();
-            for (x, &a) in ks.iter().enumerate() {
-                let (ta, (la, ha)) = (tris[a as usize], bounds(&tris[a as usize]));
-                for &b in &ks[x + 1..] {
+            for (x, &(_, a)) in ks.iter().enumerate() {
+                let ta = tris[a as usize];
+                let (la, ha) = aabb[a as usize];
+                let mut pa: Option<[V3; 3]> = None;
+                for &(_, b) in &ks[x + 1..] {
+                    let (lb, hb) = aabb[b as usize];
+                    if ha[0] < lb[0] || hb[0] < la[0] || ha[1] < lb[1] || hb[1] < la[1] || ha[2] < lb[2] || hb[2] < la[2] {
+                        continue;
+                    }
                     let tb = tris[b as usize];
-                    if ta.iter().any(|v| tb.contains(v)) {
+                    // An edge incident on a shared vertex cannot pierce the
+                    // other triangle, but the opposite edge still can.
+                    let opposite = |t: [u32; 3], other: [u32; 3]| (0..3).find(|&k| other.contains(&t[k])).map(|k| [t[(k + 1) % 3], t[(k + 2) % 3]]);
+                    if let Some([i, j]) = opposite(ta, tb) {
+                        if tb.contains(&i) || tb.contains(&j) {
+                            continue;
+                        }
+                        let [k, l] = opposite(tb, ta).unwrap();
+                        if through(verts[i as usize], verts[j as usize], tb.map(|x| verts[x as usize]))
+                            || through(verts[k as usize], verts[l as usize], ta.map(|x| verts[x as usize]))
+                        {
+                            found.extend([a, b]);
+                        }
                         continue;
                     }
-                    let (lb, hb) = bounds(&tb);
-                    if (0..3).any(|k| ha[k] < lb[k] || hb[k] < la[k]) {
-                        continue;
-                    }
-                    let (pa, pb) = (ta.map(|i| verts[i as usize]), tb.map(|i| verts[i as usize]));
+                    let pa = *pa.get_or_insert_with(|| ta.map(|i| verts[i as usize]));
+                    let pb = tb.map(|i| verts[i as usize]);
                     if (0..3).any(|k| through(pa[k], pa[(k + 1) % 3], pb)) || (0..3).any(|k| through(pb[k], pb[(k + 1) % 3], pa)) {
                         found.extend([a, b]);
                     }

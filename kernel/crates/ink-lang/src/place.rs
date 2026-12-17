@@ -10,15 +10,23 @@ struct JointLimit<'a> {
 }
 
 impl Doc {
-    pub(super) fn instance_placement(&mut self, c: &Sexp, iname: &str, child: &str, rest: &[Sexp], facts: &mut Vec<Stated>) -> R<(Xf, Option<Joint>, Vec<String>, Option<String>)> {
-        let Some((w, after)) = rest.split_first() else { return Ok((self.identity(), None, Vec::new(), None)) };
+    pub(super) fn instance_placement(
+        &mut self,
+        c: &Sexp,
+        iname: &str,
+        child: &str,
+        rest: &[Sexp],
+        facts: &mut Vec<Stated>,
+    ) -> R<(Xf, Option<Joint>, (Vec<Rest>, Vec<String>), Option<String>)> {
+        let Some((w, after)) = rest.split_first() else { return Ok((self.identity(), None, Default::default(), None)) };
         let fact_clause = |d: &Doc, x: &Sexp| x.head_args().is_some_and(|(head, _)| head == "fact") && d.scoped("fact").is_none();
         let (anchor, on, rest) = if fact_clause(self, w) {
-            (self.identity(), Vec::new(), rest)
+            (self.identity(), Default::default(), rest)
         } else {
             self.building.as_mut().unwrap().read.clear();
-            let anchor = self.frame_value(w, &mut self.arg_env(), "WHERE")?;
-            (anchor, std::mem::take(&mut self.building.as_mut().unwrap().read), after)
+            let (anchor, on) = self.frame_read(w, &mut self.arg_env(), "WHERE")?;
+            let rests = self.instance_rests(iname, &on);
+            (anchor, (rests, std::mem::take(&mut self.building.as_mut().unwrap().read)), after)
         };
         let rest = &self.expand_for(rest)?;
         let rest = &self.optional_clauses(rest, &mut self.arg_env(), |p| p.joint_clauses(), INSTANCE, Some(iname))?;
@@ -44,7 +52,7 @@ impl Doc {
                     let mut value = self.eval(v, &mut self.arg_env())?;
                     self.drives(&mut value, v, head == Some("turn"))?;
                     let drive = self.as_field(value, v)?;
-                    if self.g.depends_on(drive, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
+                    if self.g.depends_on_spatial(drive) {
                         return Err(self.err(v, "placements cannot depend on x, y or z"));
                     }
                     motion = Some((head == Some("turn"), axis, drive, v.to_string()));
@@ -138,41 +146,53 @@ impl Doc {
                 at = self.compose(&at, &m);
                 let asm = self.building.as_ref().unwrap().asm.name.clone();
                 let (file, line, scope) = self.building.as_ref().unwrap().passed.clone().unwrap_or((self.file.clone(), c.line, self.scope));
-                let rate = if turn {
-                    let read = turn_sin_cos(&mut self.g, drive);
-                    self.g.speed_read(drive, &read)
-                } else {
-                    self.g.derivative(drive, Var::T)
-                };
-                let what = [(drive, text.clone(), "drive"), (rate, format!("(diff {text} t)"), "rate")];
-                for ((bound, kind), (v, vt, term)) in bounds.iter().zip(BOUNDS).zip(what) {
-                    let Some(bound) = bound else { continue };
-                    let [lo, hi] = bound.ends;
-                    let [lt, ht] = &bound.text;
-                    if kind == "speed-limits" {
-                        self.rated.push((self.asserts.len(), drive, lo, hi, turn));
+                if bounds.iter().any(Option::is_some) {
+                    if let Some(draw) = &mut self.drawing {
+                        draw.deferred_limits = true;
+                    } else {
+                        let rate = if turn {
+                            let read = turn_sin_cos(&mut self.g, drive);
+                            self.g.speed_read(drive, &read)
+                        } else {
+                            self.g.derivative(drive, Var::T)
+                        };
+                        let what = [(drive, text.clone(), "drive"), (rate, format!("(diff {text} t)"), "rate")];
+                        for ((bound, kind), (v, vt, term)) in bounds.iter().zip(BOUNDS).zip(what) {
+                            let Some(bound) = bound else { continue };
+                            let [lo, hi] = bound.ends;
+                            let [lt, ht] = &bound.text;
+                            if kind == "speed-limits" {
+                                self.rated.push((self.asserts.len(), drive, lo, hi, turn));
+                            }
+                            let (a, b) = (self.g.bin_real(BinOp::Sub, v, lo), self.g.bin_real(BinOp::Sub, hi, v));
+                            let claim = Claim::Value(self.g.min(a, b), Cmp::Ge, 0.0);
+                            let text = format!("{lt} <= {vt} <= {ht}, as value = min({vt} - {lt}, {ht} - {vt}) >= 0");
+                            let terms = vec![(term.into(), v), ("lo".into(), lo), ("hi".into(), hi)];
+                            self.asserts.push(AssertDef {
+                                name: format!("{kind}:{asm}/{iname}"),
+                                claim,
+                                text,
+                                bound: None,
+                                res: None,
+                                accuracy: bound.tolerance,
+                                quantity: bound.quantity,
+                                file: file.clone(),
+                                scope,
+                                line,
+                                terms,
+                                fixed: Vec::new(),
+                            });
+                        }
                     }
-                    let (a, b) = (self.g.bin_real(BinOp::Sub, v, lo), self.g.bin_real(BinOp::Sub, hi, v));
-                    let claim = Claim::Value(self.g.min(a, b), Cmp::Ge, 0.0);
-                    let text = format!("{lt} <= {vt} <= {ht}, as value = min({vt} - {lt}, {ht} - {vt}) >= 0");
-                    let terms = vec![(term.into(), v), ("lo".into(), lo), ("hi".into(), hi)];
-                    self.asserts.push(AssertDef {
-                        name: format!("{kind}:{asm}/{iname}"),
-                        claim,
-                        text,
-                        bound: None,
-                        res: None,
-                        accuracy: bound.tolerance,
-                        quantity: bound.quantity,
-                        file: file.clone(),
-                        scope,
-                        line,
-                        terms,
-                        fixed: Vec::new(),
-                    });
                 }
                 let mut clauses = Vec::new();
                 for (package, head, x) in owned {
+                    if self.drawing.is_some() && self.claim_has_no_reads(x) {
+                        if let Some(draw) = &mut self.drawing {
+                            draw.deferred_joint_clause = true;
+                        }
+                        continue;
+                    }
                     let mut r = Reader::in_joint(self, self.arg_env(), turn);
                     let kept = package.clause(&mut r, x, head, &x.list().unwrap()[1..])?;
                     let reads = r.into_reads();
@@ -187,24 +207,41 @@ impl Doc {
         Ok((self.compose(&at, &anchor), joint, on, met))
     }
 
-    pub(super) fn frame_clause(&mut self, c: &Sexp, frames: &[(String, Xf)]) -> R<(String, Xf)> {
+    pub(super) fn instance_rests(&mut self, name: &str, on: &[(usize, String)]) -> Vec<Rest> {
+        if on.iter().any(|(_, path)| path.is_empty()) {
+            self.building.as_mut().unwrap().asm.mixed_placements.insert(name.to_string());
+        }
+        self.to_rests(on)
+    }
+
+    pub(super) fn to_rests(&self, on: &[(usize, String)]) -> Vec<Rest> {
+        on.iter().filter(|(_, path)| !path.is_empty()).map(|(depth, path)| Rest { up: self.asm_depth.saturating_sub(*depth), path: path.clone() }).collect()
+    }
+
+    pub(super) fn frame_clause(&mut self, c: &Sexp, frames: &[(String, Xf)]) -> R<((String, Xf), Arc<[(usize, String)]>)> {
         let [_, n, f] = c.list().unwrap_or(&[]) else { return Err(self.err(c, "usage: (frame name F), F a frame such as (at (move 0 0 5))")) };
         let n = self.name_of(n)?;
         if frames.iter().any(|(m, _)| *m == n) {
             return Err(self.err(c, format!("duplicate frame '{n}'")));
         }
-        Ok((n, self.frame_value(f, &mut self.arg_env(), "F")?))
+        let (xf, on) = self.frame_read(f, &mut self.arg_env(), "F")?;
+        Ok(((n, xf), on))
     }
 
     pub(super) fn frame_value(&mut self, e: &Sexp, env: &mut Env, what: &str) -> R<Xf> {
+        self.frame_read(e, env, what).map(|(xf, _)| xf)
+    }
+
+    /// The frame `e` gives, and the instances it rests on (`Value::Frame`).
+    pub(super) fn frame_read(&mut self, e: &Sexp, env: &mut Env, what: &str) -> R<(Xf, Arc<[(usize, String)]>)> {
         let how = "a placement is a frame: (at STEP ...) with steps (move dx dy dz) (rot-x deg) (rot-y deg) (rot-z deg) (rot ax ay az deg), or (frame-of inst name)";
         match self.eval(e, env).map_err(|err| self.misplaced(err, e, how))? {
-            Value::Frame(f) => {
+            Value::Frame(f, on) => {
                 let numbers: Vec<NodeId> = f.r.iter().flatten().chain(&f.t).copied().collect();
                 if self.g.reachable(&numbers).iter().any(|&n| matches!(self.g.nodes[n as usize], graph::Node::Var(Var::X | Var::Y | Var::Z))) {
                     return Err(self.err(e, "placements cannot depend on x, y or z"));
                 }
-                Ok(f)
+                Ok((f, on))
             }
             other => Err(self.err_hint(e, format!("{what} must be a frame, not a {}", other.kind()), Some("e.g. (at (move 0 0 5)) or (frame-of inst name)".into()))),
         }
@@ -222,7 +259,9 @@ impl Doc {
         err
     }
 
-    pub(super) fn frame_of(&mut self, path: &str, name: Option<&str>) -> Result<Xf, String> {
+    /// The frame `name` of the instance, body or assembly at `path`, placed (its placement where `name` is None), and the
+    /// instances of the assembly being built it rests on: `path`'s first instance, or what that frame rests on in turn.
+    pub(super) fn frame_of(&mut self, path: &str, name: Option<&str>) -> Result<(Xf, Arc<[(usize, String)]>), String> {
         let mut segs = path.split('/');
         let first = segs.next().unwrap_or_default();
         let mut xf = self.identity();
@@ -276,18 +315,40 @@ impl Doc {
             xf = self.compose(&at, &xf);
             child = c;
         }
-        let under: Vec<String> = name.and_then(|n| self.assembly(&child)?.frame_on.iter().find(|(f, ..)| f == n).map(|(_, on, _)| on.clone())).unwrap_or_default();
+        let (reads, rests) =
+            name.and_then(|n| self.assembly(&child)?.frame_on.iter().find(|(f, ..)| f == n).map(|(_, reads, _, on)| (reads.clone(), on.clone()))).unwrap_or_default();
         if on {
-            let read = &mut self.building.as_mut().unwrap().read;
-            match under.is_empty() {
-                true => read.push(path.to_string()),
-                false => read.extend(under.iter().map(|u| format!("{path}/{u}"))),
-            }
+            let read = match reads.is_empty() {
+                true => vec![path.to_string()],
+                false => reads.iter().map(|u| format!("{path}/{u}")).collect(),
+            };
+            self.building.as_mut().unwrap().read.extend(read);
         }
-        let Some(name) = name else { return Ok(xf) };
+        let cur = self.asm_depth;
+        let rests: Arc<[(usize, String)]> = if !on {
+            Arc::from([])
+        } else if rests.is_empty() {
+            Arc::from([(cur, path.to_string())])
+        } else {
+            let base: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            rests
+                .iter()
+                .map(|r| {
+                    if r.up <= base.len() {
+                        let prefix = &base[..base.len() - r.up];
+                        let joined = if prefix.is_empty() { r.path.clone() } else { format!("{}/{}", prefix.join("/"), r.path) };
+                        (cur, joined)
+                    } else {
+                        (cur.saturating_sub(r.up - base.len()), r.path.clone())
+                    }
+                })
+                .collect()
+        };
+        let Some(name) = name else { return Ok((xf, rests)) };
+        let rests = if self.assembly(&child).is_some_and(|a| a.mixed_frames.iter().any(|f| f == name)) { crate::value::with_outer(&rests, cur) } else { rests };
         let frames = self.frames_of(&child);
         match frames.iter().find(|(n, _)| n == name) {
-            Some((_, f)) => Ok(self.compose(f, &xf)),
+            Some((_, f)) => Ok((self.compose(f, &xf), rests)),
             None => Err(Self::no_frame(&child, name, &frames)),
         }
     }
@@ -359,6 +420,9 @@ impl Doc {
         out
     }
     pub fn clauses_under(&mut self, target: &str, package: &str) -> Vec<PlacedClause> {
+        if !self.assemblies.iter().any(|a| a.clauses.iter().any(|c| c.package == package)) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let Some((xf, asm_name)) = self.placement(target) else { return out };
         self.collect_clauses(&asm_name, target, &xf, package, &mut out);
@@ -368,7 +432,7 @@ impl Doc {
     fn collect_clauses(&mut self, asm: &str, prefix: &str, xf: &Xf, package: &str, out: &mut Vec<PlacedClause>) {
         let Some(a) = self.assembly(asm) else { return };
         out.extend(a.clauses.iter().filter(|c| c.package == package).map(|c| PlacedClause { path: prefix.to_string(), at: *xf, clause: c.clone() }));
-        let insts: Vec<(String, String, Xf)> = a.instances.iter().map(|i| (i.name.clone(), i.child.clone(), i.at)).collect();
+        let insts: Vec<(String, String, Xf)> = a.instances.iter().filter(|i| self.assembly(&i.child).is_some()).map(|i| (i.name.clone(), i.child.clone(), i.at)).collect();
         for (name, child, at) in insts {
             let xf = self.compose(&at, xf);
             self.collect_clauses(&child, &format!("{prefix}/{name}"), &xf, package, out);
@@ -395,9 +459,12 @@ impl Doc {
     }
 
     fn collect_relations(&mut self, asm: &str, prefix: &str, xf: &Xf, out: &mut Vec<PlacedRelation>) {
+        if !self.assemblies.iter().any(|a| !a.relations.is_empty()) {
+            return;
+        }
         self.relations_here(asm, prefix, xf, out);
         let Some(a) = self.assembly(asm) else { return };
-        let insts: Vec<(String, String, Xf)> = a.instances.iter().map(|i| (i.name.clone(), i.child.clone(), i.at)).collect();
+        let insts: Vec<(String, String, Xf)> = a.instances.iter().filter(|i| self.assembly(&i.child).is_some()).map(|i| (i.name.clone(), i.child.clone(), i.at)).collect();
         for (name, child, at) in insts {
             let xf = self.compose(&at, xf);
             self.collect_relations(&child, &format!("{prefix}/{name}"), &xf, out);
@@ -406,7 +473,7 @@ impl Doc {
 
     fn relations_here(&mut self, asm: &str, prefix: &str, xf: &Xf, out: &mut Vec<PlacedRelation>) {
         let Some(a) = self.assembly(asm) else { return };
-        let relations: Vec<(String, String, Option<Zone>, Option<Rc<Kind>>)> = a.relations.iter().map(|r| (r.a.clone(), r.b.clone(), r.zone, r.kind.clone())).collect();
+        let relations: Vec<(String, String, Option<Zone>, Option<Arc<Kind>>)> = a.relations.iter().map(|r| (r.a.clone(), r.b.clone(), r.zone, r.kind.clone())).collect();
         for (pa, pb, zone, kind) in relations {
             let placed = |doc: &mut Self, path: &str, f: NodeId| {
                 let (mut at, mut child) = (*xf, asm.to_string());

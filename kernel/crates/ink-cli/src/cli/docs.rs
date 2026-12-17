@@ -25,7 +25,8 @@ fn own_end(lines: &[&str], i: usize) -> usize {
     (i + 1..lines.len()).find(|&j| level(lines[j]).is_some()).unwrap_or(lines.len())
 }
 
-pub(crate) fn tour() -> String {
+#[cfg(test)]
+fn tour() -> String {
     let reference = crate::reference();
     let at = reference.find("\n## Tour\n").or_else(|| reference.find("\n## Tour\r\n")).map_or(0, |i| i + 1);
     let section = &reference[at..];
@@ -94,13 +95,18 @@ fn defs(b: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn std_find(name: &str, exact: bool) -> Option<String> {
+pub(crate) fn std_find(name: &str, exact: bool) -> Option<String> {
     let text = std_text();
     let blocks: Vec<&str> = text.split("\n\n").collect();
     if let Some(i) = blocks.iter().position(|b| banner(b).is_some_and(|t| named(&t, name, exact))) {
         return Some(sections(&blocks, i));
     }
-    let hits: Vec<&str> = blocks.iter().copied().filter(|b| defs(b).iter().any(|(n, _)| named(n, name, exact))).collect();
+    std_definitions(&blocks, name, exact)
+}
+
+fn std_definitions(blocks: &[&str], name: &str, exact: bool) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let hits: Vec<&str> = blocks.iter().copied().filter(|b| defs(b).iter().any(|(n, _)| named(n, name, exact)) && seen.insert(*b)).collect();
     (!hits.is_empty()).then(|| hits.join("\n\n").trim_start().to_string() + "\n")
 }
 
@@ -223,7 +229,7 @@ fn defined(name: &str) -> Option<String> {
         }
         out += &format!("{text}\n");
     }
-    if let Some(s) = std_find(name, true).filter(|_| std_text().split("\n\n").any(|b| defs(b).iter().any(|(n, _)| named(n, name, true)))) {
+    if let Some(s) = std_definitions(&std_text().split("\n\n").collect::<Vec<_>>(), name, true) {
         out += &format!("\nstd:\n{s}");
     }
     let written = written_in(crate::reference(), name);
@@ -298,26 +304,85 @@ fn uses(name: &str) -> Option<String> {
     None
 }
 
+/// Each built-in tool's spec section and its guide, then each plugin's, read when asked for. A
+/// section named as one of ink's own, or as an earlier guide's, is left out: a plugin never stands
+/// in for ink's reference, nor for a built-in tool's guide.
+fn guides() -> impl Iterator<Item = (&'static str, Result<String, String>)> {
+    guides_of(crate::builtins(), crate::plugin::plugins())
+}
+
+fn guides_of(builtins: &'static [crate::BuiltinTool], plugins: &'static [crate::plugin::Plugin]) -> impl Iterator<Item = (&'static str, Result<String, String>)> {
+    let builtin = builtins.iter().filter_map(|t| Some((t.spec_section?, t.spec_text.map(str::to_string).ok_or_else(|| "its tool has no guide".to_string()))));
+    let plugins = plugins.iter().filter_map(|p| {
+        let section = p.spec_section.as_deref()?;
+        let read = |f: &std::path::PathBuf| std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()));
+        Some((section, p.spec_file.as_ref().ok_or_else(|| "its plugin names no spec_file".to_string()).and_then(read)))
+    });
+    let mut seen: Vec<&str> = Vec::new();
+    builtin.chain(plugins).filter(move |(section, _)| {
+        let first = !seen.contains(section) && !matches!(spec_find(section, true), Ok(Some(_)));
+        seen.push(section);
+        first
+    })
+}
+
 pub(crate) fn spec(a: &Args) -> Result<String, InkError> {
     if a.get("all").is_some() {
         return Ok(crate::reference().to_string());
     }
     let Some(name) = a.get("section") else {
         let lines: Vec<&str> = crate::reference().lines().collect();
-        return Ok(heads(&lines).iter().map(|h| format!("{} {}\n", "#".repeat(h.1), h.2)).collect());
+        let mut out: String = heads(&lines).iter().map(|h| format!("{} {}\n", "#".repeat(h.1), h.2)).collect();
+        for (section, guide) in guides() {
+            out += &format!("## {section}\n");
+            let text = guide.unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            out += &heads(&lines).iter().map(|h| format!("{} {section}/{}\n", "#".repeat(h.1 + 1), h.2)).collect::<String>();
+        }
+        return Ok(out);
     };
+    if let Some(s) = spec_find(name, true)? {
+        return Ok(s);
+    }
+    for (section, guide) in guides() {
+        let path = name.split_once('/').filter(|(s, _)| s.eq_ignore_ascii_case(section));
+        if !section.eq_ignore_ascii_case(name) && path.is_none() {
+            continue;
+        }
+        let text = guide.map_err(|e| InkError::msg(format!("the guide for spec section {section} cannot be read: {e}")))?;
+        let Some((_, sub)) = path else { return Ok(text) };
+        for exact in [true, false] {
+            if let Some(s) = find_in(&text, sub, exact)? {
+                return Ok(s);
+            }
+        }
+    }
     for exact in [true, false] {
-        if let Some(s) = spec_find(name, exact)? {
+        if !exact && let Some(s) = spec_find(name, false)? {
             return Ok(s);
         }
-        if let Some(s) = defined(name).filter(|_| exact) {
+        if exact && let Some(s) = defined(name) {
             return Ok(s);
         }
         if let Some(s) = std_find(name, exact) {
             return Ok(format!("From std (`ink std --section`):\n{s}"));
         }
     }
-    uses(name).ok_or_else(|| InkError { hint: Some("ink spec --contents lists the headings".into()), ..InkError::msg(format!("no section of the reference is called '{name}'")) })
+    uses(name)
+        .ok_or_else(|| InkError { hint: Some(nearest(name, "ink spec --contents lists the headings")), ..InkError::msg(format!("no section of the reference is called '{name}'")) })
+}
+
+/// "did you mean 'box'?" among std's definitions and the reference's forms and headings, before `listed`.
+fn nearest(name: &str, listed: &str) -> String {
+    let (text, reference) = (std_text(), crate::reference());
+    let lines: Vec<&str> = reference.lines().collect();
+    let mut names: Vec<String> = text.split("\n\n").flat_map(defs).map(|(n, _)| n).collect();
+    names.extend(entries(reference).into_iter().flat_map(|e| e.2));
+    names.extend(heads(&lines).into_iter().filter_map(|h| h.2.rsplit('/').next().map(str::to_string)));
+    match ink::lang::closest(name, names.iter().map(String::as_str)) {
+        Some(near) => format!("{near} {listed}"),
+        None => listed.to_string(),
+    }
 }
 
 pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
@@ -342,7 +407,7 @@ pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
         if let Some(s) = std_find(name, exact) {
             return Ok(s);
         }
-        if let Some(s) = defined(name).filter(|_| exact) {
+        if exact && let Some(s) = defined(name) {
             return Ok(s);
         }
         if let Some(s) = spec_find(name, exact)? {
@@ -350,7 +415,7 @@ pub(crate) fn std_lib(a: &Args) -> Result<String, InkError> {
         }
     }
     uses(name).ok_or_else(|| InkError {
-        hint: Some("ink std --contents lists its sections and definitions".into()),
+        hint: Some(nearest(name, "ink std --contents lists its sections and definitions")),
         ..InkError::msg(format!("std has no section or definition called '{name}'"))
     })
 }
@@ -374,6 +439,36 @@ fn built_in() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_built_in_tools_guide_is_in_the_spec_before_any_plugins() {
+        use crate::{BuiltinTool, BuiltinWrites, builtin::test_tool};
+        static TOOLS: [BuiltinTool; 3] = [
+            test_tool("verify", BuiltinWrites::No, Some("Verify"), Some("## Verify\n### Checks\nbuilt in\n")),
+            test_tool("engine", BuiltinWrites::No, None, None),
+            test_tool("bom", BuiltinWrites::No, Some("BOM"), Some("## BOM\nbuilt in\n")),
+        ];
+        let dir = std::env::temp_dir().join(format!("ink-guides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("STALE.md"), "stale").unwrap();
+        std::fs::write(dir.join("CUSTOM.md"), "custom").unwrap();
+        let plugin = |section: &str, file: &str| crate::plugin::Plugin {
+            name: section.to_lowercase(),
+            summary: String::new(),
+            spec_section: Some(section.to_string()),
+            spec_file: Some(dir.join(file)),
+            executable: dir.join("tool"),
+            root: dir.clone(),
+            commands: Vec::new(),
+            version: None,
+            shadowed: Vec::new(),
+            builtin: None,
+        };
+        let plugins: &'static [crate::plugin::Plugin] = Box::leak(Box::new([plugin("Verify", "STALE.md"), plugin("Tour", "STALE.md"), plugin("Custom", "CUSTOM.md")]));
+        let found: Vec<(&str, String)> = guides_of(&TOOLS, plugins).map(|(s, g)| (s, g.unwrap())).collect();
+        assert_eq!(found, [("Verify", "## Verify\n### Checks\nbuilt in\n".to_string()), ("BOM", "## BOM\nbuilt in\n".to_string()), ("Custom", "custom".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_forms_lookup_includes_the_section_writing_it_most() {
@@ -441,6 +536,12 @@ mod tests {
 
     #[test]
     fn the_units_table_is_the_languages() {
+        let lf = crate::SPEC.replace("\r\n", "\n");
+        check_units_table(&lf);
+        check_units_table(&lf.replace('\n', "\r\n"));
+    }
+
+    fn check_units_table(spec: &str) {
         use ink::units::Quantity::{self, *};
         const LABELS: &[(&str, Quantity)] = &[
             ("length", Length),
@@ -469,7 +570,8 @@ mod tests {
             ("stiffness", Stiffness),
             ("inertia", Inertia),
         ];
-        let units = crate::SPEC.split_once("\n## Units\n").expect("a Units section").1;
+        let spec = spec.replace("\r\n", "\n");
+        let units = spec.split_once("\n## Units\n").expect("a Units section").1;
         let block = units.split_once("\n```\n").expect("its table").1.split_once("\n```").expect("its table's end").0;
         let mut runs: Vec<(String, Vec<&str>)> = vec![];
         for line in block.lines() {

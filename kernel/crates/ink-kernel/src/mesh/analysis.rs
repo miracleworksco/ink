@@ -48,9 +48,8 @@ pub fn find(p: &mut [u32], mut x: u32) -> u32 {
     x
 }
 
-pub fn analyze(m: &Mesh) -> Analysis {
-    let mut keys: Vec<u64> = m
-        .tris
+pub fn edge_counts(tris: &[[u32; 3]]) -> (usize, usize) {
+    let mut keys: Vec<u64> = tris
         .par_iter()
         .flat_map_iter(|t| {
             (0..3).map(move |e| {
@@ -69,6 +68,11 @@ pub fn analyze(m: &Mesh) -> Analysis {
         }
     }
 
+    (boundary_edges, nonmanifold_edges)
+}
+
+pub fn analyze(m: &Mesh) -> Analysis {
+    let (boundary_edges, nonmanifold_edges) = edge_counts(&m.tris);
     let mut parent: Vec<u32> = (0..m.verts.len() as u32).collect();
     for t in &m.tris {
         let r0 = find(&mut parent, t[0]);

@@ -25,7 +25,11 @@ pub(super) fn shallow(v: &mut ModelView, f: u32, tol: f64, res: Option<f64>) -> 
 }
 
 pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32)>, tol: f64, res: Option<f64>) -> Check {
-    let (p, whole, tape) = v.prove_except(f, except, res, tol);
+    let (mut p, whole, tape) = v.prove_except(f, except, res, tol);
+    if except.is_none() && matches!(p.verdict, Verdict::Unknown { .. }) {
+        let r = v.reach(f);
+        try_ball(&mut p, &tape, &v.ctx, (r.lo, r.hi));
+    }
     let points = if p.exact { Vec::new() } else { Held::scoped(&p, &tape, &v.ctx) };
     let held = Some(Held::confirmed_at(p.exact, points, &tape, &v.ctx));
     Check { held, ..emptied(p, whole) }
@@ -116,9 +120,37 @@ pub(crate) fn contact(v: &mut ModelView, a: u32, b: u32, d: f64, res: Option<f64
         s => s,
     };
     if c.status == Status::Holds && !v.ranged_reads(&[a, b]).is_empty() {
+        if let Evidence::ClearanceSearch { verdict: Verdict::Disproven { witness, value, .. }, pair: Some((q, p)), .. } = &mut c.evidence
+            && let Some((x, y)) = supported_pair(v, a, b, d, *p, *q)
+        {
+            (*witness, *value, *p, *q) = (y, query::distance_up(x, y), x, y);
+            return c;
+        }
         (c.status, c.note) = (Status::Unknown, Some(AT_ONE_VALUE));
     }
     c
+}
+
+// The overlap check covers the entire scope. A clearance witness only
+// proposes a pair. Keep the points fixed in the search frame and enclose
+// a neighbourhood inside each solid, including every shape allowance.
+// A discontinuous field can be negative on a sheet with no interior.
+fn supported_pair(v: &ModelView, a: u32, b: u32, d: f64, p: V3, q: V3) -> Option<(V3, V3)> {
+    use ink_core::v3;
+    let room = (d - query::distance_up(p, q)) / 4.0;
+    let supported = |n, x: V3| {
+        let tape = Tape::new(&v.doc.g, n);
+        let inside = |x: V3| x.iter().all(|a| a.is_finite()) && eval_interval(&tape, &v.ctx, ink_core::sign::at_box(x), None).all_inside();
+        if inside(x) {
+            return Some(x);
+        }
+        // A point just inside a face may have no usable margin.
+        let g = ink_core::eval::eval_grad(&tape, &v.ctx, x);
+        let y = v3::sub(x, v3::scale(v3::unit([g[1], g[2], g[3]]), room));
+        inside(y).then_some(y)
+    };
+    let (p, q) = (supported(a, p)?, supported(b, q)?);
+    (query::distance_up(p, q) < d).then_some((p, q))
 }
 
 pub(crate) const AT_ONE_VALUE: &str = "over ranged params, a point or pair found shows it at one value of them, not every value. Only apart at every value fails";
@@ -130,7 +162,7 @@ pub(super) fn point(v: &mut ModelView, f: u32, at: [u32; 3], inside: bool) -> Ch
     if coords.iter().any(|c| !(c.lo.is_finite() && c.hi.is_finite())) {
         return checked(Status::Unknown, Evidence::Point { at: p, bounds: (f64::NEG_INFINITY, f64::INFINITY) });
     }
-    let reads_t = |v: &ModelView, ns: &[u32]| ns.iter().any(|&n| v.doc.g.depends_on(n, |x| x == Var::T));
+    let reads_t = |v: &ModelView, ns: &[u32]| ns.iter().any(|&n| v.doc.g.depends_on_t(n));
     let moves: Vec<(Var, u32)> = [Var::X, Var::Y, Var::Z]
         .into_iter()
         .zip(at)
@@ -170,6 +202,59 @@ pub(super) fn all_of(each: impl Iterator<Item = Status>) -> Status {
         (Status::Holds, Status::Holds) => Status::Holds,
         _ => Status::Unknown,
     })
+}
+
+/// A direct STL read with unchanged X and Y. Its Z coordinate may vary
+/// arbitrarily throughout the scope: the radial enclosure covers every Z.
+fn axial_mesh(v: &ModelView, mut f: u32) -> Option<(&ink_core::grid::GridData, f64)> {
+    use ink_core::graph::Node;
+    let g = &v.doc.g;
+    while let Node::Tag(_, inner) = g.nodes[f as usize] {
+        f = inner;
+    }
+    let Node::Read(id, path, _, frame) = g.nodes[f as usize] else { return None };
+    let Node::Frame([x, y, _]) = g.nodes[frame as usize] else { return None };
+    if !g.paths[path as usize].is_empty() || x != g.var_node(Var::X)? || y != g.var_node(Var::Y)? {
+        return None;
+    }
+    let grid = &g.grids[id as usize];
+    let source = grid.source().filter(|s| s.kind == "mesh")?;
+    Some((grid, source.measured?.0))
+}
+
+pub(super) fn apart(v: &mut ModelView, a: u32, b: u32, d: f64, res: Option<f64>, tol: f64) -> Check {
+    use ink_core::interval::{add_up, sub_o};
+    let search = |v: &mut ModelView, gap: f64| {
+        if gap > 0.0 {
+            clearance(v, a, b, gap, res, (if tol > 0.0 { 0.5 * tol } else { v.finest() }).min(gap / 16.0))
+        } else {
+            let f = v.doc.g.max(a, b);
+            shallow(v, f, tol, res)
+        }
+    };
+    let Some(((ga, ea), (gb, eb))) = axial_mesh(v, a).zip(axial_mesh(v, b)) else { return search(v, d) };
+    let Some((ra, rb)) = ga.radial_bounds().zip(gb.radial_bounds()) else { return search(v, d) };
+    // Reverse triangle inequality in XY. The probe deviations only make
+    // acceptance stricter. They are estimates, never bounds on the STL.
+    let gap = sub_o(ra, rb);
+    let lower = gap.lo.max(-gap.hi);
+    let guarded = add_up(d, add_up(ea, eb));
+    if lower > guarded {
+        return checked(Status::Holds, Evidence::Vacuous("the radial bounds of the sampled shapes are farther apart than the clearance"));
+    }
+    // Overlapping projections say nothing about contact. Keep the original
+    // search for a witness, and allow separation in Z or around the axis.
+    if lower <= d {
+        let nominal = search(v, d);
+        if nominal.status != Status::Holds {
+            return nominal;
+        }
+    }
+    let wider = search(v, guarded);
+    if wider.status == Status::Holds || wider.stopped() {
+        return wider;
+    }
+    checked(Status::Unknown, Evidence::Unproven("the clearance could not be established with both imports' measured deviations included. Import at a finer resolution".into()))
 }
 
 pub(super) fn clearance(v: &mut ModelView, pa: u32, pb: u32, d: f64, res: Option<f64>, finest: f64) -> Check {

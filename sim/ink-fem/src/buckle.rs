@@ -1,96 +1,27 @@
 //! Linear buckling: the lowest lambda of K phi = -lambda K_G phi by LOBPCG on the solver's multigrid,
 //! its low end verified by a preconditioner-independent CG positive-definiteness check.
 
-use crate::eigen::{dense_sym_eigen, lobpcg, uniform, unit_peak};
-use crate::element::{combine, d_matrix, element_basis, full_moments, laminate_mean, laminate_strains, poly_basis, shape_dn, signs};
+mod geometric;
+mod search;
+#[cfg(test)]
+mod tests;
+
+use crate::Physics;
+use crate::cells::MIN_FRACTION;
+use crate::eigen::{dense_sym_eigen, spare_of, unit_peak};
+use crate::element::{b_matrix, combine, d_matrix, element_basis, full_moments, laminate_mean, laminate_strains, signs};
 use crate::multigrid::Multigrid;
-use crate::numerics::dot;
+use crate::numerics::{dot, each_pair};
 use crate::report::Buckle;
-use crate::system::{Ptr, System};
-use crate::{CELL_GRAIN, GRAIN, MAX_ITER, Physics};
+use crate::system::System;
+use geometric::{GeometricOp, geometric, gradient_basis};
 use ink_core::V3;
 use rayon::prelude::*;
+#[cfg(test)]
+use search::{checked_low, lifted, search, stable_at, unresolved};
+use search::{deflated_in, distance, finish_search, low_end, probe, search_in, stable_at_in};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-
-fn probe(n: usize) -> Vec<f64> {
-    uniform(0x9E37_79B9_7F4A_7C15, n)
-}
-
-/// Positive definiteness of `a` by preconditioned CG on a x = probe: non-positive curvature proves a buckle whatever `t`;
-/// converging below tolerance detects unstable directions with non-negligible projection onto `probe` (finite-tolerance caveat).
-fn stable_at(n: usize, a: &dyn Fn(&[f64]) -> Vec<f64>, t: &dyn Fn(&[f64]) -> Vec<f64>, own: &dyn Fn(&mut Vec<f64>)) -> Option<Result<(), ()>> {
-    let mut b = probe(n);
-    own(&mut b);
-    let mut r = b;
-    let mut now = dot(&r, &r).sqrt();
-    let mut z = t(&r);
-    let mut p = z.clone();
-    let mut rz = dot(&r, &z);
-    if !(rz > 0.0 && rz.is_finite()) {
-        return None;
-    }
-    let (mut since, mut then) = (0usize, f64::INFINITY);
-    for _ in 0..MAX_ITER {
-        if since >= STABLE_ITER {
-            if now > 0.5 * then {
-                return None;
-            }
-            (since, then) = (0, now);
-        }
-        since += 1;
-        let ap = a(&p);
-        let pap = dot(&p, &ap);
-        if !pap.is_finite() {
-            return None;
-        }
-        if pap <= 0.0 {
-            return Some(Err(()));
-        }
-        let alpha = rz / pap;
-        r.par_iter_mut().with_min_len(GRAIN).zip(&ap).for_each(|(r, a)| *r -= alpha * a);
-        now = dot(&r, &r).sqrt();
-        if now <= STABLE_SHARE * PROBE_DEVIATION {
-            return Some(Ok(()));
-        }
-        z = t(&r);
-        let rz_new = dot(&r, &z);
-        if !(rz_new > 0.0 && rz_new.is_finite()) {
-            return None;
-        }
-        let beta = rz_new / rz;
-        rz = rz_new;
-        p.par_iter_mut().with_min_len(GRAIN).zip(&z).for_each(|(p, z)| *p = z + beta * *p);
-    }
-    None
-}
-
-/// `t` plus (1 / (1 + x nu) - 1) v v^T per softened mode: still symmetric positive definite, so it changes
-/// `stable_at`'s steps, never its answer. Err where `a` curves negatively along a mode (a proven buckle).
-fn lifted<'a>(a: &dyn Fn(&[f64]) -> Vec<f64>, t: &'a dyn Fn(&[f64]) -> Vec<f64>, pairs: &'a [(f64, Vec<f64>)], x: f64) -> Result<impl Fn(&[f64]) -> Vec<f64> + 'a, ()> {
-    let mut lift: Vec<(f64, &[f64])> = Vec::new();
-    for (nu, v) in pairs {
-        let curvature = dot(v, &a(v));
-        if !curvature.is_finite() {
-            continue;
-        }
-        if curvature < 0.0 {
-            return Err(());
-        }
-        // NaN is not above 0; infinity (1 + x nu at 0+) is, and is capped.
-        let c = 1.0 / (1.0 + x * nu) - 1.0;
-        if c > 0.0 {
-            lift.push((c.min(LIFT_MOST), v.as_slice()));
-        }
-    }
-    Ok(move |r: &[f64]| {
-        let mut z = t(r);
-        for &(c, v) in &lift {
-            let k = c * dot(v, r);
-            z.par_iter_mut().with_min_len(GRAIN).zip(v).for_each(|(z, v)| *z += k * v);
-        }
-        z
-    })
-}
 
 /// Caps a lift so t's own part of a step stays above rounding (at 1e16 the steps see only the mode).
 const LIFT_MOST: f64 = 1e6;
@@ -101,36 +32,6 @@ const PROBE_DEVIATION: f64 = 0.288_675_134_594_812_9;
 const STABLE_SHARE: f64 = 1e-6;
 const STABLE_ITER: usize = 500;
 
-fn finish_search(nu0: f64, delta: f64, failure: Option<String>, stable: impl Fn(f64) -> Option<Result<(), ()>>) -> (f64, f64, usize, Option<String>) {
-    // The Rayleigh quotient bounds the lowest nu from above; the residual bounds it below.
-    // Floor a finite residual at BUCKLING_TOL * (-nu0) when a buckle is found so `low` reflects
-    // the O(tol^2) Rayleigh quotient across grids instead of linear O(tol) stopping-step jitter.
-    let bound = if nu0 < 0.0 && delta.is_finite() { delta.max(BUCKLING_TOL * -nu0) } else { delta };
-    let mut low = if bound > nu0 { 1.0 / (bound - nu0) } else { f64::INFINITY };
-    let mut factor = if nu0 >= 0.0 { f64::INFINITY } else { -1.0 / nu0 };
-    let (mut checks, mut unchecked) = (0, false);
-    if failure.is_none() {
-        let (checked, met, made) = checked_low(low, stable);
-        (factor, checks, unchecked) = (factor.min(met), made, checked.is_none());
-        low = checked.unwrap_or(low);
-    }
-    let failure = failure.or_else(|| unchecked.then(|| "the check of the buckling factor's low end did not converge".to_string()));
-    (low, factor, checks, failure)
-}
-
-fn checked_low(low: f64, stable: impl Fn(f64) -> Option<Result<(), ()>>) -> (Option<f64>, f64, usize) {
-    let (mut x, mut met) = (low.min(STABLE_TO), f64::INFINITY);
-    for checks in 1..=10 {
-        match stable(x) {
-            Some(Ok(())) => return (Some(x), met, checks),
-            Some(Err(())) => met = x,
-            None => return (None, met, checks),
-        }
-        x *= 0.5;
-    }
-    (Some(0.0), met, 10)
-}
-
 const BUCKLING_BLOCK: usize = 2;
 /// The residual's K^-1 norm bounds nu's distance from an eigenvalue, so the factor is resolved to this share.
 const BUCKLING_TOL: f64 = 1e-2;
@@ -139,41 +40,6 @@ const BUCKLING_SEARCH: usize = 20;
 const BUCKLING_ITER: usize = 300;
 /// A free turn's geometric force under this share of an arbitrary motion's is none (solve noise reads <= 1.7e-6).
 const NO_PRESTRESS: f64 = 1e-5;
-
-/// Coefficients of dN_i/dxi_a dN_j/dxi_b over the 27 monomials (`poly_basis`), per axis pair and node pair.
-fn gradient_basis() -> &'static Vec<Vec<f64>> {
-    static B: std::sync::OnceLock<Vec<Vec<f64>>> = std::sync::OnceLock::new();
-    B.get_or_init(|| {
-        poly_basis(|xi| {
-            let g: Vec<V3> = (0..8).map(|i| shape_dn(i, xi)).collect();
-            (0..9 * 64).map(|k| g[(k % 64) / 8][k / 192] * g[k % 8][(k / 64) % 3]).collect()
-        })
-    })
-}
-
-/// Integral of sigma_ab dN_i/dx_a dN_j/dx_b per displacement component, column-major as `System::new`'s.
-fn geometric(g: &[f64], sigma: &[f64; 6], h: f64) -> [f64; 64] {
-    let s = [[sigma[0], sigma[3], sigma[5]], [sigma[3], sigma[1], sigma[4]], [sigma[5], sigma[4], sigma[2]]];
-    std::array::from_fn(|ji| {
-        let ij = (ji % 8) * 8 + ji / 8;
-        0.5 * h * (0..9).map(|ab| s[ab / 3][ab % 3] * g[ab * 64 + ij]).sum::<f64>()
-    })
-}
-
-/// A non-negative nu never ends the search before `BUCKLING_SEARCH` steps: early on it is the start, not the loads.
-fn unresolved(nu: f64, d: f64, steps: usize) -> f64 {
-    if !d.is_finite() {
-        return f64::NAN;
-    }
-    let resolved = if nu < 0.0 { d / (BUCKLING_TOL * -nu) } else { f64::INFINITY };
-    if steps >= BUCKLING_SEARCH { resolved.min((d - nu) / BUCKLING_NU_FLOOR) } else { resolved }
-}
-
-/// Non-finite is NaN, never 0 (which would take the mode as exact).
-fn distance(r: &[f64], w: &[f64]) -> f64 {
-    let v = dot(r, w);
-    if v.is_finite() { v.max(0.0).sqrt() } else { f64::NAN }
-}
 
 /// Floor on uncompressed cells' share of the start weights so unloaded coupled parts (e.g. an
 /// end plate riding a compressed spring) still participate in the initial force field.
@@ -271,39 +137,16 @@ fn start_weights(sys: &System, comp_strain: &[f64], h: f64) -> Option<Vec<f64>> 
     w.iter().any(|&v| v > 0.0).then_some(w)
 }
 
-#[allow(clippy::type_complexity)]
-fn search(
-    n: usize,
-    kg: &dyn Fn(&[f64]) -> Vec<f64>,
-    stiffness: &dyn Fn(&[f64]) -> Vec<f64>,
-    cycle: &dyn Fn(&[Vec<f64>]) -> Vec<Vec<f64>>,
-    start_weights: Option<&[f64]>,
-) -> (Vec<f64>, Vec<Vec<f64>>, usize, bool) {
-    let steps = std::cell::Cell::new(0usize);
-    let error = |nu: f64, r: &[f64], w: &[f64], _: &[f64]| {
-        steps.set(steps.get() + 1);
-        unresolved(nu, distance(r, w), steps.get())
-    };
-    lobpcg(n, kg, stiffness, cycle, (BUCKLING_BLOCK, 1), &error, BUCKLING_ITER, &[], start_weights)
-}
-
 pub(crate) type HeldGeometry = ([f64; 27], [[f64; 27]; 3], [bool; 3]);
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn buckle<'a>(
-    sys: &System,
-    mg: &Multigrid,
-    u: &[f64],
-    cell_field: &[[f64; 6]],
-    held: &[Option<Box<HeldGeometry>>],
+pub(crate) struct BucklePrestress {
+    stress: Vec<[f64; 6]>,
+    g_op: GeometricOp,
     h: f64,
-    pos: &[V3],
-    rotations: impl Iterator<Item = &'a Vec<f64>>,
-) -> (Buckle, Vec<Vec<f64>>) {
-    let rotations: Vec<&Vec<f64>> = rotations.collect();
-    // On a pool thread: from outside, every parallel step of a multigrid cycle waits for a thread to wake.
-    rayon::scope(|_| {
-        let t0 = Instant::now();
+}
+
+impl BucklePrestress {
+    pub(crate) fn build(sys: &System, u: &[f64], cell_field: &[[f64; 6]], held: &[Option<Box<HeldGeometry>>], h: f64) -> Self {
         let basis = element_basis(Physics::Elastic { nu: 0.3 });
         let stress: Vec<[f64; 6]> = sys
             .cells
@@ -320,10 +163,22 @@ pub(crate) fn buckle<'a>(
                     },
                 };
                 let size = h / f64::from(1u32 << c.level);
-                let xi: V3 = [m[1], m[3], m[9]].map(|v| (v / m[0].max(1e-300)).clamp(-1.0, 1.0));
+                let raw = [m[1] / m[0].max(1e-300), m[3] / m[0].max(1e-300), m[9] / m[0].max(1e-300)];
+                let xi: V3 = raw.map(|v| v.clamp(-1.0, 1.0));
                 let ue: [f64; 24] = std::array::from_fn(|j| u[c.nodes[j / 3] as usize * 3 + j % 3]);
                 if let Some(lam) = &c.lam {
                     return laminate_strains(lam, m, &ue, &[xi], size).map_or(centre, |e| laminate_mean(lam, true, &e[0]).map(|v| v * c.mult));
+                }
+                // At the unclamped material centroid `xi_c`, Wilson's Taylor-corrected incompatible
+                // mode strain `B_a(xi_c) - mean(B_a)` vanishes identically, so `B_u(xi_c) * u` is exact
+                // without assembling the 33x33 extended matrix or solving the 9x9 mode system.
+                let unclamped = raw.iter().zip(xi).all(|(&r, c)| r == c) && m[0] > 0.0;
+                if unclamped || m[0] < 8.0 * MIN_FRACTION {
+                    let b = b_matrix(xi);
+                    let inv = 2.0 / size;
+                    let e: [f64; 6] = std::array::from_fn(|r| (0..24).map(|j| b[r][j] * ue[j]).sum::<f64>() * inv);
+                    let d = d_matrix(c.nu);
+                    return std::array::from_fn(|r| c.coef * c.mult * (0..6).map(|q| d[r][q] * e[q]).sum::<f64>());
                 }
                 match basis.strains(c.nu, m, &ue, &[xi], size) {
                     Some(e) => {
@@ -334,16 +189,6 @@ pub(crate) fn buckle<'a>(
                 }
             })
             .collect();
-        let no_mode = |low| (Buckle { factor: f64::INFINITY, low, ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() }, Vec::new());
-        let has_rotations = !rotations.is_empty();
-        let mut comp_strain = Vec::new();
-        if !has_rotations {
-            match uncompressed(sys, &stress, h, pos) {
-                Ok(low) => return no_mode(low),
-                Err(cs) => comp_strain = cs,
-            }
-        }
-
         let grads = gradient_basis();
         let full = combine(grads, &full_moments(), 1.0);
         let matrices: Vec<[f64; 64]> = sys
@@ -371,52 +216,45 @@ pub(crate) fn buckle<'a>(
                 })
             })
             .collect();
-        // Row sums run in order from -0.0, bit-identical to `System::element`'s.
-        let cell_kg = |ci: usize, x: &[f64], y: &Ptr| {
-            let c = &sys.cells[ci];
-            let dofs = sys.hangs(c).then(|| sys.weighted_dofs(c));
-            let ue: [f64; 24] = match &dofs {
-                None => std::array::from_fn(|j| x[c.nodes[j / 3] as usize * 3 + j % 3]),
-                Some(dofs) => std::array::from_fn(|j| dofs[j].iter().map(|&(n, w)| w * x[n as usize]).sum()),
-            };
-            let mut v = [[-0.0; 8]; 3];
-            for (d, v) in v.iter_mut().enumerate() {
-                let g = match &free[ci] {
-                    Some((g, axes)) if axes[d] => &g[d],
-                    _ => &matrices[ci],
-                };
-                for (column, j) in g.as_chunks::<8>().0.iter().zip(0..8) {
-                    let u = ue[j * 3 + d];
-                    for (v, g) in v.iter_mut().zip(column) {
-                        *v += g * u;
-                    }
-                }
-            }
-            for i in 0..8 {
-                for (d, v) in v.iter().enumerate() {
-                    match &dofs {
-                        // SAFETY: cells within a run are processed sequentially, and concurrent runs of the same colour
-                        // have disjoint node sets (including hanging-node targets), so no two threads write the same dof.
-                        None => unsafe { *y.0.add(c.nodes[i] as usize * 3 + d) += v[i] },
-                        Some(dofs) => {
-                            for &(n, w) in &dofs[i * 3 + d] {
-                                // SAFETY: as above.
-                                unsafe { *y.0.add(n as usize) += w * v[i] };
-                            }
-                        }
-                    }
-                }
-            }
+        let g_op = GeometricOp::build(sys, &matrices, free);
+        Self { stress, g_op, h }
+    }
+}
+
+pub(crate) fn buckle_with_prestress<'a>(
+    sys: &System,
+    mg: &Multigrid,
+    pre: &BucklePrestress,
+    sign: f64,
+    pos: &[V3],
+    rotations: impl Iterator<Item = &'a Vec<f64>>,
+) -> (Buckle, Vec<Vec<f64>>) {
+    let rotations: Vec<&Vec<f64>> = rotations.collect();
+    let h = pre.h;
+    // On a pool thread: from outside, every parallel step of a multigrid cycle waits for a thread to wake.
+    rayon::scope(|_| {
+        let t0 = Instant::now();
+        let g_op = &pre.g_op;
+        let signed_stress: Vec<[f64; 6]>;
+        let stress: &[[f64; 6]] = if sign == 1.0 {
+            &pre.stress
+        } else {
+            signed_stress = pre.stress.par_iter().map(|s| s.map(|v| sign * v)).collect();
+            &signed_stress
         };
+        let no_mode = |low| (Buckle { factor: f64::INFINITY, low, ms: t0.elapsed().as_secs_f64() * 1e3, ..Default::default() }, Vec::new());
+        let has_rotations = !rotations.is_empty();
+        let mut comp_strain = Vec::new();
+        if !has_rotations {
+            match uncompressed(sys, stress, h, pos) {
+                Ok(low) => return no_mode(low),
+                Err(cs) => comp_strain = cs,
+            }
+        }
         let geometric_force = |x: &[f64]| -> Vec<f64> {
             let mut y = vec![0.0; x.len()];
-            let yp = Ptr(y.as_mut_ptr());
-            for color in &sys.colors {
-                color.par_iter().with_min_len(CELL_GRAIN).for_each(|&ci| cell_kg(ci as usize, x, &yp));
-            }
-            for runs in &sys.runs {
-                runs.par_iter().for_each(|&(a, b)| (a as usize..b as usize).for_each(|ci| cell_kg(ci, x, &yp)));
-            }
+            let mut ys = [&mut y[..]];
+            g_op.apply_add_scaled(sys, &[x], sign, &mut ys);
             y
         };
         // Free rotations carry prestress energy; minimise it over them (Schur complement): for G-orthonormal
@@ -460,40 +298,113 @@ pub(crate) fn buckle<'a>(
         // Without compression K_G is semidefinite (hanging weights are a congruence; the turn projection is
         // G^(1/2) P G^(1/2)), so no lambda > 0 exists.
         if has_rotations {
-            match uncompressed(sys, &stress, h, pos) {
+            match uncompressed(sys, stress, h, pos) {
                 Ok(low) => return no_mode(low),
                 Err(cs) => comp_strain = cs,
             }
         }
-        let kg = |x: &[f64]| {
-            let mut y = geometric_force(x);
+        // Takes the turns' part `(Gr) (Gr)^T x`, times `by`, from `y`.
+        let unturn = |x: &[f64], y: &mut [f64], by: Option<f64>| {
             for (_, force) in &turns {
-                let coefficient = dot(force, x);
-                for (y, f) in y.iter_mut().zip(force) {
-                    *y -= coefficient * f;
+                let coefficient = by.map_or_else(|| dot(force, x), |by| by * dot(force, x));
+                each_pair(y, force, |y, f| *y -= coefficient * f);
+            }
+        };
+        // Batched (K_G * x, K * x) for LOBPCG using assembled GeometricOp + EBE K.
+        let apply_kg_and_k = |xs: &[&[f64]; 2], mut ygs: [&mut [f64]; 2], yks: [&mut [f64]; 2]| {
+            sys.applies(*xs, yks);
+            g_op.apply_add_scaled(sys, xs, sign, &mut ygs);
+            for v in 0..2 {
+                unturn(xs[v], &mut *ygs[v], None);
+            }
+        };
+        let apply_kg_and_k_1 = |x: &[f64], yg_out: &mut [f64], yk_out: &mut [f64]| {
+            sys.apply(x, yk_out);
+            let mut ygs = [&mut *yg_out];
+            g_op.apply_add_scaled(sys, &[x], sign, &mut ygs);
+            unturn(x, yg_out, None);
+        };
+        // Each product over a vector from `spare`: K's are written whole; K_G's are added, onto zeros.
+        let mut products = |vs: &[Vec<f64>], spare: &mut Vec<Vec<f64>>| -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+            let (mut ga, mut gb) = (Vec::with_capacity(vs.len()), Vec::with_capacity(vs.len()));
+            let zeroed = |spare: &mut Vec<Vec<f64>>| {
+                let mut g = spare_of(spare, sys.ndofs);
+                g.fill(0.0);
+                g
+            };
+            for chunk in vs.chunks(2) {
+                match chunk {
+                    [v0, v1] => {
+                        let (mut g0, mut g1) = (zeroed(spare), zeroed(spare));
+                        let (mut k0, mut k1) = (spare_of(spare, sys.ndofs), spare_of(spare, sys.ndofs));
+                        apply_kg_and_k(&[v0.as_slice(), v1.as_slice()], [&mut g0, &mut g1], [&mut k0, &mut k1]);
+                        ga.push(g0);
+                        ga.push(g1);
+                        gb.push(k0);
+                        gb.push(k1);
+                    }
+                    _ => {
+                        let (mut g0, mut k0) = (zeroed(spare), spare_of(spare, sys.ndofs));
+                        apply_kg_and_k_1(&chunk[0], &mut g0, &mut k0);
+                        ga.push(g0);
+                        gb.push(k0);
+                    }
                 }
             }
-            y
+            (ga, gb)
         };
-        let stiffness = |v: &[f64]| {
-            let mut o = vec![0.0; v.len()];
-            sys.apply(v, &mut o);
-            o
-        };
-        let precond = |r: &[f64]| mg.vcycle(0, sys, r);
+        let mut scratch2 = mg.scratch::<2>(sys);
+        let mut scratch1 = mg.scratch::<1>(sys);
         let weights = start_weights(sys, &comp_strain, h);
-        let (nu, vecs, iterations, converged) = search(sys.ndofs, &kg, &stiffness, &|r| mg.vcycle_each(sys, r), weights.as_deref());
+        // (K + x * K_G) v using EBE K + GeometricOp.
+        let stiffness_at = |x: f64, v: &[f64], out: &mut [f64]| {
+            sys.apply(v, out);
+            let mut outs = [&mut *out];
+            g_op.apply_add_scaled(sys, &[v], sign * x, &mut outs);
+            unturn(v, out, Some(x));
+        };
+        let own = |b: &mut Vec<f64>| sys.fold(b, 3);
+        // Wherever the search's low end is at least `STABLE_TO` (loads far from buckling, the common case) the check's
+        // first run is at `STABLE_TO`, so it runs beside the search, not after it, on the plain cycle: the cycle
+        // `deflated_in` gives where no mode the search found is softened under 0.85 there (a factor past about 670);
+        // between, the same check under another preconditioner, whose steps differ and whose proof does not. It is kept
+        // only where the search ends so. `unwanted` stops it early where the search cannot (its quotient under
+        // `-1 / STABLE_TO`, or its end otherwise), so a part that buckles pays only the steps taken meanwhile.
+        let unwanted = AtomicBool::new(false);
+        let ((nu, vecs, extra_pairs, iterations, converged, delta), early) = rayon::join(
+            || {
+                let (nu, vecs, extra_pairs, iterations, converged) =
+                    search_in(sys.ndofs, &mut products, &mut |r, spare| mg.vcycle_each_with(sys, r, spare, &mut scratch2, &mut scratch1), weights.as_deref(), &unwanted);
+                let delta = vecs.first().map_or(f64::NAN, |v0| {
+                    let (mut gx, mut kx) = (vec![0.0; sys.ndofs], vec![0.0; sys.ndofs]);
+                    apply_kg_and_k_1(v0, &mut gx, &mut kx);
+                    let nu0 = nu[0];
+                    each_pair(&mut gx, &kx, |a, k| *a -= nu0 * k);
+                    let mut pr = vec![0.0; sys.ndofs];
+                    mg.vcycle_into(sys, &gx, &mut pr, &mut scratch1);
+                    distance(&gx, &pr)
+                });
+                if !(converged && nu[0].is_finite() && low_end(nu[0], delta) >= STABLE_TO) {
+                    unwanted.store(true, Ordering::Relaxed);
+                }
+                (nu, vecs, extra_pairs, iterations, converged, delta)
+            },
+            || {
+                if unwanted.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut scratch = mg.scratch::<1>(sys);
+                let mut a = |v: &[f64], out: &mut [f64]| stiffness_at(STABLE_TO, v, out);
+                stable_at_in(sys.ndofs, &mut a, &mut |r, z| mg.vcycle_into(sys, r, z, &mut scratch), &own, &|| unwanted.load(Ordering::Relaxed))
+            },
+        );
+        drop(scratch2);
         let failed = |at, iterations, failure: String| {
             (Buckle { factor: f64::NAN, low: f64::NAN, at, iterations, ms: t0.elapsed().as_secs_f64() * 1e3, failure: Some(failure), ..Default::default() }, Vec::new())
         };
         if vecs.is_empty() {
             return failed([0.0; 3], iterations, "the buckling eigensolver broke down: no direction left".into());
         }
-        let delta = {
-            let (x, kx) = (&vecs[0], stiffness(&vecs[0]));
-            let r: Vec<f64> = kg(x).iter().zip(&kx).map(|(a, k)| a - nu[0] * k).collect();
-            distance(&r, &precond(&r))
-        };
         let shape: Vec<f64> = {
             let mut x = vecs[0].clone();
             for (r, force) in &turns {
@@ -520,15 +431,20 @@ pub(crate) fn buckle<'a>(
         let none = nu[0] >= 0.0;
         let norm2 = |n: usize| (0..3).map(|d| shape[n * 3 + d].powi(2)).sum::<f64>();
         let at = (0..shape.len() / 3).max_by(|&a, &b| norm2(a).total_cmp(&norm2(b))).map_or([0.0; 3], |n| pos[n]);
-        let pairs: Vec<(f64, Vec<f64>)> = nu.into_iter().zip(vecs).collect();
-        let (low, factor, checks, failure) = finish_search(pairs[0].0, delta, failure, |x: f64| {
-            let a = |v: &[f64]| {
-                let mut a = stiffness(v);
-                a.par_iter_mut().with_min_len(GRAIN).zip(&kg(v)).for_each(|(a, g)| *a += x * g);
-                a
-            };
-            match lifted(&a, &precond, &pairs, x) {
-                Ok(t) => stable_at(sys.ndofs, &a, &t, &|b: &mut Vec<f64>| sys.fold(b, 3)),
+        let nu0 = nu[0];
+        let pairs: Vec<(f64, Vec<f64>)> = if !extra_pairs.is_empty() { extra_pairs } else { nu.into_iter().zip(vecs).collect() };
+        // Its answer, where it gave one and was wanted to the end (`unwanted` holds wherever the first check is not at `STABLE_TO`).
+        let mut early = early.filter(|_| !unwanted.load(Ordering::Relaxed));
+        let (low, factor, checks, failure) = finish_search(nu0, delta, failure, |x: f64| {
+            if x == STABLE_TO
+                && let Some(answer) = early.take()
+            {
+                return Some(answer);
+            }
+            let mut a = |v: &[f64], out: &mut [f64]| stiffness_at(x, v, out);
+            let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch1);
+            match deflated_in(&mut a, &mut precond, &pairs, x) {
+                Ok(mut t) => stable_at_in(sys.ndofs, &mut a, &mut *t, &own, &|| false),
                 Err(()) => Some(Err(())),
             }
         });
@@ -574,491 +490,4 @@ fn uncompressed(sys: &System, stress: &[[f64; 6]], h: f64, pos: &[V3]) -> Result
     }
     let ignored = values.iter().map(|v| -v[0]).fold(0.0, f64::max);
     if ignored <= allowance { Ok(if ignored > 0.0 { buckles / ignored } else { f64::INFINITY }) } else { Err(comp_strain()) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn springs(n: usize, soft: usize, x: f64) -> impl Fn(&[f64]) -> Vec<f64> {
-        let k = move |i: usize| 1.0 + 99.0 * (i as f64 / n as f64);
-        let g = move |i: usize| if i == soft { -2.0 * k(i) } else { -1e-3 * k(i) };
-        move |v: &[f64]| v.iter().enumerate().map(|(i, v)| (k(i) + x * g(i)) * v).collect()
-    }
-
-    fn cycle(n: usize) -> impl Fn(&[f64]) -> Vec<f64> {
-        move |r: &[f64]| r.iter().enumerate().map(|(i, r)| r / ((1.0 + 99.0 * (i as f64 / n as f64)) * (1.0 + 0.3 * ((i % 7) as f64 - 3.0) / 3.0))).collect()
-    }
-
-    #[test]
-    fn a_single_buckling_direction_among_many_is_met() {
-        let n = 40_000;
-        let stable = |x: f64| stable_at(n, &springs(n, 31_337, x), &cycle(n), &|_| ());
-        assert_eq!(stable(1.0), Some(Err(())), "the loads buckle one direction");
-        assert_eq!(stable(0.6), Some(Err(())), "and at 0.6 of them: its factor is 0.5");
-        assert_eq!(stable(0.45), Some(Ok(())), "and not at 0.45");
-        assert_eq!(stable_at(16, &springs(16, 16, 0.0), &|r| r.iter().map(|v| -v).collect(), &|_| ()), None);
-    }
-
-    #[test]
-    fn a_lifted_check_takes_fewer_steps_to_the_same_answer() {
-        let (n, soft) = (40_000, 31_337);
-        let unit = |i: usize| {
-            let mut v = vec![0.0; n];
-            v[i] = 1.0 / (1.0 + 99.0 * (i as f64 / n as f64)).sqrt();
-            v
-        };
-        let cycle = cycle(n);
-        let t: &dyn Fn(&[f64]) -> Vec<f64> = &cycle;
-        let run = |x: f64, pairs: Option<&[(f64, Vec<f64>)]>| {
-            let (a, steps) = (springs(n, soft, x), std::cell::Cell::new(0));
-            let counted = |v: &[f64]| {
-                steps.set(steps.get() + 1);
-                a(v)
-            };
-            let answer = match pairs.map(|p| lifted(&a, t, p, x)) {
-                Some(Ok(lift)) => stable_at(n, &counted, &lift, &|_| ()),
-                Some(Err(())) => Some(Err(())),
-                None => stable_at(n, &counted, t, &|_| ()),
-            };
-            (answer, steps.get())
-        };
-        let exact = [(-2.0, unit(soft))];
-        for x in [0.45, 0.499] {
-            let ((plain, before), (lift, after)) = (run(x, None), run(x, Some(&exact)));
-            assert!(plain == Some(Ok(())) && lift == plain && after < before, "{x}: {plain:?} in {before} steps, {lift:?} in {after}");
-        }
-        for wrong in [[(-1.0, unit(soft))], [(-2.0, unit(7))], [(-1.0, unit(7))]] {
-            assert_eq!(run(0.6, Some(&wrong)).0, Some(Err(())), "{}", wrong[0].0);
-            assert_eq!(run(0.45, Some(&wrong)).0, Some(Ok(())), "{}", wrong[0].0);
-        }
-        assert_eq!(run(0.6, Some(&exact)), (Some(Err(())), 0));
-    }
-
-    fn dense(n: usize, values: &[f64], seed: u64) -> (impl Fn(&[f64]) -> Vec<f64>, Vec<Vec<f64>>) {
-        let mut q: Vec<Vec<f64>> = Vec::new();
-        for i in 0..n {
-            let mut v = uniform(seed.wrapping_add(i as u64), n);
-            for u in &q {
-                let c = dot(u, &v);
-                v.iter_mut().zip(u).for_each(|(v, u)| *v -= c * u);
-            }
-            let l = dot(&v, &v).sqrt();
-            v.iter_mut().for_each(|v| *v /= l);
-            q.push(v);
-        }
-        let (values, directions) = (values.to_vec(), q.clone());
-        let a = move |v: &[f64]| {
-            let mut y = vec![0.0; v.len()];
-            for (u, l) in directions.iter().zip(&values) {
-                let c = l * dot(u, v);
-                y.iter_mut().zip(u).for_each(|(y, u)| *y += c * u);
-            }
-            y
-        };
-        (a, q)
-    }
-
-    #[test]
-    fn a_check_lifted_by_any_modes_gives_the_plain_answer() {
-        let mut cases = 0;
-        for (trial, n) in (0..60).flat_map(|t| [4usize, 6, 12].map(move |n| (t, n))) {
-            let seed = 0xD1B5_4A32_D192_ED03u64.wrapping_mul(trial as u64 + 1).wrapping_add(n as u64);
-            let draw = uniform(seed ^ 0xFF, 2 * n + 2);
-            let mut values: Vec<f64> = (0..n).map(|i| 0.01 * 1000f64.powf(draw[i] + 0.5)).collect();
-            let t_diag: Vec<f64> = (0..n).map(|i| 0.3 * 10f64.powf(draw[n + i] + 0.5)).collect();
-            let t = move |r: &[f64]| r.iter().zip(&t_diag).map(|(r, d)| r * d).collect::<Vec<f64>>();
-            for buckles in [false, true] {
-                if buckles {
-                    values[(trial * 7) % n] = -(1e-3 * 1000f64.powf(draw[2 * n] + 0.5));
-                }
-                let (a, q) = dense(n, &values, seed);
-                let lowest = (0..n).min_by(|&i, &j| values[i].total_cmp(&values[j])).unwrap();
-                let next = (0..n).filter(|&i| i != lowest).min_by(|&i, &j| values[i].total_cmp(&values[j])).unwrap();
-                let mode = |i: usize| (values[i] - 1.0, q[i].clone());
-                let across = {
-                    let v = uniform(seed ^ 0xA5, n);
-                    let l = dot(&v, &v).sqrt();
-                    v.iter().map(|v| v / l).collect::<Vec<f64>>()
-                };
-                let broken = |at: usize, value: f64| {
-                    let mut v = across.clone();
-                    v[at % n] = value;
-                    v
-                };
-                let lifts: Vec<Vec<(f64, Vec<f64>)>> = vec![
-                    vec![],
-                    vec![mode(lowest)],
-                    vec![mode(lowest), mode(next)],
-                    vec![(-0.9, across.clone())],
-                    vec![(-0.99, across.clone()), (-0.99, across.clone())],
-                    vec![(-1.0 + 1e-14, across.clone())],
-                    vec![(-1.0, across.clone())],
-                    vec![(-1.0 + 1e-14, q[lowest].clone())],
-                    vec![(f64::NAN, across.clone()), (f64::INFINITY, across.clone()), (f64::NEG_INFINITY, across.clone())],
-                    vec![(-0.9, broken(trial, f64::NAN)), (-0.9, broken(trial + 1, f64::INFINITY)), (-0.9, vec![0.0; n])],
-                ];
-                for pairs in &lifts {
-                    let answer = match lifted(&a, &t, pairs, 1.0) {
-                        Ok(lift) => stable_at(n, &a, &lift, &|_| ()),
-                        Err(()) => Some(Err(())),
-                    };
-                    let nus: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-                    assert_eq!(answer, Some(if buckles { Err(()) } else { Ok(()) }), "n {n}, trial {trial}, values {values:?}, lifted at {nus:?}");
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 3600);
-    }
-
-    #[test]
-    fn a_mode_is_lifted_only_where_it_is_finite_and_softened() {
-        let a = |v: &[f64]| vec![v[0], -v[1], 2.0 * v[2]];
-        let t = |r: &[f64]| r.to_vec();
-        let r = [0.3, -0.2, 0.7];
-        let applied = |pairs: &[(f64, Vec<f64>)]| lifted(&a, &t, pairs, 1.0).map(|lift| lift(&r));
-        assert_eq!(applied(&[(-0.5, vec![0.0, 1.0, 0.0])]), Err(()), "the operator buckles along it");
-        for broken in [
-            (f64::NAN, vec![1.0, 0.0, 0.0]),
-            (f64::INFINITY, vec![1.0, 0.0, 0.0]),
-            (-0.5, vec![f64::NAN, 0.0, 0.0]),
-            (-0.5, vec![f64::INFINITY, 0.0, 0.0]),
-            (-0.5, vec![0.0; 3]),
-            (0.5, vec![1.0, 0.0, 0.0]),
-        ] {
-            assert_eq!(applied(std::slice::from_ref(&broken)), Ok(r.to_vec()), "{broken:?}");
-        }
-        assert_eq!(applied(&[(-0.5, vec![1.0, 0.0, 0.0])]), Ok(vec![0.6, -0.2, 0.7]));
-        assert_eq!(applied(&[(-0.5, vec![1.0, 0.0, 0.0]), (-0.5, vec![1.0, 0.0, 0.0])]), Ok(vec![0.3 + 0.3 + 0.3, -0.2, 0.7]));
-        for nu in [-1.0 + 1e-15, -1.0] {
-            assert_eq!(applied(&[(nu, vec![0.0, 0.0, 1.0])]), Ok(vec![0.3, -0.2, 0.7 + LIFT_MOST * 0.7]), "{nu}");
-        }
-    }
-
-    #[test]
-    fn an_operator_built_from_the_probe_passes_either_check() {
-        let b = probe(4);
-        let length = dot(&b, &b).sqrt();
-        let e1: Vec<f64> = b.iter().map(|b| b / length).collect();
-        let e2 = {
-            let w = [1.0, -1.0, 1.0, -1.0];
-            let c = dot(&w, &e1);
-            let v: Vec<f64> = w.iter().zip(&e1).map(|(w, e)| w - c * e).collect();
-            let l = dot(&v, &v).sqrt();
-            v.iter().map(|v| v / l).collect::<Vec<f64>>()
-        };
-        let op = |m: [[f64; 2]; 2]| {
-            let (e1, e2) = (e1.clone(), e2.clone());
-            move |v: &[f64]| {
-                let c = [dot(&e1, v), dot(&e2, v)];
-                let d = [m[0][0] * c[0] + m[0][1] * c[1] - c[0], m[1][0] * c[0] + m[1][1] * c[1] - c[1]];
-                v.iter().zip(&e1).zip(&e2).map(|((v, e1), e2)| v + d[0] * e1 + d[1] * e2).collect::<Vec<f64>>()
-            }
-        };
-        let t = |r: &[f64]| r.to_vec();
-        let v: Vec<f64> = e1.iter().zip(&e2).map(|(e1, e2)| 0.8 * e1 + 0.6 * e2).collect();
-        let (y1, y2) = (1.0 + 127.0 * 0.64, 127.0 * 0.48);
-        let m00 = -0.01;
-        let m11 = (1.0 / 128.0 - 0.64 * m00) / (0.36 - 0.96 * y2 / y1);
-        let m01 = -m11 * y2 / y1;
-        let a = op([[m00, m01], [m01, m11]]);
-        assert!(m00 * m11 < m01 * m01, "it buckles");
-        assert!((dot(&v, &a(&v)) - 1.0 / 128.0).abs() < 1e-15, "the mode curves positively");
-        let pairs = [(-127.0 / 128.0, v)];
-        let lift = lifted(&a, &t, &pairs, 1.0).expect("not a buckle along the mode");
-        assert_eq!(stable_at(4, &a, &lift, &|_| ()), Some(Ok(())), "built from b, it passes lifted");
-        assert_eq!(stable_at(4, &a, &t, &|_| ()), Some(Err(())), "and not plain");
-        assert_eq!(stable_at(4, &op([[1.0, 0.0], [0.0, -1.0]]), &t, &|_| ()), Some(Ok(())), "built from b, it passes plain");
-    }
-
-    #[test]
-    fn the_direction_the_right_hand_side_holds_least_of_is_met() {
-        let n = 40_000;
-        let b = probe(n);
-        let least = (0..n).min_by(|&i, &j| b[i].abs().total_cmp(&b[j].abs())).unwrap();
-        let (part, length) = (b[least].abs(), dot(&b, &b).sqrt());
-        assert!(part < 1e-5 * length / 20.0 && part > 10.0 * STABLE_SHARE * PROBE_DEVIATION, "{part:e} of {length}");
-        let stable = |x: f64| stable_at(n, &springs(n, least, x), &cycle(n), &|_| ());
-        assert_eq!(stable(1.0), Some(Err(())), "the loads buckle it");
-        assert_eq!(stable(0.6), Some(Err(())), "and at 0.6 of them: its factor is 0.5");
-        assert_eq!(stable(0.51), Some(Err(())), "and at 0.51, where its part grows slowest");
-        assert_eq!(stable(0.45), Some(Ok(())), "and not at 0.45");
-        for n in [100usize, 10_000, 1_000_000] {
-            let b = probe(n);
-            let spread = b.iter().sum::<f64>() / (n as f64).sqrt();
-            let each = (dot(&b, &b) / n as f64).sqrt();
-            assert!((each / PROBE_DEVIATION - 1.0).abs() < 0.1 && spread.abs() < 4.0 * PROBE_DEVIATION, "{n}: {each} each, {spread} along all alike");
-        }
-    }
-
-    #[test]
-    fn a_search_that_found_no_buckle_has_its_low_end_checked() {
-        let n = 40_000;
-        let stable = |x: f64| stable_at(n, &springs(n, 31_337, x), &cycle(n), &|_| ());
-        assert_eq!(checked_low(f64::INFINITY, stable), (Some(0.390625), 0.78125, 9));
-        let none = |x: f64| stable_at(n, &springs(n, n, x), &cycle(n), &|_| ());
-        assert_eq!(checked_low(f64::INFINITY, none), (Some(100.0), f64::INFINITY, 1));
-        assert_eq!(checked_low(0.45, stable), (Some(0.45), f64::INFINITY, 1));
-        assert_eq!(checked_low(f64::INFINITY, |_| Some(Err(()))), (Some(0.0), 100.0 / 512.0, 10));
-        assert_eq!(checked_low(f64::INFINITY, |_| None), (None, f64::INFINITY, 1));
-        assert_eq!(finish_search(1.0, 0.0, None, stable), (0.390625, 0.78125, 9, None));
-        assert_eq!(finish_search(1.0, 0.0, None, none), (100.0, f64::INFINITY, 1, None));
-        let (_, _, checks, fail) = finish_search(1.0, 0.0, Some("failed".into()), |_| panic!("must not run check after failure"));
-        assert_eq!(checks, 0);
-        assert!(fail.is_some());
-    }
-
-    #[test]
-    fn a_slow_search_still_halving_its_error_is_not_cut_short() {
-        let m = 200;
-        let stiff = move |i: usize| if i < m { 1.0 } else { 1.03 };
-        let stiffness = move |v: &[f64]| -> Vec<f64> {
-            (0..2 * m).map(|i| stiff(i) * (2.0 * v[i] - if !i.is_multiple_of(m) { v[i - 1] } else { 0.0 } - if i % m + 1 < m { v[i + 1] } else { 0.0 })).collect()
-        };
-        let kg = |v: &[f64]| -> Vec<f64> { v.iter().map(|v| -v).collect() };
-        let cycle = move |rs: &[Vec<f64>]| -> Vec<Vec<f64>> { rs.iter().map(|r| r.iter().enumerate().map(|(i, r)| r / (2.0 * stiff(i))).collect()).collect() };
-        let (nu, _, iterations, converged) = search(2 * m, &kg, &stiffness, &cycle, None);
-        assert!(converged, "not resolved in {iterations} steps");
-        // Softer strut: least stiffness eigenvalue 2 - 2 cos(pi / (m + 1)).
-        let lowest = -1.0 / (2.0 - 2.0 * (std::f64::consts::PI / (m + 1) as f64).cos());
-        assert!((nu[0] / lowest - 1.0).abs() <= BUCKLING_TOL, "{} against {lowest}", nu[0]);
-    }
-
-    #[test]
-    fn a_residual_not_a_number_is_no_distance() {
-        assert_eq!(distance(&[2.0, 0.0], &[2.0, 5.0]), 2.0);
-        assert_eq!(distance(&[1.0], &[-1.0]), 0.0);
-        assert!(distance(&[1.0, 1.0], &[1.0, f64::NAN]).is_nan());
-        assert!(distance(&[1.0], &[f64::NEG_INFINITY]).is_nan());
-        assert!(distance(&[1.0], &[f64::INFINITY]).is_nan());
-
-        let n = 6;
-        let stiffness = |v: &[f64]| v.to_vec();
-        let kg = |v: &[f64]| v.iter().map(|x| -x).collect();
-        let calls = std::cell::Cell::new(0usize);
-        let nan_on_residual = |rs: &[Vec<f64>]| {
-            let c = calls.get();
-            calls.set(c + 1);
-            if c == 0 { rs.to_vec() } else { rs.iter().map(|r| vec![f64::NAN; r.len()]).collect() }
-        };
-        let (_, _, it, converged) = search(n, &kg, &stiffness, &nan_on_residual, None);
-        assert!(!converged, "NaN residual converged in {it} steps");
-        assert_eq!(it, 1);
-
-        let all_nan = |rs: &[Vec<f64>]| rs.iter().map(|r| vec![f64::NAN; r.len()]).collect();
-        let (_, _, it, converged) = search(n, &kg, &stiffness, &all_nan, None);
-        assert!(!converged, "empty Ritz block converged in {it} steps");
-        assert_eq!(it, 1);
-    }
-
-    #[test]
-    fn a_value_that_is_no_buckles_ends_no_search_early() {
-        for steps in [1, BUCKLING_SEARCH - 1] {
-            assert!(unresolved(-1.0, 1e-3, steps) <= 1.0, "a buckle's, resolved to a thousandth of itself, at step {steps}");
-            assert!(unresolved(-1.0, 0.1, steps) > 1.0, "a buckle's, to a tenth, at step {steps}");
-            for (nu, d) in [(1.0, 1e-3), (1.0, 0.0), (0.0, 0.0), (1e-4, 1e-4)] {
-                assert!(unresolved(nu, d, steps) > 1.0, "{nu} to {d} at step {steps}");
-            }
-        }
-        for (nu, d, stops) in [(1.0, 1e-3, true), (1e-4, 1e-3, true), (1e-4, 2e-3, false), (-1e-4, 5e-4, true), (-1e-3, 5e-4, false), (-1.0, 1e-3, true)] {
-            assert_eq!(unresolved(nu, d, BUCKLING_SEARCH) <= 1.0, stops, "{nu} to {d}");
-        }
-    }
-
-    #[test]
-    fn a_weighted_start_skips_nearly_empty_local_modes() {
-        // 40 solid dofs with a true buckling mode at nu = -0.025 (factor 40), plus 40 nearly-empty
-        // sliver dofs with tiny stiffness 1e-6 and a cluster of local modes near nu = -0.0033 (factor 300).
-        let (solid, slivers) = (40usize, 40usize);
-        let n = solid + slivers;
-        let k_diag: Vec<f64> = (0..n).map(|i| if i < solid { 1.0 } else { 1e-6 }).collect();
-        // Smooth lowest mode on solid block: tridiagonal Laplacian + 0.05 shift, minimum lambda_K ~= 0.056.
-        let stiffness = |v: &[f64]| -> Vec<f64> {
-            (0..n)
-                .map(|i| if i < solid { (2.05 * v[i] - if i > 0 { v[i - 1] } else { 0.0 } - if i + 1 < solid { v[i + 1] } else { 0.0 }) * k_diag[i] } else { k_diag[i] * v[i] })
-                .collect()
-        };
-        let lam_min = 0.05 + 2.0 - 2.0 * (std::f64::consts::PI / (solid + 1) as f64).cos();
-        let nu_true = -0.025;
-        let kg = |v: &[f64]| -> Vec<f64> {
-            (0..n)
-                .map(|i| {
-                    if i < solid {
-                        nu_true * lam_min * v[i]
-                    } else {
-                        let local_nu = -0.0033 - 1e-5 * ((i - solid) as f64 / slivers as f64);
-                        local_nu * k_diag[i] * v[i]
-                    }
-                })
-                .collect()
-        };
-        let cycle = |rs: &[Vec<f64>]| -> Vec<Vec<f64>> { rs.iter().map(|r| r.iter().enumerate().map(|(i, &x)| x / if i < solid { 2.05 } else { k_diag[i] }).collect()).collect() };
-
-        let (nu_plain, _, it_plain, conv_plain) = search(n, &kg, &stiffness, &cycle, None);
-        let weights: Vec<f64> = (0..n).map(|i| if i < solid { 1.0 } else { k_diag[i] }).collect();
-        let (nu_weighted, _, it_weighted, conv_weighted) = search(n, &kg, &stiffness, &cycle, Some(&weights));
-
-        assert!(conv_weighted, "weighted search did not converge in {it_weighted} steps");
-        assert!((nu_weighted[0] / nu_true - 1.0).abs() <= BUCKLING_TOL, "weighted got {}, want {nu_true}", nu_weighted[0]);
-        // Unweighted search either locks onto the sliver local mode (|nu| << |nu_true|) or takes more steps.
-        let plain_missed = !conv_plain || (nu_plain[0] / nu_true - 1.0).abs() > 0.1;
-        assert!(plain_missed || it_weighted < it_plain, "plain: nu={} it={it_plain} conv={conv_plain}, weighted: nu={} it={it_weighted}", nu_plain[0], nu_weighted[0]);
-    }
-
-    #[test]
-    fn nodal_volume_weights_material_side_and_suppresses_air_side() {
-        let full = nodal_volume(&full_moments(), 2.0);
-        for v in full {
-            assert!((v - 1.0).abs() < 1e-14, "{full:?}");
-        }
-        // Thin sliver in xi_0 in [1 - eps, 1], full in xi_1, xi_2 in [-1, 1].
-        let eps = 1e-2;
-        let mut m = [0.0; 27];
-        let x0 = 4.0 * eps;
-        let x1 = 4.0 * eps * (1.0 - 0.5 * eps);
-        m[0] = x0;
-        m[1] = x1;
-        let nv = nodal_volume(&m, 2.0);
-        // Material-side nodes (i & 1 == 1) carry ~eps; air-side nodes (i & 1 == 0) carry O(eps^2).
-        for i in 0..8 {
-            if i & 1 == 1 {
-                assert!(nv[i] > 0.9 * eps && nv[i] < 1.1 * eps, "node {i}: {}", nv[i]);
-            } else {
-                assert!(nv[i] < 0.01 * eps, "air-side node {i}: {}", nv[i]);
-            }
-        }
-        // Extreme or non-finite scales and moments never produce NaN, Inf, or out-of-range volumes.
-        for bad_size in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e200] {
-            assert_eq!(nodal_volume(&full_moments(), bad_size), [0.0; 8], "size={bad_size}");
-        }
-        let mut overflow = [0.0; 27];
-        overflow[0] = f64::MAX;
-        overflow[1] = f64::MAX;
-        let nv_ov = nodal_volume(&overflow, 2.0);
-        assert!(nv_ov.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0), "{nv_ov:?}");
-        let mut nan_m = full_moments();
-        nan_m[0] = f64::NAN;
-        assert_eq!(nodal_volume(&nan_m, 2.0), [0.0; 8]);
-    }
-
-    #[test]
-    fn start_weights_folds_hanging_nodes_floors_active_dofs_and_guards_extremes() {
-        use crate::cells::{ALL, SimCell};
-
-        let cell = |nodes: [u32; 8], level: u8, material: Option<[f64; 27]>| SimCell {
-            idx: [0; 3],
-            nodes,
-            frac: 1.0,
-            coef: 1.0,
-            cut: u32::MAX,
-            tape: None,
-            mult: 1.0,
-            nu: 0.3,
-            mat: 0,
-            material: material.map(Box::new),
-            mask: ALL,
-            level,
-            sub: [0; 3],
-            lam: None,
-        };
-
-        // 1. Conforming full-cell mesh (no cut cells, no hanging nodes) -> None.
-        let conforming = System::new(3, vec![cell([0, 1, 2, 3, 4, 5, 6, 7], 0, None)], vec![], vec![], 8, &[], 0);
-        assert!(start_weights(&conforming, &[1.0], 1.0).is_none());
-
-        // 2. Cut-cell mesh: compressed full cell + zero-moment empty cut cell + sliver cut cell.
-        // Active nodes with zero material volume are floored at START_WEIGHT_FLOOR (never zeroed).
-        let eps = 1e-2;
-        let mut sliver = [0.0; 27];
-        sliver[0] = 4.0 * eps;
-        sliver[1] = 4.0 * eps * (1.0 - 0.5 * eps);
-        let cut_sys = System::new(
-            3,
-            vec![cell([0, 1, 2, 3, 4, 5, 6, 7], 0, None), cell([8, 9, 10, 11, 12, 13, 14, 15], 0, Some([0.0; 27])), cell([16, 17, 18, 19, 20, 21, 22, 23], 0, Some(sliver))],
-            vec![],
-            vec![],
-            24,
-            &[],
-            0,
-        );
-        let w = start_weights(&cut_sys, &[2.0, 0.0, 0.0], 1.0).expect("cut-cell weights");
-        assert_eq!(w.len(), 24 * 3);
-        let solid_w = 1.0 + START_UNCOMPRESSED_FLOOR;
-        assert!((w[0] - solid_w).abs() < 1e-14 && w[1] == w[0] && w[2] == w[0], "solid: {:?}", &w[0..3]);
-        // Active node with zero material volume gets the positive floor, not 0.
-        assert_eq!(w[8 * 3], START_WEIGHT_FLOOR);
-        // Sliver material-side node (17, i=1) outweighs air-side node (16, i=0), which is floored/crushed.
-        assert!(w[17 * 3] > 0.9 * eps * START_UNCOMPRESSED_FLOOR && w[17 * 3] < 1.1 * eps * START_UNCOMPRESSED_FLOOR);
-        assert!(w[16 * 3] >= START_WEIGHT_FLOOR && w[16 * 3] < 1e-4 * solid_w, "air-side: {}", w[16 * 3]);
-
-        // 3. Hanging-node / slave DOF folding across levels:
-        // Coarse cell (level 0, nodes 0..8, uncompressed) + fine cell (level 1, nodes 8..16, compressed)
-        // where slave node 8 is constrained to 0.5 * node 0 + 0.5 * node 1.
-        let refined =
-            System::new(3, vec![cell([0, 1, 2, 3, 4, 5, 6, 7], 0, None), cell([8, 9, 10, 11, 12, 13, 14, 15], 1, None)], vec![], vec![], 16, &[(8, vec![(0, 0.5), (1, 0.5)])], 0);
-        let wr = start_weights(&refined, &[0.0, 1.0], 1.0).expect("refined weights");
-        // Slave node 8 has all 3 DOFs zeroed after folding.
-        assert_eq!(&wr[8 * 3..8 * 3 + 3], &[0.0, 0.0, 0.0]);
-        // Master nodes 0 and 1 receive 0.5 * fine_vol (1/8 of coarse_vol) at weight (1 + floor):
-        let want_master = (START_UNCOMPRESSED_FLOOR + 0.5 * 0.125 * (1.0 + START_UNCOMPRESSED_FLOOR)) / (1.0 + 0.5 * 0.125);
-        for m in [0usize, 1] {
-            for d in 0..3 {
-                assert!((wr[m * 3 + d] - want_master).abs() < 1e-14, "master {m} dof {d}: {} vs {want_master}", wr[m * 3 + d]);
-            }
-        }
-        // Uncoupled coarse node 2 keeps plain uncompressed weight; fine node 9 keeps compressed weight.
-        assert!((wr[2 * 3] - START_UNCOMPRESSED_FLOOR).abs() < 1e-14);
-        assert!((wr[9 * 3] - (1.0 + START_UNCOMPRESSED_FLOOR)).abs() < 1e-14);
-
-        // 4. Extreme `h` is scale-invariant (no overflow/underflow); invalid `h` or lengths return None.
-        for extreme_h in [1e200, 1e-200] {
-            let we = start_weights(&refined, &[0.0, 1.0], extreme_h).expect("scale-invariant weights");
-            assert_eq!(we, wr, "h={extreme_h}");
-        }
-        for bad_h in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(start_weights(&cut_sys, &[2.0, 0.0, 0.0], bad_h).is_none(), "h={bad_h}");
-        }
-        assert!(start_weights(&cut_sys, &[1.0], 1.0).is_none(), "length mismatch");
-
-        // 5. Non-finite compressive strain falls back cleanly to bounded finite occupancy-only weights.
-        for bad_cs in [[1.0, f64::NAN, 0.0], [1.0, f64::INFINITY, 0.0], [1.0, f64::NEG_INFINITY, 0.0]] {
-            let wf = start_weights(&cut_sys, &bad_cs, 1.0).expect("occupancy-only fallback");
-            assert!(wf.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0 + START_UNCOMPRESSED_FLOOR), "{bad_cs:?}: {wf:?}");
-            assert!((wf[0] - 1.0).abs() < 1e-14, "full cell gets occupancy 1.0: {}", wf[0]);
-            assert_eq!(wf[8 * 3], START_WEIGHT_FLOOR);
-        }
-
-        // 6. Non-finite material moments or overflowing hang weights (including finite weights whose
-        // folded accumulation overflows num and den to inf/inf) fall back cleanly to None.
-        let mut inf_m = full_moments();
-        inf_m[0] = f64::INFINITY;
-        let bad_mat = System::new(3, vec![cell([0, 1, 2, 3, 4, 5, 6, 7], 0, Some(inf_m))], vec![], vec![], 8, &[], 0);
-        assert!(start_weights(&bad_mat, &[1.0], 1.0).is_none());
-
-        for bad_terms in [vec![(0, f64::INFINITY)], vec![(0, f64::MAX); 16]] {
-            let bad_hang = System::new(3, vec![cell([0, 1, 2, 3, 4, 5, 6, 7], 0, None), cell([8, 9, 10, 11, 12, 13, 14, 15], 0, None)], vec![], vec![], 16, &[(8, bad_terms)], 0);
-            assert!(start_weights(&bad_hang, &[0.0, 1.0], 1.0).is_none());
-        }
-    }
-
-    #[test]
-    fn a_buckles_low_end_is_floored_at_the_stopping_tolerance() {
-        let ok = |_: f64| Some(Ok(()));
-        // Any residual below BUCKLING_TOL * (-nu0) produces the same tolerance-floored low end,
-        // eliminating O(BUCKLING_TOL) iteration-stopping jitter while staying strictly sound.
-        let (low_a, fac_a, _, fail_a) = finish_search(-0.5, 1e-4, None, ok);
-        let (low_b, fac_b, _, fail_b) = finish_search(-0.5, 4e-3, None, ok);
-        let want = 1.0 / ((1.0 + BUCKLING_TOL) * 0.5);
-        assert!(fail_a.is_none() && fail_b.is_none());
-        assert_eq!(fac_a, 2.0);
-        assert_eq!(fac_b, 2.0);
-        assert!((low_a - want).abs() < 1e-15 && (low_b - want).abs() < 1e-15, "{low_a} vs {low_b} vs {want}");
-        // Larger residual (> BUCKLING_TOL * -nu0) is preserved as-is.
-        let (low_wide, _, _, _) = finish_search(-0.5, 0.1, None, ok);
-        assert!((low_wide - 1.0 / 0.6).abs() < 1e-15, "{low_wide}");
-        // NaN residual is never replaced by the tolerance floor.
-        let (low_nan, _, checks_nan, fail_nan) = finish_search(-0.5, f64::NAN, Some("nan".into()), |_| panic!("must not run check"));
-        assert!(low_nan.is_infinite() && checks_nan == 0 && fail_nan.is_some());
-    }
 }

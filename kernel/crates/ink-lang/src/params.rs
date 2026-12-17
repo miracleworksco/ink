@@ -1,18 +1,48 @@
 use super::*;
+use ink_core::exact::Ratio;
 
 impl Doc {
-    pub fn exact_value(&self, f: NodeId, params: &[f64]) -> Option<ink_core::exact::Ratio> {
-        use crate::graph::{BinOp, Node, UnOp};
-        use ink_core::exact::Ratio;
-        let mut nodes = self.g.reachable(&[f]);
-        nodes.sort_unstable();
-        let mut at: HashMap<NodeId, Ratio> = HashMap::new();
+    pub fn exact_value(&self, f: NodeId, params: &[f64]) -> Option<Ratio> {
+        self.exact_value_at(f, params, &[])
+    }
+
+    /// `exact_value` at a point of a range: each of the params `floats` is the float it holds there, a point of
+    /// its range in its own right, where the others are the decimals they were written as.
+    pub fn exact_value_at(&self, f: NodeId, params: &[f64], floats: &[u32]) -> Option<Ratio> {
+        self.exact_nodes(&self.g.reachable(&[f]), params, floats, |_| false).get(&f).copied()
+    }
+
+    /// Fold fixed arithmetic before either ranged proof reads it. Keep each
+    /// fraction intact until it meets a varying or non-rational operation.
+    pub(crate) fn ranged_value(&mut self, f: NodeId, ctx: &Ctx) -> NodeId {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let nodes = self.g.reachable(&[f]);
+        let fixed = self.exact_nodes(&nodes, &ctx.params, &[], |k| ctx.p_spans.get(k).is_some());
+        let mut replacements = HashMap::new();
         for n in nodes {
+            let Some(&r) = fixed.get(&n) else { continue };
+            let band = r.band();
+            if band.lo == band.hi && self.g.as_const(n) == Some(band.lo) {
+                continue;
+            }
+            let mut id = DefaultHasher::new();
+            ("value fraction", r.n, r.d).hash(&mut id);
+            replacements.insert(n, self.g.within(band.lo, band.hi, r.n as f64 / r.d as f64, id.finish()));
+        }
+        if replacements.is_empty() { f } else { self.g.replace_equal(f, &replacements) }
+    }
+
+    fn exact_nodes(&self, nodes: &[NodeId], params: &[f64], floats: &[u32], ranged: impl Fn(u32) -> bool) -> HashMap<NodeId, Ratio> {
+        use crate::graph::{BinOp, Node, UnOp};
+        let mut at: HashMap<NodeId, Ratio> = HashMap::new();
+        for &n in nodes {
             let get = |m: NodeId| at.get(&m).copied();
             let r = match self.g.nodes[n as usize] {
                 Node::Const(_) => self.g.real_value(n).and_then(|e| e.ratio),
+                Node::Var(Var::Param(k)) if ranged(k) => None,
+                Node::Var(Var::Param(k)) if floats.contains(&k) => params.get(k as usize).copied().and_then(Ratio::of_f64),
                 Node::Var(Var::Param(k)) if !self.solved_params.contains(&(k as usize)) => {
-                    let x = params.get(k as usize)?.to_bits();
+                    let Some(x) = params.get(k as usize).map(|x| x.to_bits()) else { continue };
                     self.param_exact.get(&(k as usize)).and_then(|w| w.iter().find(|(b, _)| *b == x)).map(|w| w.1)
                 }
                 Node::Tag(_, a) => get(a),
@@ -41,13 +71,11 @@ impl Doc {
                 Node::Select(c, a, b) => get(c).and_then(|c| if c.n < 0 { get(a) } else { get(b) }),
                 _ => None,
             };
-            match r {
-                Some(r) => at.insert(n, r),
-                None if n == f => return None,
-                None => continue,
-            };
+            if let Some(r) = r {
+                at.insert(n, r);
+            }
         }
-        at.get(&f).copied()
+        at
     }
 
     pub fn params_read(&self, nodes: &[NodeId]) -> Vec<usize> {
@@ -113,7 +141,7 @@ impl Doc {
         }
         let v = match self.g.as_const(f) {
             Some(v) => v,
-            None if self.g.depends_on(f, |v| matches!(v, Var::X | Var::Y | Var::Z | Var::T)) => return None,
+            None if self.g.depends_on_spatial_or_t(f) => return None,
             None => {
                 self.bake(&[f]);
                 self.load_eval(f)

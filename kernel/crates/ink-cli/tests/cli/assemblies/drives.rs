@@ -1,0 +1,736 @@
+//! `(drive ...)`: one belt drive from one declaration (std.ink, drives). Its belt, its runs' couplings, its
+//! free wheels' turns and its claims come from the stations placed above it; a station deleted, a loop that
+//! does not close or a wheel that is no pulley fails.
+use super::*;
+
+/// OSH Cut drive's layout: 24 and 60 teeth 47 mm apart, a smooth drum of radius 8 on the belt's back, the
+/// height that closes goBILDA's 92 tooth loop (catalog/assemblies/oshcut-drive).
+const PARTS: &str = "(import \"std\")\n\
+    (fn wheel (n) (subtract (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5) (cylinder-z 2.5 10)))\n\
+    (body small (shape (wheel 24)) (attr density 2.7g/cm3))\n(body large (shape (wheel 60)) (attr density 2.7g/cm3))\n\
+    (body drum (shape (subtract (cylinder-z 8 7) (cylinder-z 2.5 10))) (attr density 2.7g/cm3))\n\
+    (body slab (shape (box 16 16 7)) (attr density 2.7g/cm3))\n(body shaft (shape (cylinder-z 2.4 20)) (attr density 7.85g/cm3))\n";
+
+fn loop_of(stations: &str, options: &str, after: &str) -> String {
+    format!(
+        "{PARTS}(assembly (stage (s 0))\n  (instance motor small (at) (turn z (* (/ 180 pi) (/ s (sync-pitch-r 2 24)))))\n  (instance driven large (at (move 47 0 0)))\n  \
+         (instance idler drum (at (move 17 12.472988 0)))\n  (instance fake slab (at (move 47 0 0)))\n  \
+         (drive belt (timing-belt gt2-2mm 6) {stations} {options} (attr density 1.31g/cm3))\n{after})\n\
+         (t-span 0 2s)\n(assembly root (instance stage (stage (* 6 (/ t 1s)))))\n"
+    )
+}
+
+const STATIONS: &str = "(pulley motor 24) (pulley driven 60) (idler idler 8)";
+
+#[test]
+fn one_drive_is_its_belt_its_couplings_its_turns_and_its_claims() {
+    let s = sc("drive");
+    let f = s.model("drive.ink", &loop_of(STATIONS, "(teeth 92) (advance s)", "  (instance out shaft (frame-of driven))"));
+    let st = statuses(&run(&s, &["require", &f]));
+    // It closes on its teeth, and the pulley the design turns meshes it over the whole motion.
+    for claim in ["drive:root/stage/belt/closure", "drive:root/stage/belt/mesh-motor"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    let d = run(&s, &["check", &f]);
+    let stage = d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == "root/stage").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let inst = |n: &str| stage["instances"].as_array().unwrap().iter().find(|i| i["name"] == n).unwrap_or_else(|| panic!("no {n}: {}", pretty(stage))).clone();
+    // The belt is a body placed as the drive's name; the wheels the design left still turn with it.
+    assert_eq!(inst("belt")["kind"], "body", "{}", pretty(stage));
+    for free in ["driven", "idler"] {
+        assert_eq!(inst(free)["joint"]["drive"], "(drive belt)", "{}", pretty(&inst(free)));
+    }
+    assert!(inst("motor")["joint"]["drive"] != "(drive belt)", "the design's own turn is kept");
+    let belt = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/stage/belt").unwrap();
+    assert!(!belt["attrs"]["carried"].is_null(), "what a viewer bends along the path: {}", pretty(belt));
+    let solved = &belt["attrs"]["drive"]["data"];
+    assert!(solved["closed"] == true && solved["teeth"] == 92.0 && (f64_of(&solved["length"]) - 184.0).abs() < 0.01, "{}", pretty(solved));
+    assert_eq!(strs(&solved["turns"]), ["driven", "idler"]);
+    let runs: Vec<String> = solved["runs"].as_array().unwrap().iter().map(|r| format!("{}~{}", r["from"].as_str().unwrap(), r["to"].as_str().unwrap())).collect();
+    assert_eq!(runs, ["motor~driven", "driven~idler", "idler~motor"], "a run from each station to the next: {}", pretty(solved));
+}
+
+#[test]
+fn a_station_deleted_or_a_wrong_length_fails_its_closure() {
+    let s = sc("drive-closure");
+    // Without its idler the loop is another length: 92 teeth no longer close it.
+    let gone = s.model("gone.ink", &loop_of("(pulley motor 24) (pulley driven 60)", "(teeth 92) (advance s)", ""));
+    let st = statuses(&run(&s, &["require", &gone]));
+    assert_eq!(st["drive:root/stage/belt/closure"], "fails", "{st:?}");
+    // A tooth too many.
+    let long = s.model("long.ink", &loop_of(STATIONS, "(teeth 93) (advance s)", ""));
+    let st = statuses(&run(&s, &["require", &long]));
+    assert_eq!(st["drive:root/stage/belt/closure"], "fails", "{st:?}");
+    // A loop states its teeth: with none there is nothing to close on.
+    let unsaid = s.model("unsaid.ink", &loop_of(STATIONS, "(advance s)", ""));
+    let e = refused(&s, &["check", &unsaid]);
+    assert!(message_of(&e).contains("give (teeth N)"), "{}", pretty(&e));
+    // One wheel is no loop.
+    let one = s.model("one.ink", &loop_of("(pulley motor 24)", "(teeth 92)", ""));
+    let e = refused(&s, &["check", &one]);
+    assert!(message_of(&e).contains("a loop round two or more"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_slab_is_no_pulley_and_a_wrong_tooth_count_is_none_either() {
+    let s = sc("drive-rim");
+    let boxed = s.model("boxed.ink", &loop_of("(pulley motor 24) (pulley fake 60) (idler idler 8)", "(teeth 92) (advance s)", ""));
+    let e = refused(&s, &["check", &boxed]);
+    assert!(message_of(&e).contains("'fake' is no 60-tooth pulley of pitch 2 mm"), "{}", pretty(&e));
+    let miscounted = s.model("miscounted.ink", &loop_of("(pulley motor 24) (pulley driven 48) (idler idler 8)", "(teeth 92) (advance s)", ""));
+    let e = refused(&s, &["check", &miscounted]);
+    assert!(message_of(&e).contains("'driven' is no 48-tooth pulley"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_part_placed_on_a_wheel_before_its_drive_is_refused() {
+    let s = sc("drive-rider");
+    let text = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("  (drive belt", "  (instance out shaft (frame-of driven))\n  (drive belt");
+    let e = refused(&s, &["check", &s.model("rider.ink", &text)]);
+    assert!(message_of(&e).contains("the drive turns 'driven', which 'out' is already placed on"), "{}", pretty(&e));
+}
+
+/// A carriage on a 200 tooth loop round two 20 tooth pulleys 180 mm apart, and the same belt cut open
+/// between two clamps.
+fn axis(carriage: &str, drive: &str) -> String {
+    format!(
+        "{PARTS}(body p20 (shape (wheel 20)) (attr density 2.7g/cm3))\n(def r (sync-pitch-r 2 20))\n(assembly (axis (a 0))\n  \
+         (instance motor p20 (at) (turn z (neg (* (/ 180 pi) a))))\n  (instance far p20 (at (move 180 0 0)))\n  \
+         (instance carriage slab (at (move 60 20 0)) (slide x {carriage}))\n  {drive})\n\
+         (t-span 0 2s)\n(assembly root (instance axis (axis (* 3 (/ t 1s)))))\n"
+    )
+}
+
+#[test]
+fn a_clamp_holds_the_belts_material_and_a_wrong_travel_does_not_mesh() {
+    let s = sc("drive-clamp");
+    let held = "(drive belt (timing-belt gt2-2mm 6) (pulley motor 20) (pulley far 20) (clamp carriage (vec 0 (- r 20) 0)) (teeth 200) (attr density 1.31g/cm3))";
+    // The carriage travels the pulley's pitch radius a radian: the motor's pulley meshes over the travel.
+    let st = statuses(&run(&s, &["require", &s.model("held.ink", &axis("(* a r)", held))]));
+    for claim in ["drive:root/axis/belt/closure", "drive:root/axis/belt/mesh-motor", "drive:root/axis/belt/clamp-carriage"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    // A carriage written to travel 2% further slips teeth past the pulley.
+    let st = statuses(&run(&s, &["require", &s.model("slips.ink", &axis("(* 1.02 a r)", held))]));
+    assert_eq!(st["drive:root/axis/belt/mesh-motor"], "fails", "{st:?}");
+    assert_eq!(st["drive:root/axis/belt/closure"], "holds", "{st:?}");
+}
+
+#[test]
+fn an_open_belt_is_claimed_at_its_cut_length() {
+    let s = sc("drive-open");
+    // Clamp to clamp round both pulleys: 400 mm less the 40 mm between the clamps on the upper run.
+    let open = |length: &str| {
+        let drive = format!(
+            "(drive belt (timing-belt gt2-2mm 6) (clamp carriage (vec -20 (- r 20) 0)) (pulley motor 20) (pulley far 20) (clamp carriage (vec 20 (- r 20) 0)) \
+             (length {length}) (phase 0) (attr density 1.31g/cm3))"
+        );
+        axis("(* a r)", &drive)
+    };
+    let st = statuses(&run(&s, &["require", &s.model("open.ink", &open("360"))]));
+    assert_eq!(st["drive:root/axis/belt/closure"], "holds", "{st:?}");
+    let st = statuses(&run(&s, &["require", &s.model("short.ink", &open("358"))]));
+    assert_eq!(st["drive:root/axis/belt/closure"], "fails", "{st:?}");
+    let e = refused(&s, &["check", &s.model("uncut.ink", &open("360").replace("(length 360)", ""))]);
+    assert!(message_of(&e).contains("give (length MM)"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_pulley_on_a_shaft_held_at_its_arguments_defaults_is_still_the_designs() {
+    let s = sc("drive-defaults");
+    // The motor's pulley, its teeth clocked 5 degrees on its bore, rides a rotor the stage's argument turns. Read on its
+    // own the stage holds that argument at its default: the rotor stands still there, and the pulley is the design's
+    // all the same, so the belt's teeth start in its grooves there as they do under root.
+    let text = loop_of(STATIONS, "(teeth 92) (advance s)", "")
+        .replace("(body small ", "(body clocked (shape (rotate-z (wheel 24) 5)) (attr density 2.7g/cm3))\n(body small ")
+        .replace("(instance motor small (at) (turn z ", "(instance motor clocked (frame-of rotor))\n  (instance rotor shaft (at) (turn z ");
+    // The rotor is placed before the pulley that rides it.
+    let (rides, turns) = ("  (instance motor clocked (frame-of rotor))\n", "  (instance rotor shaft (at) (turn z (* (/ 180 pi) (/ s (sync-pitch-r 2 24)))))\n");
+    assert!(text.contains(rides) && text.contains(turns), "{text}");
+    let text = text.replace(rides, "").replace(turns, &format!("{turns}{rides}"));
+    let f = s.model("defaults.ink", &text);
+    let st = statuses(&run(&s, &["require", &f]));
+    for claim in ["drive:stage/belt/mesh-motor", "drive:root/stage/belt/mesh-motor"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+}
+
+#[test]
+fn a_loop_that_does_not_close_says_its_path_its_belt_and_which_way() {
+    let s = sc("drive-gap");
+    let d = run(&s, &["require", &s.model("long.ink", &loop_of(STATIONS, "(teeth 93) (advance s)", ""))]);
+    let row = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "drive:root/stage/belt/closure").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let t = &row["terms"];
+    assert!((f64_of(&t["path"]) - 184.0).abs() < 0.01 && f64_of(&t["belt"]) == 186.0 && (f64_of(&t["gap"]) + 2.0).abs() < 0.01, "{}", pretty(row));
+    let claim = row["claim"].as_str().unwrap_or_default();
+    assert!(claim.contains("gap = path - belt") && claim.contains("too short") && claim.contains("fewer teeth"), "{claim}");
+    // A pulley the design turns with a belt that stands still: the answer says what moves a belt.
+    let d = run(&s, &["require", &s.model("still.ink", &loop_of(STATIONS, "(teeth 92)", ""))]);
+    let row = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "drive:root/stage/belt/mesh-motor").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    assert!(row["verdict"] == "no" && row["claim"].as_str().is_some_and(|c| c.contains("(advance MM)")), "{}", pretty(row));
+    // A chain's the same, in its own words: its path, its links' length, and the centres that close two sprockets.
+    let d = run(&s, &["require", &s.model("apart.ink", &chain_of("ANSI-25", "(+ c 2)", CHAIN, "(links 48)", ""))]);
+    let row = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "drive:root/stage/chain/closure").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let t = &row["terms"];
+    assert!(f64_of(&t["chain"]) == 48.0 * 6.35 && (f64_of(&t["path"]) - f64_of(&t["chain"]) - f64_of(&t["gap"])).abs() < 1e-9 && f64_of(&t["gap"]) > 3.9, "{}", pretty(row));
+    assert!(row["claim"].as_str().is_some_and(|c| c.contains("gap = path - chain") && c.contains("(roller-chain-center-distance STANDARD TA TB LINKS)")), "{}", pretty(row));
+}
+
+#[test]
+fn a_belt_count_read_from_a_param_must_still_be_whole_even_when_the_fit_allows_it() {
+    let s = sc("drive-count");
+    for (file, expr, why) in [("large", "500000000.5", "a whole number"), ("moving", "(+ 92 (/ t 1s))", "cannot vary with t")] {
+        let text = loop_of(STATIONS, &format!("(teeth {expr}) (advance s)"), "");
+        let e = refused(&s, &["check", &s.model(&format!("{file}.ink"), &text)]);
+        assert!(message_of(&e).contains(why), "{}", pretty(&e));
+    }
+    for (count, want) in [("92", "holds"), ("92.5", "fails")] {
+        let text = loop_of(STATIONS, "(teeth count) (fit 2) (advance s)", "").replace("(assembly (stage", &format!("(param count {count})\n(assembly (stage"));
+        let st = statuses(&run(&s, &["require", &s.model(&format!("count-{count}.ink"), &text)]));
+        assert_eq!(st["drive:root/stage/belt/closure"], "holds", "{st:?}");
+        assert_eq!(st.get("drive:root/stage/belt/teeth").map(String::as_str), Some(want), "{st:?}");
+    }
+}
+
+#[test]
+fn a_member_no_function_makes_a_part_tooth_and_a_wheel_off_the_plane_are_each_said() {
+    let s = sc("drive-said");
+    // A member no function makes: said to be none of a drive's three, not an unknown function with a nearby name.
+    let chain = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("(timing-belt gt2-2mm 6)", "(roller-chain 35)");
+    let e = refused(&s, &["check", &s.model("chain.ink", &chain)]);
+    assert!(message_of(&e).contains("(chain STANDARD) or (cable DIAMETER ROPE): 'roller-chain' is none of them"), "{}", pretty(&e));
+    // A profile std does not have: the hint names those it has.
+    let named = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("gt2-2mm", "gt2");
+    let e = refused(&s, &["check", &s.model("named.ink", &named)]);
+    assert!(e["error"]["hint"].as_str().is_some_and(|h| h.contains("gt2-2mm") && h.contains("htd-5m")), "{}", pretty(&e));
+    // No loop is bought with half a tooth.
+    let e = refused(&s, &["check", &s.model("half.ink", &loop_of(STATIONS, "(teeth 92.5) (advance s)", ""))]);
+    assert!(message_of(&e).contains("a whole number: (teeth 92.5) is none"), "{}", pretty(&e));
+    // A count worked out, a float's last bit under 92, is 92: the loop closes on it and is drawn with no tooth cut at its end.
+    let f = s.model("worked.ink", &loop_of(STATIONS, "(teeth (/ 18.4 0.2)) (advance s)", ""));
+    assert_eq!(statuses(&run(&s, &["require", &f]))["drive:root/stage/belt/closure"], "holds");
+    let d = run(&s, &["check", &f]);
+    let belt = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/stage/belt").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    assert!(belt["attrs"]["drive"]["data"]["teeth"] == 92.0, "{}", pretty(&belt["attrs"]["drive"]["data"]));
+    // A member a function of the design's makes is read as any other: only a head nothing can call is none.
+    let own = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("(timing-belt gt2-2mm 6)", "(gt2-belt 6)").replacen(
+        "(assembly (stage",
+        "(fn gt2-belt (w) (timing-belt gt2-2mm w))\n(assembly (stage",
+        1,
+    );
+    assert_eq!(statuses(&run(&s, &["require", &s.model("own.ink", &own)]))["drive:root/stage/belt/closure"], "holds");
+    // A pulley a shaft's length off the belt's plane is that, not a wheel without teeth.
+    let off = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("(instance driven large (at (move 47 0 0)))", "(instance driven large (at (move 47 0 24)))");
+    let e = refused(&s, &["check", &s.model("off.ink", &off)]);
+    assert!(message_of(&e).contains("'driven' is 24.000 mm off the belt's plane"), "{}", pretty(&e));
+    // A sprocket likewise, off its chain's.
+    let off = chain_of("ANSI-25", "c", CHAIN, "(links 48)", "").replace("(instance driven s32 (at (move c 0 0)))", "(instance driven s32 (at (move c 0 10)))");
+    let e = refused(&s, &["check", &s.model("sprocket.ink", &off)]);
+    assert!(message_of(&e).contains("'driven' is 10.000 mm off the chain's plane"), "{}", pretty(&e));
+}
+
+#[test]
+fn an_idler_height_solved_through_a_param_says_why_it_is_not_settled() {
+    let s = sc("drive-solved");
+    // The idler height that closes 140 teeth, by Newton on the loop's length with a difference quotient. Its float is
+    // right; its bounds, read through a param, are not: the answer says so and what to write instead.
+    let solve = |centre: &str| {
+        format!(
+            "(import \"std\")\n{centre}\n(def ra (sync-pitch-r 2 20))\n(def rb (sync-pitch-r 2 60))\n(def ri (belt-back-pitch-r gt2-2mm 8))\n\
+             (fn long (y) (path-length (belt-loop-path (vec (vec 0 0 ra 1) (vec cd 0 rb 1) (vec 42 y ri -1)))))\n\
+             (def iy (fold (lambda (y i) (- y (/ (- (long y) 280) (/ (- (long (+ y 1e-4)) (long (- y 1e-4))) 2e-4)))) 10 (range 12)))\n\
+             (require found (value iy > 0))\n(require timed (value (+ iy (/ t 1s)) < 0))\n(body b (shape (sphere 1)))\n"
+        )
+    };
+    let d = run(&s, &["require", &s.model("param.ink", &solve("(param cd 95)"))]);
+    let row = &d["requirements"][0];
+    assert!(row["status"] == "unknown" && (f64_of(&row["value"]) - 0.898).abs() < 1e-3, "{}", pretty(row));
+    assert!(row["note"].as_str().is_some_and(|n| n.contains("iterated solve") && n.contains("(def NAME ...)")), "{}", pretty(row));
+    // A value that reads t, asked at one moment where it does not hold, is open for that: nothing is said of its bounds.
+    let row = &d["requirements"][1];
+    assert!(row["name"] == "timed" && row["status"] == "unknown" && row["note"].is_null(), "{}", pretty(row));
+    // The same centre as a def is one number, and decided.
+    let st = statuses(&run(&s, &["require", &s.model("def.ink", &solve("(def cd 95)"))]));
+    assert_eq!(st["found"], "holds", "{st:?}");
+}
+
+fn f64_of(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(f64::NAN)
+}
+
+fn message_of(e: &Value) -> String {
+    e["error"]["message"].as_str().unwrap_or_default().to_string()
+}
+
+/// A #25 chain on std's sprockets of 16 and 32 teeth, at the centres that close 48 links.
+const SPROCKETS: &str = "(import \"std\")\n\
+    (fn wheel (r n) (subtract (extrude-z (roller-sprocket-2d r n) -1.397 1.397) (cylinder-z 3 10)))\n\
+    (body s16 (shape (wheel ANSI-25 16)) (attr density 7.85g/cm3))\n(body s32 (shape (wheel ANSI-25 32)) (attr density 7.85g/cm3))\n\
+    (body s13 (shape (wheel ANSI-25 13)) (attr density 7.85g/cm3))\n(body s6 (shape (wheel ANSI-25 6)) (attr density 7.85g/cm3))\n\
+    (body s20-35 (shape (wheel ANSI-35 20)) (attr density 7.85g/cm3))\n(body disc (shape (cylinder-z 32.4 2.8)) (attr density 7.85g/cm3))\n\
+    (def c (roller-chain-center-distance ANSI-25 16 32 48))\n";
+
+fn chain_of(standard: &str, centre: &str, stations: &str, options: &str, placed: &str) -> String {
+    format!(
+        "{SPROCKETS}(assembly (stage (a 0))\n  (instance motor s16 (at) (turn z (* (/ 180 pi) a)))\n  (instance driven s32 (at (move {centre} 0 0)))\n  \
+         (instance fake disc (at (move {centre} 0 0)))\n{placed}  \
+         (drive chain (chain {standard}) {stations} {options} (advance (* a (sync-pitch-r 6.35 16))))\n)\n\
+         (t-span 0 2s)\n(assembly root (instance stage (stage (* 3 (/ t 1s)))))\n"
+    )
+}
+
+const CHAIN: &str = "(sprocket motor 16) (sprocket driven 32)";
+
+#[test]
+fn one_chain_drive_is_its_links_its_turns_and_its_claims() {
+    let s = sc("drive-chain");
+    let f = s.model("chain.ink", &chain_of("ANSI-25", "c", CHAIN, "(links 48)", ""));
+    let st = statuses(&run(&s, &["require", &f]));
+    // It closes on whole links, the sprocket the design turns keeps its gaps under the pins, and both hold a third of a turn.
+    for claim in ["closure", "mesh-motor", "wrap-motor", "wrap-driven"] {
+        assert_eq!(st.get(&format!("drive:root/stage/chain/{claim}")).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    let d = run(&s, &["check", &f]);
+    let stage = d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == "root/stage").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let inst = |n: &str| stage["instances"].as_array().unwrap().iter().find(|i| i["name"] == n).unwrap_or_else(|| panic!("no {n}: {}", pretty(stage))).clone();
+    assert_eq!(inst("chain")["kind"], "body", "{}", pretty(stage));
+    assert_eq!(inst("driven")["joint"]["drive"], "(drive chain)", "{}", pretty(&inst("driven")));
+    let chain = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/stage/chain").unwrap();
+    let solved = &chain["attrs"]["drive"]["data"];
+    assert!(solved["member"] == "chain" && solved["standard"] == "ANSI 25" && solved["links"] == 48.0 && solved["connecting_links"] == 1, "{}", pretty(solved));
+    assert!((f64_of(&solved["length"]) - 48.0 * 6.35).abs() < 1e-6, "its loop is its links: {}", pretty(solved));
+    // What is bought: a link short of the loop, which a connecting link closes, at its standard's mass a metre.
+    let a = &chain["attrs"];
+    assert!(a["links"] == 47.0 && a["process"] == "buy" && (f64_of(&a["mass"]) - 0.12 * 48.0 * 6.35).abs() < 1e-9, "{}", pretty(a));
+    assert!(a["description"].as_str().is_some_and(|t| t.contains("ANSI 25 roller chain, 47 links and a connecting link")), "{}", pretty(a));
+    // The larger sprocket turns half as fast: 16 teeth over 32, whatever their pitch circles' radii.
+    let wraps: Vec<f64> = solved["stations"].as_array().unwrap().iter().map(|r| f64_of(&r["wrap_deg"])).collect();
+    assert!((wraps[0] + wraps[1] - 360.0).abs() < 1e-9 && wraps[0] < 180.0, "{wraps:?}");
+}
+
+#[test]
+fn a_connecting_link_rides_the_chain_as_a_part_of_its_own() {
+    let s = sc("drive-chain-link");
+    // A pin link's plates as the part: its first pin at its origin, its second a pitch along x.
+    let link = "  (body link (shape (move (roller-chain-plates ANSI-25 1) 3.175 0 0)) (attr density 7.85g/cm3))\n";
+    let text = chain_of("ANSI-25", "c", CHAIN, "(links 48) (connecting-link link)", "").replacen("(assembly (stage", &format!("{}(assembly (stage", link.trim_start()), 1);
+    let d = run(&s, &["check", &s.model("link.ink", &text)]);
+    let stage = d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == "root/stage").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    assert!(stage["instances"].as_array().unwrap().iter().any(|i| i["name"] == "chain-connecting-link"), "{}", pretty(stage));
+    let chain = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/stage/chain").unwrap();
+    // The chain is then the 47 links cut from stock, in mass as in count, and says what rides it.
+    let a = &chain["attrs"];
+    assert!(a["links"] == 47.0 && (f64_of(&a["mass"]) - 0.12 * 47.0 * 6.35).abs() < 1e-9, "{}", pretty(a));
+    assert_eq!(strs(&a["drive"]["data"]["rides"]), ["chain-connecting-link"]);
+    // It moves with the chain: a pitch on, half a second later, where the chain runs 19.4 mm/s.
+    let at = |t: &str| {
+        let i = run(&s, &["inspect", &s.model("link.ink", &text), "--targets", "root/stage/chain-connecting-link", "--world", "--t", t]);
+        let o = &i["targets"][0]["instances"][0]["placement"]["origin"];
+        [f64_of(&o[0]), f64_of(&o[1])]
+    };
+    let (p0, p1) = (at("0"), at("0.5"));
+    assert!((p0[0] - p1[0]).hypot(p0[1] - p1[1]) > 5.0, "{p0:?} then {p1:?}");
+}
+
+#[test]
+fn a_chain_that_does_not_close_on_whole_even_links_fails_or_is_refused() {
+    let s = sc("drive-chain-closure");
+    // Centres 2 mm out: the loop is no whole number of links.
+    let st = statuses(&run(&s, &["require", &s.model("apart.ink", &chain_of("ANSI-25", "(+ c 2)", CHAIN, "(links 48)", ""))]));
+    assert_eq!(st["drive:root/stage/chain/closure"], "fails", "{st:?}");
+    // Hung slack by as much, it holds.
+    let st = statuses(&run(&s, &["require", &s.model("slack.ink", &chain_of("ANSI-25", "(- c 0.2)", CHAIN, "(links 48) (slack 0.5)", ""))]));
+    assert_eq!(st["drive:root/stage/chain/closure"], "holds", "{st:?}");
+    let st = statuses(&run(&s, &["require", &s.model("tight.ink", &chain_of("ANSI-25", "(+ c 0.2)", CHAIN, "(links 48) (slack 0.5)", ""))]));
+    assert_eq!(st["drive:root/stage/chain/closure"], "fails", "a chain does not stretch: {st:?}");
+    for (links, why) in [("47", "needs an offset link"), ("48.5", "whole number"), ("", "give (links N)")] {
+        let options = if links.is_empty() { String::new() } else { format!("(links {links})") };
+        let e = refused(&s, &["check", &s.model("links.ink", &chain_of("ANSI-25", "c", CHAIN, &options, ""))]);
+        assert!(message_of(&e).contains(why), "{links}: {}", pretty(&e));
+    }
+}
+
+#[test]
+fn a_disc_is_no_sprocket_and_another_chains_sprocket_is_none_either() {
+    let s = sc("drive-chain-rim");
+    let no = |stations: &str, standard: &str, placed: &str| message_of(&refused(&s, &["check", &s.model("rim.ink", &chain_of(standard, "c", stations, "(links 48)", placed))]));
+    assert!(no("(sprocket motor 16) (sprocket fake 32)", "ANSI-25", "").contains("'fake' is no 32-tooth sprocket of pitch 6.35 mm"), "a disc");
+    assert!(no("(sprocket motor 16) (sprocket driven 30)", "ANSI-25", "").contains("'driven' is no 30-tooth sprocket"), "a wrong count");
+    // A #35 sprocket under a #25 chain, and a #35 sprocket under ISO 06B, the same pitch with a wider roller.
+    let other = "  (instance other s20-35 (at (move 0 90 0)))\n";
+    assert!(no("(sprocket motor 16) (sprocket other 20)", "ANSI-25", other).contains("'other' is no 20-tooth sprocket of pitch 6.35 mm"), "another pitch");
+    assert!(no("(sprocket other 20) (sprocket driven 32)", "ISO-06B", other).contains("'other' does not seat this chain"), "another standard of its pitch");
+    let small = "  (instance small s6 (at (move 0 90 0)))\n";
+    assert!(no("(sprocket motor 16) (sprocket small 6)", "ANSI-25", small).contains("7 or more"), "too few teeth");
+    assert!(no("(pulley motor 16) (sprocket driven 32)", "ANSI-25", "").contains("a chain's toothed wheel is (sprocket PATH TEETH)"), "a belt's word");
+    assert!(no(CHAIN, "(data pitch 6.35)", "").contains("a chain standard is a record with 'roller-diameter'"), "no standard");
+}
+
+#[test]
+fn a_power_sprocket_wraps_a_third_of_a_turn_and_an_idler_need_not() {
+    let s = sc("drive-chain-wrap");
+    // A 13 tooth sprocket inside the loop, pressing its lower run out a little: it holds a few degrees of chain.
+    let third = "  (instance tension s13 (at (move 37 -30 0)))\n";
+    let st =
+        statuses(&run(&s, &["require", &s.model("power.ink", &chain_of("ANSI-25", "c", "(sprocket motor 16) (sprocket tension 13) (sprocket driven 32)", "(links 48)", third))]));
+    assert_eq!(st["drive:root/stage/chain/wrap-tension"], "fails", "{st:?}");
+    let st = statuses(&run(
+        &s,
+        &["require", &s.model("idler.ink", &chain_of("ANSI-25", "c", "(sprocket motor 16) (sprocket tension 13 idler) (sprocket driven 32)", "(links 48)", third))],
+    ));
+    assert!(!st.contains_key("drive:root/stage/chain/wrap-tension") && st["drive:root/stage/chain/wrap-motor"] == "holds", "{st:?}");
+}
+
+/// A tendon from a motor's drum (axis z), over an idler whose axis is square to it, down to a weight: the drum
+/// winds 9.3 mm a radian and the weight rises as much.
+fn tendon(cable: &str, idler: &str, weight: &str, stations: &str, options: &str) -> String {
+    format!(
+        "(import \"std\")\n(body drum (shape (subtract (cylinder-z 9 6) (cylinder-z 2.5 10))) (attr density 2.7g/cm3))\n\
+         (body wheel (shape (subtract (cylinder-z 8 4) (cylinder-z 1.5 10))) (attr density 2.7g/cm3))\n\
+         (body block (shape (box 10 10 4)) (attr density 2.7g/cm3))\n(def rd 9.3) (def ri 8.3)\n\
+         (assembly (arm (a 0))\n  (instance drum drum (at) (turn z a))\n  (instance idler wheel (at (rot-x 90) (move 60 {idler} (neg ri))))\n  \
+         (instance weight block (at (move (+ 60 ri) (neg rd) -80)) (slide z {weight}))\n  \
+         (drive tendon ({cable}) {stations} {options} (attr density 7.85g/cm3)))\n\
+         (t-span 0 1s)\n(assembly root (instance arm (arm (* 90 (/ t 1s)))))\n"
+    )
+}
+
+const TENDON: &str = "(anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8) (anchor weight (vec 0 0 2))";
+const WINDS: &str = "(neg (* rd (/ pi 180) a))";
+
+#[test]
+fn a_tendon_runs_from_plane_to_plane_and_keeps_its_length() {
+    let s = sc("drive-cable");
+    let f = s.model("tendon.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, TENDON, ""));
+    let st = statuses(&run(&s, &["require", &f]));
+    for claim in ["closure", "bend-drum", "bend-idler", "fleet-drum", "fleet-idler"] {
+        assert_eq!(st.get(&format!("drive:root/arm/tendon/{claim}")).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    let d = run(&s, &["check", &f]);
+    let arm = d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == "root/arm").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let inst = |n: &str| arm["instances"].as_array().unwrap().iter().find(|i| i["name"] == n).unwrap_or_else(|| panic!("no {n}: {}", pretty(arm))).clone();
+    assert_eq!(inst("tendon")["kind"], "body", "{}", pretty(arm));
+    // The sheave turns on its mount with the cable; the drum the cable ends on is the design's.
+    assert_eq!(inst("idler")["joint"]["drive"], "(drive tendon)", "{}", pretty(&inst("idler")));
+    assert!(inst("drum")["joint"]["drive"] != "(drive tendon)");
+    let cable = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/arm/tendon").unwrap();
+    let solved = &cable["attrs"]["drive"]["data"];
+    // Half a turn of the drum, 60 mm to the idler, a quarter turn of it, and down to the weight.
+    let routed = std::f64::consts::PI * 9.3 + 60.0 + std::f64::consts::FRAC_PI_2 * 8.3 + (78.0 - 8.3);
+    assert!(solved["member"] == "cable" && solved["closed"] == false && (f64_of(&solved["length"]) - routed).abs() < 1e-9, "{routed}: {}", pretty(solved));
+    assert!(!cable["attrs"]["carried"].is_null() && (f64_of(&cable["attrs"]["cut-length-mm"]) - routed).abs() <= 5e-4, "{}", pretty(&cable["attrs"]));
+    assert!(cable["attrs"]["description"].as_str().is_some_and(|t| t.starts_with("7x19 wire rope, 0.6 mm, cut 172.0 mm")), "{}", pretty(&cable["attrs"]));
+    let runs: Vec<String> = solved["runs"].as_array().unwrap().iter().map(|r| format!("{}~{}", r["from"].as_str().unwrap(), r["to"].as_str().unwrap())).collect();
+    assert_eq!(runs, ["drum~idler", "idler~weight"], "the cable ends on the drum, so it has no run to it: {}", pretty(solved));
+    let wraps: Vec<f64> = solved["stations"].as_array().unwrap().iter().filter_map(|r| r["wrap_deg"].as_f64()).collect();
+    assert!((wraps[0] - 180.0).abs() < 1e-9 && (wraps[1] - 90.0).abs() < 1e-9, "{wraps:?}");
+}
+
+#[test]
+fn a_tendon_written_to_move_as_its_drum_does_not_wind_fails_its_length() {
+    let s = sc("drive-cable-closure");
+    // The weight written to fall as the drum winds in, and to rise 5% further than it winds.
+    for (weight, what) in [("(* rd (/ pi 180) a)", "the wrong way"), ("(neg (* 1.05 rd (/ pi 180) a))", "5% further")] {
+        let st = statuses(&run(&s, &["require", &s.model("wrong.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", weight, TENDON, ""))]));
+        assert_eq!(st["drive:root/arm/tendon/closure"], "fails", "{what}: {st:?}");
+    }
+    // A length stated a millimetre long is not the cable routed.
+    let st = statuses(&run(&s, &["require", &s.model("long.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, TENDON, "(length 173)"))]));
+    assert_eq!(st["drive:root/arm/tendon/closure"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_tight_sheave_fails_its_bend_and_one_out_of_plane_its_fleet() {
+    let s = sc("drive-cable-rules");
+    // A 1.5 mm 7x19 rope on 16 and 18 mm treads: 10.7 and 12 diameters, where Sava asks 25.
+    let thick = tendon("cable 1.5 wire-rope-7x19", "(neg rd)", WINDS, TENDON, "").replace("(def rd 9.3) (def ri 8.3)", "(def rd 9.75) (def ri 8.75)");
+    let st = statuses(&run(&s, &["require", &s.model("thick.ink", &thick)]));
+    assert!(st["drive:root/arm/tendon/bend-drum"] == "fails" && st["drive:root/arm/tendon/bend-idler"] == "fails", "{st:?}");
+    // A braid may be bent round 8 of its diameters, and says no fleet angle of its own.
+    let st = statuses(&run(
+        &s,
+        &["require", &s.model("braid.ink", &thick.replace("wire-rope-7x19", "braided-rope").replace("(attr density 7.85g/cm3)))", "(fleet 2) (attr density 7.85g/cm3)))"))],
+    ));
+    assert!(st["drive:root/arm/tendon/bend-drum"] == "holds" && st["drive:root/arm/tendon/fleet-idler"] == "holds", "{st:?}");
+    let e = refused(&s, &["check", &s.model("unsaid.ink", &thick.replace("wire-rope-7x19", "braided-rope"))]);
+    assert!(message_of(&e).contains("gives no max-fleet-angle"), "{}", pretty(&e));
+    // The idler 5 mm along its axis: the cable meets it 4.8 degrees out of its plane, and the weight's run with it.
+    let st = statuses(&run(&s, &["require", &s.model("fleet.ink", &tendon("cable 0.6 wire-rope-7x19", "(- 5 rd)", WINDS, TENDON, ""))]));
+    assert!(st["drive:root/arm/tendon/fleet-idler"] == "fails" && st["drive:root/arm/tendon/fleet-drum"] == "holds", "{st:?}");
+}
+
+#[test]
+fn a_cable_that_cannot_be_routed_is_refused() {
+    let s = sc("drive-cable-refused");
+    let no = |cable: &str, stations: &str| message_of(&refused(&s, &["check", &s.model("no.ink", &tendon(cable, "(neg rd)", WINDS, stations, ""))]));
+    assert!(no("cable 0.6 wire-rope-7x19", "(anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8)").contains("ends on two anchors"), "one end");
+    assert!(
+        no("cable 0.6 wire-rope-7x19", "(anchor weight (vec 0 0 2)) (pulley idler 8) (anchor drum (vec 0 9 0))").contains("a cable's wheels are (sheave PATH RADIUS)"),
+        "a belt's word"
+    );
+    assert!(no("cable 0.6 (data name \"string\")", TENDON).contains("min-sheave-ratio"), "no rope");
+    assert!(no("cable 0.6", TENDON).contains("a cable is (cable DIAMETER ROPE)"), "no rope at all");
+    // An end on the weight, inside the circle the cable wraps on the idler, has no tangent to it.
+    let inside = "(anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8) (anchor weight (vec -8 0 72))";
+    assert!(no("cable 0.6 wire-rope-7x19", inside).contains("is inside the circle the cable wraps"), "inside a wheel");
+}
+
+#[test]
+fn a_wheels_groove_may_be_at_a_frame_of_its_part() {
+    let s = sc("drive-cable-groove");
+    // The drum's second groove, 3 mm down its axis: the run to the idler leaves it 2.9 degrees out of its plane.
+    let two = tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, &TENDON.replace("(capstan drum 9)", "(capstan drum 9 low)"), "")
+        .replace("(cylinder-z 2.5 10))) (attr density 2.7g/cm3))\n(body wheel", "(cylinder-z 2.5 10))) (attr density 2.7g/cm3) (frame low (at (move 0 0 -3))))\n(body wheel");
+    let d = run(&s, &["check", &s.model("groove.ink", &two)]);
+    let cable = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/arm/tendon").unwrap_or_else(|| panic!("{}", pretty(&d)));
+    let drum = &cable["attrs"]["drive"]["data"]["stations"][1];
+    assert!((f64_of(&drum["fleet_deg"]) - (3.0f64 / 60.0).atan().to_degrees()).abs() < 0.05, "{}", pretty(drum));
+    // One groove cannot be met twice.
+    let twice = TENDON.replace("(sheave idler -8)", "(sheave idler -8) (capstan drum 9)");
+    let e = refused(&s, &["check", &s.model("twice.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, &twice, ""))]);
+    assert!(message_of(&e).contains("'drum' is a station of this drive twice"), "{}", pretty(&e));
+}
+
+/// A loop of cable round a motor's capstan and a free sheave 100 mm off, in one plane.
+fn cable_loop(advance: &str) -> String {
+    format!(
+        "(import \"std\")\n(body drum (shape (subtract (cylinder-z 12 6) (cylinder-z 2.5 10))) (attr density 2.7g/cm3))\n\
+         (def r 12.5)\n(assembly (stage (a 0))\n  (instance motor drum (at) (turn z a))\n  (instance far drum (at (move 100 0 0)))\n  \
+         (drive rope (cable 1 wire-rope-7x49) (capstan motor 12) (sheave far 12) (advance {advance}) (attr density 7.85g/cm3)))\n\
+         (t-span 0 1s)\n(assembly root (instance stage (stage (* 90 (/ t 1s)))))\n"
+    )
+}
+
+#[test]
+fn a_loop_of_cable_turns_its_sheave_and_a_capstan_that_slips_fails() {
+    let s = sc("drive-cable-loop");
+    let f = s.model("loop.ink", &cable_loop("(* r (/ pi 180) a)"));
+    let st = statuses(&run(&s, &["require", &f]));
+    for claim in ["closure", "grip-motor", "bend-motor", "fleet-far"] {
+        assert_eq!(st.get(&format!("drive:root/stage/rope/{claim}")).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    let d = run(&s, &["check", &f]);
+    let rope = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/stage/rope").unwrap();
+    let solved = &rope["attrs"]["drive"]["data"];
+    assert!(solved["closed"] == true && (f64_of(&solved["length"]) - (200.0 + std::f64::consts::TAU * 12.5)).abs() < 1e-9, "{}", pretty(solved));
+    assert_eq!(strs(&solved["turns"]), ["far"]);
+    // The cable written to pass the capstan 3% faster than its rim turns.
+    let st = statuses(&run(&s, &["require", &s.model("slips.ink", &cable_loop("(* 1.03 r (/ pi 180) a)"))]));
+    assert_eq!(st["drive:root/stage/rope/grip-motor"], "fails", "{st:?}");
+}
+
+/// Between two wheels whose axes are not parallel no formula gives the run: std's cable-run takes each end's
+/// tangent from the other in turn. It ends tangent to both at once, on each wheel's circle, in each wrap's sense.
+#[test]
+fn a_run_between_wheels_on_skew_axes_is_tangent_to_both() {
+    let s = sc("drive-cable-skew");
+    let f = s.model(
+        "skew.ink",
+        "(import \"std\")\n(def ca (vec 0 0 0)) (def cb (vec 70 15 -25))\n\
+         (def a (cable-wheel ca (vec 0 0 1) 10 1))\n(def b (cable-wheel cb (vec 0 1 0) 8 -1))\n\
+         (def pq (cable-run a b 12))\n(def p (nth pq 0)) (def q (nth pq 1))\n(def d (unit (- q p)))\n\
+         (body dot (shape (sphere 1)))\n(assembly root (instance dot dot))\n\
+         (require radial-a (value (abs (dot d (/ (- p ca) 10))) < 1e-12))\n(require radial-b (value (abs (dot d (/ (- q cb) 8))) < 1e-12))\n\
+         (require on-a (value (abs (- (norm (- p ca)) 10)) < 1e-12))\n(require on-b (value (abs (- (norm (- q cb)) 8)) < 1e-12))\n\
+         (require in-plane-a (value (abs (nth (- p ca) 2)) < 1e-12))\n(require in-plane-b (value (abs (nth (- q cb) 1)) < 1e-12))\n\
+         (require sense-a (value (dot d (cross (vec 0 0 1) (- p ca))) > 0))\n(require sense-b (value (dot d (cross (vec 0 1 0) (- q cb))) < 0))\n\
+         (require out-of-plane (value (cable-fleet (vec 0 0 1) p q) > 0.1))\n",
+    );
+    let st = statuses(&run(&s, &["require", &f]));
+    assert!(st.len() == 9 && st.values().all(|v| v == "holds"), "{st:?}");
+}
+
+#[test]
+fn a_sprocket_needs_every_tooth_and_must_stay_square_through_motion() {
+    let s = sc("drive-chain-geometry");
+    let chain = chain_of("ANSI-25", "c", CHAIN, "(links 48)", "");
+    // Fill the seat at -x, leaving the first tooth and all the other seats intact.
+    let broken = chain.replace("(wheel ANSI-25 32)", "(min (wheel ANSI-25 32) (move (box 6 6 2) -32 0 0))");
+    let e = refused(&s, &["check", &s.model("blocked.ink", &broken)]);
+    assert!(message_of(&e).contains("'driven' is no 32-tooth sprocket"), "{}", pretty(&e));
+    // Turning about x leaves the centre and the tooth datum unchanged.
+    let tilted = chain.replace("driven s32 (at (move c 0 0))", "driven s32 (at (move c 0 0)) (turn x a)");
+    let st = statuses(&run(&s, &["require", &s.model("tilt.ink", &tilted)]));
+    assert_eq!(st["drive:root/stage/chain/axis-driven"], "fails", "{st:?}");
+}
+
+#[test]
+fn cable_cut_length_is_fixed_and_fairlead_arcs_must_fit() {
+    let s = sc("drive-cable-fit");
+    let no = |stations: &str, options: &str| {
+        let src = tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, stations, options);
+        message_of(&refused(&s, &["check", &s.model("bad.ink", &src)]))
+    };
+    assert!(no(TENDON, "(length (+ 172 a))").contains("fixed"));
+    let corner = "(anchor drum (vec 0 0 0)) (fairlead idler (vec 0 0 0) 100) (anchor weight (vec 0 0 0))";
+    assert!(no(corner, "").contains("fairlead"));
+    let moving = tendon("cable 0.6 wire-rope-7x19", "(neg rd)", "(* 0.75 a)", &corner.replace("100", "12").replace("weight (vec 0", "weight (vec -8.3"), "");
+    let st = statuses(&run(&s, &["require", &s.model("short.ink", &moving)]));
+    assert_eq!(st["drive:root/arm/tendon/run-2"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_stationary_wheels_local_tooth_angle_cancels_its_mount_angle() {
+    let s = sc("drive-rim-datum");
+    // Equal 16-tooth wheels eight pitches apart. The first pin at +y is four teeth from +x.
+    let model = format!(
+        "{SPROCKETS}
+        (body clocked (shape (rotate-z (wheel ANSI-25 16) 3)))
+        (assembly root
+          (instance motor clocked (at) (turn z -3))
+          (instance far s16 (at (move 50.8 0 0)) (turn z 0))
+          (drive loop (chain ANSI-25) (sprocket motor 16) (sprocket far 16) (links 32) (phase 0)))"
+    );
+    let st = statuses(&run(&s, &["require", &s.model("clocked.ink", &model)]));
+    for wheel in ["motor", "far"] {
+        assert_eq!(st[&format!("drive:root/loop/mesh-{wheel}")], "holds", "{st:?}");
+    }
+    let wrong = model.replace("(turn z -3)", "(turn z 3)");
+    let st = statuses(&run(&s, &["require", &s.model("wrong.ink", &wrong)]));
+    assert_eq!(st["drive:root/loop/mesh-motor"], "fails", "{st:?}");
+}
+
+#[test]
+fn moving_wheels_must_still_share_a_tangent() {
+    let s = sc("drive-moving-tangent");
+    // The initial run lies along x. Moving the skew wheels closer needs more iterations.
+    let f = s.model(
+        "moving.ink",
+        r#"(import "std")
+        (body drum (shape (cylinder-z 9.5 2)) (attr density 2.7g/cm3))
+        (t-span 0 1s)
+        (assembly (stage (u 0))
+          (instance a drum (at))
+          (instance b drum (at (rot-x 90) (move (- 60 (* 45 u)) (- (* 4 u) 10) (- (* 4 u) 10))))
+          (drive cord (cable 1 wire-rope-7x49)
+            (anchor a (vec 0 9 0)) (capstan a 9.5) (capstan b -9.5) (anchor b (vec 9 0 0))))
+        (assembly root (instance stage (stage (/ t 1s))))"#,
+    );
+    let st = statuses(&run(&s, &["require", &f]));
+    assert_eq!(st["drive:root/stage/cord/tangent-2"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_stationary_belt_pulley_still_has_to_mesh() {
+    let s = sc("drive-belt-still");
+    let model = format!(
+        "{PARTS}
+        (assembly root
+          (instance motor small (at) (turn z 3))
+          (instance far small (at (move 48 0 0)) (turn z 3))
+          (drive loop (timing-belt gt2-2mm 6) (pulley motor 24) (pulley far 24) (teeth 72)))"
+    );
+    let st = statuses(&run(&s, &["require", &s.model("still.ink", &model)]));
+    for wheel in ["motor", "far"] {
+        assert_eq!(st[&format!("drive:root/loop/mesh-{wheel}")], "holds", "{st:?}");
+    }
+    let wrong = model.replace("(turn z 3))\n          (drive", "(turn z 0))\n          (drive");
+    let st = statuses(&run(&s, &["require", &s.model("wrong.ink", &wrong)]));
+    assert_eq!(st["drive:root/loop/mesh-far"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_makers_rope_name_is_literal_in_the_cut_list() {
+    let s = sc("drive-cable-name");
+    let rope = r#"cable 0.6 (data name "Braid \"A\"" min-sheave-ratio 8 max-fleet-angle 4)"#;
+    let model = tendon(rope, "(neg rd)", WINDS, TENDON, "");
+    let d = run(&s, &["check", &s.model("quoted.ink", &model)]);
+    let body = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/arm/tendon").unwrap();
+    assert_eq!(body["attrs"]["description"], "Braid \"A\", 0.6 mm, cut 172.0 mm");
+}
+
+#[test]
+fn a_belt_drive_declares_mesh_contact_bands_and_catches_flange_clashes() {
+    let s = sc("drive-belt-contact");
+    let model = |flange_z0: f64, flange_z1: f64, rate: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 2s)
+            (fn pulley (n)
+              (let ((r (sync-pitch-r 2 n)))
+                (subtract (min (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5)
+                               (extrude-z (circle-2d (+ r 2)) {flange_z0} {flange_z1})
+                               (extrude-z (circle-2d (+ r 2)) (neg {flange_z1}) (neg {flange_z0})))
+                          (cylinder-z 2.5 12))))
+            (body p20 (shape (pulley 20)) (attr density 2.7g/cm3))
+            (body p60 (shape (pulley 60)) (attr density 2.7g/cm3))
+            (body drum (shape (subtract (min (cylinder-z 8 7)
+                                             (extrude-z (circle-2d 10) {flange_z0} {flange_z1})
+                                             (extrude-z (circle-2d 10) (neg {flange_z1}) (neg {flange_z0})))
+                                        (cylinder-z 2.5 12)))
+              (attr density 2.7g/cm3))
+            (def s (* 10 (/ t 1s)))
+            (assembly root
+              (instance motor p20 (at) (turn z (* (/ 180 pi) (/ {rate} (sync-pitch-r 2 20)))))
+              (instance driven p60 (at (move 98 0 0)))
+              (instance idler drum (at (move 45 10.122 0)))
+              (drive belt (timing-belt gt2-2mm 6) (pulley motor 20) (pulley driven 60) (idler idler 8) (teeth 140) (advance s) (attr density 1.31g/cm3)))"#
+        )
+    };
+    let clean = s.model("clean.ink", &model(3.5, 4.5, "s"));
+    let d = run(&s, &["interfere", &clean]);
+    assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+    assert_eq!(d["overlapping_pairs"], 0, "{}", pretty(&d));
+    assert_eq!(d["undecided_pairs"], 0, "{}", pretty(&d));
+    let pairs = d["pairs"].as_array().unwrap();
+    for wheel in ["root/motor", "root/driven", "root/idler"] {
+        let p = pairs.iter().find(|p| p["pair"][0] == wheel && p["pair"][1] == "root/belt").unwrap_or_else(|| panic!("missing {wheel}: {}", pretty(&d)));
+        assert_eq!(p["status"], "holds", "{wheel}: {}", pretty(p));
+        assert_eq!(p["held"], "outright", "{wheel}: {}", pretty(p));
+        assert!(p["note"].as_str().is_some_and(|n| n.contains("contact band")), "{wheel}: {}", pretty(p));
+    }
+    // Control 1: flanges protruding into the belt width must still fail interfere.
+    let clash = s.model("clash.ink", &model(2.0, 3.0, "s"));
+    let d = run(&s, &["interfere", &clash]);
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert_eq!(d["overlapping_pairs"], 3, "{}", pretty(&d));
+    // Control 2: wrong ratio must still fail mesh-motor.
+    let slip = s.model("slip.ink", &model(3.5, 4.5, "(* 1.1 s)"));
+    let st = statuses(&run(&s, &["require", &slip]));
+    assert_eq!(st["drive:root/belt/mesh-motor"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_chain_drive_declares_mesh_contact_bands_and_catches_hub_clashes() {
+    let s = sc("drive-chain-contact");
+    let model = |hub: &str, rate: &str, extra: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 2s)
+            (fn sprocket (r n) (subtract (min (extrude-z (roller-sprocket-2d r n) -2.1336 2.1336) {hub}) (cylinder-z 6 10)))
+            (body s14 (shape (sprocket ANSI-35 14)) (attr density 7.85g/cm3))
+            (body s28 (shape (sprocket ANSI-35 28)) (attr density 7.85g/cm3))
+            (def c (roller-chain-center-distance ANSI-35 14 28 60))
+            (def a (* 3 (/ t 1s)))
+            (assembly root
+              (instance motor s14 (at) (turn z (* (/ 180 pi) {rate})))
+              (instance driven s28 (at (move c 0 0)))
+              (drive chain (chain ANSI-35) (sprocket motor 14) (sprocket driven 28) (links 60) (advance (* a (sync-pitch-r 9.525 14))))
+              {extra})"#
+        )
+    };
+    let clean = s.model("clean.ink", &model("1000", "a", ""));
+    let d = run(&s, &["interfere", &clean]);
+    assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+    assert_eq!(d["overlapping_pairs"], 0, "{}", pretty(&d));
+    assert_eq!(d["undecided_pairs"], 0, "{}", pretty(&d));
+    let pairs = d["pairs"].as_array().unwrap();
+    for wheel in ["root/motor", "root/driven"] {
+        let p = pairs.iter().find(|p| p["pair"][0] == wheel && p["pair"][1] == "root/chain").unwrap_or_else(|| panic!("missing {wheel}: {}", pretty(&d)));
+        assert_eq!(p["status"], "holds", "{wheel}: {}", pretty(p));
+        assert_eq!(p["held"], "outright", "{wheel}: {}", pretty(p));
+        assert!(p["note"].as_str().is_some_and(|n| n.contains("contact band")), "{wheel}: {}", pretty(p));
+    }
+    // Control 1: an oversized hub intruding into the chain's plates must still fail interfere.
+    let hub_clash = s.model("hub_clash.ink", &model("(extrude-z (circle-2d 18.5) 2.1 8)", "a", ""));
+    let d = run(&s, &["interfere", &hub_clash]);
+    assert_eq!(d["all_pairs_proven_clear"], false, "{}", pretty(&d));
+    assert_eq!(d["overlapping_pairs"], 1, "{}", pretty(&d));
+    // Control 2: wrong ratio must still fail mesh-motor.
+    let slip = s.model("slip.ink", &model("1000", "(* 1.1 a)", ""));
+    let st = statuses(&run(&s, &["require", &slip]));
+    assert_eq!(st["drive:root/chain/mesh-motor"], "fails", "{st:?}");
+    // Control 3: a user-declared contact band alongside the drive's still unions cleanly.
+    let custom = s.model("custom.ink", &model("1000", "a", "(contact motor chain (extrude-z (ring-2d 16 25) -4 4))"));
+    let d = run(&s, &["interfere", &custom]);
+    assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+}

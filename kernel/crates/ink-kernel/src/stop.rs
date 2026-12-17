@@ -26,6 +26,21 @@ pub fn at(at: f64) {
     AT.store(at.to_bits(), Ordering::Relaxed);
 }
 
+/// The deadline passed now: what a process does to the searches still in flight when it exits,
+/// for one that answers one call after another (`ink mcp`'s worker) before it starts the next.
+pub fn now() {
+    AT.store(1.0f64.to_bits(), Ordering::Relaxed);
+    PASSED.store(true, Ordering::Release);
+}
+
+/// No deadline, none passed: where a process that answers one call after another starts each.
+/// A search of an earlier call still in flight sees its scope ended (`Limit::reached`).
+pub fn reset() {
+    AT.store(0, Ordering::Relaxed);
+    PASSED.store(false, Ordering::Release);
+    CLEARED.fetch_add(1, Ordering::Release);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stopped;
 

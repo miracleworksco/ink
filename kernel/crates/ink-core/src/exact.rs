@@ -69,7 +69,14 @@ impl Ratio {
         let (sign, exp, frac) = ((bits >> 63) as i128, ((bits >> 52) & 0x7ff) as i32, (bits & ((1 << 52) - 1)) as i128);
         let (m, e) = if exp == 0 { (frac, -1074) } else { (frac | 1 << 52, exp - 1075) };
         let m = if sign == 1 { m.checked_neg()? } else { m };
-        if e >= 0 { Ratio::new(m.checked_mul(1i128.checked_shl(e as u32).filter(|&p| p > 0)?)?, 1) } else { Ratio::new(m, 1i128.checked_shl(e.unsigned_abs()).filter(|&p| p > 0)?) }
+        if e >= 0 {
+            return Some(Ratio { n: m.checked_mul(1i128.checked_shl(e as u32).filter(|&p| p > 0)?)?, d: 1 });
+        }
+        let k = e.unsigned_abs();
+        let d = 1i128.checked_shl(k).filter(|&p| p > 0)?;
+        // The denominator is a power of two, so cancelling common factors only takes a shift.
+        let shift = m.unsigned_abs().trailing_zeros().min(k);
+        Some(Ratio { n: m >> shift, d: d >> shift })
     }
 
     pub fn negate(self) -> Option<Ratio> {
@@ -117,10 +124,6 @@ pub struct Exact {
 impl Exact {
     pub fn of(r: Ratio) -> Exact {
         Exact { ratio: Some(r), band: r.band() }
-    }
-
-    pub fn merge(self, o: Exact) -> Exact {
-        Exact { ratio: self.ratio.filter(|r| Some(*r) == o.ratio), band: I::new(self.band.lo.min(o.band.lo), self.band.hi.max(o.band.hi)) }
     }
 }
 

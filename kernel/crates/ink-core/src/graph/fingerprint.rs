@@ -49,13 +49,17 @@ impl Graph {
     }
 
     pub fn fingerprint(&self, roots: &[NodeId], params: &[f64], with_names: bool, fp: &mut Fingerprint) {
-        let h = self.fingerprints(roots, params, with_names);
+        let h = self.fingerprint_map(roots, params, with_names);
         for r in roots {
             fp.key(h[r]);
         }
     }
 
     pub fn fingerprints(&self, roots: &[NodeId], params: &[f64], with_names: bool) -> std::collections::HashMap<NodeId, u128> {
+        self.fingerprint_map(roots, params, with_names).into_iter().collect()
+    }
+
+    fn fingerprint_map(&self, roots: &[NodeId], params: &[f64], with_names: bool) -> HashMap<NodeId, u128> {
         let ids = self.reach(roots, false, true);
         let mut h: HashMap<NodeId, u128> = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
         for &id in &ids {
@@ -104,7 +108,7 @@ impl Graph {
             };
             h.insert(id, f.value());
         }
-        h.into_iter().collect()
+        h
     }
 }
 
@@ -152,6 +156,14 @@ impl Fingerprint {
     pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
         for b in bytes {
             self.0 = (self.0 ^ *b as u128).wrapping_mul(0x0000000001000000000000000000013b);
+        }
+        self
+    }
+    /// `raw` into this and `other` in one pass over the bytes.
+    pub fn raw_with(&mut self, other: &mut Self, bytes: &[u8]) -> &mut Self {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u128).wrapping_mul(0x0000000001000000000000000000013b);
+            other.0 = (other.0 ^ *b as u128).wrapping_mul(0x0000000001000000000000000000013b);
         }
         self
     }

@@ -50,7 +50,7 @@ ink require examples/beam.ink
 ```json
 {"counts": {"yes": 1, "no": 1},
  "requirements": [{"name": "stiff-enough", "verdict": "yes", "value": 2.94, "res": 0.5, "grid_error": 0.004},
-             {"name": "strong-enough", "verdict": "no", "value": 0.79, "res": 0.5, "grid_error": 0.069}]}
+             {"name": "strong-enough", "verdict": "no", "value": 0.79, "res": 0.5, "grid_error": 0.073}]}
 ```
 
 - `holds`: the bar bends 2.94 mm at most (by hand, 2.93), under the 4
@@ -59,7 +59,7 @@ ink require examples/beam.ink
   0.004 mm, far less than the 1.06 mm margin, so the claim is decided.
 - `fails`: its least safety factor is 0.79 (by hand, 0.80: yield 240 MPa
   over a peak stress of 303), under the 1.5 asked, and checked the same
-  way: its grid error, about 0.069, and what a stress's read may miss
+  way: its grid error, about 0.073, and what a stress's read may miss
   (Study claims) are far less than its 0.71 margin. `at` is where: the
   bottom face at the middle.
 - `unknown`, which neither is here: the grids disagree by more than the
@@ -71,6 +71,31 @@ ink require examples/beam.ink
   solve: displacement, stress and where it peaks, the safety factor,
   reactions (500 N at each support), the buckling factor and the solver's
   statistics.
+
+Two things a first machined part meets that this bar does not:
+
+- **Sharp inside corners.** Where load passes a square inside corner (or
+  a round under about 0.4 of the cells), the elastic stress is unbounded:
+  the finer the cells, the higher it reads. A whole-part `max-stress <` or
+  `min-safety-factor >` claim on such a part is not settled, naming the
+  corner, rather than give a number that only grows. Round the corner and
+  size the cells to the round, `(res r)` at R / 5.8 or finer for a round
+  of radius R (an R2 round: 0.34 mm cells); or leave the corners out on
+  purpose, `(min-safety-factor press > 1.5 (excluding sharp-corners))`,
+  and the claim is on the rest of the part, the corners' peak reported
+  apart (Sharp corners, below). Displacement claims are not affected.
+- **Three grids, and what they cost.** A claim solves on its cells and on
+  cells twice and four times as coarse. Where the coarser cells cannot
+  see the part (a wall or gap thinner than they hold), it solves finer
+  instead, at r / 2 and r / 4: up to 64 times the cells, and the time and
+  memory with them (a 32 mm deck at `(res 0.4)`: cells of 0.1 mm, 165 s
+  and 29 GB on 16 cores). `ink solve FILE --setup` gives one grid's
+  `grid.memory_estimate_mb` before anything is solved. Give a call a
+  limit, `ink require FILE --timeout 60s`: past it the solve under way
+  stops, the claims still open answer `stopped` (or not settled, saying
+  the limit passed), and the grids already solved stay cached, so a
+  rerun with a larger limit goes on from them. `--name NAME` asks one
+  requirement alone.
 
 ### Forms
 
@@ -230,7 +255,8 @@ converging on fine cells (a bracket with bores held under washers, below
   `mean` by area, `max`). Each fix's `dofs` and `holds` (its directions,
   and what it leaves free), `landed` (the part's surface in its region:
   `area_mm2`, its centroid `at`, its box, to within half a cell at the
-  region's rim; `volume_mm3`, the material it holds; a cut of symmetry,
+  region's rim; `volume_mm3`, the material it holds, which a convection's surface
+  does not; a cut of symmetry,
   its `plane`), and `share`, its part of all the reactions' size. Elastic
   moments are given again about `part_centroid_mm`, the centroid of the
   material as the cells hold it (`moment_about_part_centroid_nmm`).
@@ -248,7 +274,9 @@ converging on fine cells (a bracket with bores held under washers, below
   this;
 - `solved_at_t_s`, the moment solved: the one asked (`--t`), or, for a
   load that reads the model, the moment it is largest (`run_with` says
-  which); the geometry, fixes and loads are all of this moment;
+  which); the geometry, fixes and loads are all of this moment. A
+  transient steps on from it: its loads' totals are those at its end,
+  `loads_at_time_s` (a pulse over by then reads 0 W there);
 - `accuracy: null`: every number is an estimate, as a claim on a study
   is (a claim compares three grids: Study claims).
 
@@ -277,7 +305,12 @@ solve finds is there: no `results`, `reactions`, imbalance, free motions
 or convergence. A setup is cached apart from the solves, by what it reads
 as a solve is: set up again with none of
 those changed, it is served (`solver.cached` true, `setup_ms` the
-first's), and a solve neither reads nor leaves one. But every study a `study-field` in the
+first's), and a solve leaves one where none is. A solve after a setup
+does not sample the cells again: it starts from the cells the setup
+kept, where the shape, materials, fixes, loads, cell size and
+refinements are the ones they were sampled for, and answers as it does
+asked alone, to the bit. Only the cells are taken up: a setup's loads
+are never a solve's reactions. But every study a `study-field` in the
 file reads (in any study's shape, material or loads, not only the one
 set up) is solved, and cached, as the file loads, before `ink solve`
 runs, as for any command on the file; so the study set up is itself
@@ -385,7 +418,10 @@ With
   its band crosses, or one with no error read, is `unknown`, saying to
   take more `(steps n)`. Results add a `transient`
   block with the peak temperature's history, its place and time, and that
-  `time_error`; the fields are the final state. Elastic studies are static
+  `time_error`; the fields are the final state. The history is about 60
+  of the steps, with its first and last, its peak, each turn (a peak or a
+  trough) and each moment a source or held temperature jumps: a history
+  that turns at every step is given whole. Elastic studies are static
   or modal.
   A transient study keeps pieces with heat capacity but no temperature
   fix or convection. The solve reports each one's volume and location.
@@ -427,6 +463,13 @@ With
   lost in a large region still shows. `ink solve` reports
   `surface_measures`: `covered_mm2`, `lines_mm2`, `uncertainty_mm2` and
   `shortfall_mm2` (sum |n_a| dA: a face's area where it faces an axis).
+  Even perfect projected coverage can miss a bevel's effect on cooling.
+  For each convection, a single-grid solve warns with the sampled area
+  and how much the mean temperature difference across the film would
+  change with 1% less area at the same heat flow. This is a sensitivity,
+  not an estimate of the area error or a bound on the peak. Compare
+  `landed.area_mm2` and the peak on finer grids and use `ink require`
+  to check a limit.
   For pressure, `excess_mm2` reports where the applied area exceeds the
   independent count beyond its uncertainty. Refine across the region's
   rim when either discrepancy prevents a pressure claim.
@@ -613,12 +656,24 @@ the part. It is read on three grids, each twice as coarse as the last:
 its own cells and cells twice and four times as coarse, or, where those cannot read
 the part (no cell of them at least half material, a load's region
 empty, a gap glued), cells half and a quarter as fine, so that the
-coarsest still reads it; it is answered on the finest (`res`). Its grid
+coarsest still reads it; where only the coarsest splits to under twice
+the next's cells (a 4 mm bar at `(res 1)`: cells of 1, 2 and 2 mm), its
+own cells, cells twice as coarse and cells half as fine. It is answered
+on the finest (`res`). Its grid
 error is estimated as Roache's grid convergence index: 1.25 |x - x2| /
-(2^p - 1), never under 1.25 |x - x2|, where the three converge at an observed order p up to the
-metric's (2; a stress's and a safety factor's 1), and three times their
-whole movement, 3 |x - x4|, where they converge faster than that (a
-feature the coarsest grid cannot see). Where they oscillate, or are close
+(r1^p - 1), never under 1.25 |x - x2|, where r1 is the ratio of the
+middle grid's finest cells to the finest's (2 for a uniform ladder, more
+where the coarser grids split less), and the three converge at an
+observed order p up to the metric's (2; a stress's and a safety
+factor's 1, or 2 where all three grids patch-recover stress on curved
+cut cells; a safety factor's error is computed on linear utilization
+1 / safety-factor and mapped back). Three grids with uneven ratios r1, r2 (each at least 2)
+read p from the generalized rule, e32 / e21 = r1^p (r2^p − 1) / (r1^p − 1),
+by bisection: three grids too close for their coarsest grid's refinement
+(e32 / e21 at or under log_r1(r2)) have no such p and give no grid
+error. Three times their whole movement, 3 |x - x4|, where they
+converge faster than that (a feature the coarsest grid cannot see).
+Where they oscillate, or are close
 but not in order (moving apart, or a swing growing by more than three), the
 error is three times the larger difference, unless the solve has found
 something that could make the value grow without bound as the cells shrink:
@@ -682,7 +737,8 @@ last's (split to the same cells) are no such three. Its `estimate`
 gives its cells and grid error, `grid_error` the error as a number. This is a check,
 not a proof: two grids blind to the same feature agree. It costs each
 claim two more solves: an eighth and a sixty-fourth of its own, or, for
-a part too thin for coarser cells, 8 and 64 times it.
+a part too thin for coarser cells, 8 and 64 times it; where only the
+coarsest split, a third, 8 times its own.
 
 Elastic studies give `max-stress`, `max-displacement` and `compliance`;
 `min-safety-factor` needs a ductile `(yield ...)` (std's glass, cast iron

@@ -1,4 +1,4 @@
-use super::{BinOp, Graph, Node, NodeId, UnOp, Var, bin_f64, exact_bin, exact_un, lost, un_f64, undefined_bin, undefined_un, wild};
+use super::{ALIAS, BinOp, FIXED, Graph, MARKED, Node, NodeId, OWNED, PARTIAL, REAL, UnOp, Var, bin_f64, exact_bin, exact_un, lost, un_f64, undefined_bin, undefined_un, wild};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Key {
@@ -16,8 +16,6 @@ pub(super) enum Key {
     Real(NodeId),
     Within(u64),
     CornerReach(u32, NodeId, NodeId, NodeId),
-    Exact(u64),
-    Inexact(u64),
 }
 
 impl Graph {
@@ -30,53 +28,32 @@ impl Graph {
         // params; as any other operand it is the shared constant of its float, so every
         // other node is the one it would be without it.
         let (ch, k) = n.children();
-        let fixed = matches!(n, Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..)) && ch[..k].iter().all(|&c| self.fixed[c as usize]);
-        let n = if !fixed && ch[..k].iter().any(|c| self.reals.contains_key(c)) {
-            let mut plain = |c: NodeId| match self.reals.contains_key(&c) {
+        let mut or_flags = 0u8;
+        let mut and_fixed = FIXED;
+        for &c in &ch[..k] {
+            let f = self.flags[c as usize];
+            or_flags |= f;
+            and_fixed &= f;
+        }
+        if or_flags & (REAL | ALIAS) == 0 {
+            return self.intern_value(n);
+        }
+        let fixed = and_fixed != 0 && matches!(n, Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..));
+        let n = if !fixed && or_flags & REAL != 0 {
+            n.map(|c| match self.flagged(c, REAL) {
                 true => {
                     let v = self.constant_value(c).expect("a constant");
                     self.number(v)
                 }
                 false => c,
-            };
-            match n {
-                Node::Const(_) | Node::Var(_) => n,
-                Node::Un(op, a) => Node::Un(op, plain(a)),
-                Node::Bin(op, a, b) => Node::Bin(op, plain(a), plain(b)),
-                Node::Select(c, a, b) => Node::Select(plain(c), plain(a), plain(b)),
-                Node::Tag(t, a) => Node::Tag(t, plain(a)),
-                Node::Grid(g, m, at) => Node::Grid(g, m, at.map(&mut plain)),
-                Node::Read(g, p, a, at) => Node::Read(g, p, plain(a), plain(at)),
-                Node::Lipschitz(a, k, f) => Node::Lipschitz(plain(a), plain(k), plain(f)),
-                Node::Frame(at) => Node::Frame(at.map(&mut plain)),
-                Node::Deriv(a, f, k) => Node::Deriv(plain(a), plain(f), k),
-                Node::Real(a) => Node::Real(plain(a)),
-                Node::Within(l, h, v, id) => Node::Within(plain(l), plain(h), plain(v), id),
-                Node::CornerReach(ci, r, g, at) => Node::CornerReach(ci, plain(r), plain(g), plain(at)),
-            }
+            })
         } else {
             n
         };
-        let (ch, k) = n.children();
-        if !self.domains.original.is_empty() && ch[..k].iter().any(|c| self.domains.original.contains_key(c)) {
+        if or_flags & ALIAS != 0 {
             // Aliases distinguish design reads, never mathematical variables: every
             // numerical node and tape still has one copy of each input.
-            let value = |c| self.numeric(c);
-            let numeric = match n {
-                Node::Const(_) | Node::Var(_) => n,
-                Node::Un(op, a) => Node::Un(op, value(a)),
-                Node::Bin(op, a, b) => Node::Bin(op, value(a), value(b)),
-                Node::Select(c, a, b) => Node::Select(value(c), value(a), value(b)),
-                Node::Tag(t, a) => Node::Tag(t, value(a)),
-                Node::Grid(g, m, at) => Node::Grid(g, m, at.map(value)),
-                Node::Read(g, p, a, at) => Node::Read(g, p, value(a), value(at)),
-                Node::Lipschitz(a, k, f) => Node::Lipschitz(value(a), value(k), value(f)),
-                Node::Frame(at) => Node::Frame(at.map(value)),
-                Node::Deriv(a, f, k) => Node::Deriv(value(a), value(f), k),
-                Node::Real(a) => Node::Real(value(a)),
-                Node::Within(l, h, v, id) => Node::Within(value(l), value(h), value(v), id),
-                Node::CornerReach(ci, r, g, at) => Node::CornerReach(ci, value(r), value(g), value(at)),
-            };
+            let numeric = n.map(|c| self.numeric(c));
             let domain = self.domains.node(n);
             let value = self.intern_value(numeric);
             return self.with_domain(value, domain);
@@ -84,13 +61,39 @@ impl Graph {
         self.intern_value(n)
     }
 
-    pub(super) fn numeric(&self, n: NodeId) -> NodeId {
-        self.domains.original.get(&n).copied().unwrap_or(n)
+    /// Unwraps a domain-alias node to its underlying mathematical node.
+    pub fn numeric(&self, n: NodeId) -> NodeId {
+        if self.flagged(n, ALIAS) { self.domains.original[&n] } else { n }
+    }
+
+    pub(super) fn flagged(&self, n: NodeId, flag: u8) -> bool {
+        self.flags[n as usize] & flag != 0
     }
 
     fn intern_value(&mut self, n: Node) -> NodeId {
-        let key = Self::key_of(n);
-        self.intern_keyed(n, key)
+        // One probe of the index whether the node is new or not: the new one's id is the next.
+        let id = self.nodes.len() as NodeId;
+        let nodes = &self.nodes;
+        // Avoid constructing a second general key on hits for arithmetic.
+        let found = match n {
+            Node::Bin(op, a, b) => {
+                self.index.get_or_insert(super::index::hash(&Key::Bin(op, a, b)), id, |m| matches!(nodes[m as usize], Node::Bin(o, x, y) if (o, x, y) == (op, a, b)))
+            }
+            Node::Un(op, a) => self.index.get_or_insert(super::index::hash(&Key::Un(op, a)), id, |m| matches!(nodes[m as usize], Node::Un(o, x) if (o, x) == (op, a))),
+            _ => {
+                let key = Self::key_of(n);
+                self.index.get_or_insert(super::index::hash(&key), id, |m| Self::key_of(nodes[m as usize]) == key)
+            }
+        };
+        match found {
+            Some(found) => found,
+            None => self.push_node(n),
+        }
+    }
+
+    /// The node the index found with this key (`var_node`, `marker`).
+    pub(super) fn indexed(&self, key: Key) -> Option<NodeId> {
+        self.index.get(super::index::hash(&key), |m| Self::key_of(self.nodes[m as usize]) == key)
     }
 
     pub(super) fn key_of(n: Node) -> Key {
@@ -112,44 +115,71 @@ impl Graph {
         }
     }
 
-    pub(super) fn intern_keyed(&mut self, n: Node, key: Key) -> NodeId {
-        if let Some(&id) = self.index.get(&key) {
-            return id;
-        }
+    /// A new node, past every one made: whoever calls it has indexed it, or keeps it
+    /// apart.
+    pub(super) fn push_node(&mut self, n: Node) -> NodeId {
         let id = self.nodes.len() as NodeId;
         let shape = self.shape_of(n);
+        let (ch, k) = n.children();
+        let mut or_flags = 0u8;
+        let mut and_fixed = FIXED;
+        let mut child_vars = 0u8;
+        for &c in &ch[..k] {
+            let f = self.flags[c as usize];
+            or_flags |= f;
+            and_fixed &= f;
+            child_vars |= self.vars(c);
+        }
         let fixed = match n {
             Node::Const(_) | Node::Var(Var::Param(_)) => true,
-            Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..) => {
-                let (ch, k) = n.children();
-                ch[..k].iter().all(|&c| self.fixed[c as usize])
-            }
+            Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..) => and_fixed != 0,
             _ => false,
         };
-        let partial = matches!(n, Node::Bin(BinOp::Div | BinOp::Pow, ..) | Node::Un(UnOp::Ln | UnOp::Sqrt, _)) || {
-            let (ch, k) = n.children();
-            ch[..k].iter().any(|&c| self.partial[c as usize])
-        };
-        self.partial.push(partial);
+        let partial = (or_flags & PARTIAL != 0) || matches!(n, Node::Bin(BinOp::Div | BinOp::Pow, ..) | Node::Un(UnOp::Ln | UnOp::Sqrt, _));
         let marked = match n {
             Node::Var(Var::Param(k)) => self.markers.contains(&k),
+            Node::CornerReach(ci, ..) => {
+                or_flags & MARKED != 0 || {
+                    let (a, b) = self.corners[ci as usize];
+                    self.flagged(a, MARKED) || self.flagged(b, MARKED)
+                }
+            }
+            _ => or_flags & MARKED != 0,
+        };
+        let vars = match n {
+            Node::Var(v) => super::var_bit(v),
             Node::CornerReach(ci, r, g, at) => {
                 let (a, b) = self.corners[ci as usize];
-                [a, b, r, g, at].iter().any(|&c| self.marked[c as usize])
+                let Node::Frame(fc) = self.nodes[at as usize] else { return self.push_node_finish(id, n, shape, fixed, partial, marked, super::VAR_UNKNOWN) };
+                let sub = self.vars(a) | self.vars(b);
+                let mut out = self.vars(r) | self.vars(g) | (sub & !super::VAR_SPATIAL);
+                for (j, &c) in fc.iter().enumerate() {
+                    if sub & (1 << j) != 0 {
+                        out |= self.vars(c);
+                    }
+                }
+                out
             }
-            _ => {
-                let (ch, k) = n.children();
-                ch[..k].iter().any(|&c| self.marked[c as usize])
-            }
+            _ => child_vars,
         };
-        self.marked.push(marked);
+        self.push_node_finish(id, n, shape, fixed, partial, marked, vars)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_node_finish(&mut self, id: NodeId, n: Node, shape: u128, fixed: bool, partial: bool, marked: bool, vars: u8) -> NodeId {
+        self.var_mask.push(vars);
         let domain = self.domains.node(n);
         self.domains.of.push(domain);
         self.nodes.push(n);
+        self.flags.push(if fixed { FIXED } else { 0 } | if partial { PARTIAL } else { 0 } | if marked { MARKED } else { 0 });
         self.shapes.push(shape);
-        self.fixed.push(fixed);
-        self.index.insert(key, id);
         id
+    }
+
+    /// What `var_mask` holds of a node, `VAR_UNKNOWN` past it.
+    pub(super) fn vars(&self, n: NodeId) -> u8 {
+        self.var_mask.get(n as usize).copied().unwrap_or(super::VAR_UNKNOWN)
     }
 
     pub fn constant(&mut self, v: f64) -> NodeId {
@@ -158,7 +188,26 @@ impl Graph {
     }
 
     pub(super) fn number(&mut self, v: f64) -> NodeId {
-        self.intern(Node::Const(if v == 0.0 { 0.0 } else { v }))
+        let v = if v == 0.0 { 0.0 } else { v };
+        let slot = if v == 0.0 {
+            Some(0)
+        } else if v == 1.0 {
+            Some(1)
+        } else if v == -1.0 {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(s) = slot {
+            let cached = self.quick.0[s];
+            if cached != u32::MAX {
+                return cached;
+            }
+            let id = self.intern_value(Node::Const(v));
+            self.quick.0[s] = id;
+            return id;
+        }
+        self.intern_value(Node::Const(v))
     }
 
     /// A 0 floats lost as -0 has bits that are not 0's.
@@ -175,15 +224,24 @@ impl Graph {
     }
 
     pub fn own(&mut self, v: f64) -> NodeId {
+        let made = self.nodes.len() as NodeId;
         let id = self.number(v);
-        if wild(v) {
-            self.owned.insert(id);
+        if wild(v) && !self.flagged(id, OWNED) {
+            self.flags[id as usize] |= OWNED;
+            self.owned_late += u32::from(id < made);
         }
         id
     }
 
+    /// What decides a fold besides the nodes it reads: nodes are never changed once
+    /// made, save owned (`own`), so the same work under the same rules makes the same
+    /// node, and can be kept where it left them so.
+    pub fn rules(&self) -> (bool, u32) {
+        (self.strict, self.owned_late)
+    }
+
     pub(super) fn folded(&mut self, v: f64, args: &[NodeId], vals: &[f64], scales: bool) -> NodeId {
-        if args.iter().all(|a| self.owned.contains(a)) {
+        if args.iter().all(|&a| self.flagged(a, OWNED)) {
             return self.own(v);
         }
         self.note(v, lost(v, vals, scales));
@@ -191,22 +249,38 @@ impl Graph {
     }
 
     pub fn var_node(&self, v: Var) -> Option<NodeId> {
-        self.index.get(&Key::Var(v)).copied()
+        self.indexed(Key::Var(v))
     }
 
     pub fn var(&mut self, v: Var) -> NodeId {
-        self.intern(Node::Var(v))
+        let slot = match v {
+            Var::X => Some(3),
+            Var::Y => Some(4),
+            Var::Z => Some(5),
+            Var::T => Some(6),
+            Var::Param(_) => None,
+        };
+        if let Some(s) = slot {
+            let cached = self.quick.0[s];
+            if cached != u32::MAX {
+                return cached;
+            }
+            let id = self.intern_value(Node::Var(v));
+            self.quick.0[s] = id;
+            return id;
+        }
+        self.intern_value(Node::Var(v))
     }
 
     /// Made a marker before anything reads it, so every node that does is marked.
     pub fn marker(&mut self, k: u32) -> NodeId {
-        debug_assert!(!self.index.contains_key(&Key::Var(Var::Param(k))), "param {k} was read before it was a marker");
+        debug_assert!(self.indexed(Key::Var(Var::Param(k))).is_none(), "param {k} was read before it was a marker");
         self.markers.insert(k);
         self.var(Var::Param(k))
     }
 
     pub fn fixed_scalar(&self, id: NodeId) -> bool {
-        self.fixed[id as usize]
+        self.flagged(id, FIXED)
     }
 
     pub fn as_const(&self, id: NodeId) -> Option<f64> {
@@ -234,18 +308,19 @@ impl Graph {
     /// Where one reads x, y, z or t, an exact 0: 1e16 + (x - x + 0.5) less 1e16 is
     /// 0.5, not 1e16 less 1e16 in floats.
     fn zero_of(&mut self, of: &[NodeId]) -> NodeId {
-        match of.iter().all(|&n| self.fixed[n as usize]) {
+        match of.iter().all(|&n| self.flagged(n, FIXED)) {
             true => self.constant(0.0),
             false => self.exact_number(0.0),
         }
     }
 
     pub(super) fn hides(&self, n: NodeId) -> bool {
-        self.marked[n as usize] || (self.strict && self.fixed[n as usize] && self.partial[n as usize])
+        let f = self.flags[n as usize];
+        f & MARKED != 0 || (self.strict && f & (FIXED | PARTIAL) == FIXED | PARTIAL)
     }
 
     pub fn may_lack_a_result(&self, n: NodeId) -> bool {
-        self.partial[n as usize]
+        self.flagged(n, PARTIAL)
     }
 
     pub(super) fn un_value(&mut self, op: UnOp, a: NodeId) -> NodeId {
@@ -319,14 +394,14 @@ impl Graph {
             _ => {}
         }
         let (a, b) = match (ea, eb) {
-            (true, false) if self.fixed[b as usize] => (a, self.real(b)),
-            (false, true) if self.fixed[a as usize] => (self.real(a), b),
+            (true, false) if self.flagged(b, FIXED) => (a, self.real(b)),
+            (false, true) if self.flagged(a, FIXED) => (self.real(a), b),
             _ => (a, b),
         };
         // Keep folded fractions exact across motion scales, offsets, and clamps.
         let (a, b) = (self.motion_fraction(a, b), self.motion_fraction(b, a));
         // An inexact constant is no identity: times a written 1.00000000000000001 is not the number itself.
-        let plain = |n: NodeId| self.constant_value(n).filter(|_| !self.reals.contains_key(&n));
+        let plain = |n: NodeId| self.constant_value(n).filter(|_| !self.flagged(n, REAL));
         let (ca, cb) = (plain(a), plain(b));
         match op {
             Add => {
@@ -409,7 +484,7 @@ impl Graph {
         let value = if na == nb && !self.hides(nc) {
             na
         } else if (self.has_folded_fraction(na) || self.has_folded_fraction(nb))
-            && [nc, na, nb].into_iter().any(|n| !self.fixed[n as usize] && self.value_depends_on(n, |var| matches!(var, Var::T | Var::Param(_))))
+            && [nc, na, nb].into_iter().any(|n| !self.flagged(n, FIXED) && self.value_depends_on(n, |var| matches!(var, Var::T | Var::Param(_))))
         {
             let (na, nb) = (self.recover_folded_fraction(na), self.recover_folded_fraction(nb));
             if na == nb && !self.hides(nc) { na } else { self.intern(Node::Select(nc, na, nb)) }
@@ -420,11 +495,14 @@ impl Graph {
     }
 
     pub fn tag(&mut self, name: &str, a: NodeId) -> NodeId {
-        let t = match self.tag_names.iter().position(|n| n == name) {
-            Some(i) => i as u32,
+        let t = match self.tag_index.get(name) {
+            Some(&i) => i,
             None => {
-                self.tag_names.push(name.to_string());
-                (self.tag_names.len() - 1) as u32
+                let i = self.tag_names.len() as u32;
+                let owned = name.to_string();
+                self.tag_names.push(owned.clone());
+                self.tag_index.insert(owned, i);
+                i
             }
         };
         self.intern(Node::Tag(t, a))

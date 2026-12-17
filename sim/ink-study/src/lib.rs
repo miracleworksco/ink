@@ -11,7 +11,7 @@
 
 use ink_claims::{About, Claims, Fact, Strength, Tool, Unavailable, Unsettled, Verdict};
 use ink_lang::view::ModelView;
-use ink_lang::{FormMetric, Outcome, RunOpts, claims, command};
+use ink_lang::{FormMetric, InkError, Open, Outcome, RunOpts, claims, command};
 use ink_sim::{SolvedStudy, Study, StudyPhysics};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ pub struct Studied<'a> {
     places: Vec<String>,
     left_out: Vec<String>,
     ranged: Vec<String>,
-    run: OnceCell<Result<SolvedStudy, String>>,
+    run: OnceCell<Result<SolvedStudy, InkError>>,
     runs: Cell<usize>,
     found: RefCell<HashMap<&'static str, Fact>>,
 }
@@ -36,11 +36,14 @@ impl<'a> Studied<'a> {
         let view = &mut *shared.borrow_mut();
         let name = view.doc.picked::<Study>("study", study).map_err(|e| e.message)?.name.clone();
         let (shape, left_out) = {
-            let st = view.doc.form::<Study>(&name).expect("picked");
+            let doc = &view.doc;
+            let st = doc.form::<Study>(&name).expect("picked");
             if !matches!(st.physics, StudyPhysics::Elastic { .. }) || st.modes.is_some() || st.transient.is_some() {
                 return Err(format!("study '{name}' is not a static elastic study: it has no peak stress or deflection under loads"));
             }
-            let others: Vec<String> = view.doc.forms::<Study>().filter(|o| o.shape == st.shape && o.name != st.name).map(|o| format!("'{}'", o.name)).collect();
+            // Each by the name the document keeps it under: an imported study may share the name another was written with.
+            let kept = |o: &Study| doc.kept_name(o).map_or_else(|_| o.name.clone(), str::to_string);
+            let others: Vec<String> = doc.forms::<Study>().filter(|o| o.shape == st.shape && !std::ptr::eq(*o, st)).map(|o| format!("'{}'", kept(o))).collect();
             (st.shape, if others.is_empty() { vec![] } else { vec![format!("the other studies of this shape: {}", others.join(", "))] })
         };
         let places: Vec<String> = view.doc.items(target)?.into_iter().filter(|item| item.shape == shape).map(|item| item.label).collect();
@@ -57,25 +60,25 @@ impl<'a> Studied<'a> {
         self.runs.get()
     }
 
-    fn run(&self) -> &Result<SolvedStudy, String> {
+    fn run(&self) -> &Result<SolvedStudy, InkError> {
         self.run.get_or_init(|| {
             self.runs.set(self.runs.get() + 1);
             let view = &mut *self.view.borrow_mut();
-            command::solved(view).map_err(|e| e.message)?;
+            command::solved(view)?;
             let inputs = view.doc.form_inputs(view.doc.ext_form(Some("sim"), &self.study).expect("picked"));
-            view.want(&inputs).map_err(|e| e.message)?;
-            let ctx = match view.at_worst(Some("sim"), &self.study).map_err(|e| e.message)? {
+            view.want(&inputs)?;
+            let ctx = match view.at_worst(Some("sim"), &self.study)? {
                 Some(_) if view.motion.or(view.doc.t_span).is_some() => {
-                    return Err(format!(
+                    return Err(InkError::msg(format!(
                         "study '{0}' is loaded from the model over a motion, and this fact would be of one moment of it. Ask the study itself, which answers for every \
                          moment: (require NAME (max-stress {0} < LIMIT)), (require NAME (max-displacement {0} < LIMIT))",
                         self.study
-                    ));
+                    )));
                 }
                 Some((ctx, _)) => ctx,
                 None => view.ctx.clone(),
             };
-            SolvedStudy::run(&mut view.doc, &ctx, &self.study, &RunOpts::default()).map_err(|e| e.message)
+            SolvedStudy::run(&mut view.doc, &ctx, &self.study, &RunOpts::default())
         })
     }
 
@@ -89,7 +92,9 @@ impl<'a> Studied<'a> {
         let (outside, undecided) = (Verdict::NotAvailable(Unavailable::Outside), Verdict::NotSettled(Unsettled::Undecided));
         let run = match self.run() {
             Ok(run) => run,
-            Err(why) => return open(fact, outside, why.clone()),
+            // Stopped by the call's time limit: the fact is the call's stop, not outside the study.
+            Err(e) if e.open == Some(Open::Stopped) => return open(fact, Verdict::Stopped, e.message.clone()),
+            Err(e) => return open(fact, outside, e.message.clone()),
         };
         let Some(mut read) = run.metric(what) else { return open(fact, outside, format!("the solve has no {what}")) };
         let mut grid = (0.0, String::new());
@@ -101,6 +106,9 @@ impl<'a> Studied<'a> {
                     grid =
                         (error, format!("its grid error about {} {unit} ({how}: {} on cells of {h2}, {} on cells of {h4})", claims::sig(error), claims::sig(x2), claims::sig(x4)));
                     read = ladder.finest;
+                }
+                Err((_, why)) if ink_sim::stop::reached() => {
+                    return open(fact, Verdict::Stopped, format!("the call's time limit passed before the grids twice and four times as coarse were checked: {why}"));
                 }
                 Err((h, why)) => {
                     return open(
@@ -179,7 +187,10 @@ pub struct Studies<'a>(Vec<Studied<'a>>);
 
 impl<'a> Studies<'a> {
     pub fn new(view: &'a RefCell<ModelView>, target: &str) -> Studies<'a> {
-        let names: Vec<String> = view.borrow().doc.forms::<Study>().map(|s| s.name.clone()).collect();
+        let names: Vec<String> = {
+            let doc = &view.borrow().doc;
+            doc.forms::<Study>().filter_map(|s| Some(doc.kept_name(s).ok()?.to_string())).collect()
+        };
         let mut studies: Vec<Studied<'a>> = names.iter().filter_map(|name| Studied::new(view, Some(name), target).ok()).collect();
         studies.iter_mut().for_each(|s| s.left_out.clear());
         Studies(studies)

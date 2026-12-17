@@ -39,6 +39,38 @@ fn a_ranged_value_stays_ranged_under_nominal_and_refuses_a_param_where_claims_ar
     assert!(far.contains("lies in [0, 50]"), "{far}");
 }
 
+/// A manual once printed a 30 x 30 x 4 plate's bounds, 31 x 31 x 5, as its size: the answer now says what its box is.
+#[test]
+fn bounds_says_its_box_is_an_outer_envelope() {
+    let s = Scratch::new("bounds-envelope");
+    let d = ink(["bounds", &s.model("plate.ink", "(import \"std\")\n(body plate (shape (box 30 30 4)))\n")]);
+    let (t, num) = (&d["targets"][0], |v: &Value| v.as_f64().unwrap());
+    let cell = num(&t["cell"]);
+    for (axis, true_size) in [30.0, 30.0, 4.0].into_iter().enumerate() {
+        let size = num(&t["size"][axis]);
+        assert!(size > true_size && size <= true_size + 2.0 * cell, "axis {axis}: {size} about a part of {true_size} on cells of {cell}");
+    }
+    let said = d["envelope"].as_str().unwrap();
+    assert!(said.starts_with("outer: each box encloses its target") && said.contains("Not the part's dimensions") && !said.contains("  "), "{said}");
+}
+
+/// A local `thread-iso` once replaced std's with nothing said: a tapped hole became a 0.1 mm sphere.
+#[test]
+fn check_lists_the_std_names_a_file_gives_its_own_meaning() {
+    let s = Scratch::new("replaces-std");
+    let own = s.model("own.ink", "(import \"std\")\n(fn thread-iso (d p) (sphere 0.1))\n(def gt2-2mm 9)\n(fn mine (a) a)\n(body tap (shape (thread-iso 3 0.5)))\n");
+    let d = ink(["check", &own]);
+    assert_eq!(d["replaces_std"], serde_json::json!(["gt2-2mm", "thread-iso"]), "{}", pretty(&d));
+    let plain = s.model("plain.ink", "(import \"std\")\n(fn mine (a) a)\n(body tap (shape (thread-iso 3 0.5)))\n");
+    let d = ink(["check", &plain]);
+    assert!(d["ok"] == true && d.get("replaces_std").is_none(), "{}", pretty(&d));
+    // Its own names alone: not what a file it imports defines (listed with --imports), and none where std is not imported.
+    let over = s.model("over.ink", "(import \"std\")\n(import \"own.ink\")\n(def here2 1)\n");
+    assert_eq!(ink(["check", &over, "--imports"])["replaces_std"], serde_json::json!(["here2"]));
+    let bare = s.model("bare.ink", "(fn thread-iso (d p) (- (hypot x y z) d))\n(def gt2-2mm 9)\n");
+    assert!(ink(["check", &bare]).get("replaces_std").is_none());
+}
+
 #[test]
 fn check_lists_a_ranges_span_warns_of_its_use_at_load_and_shows_it_at_its_at() {
     let s = Scratch::new("ranged-check");

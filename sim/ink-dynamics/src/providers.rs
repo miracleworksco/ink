@@ -4,7 +4,16 @@ use crate::{Model, simulate};
 use ink_lang::{Refused, Reload, Steps};
 use std::sync::{Arc, OnceLock};
 
+#[derive(Clone)]
+pub(crate) struct EffortCheck {
+    pub refusal: Option<Refused>,
+    pub missing: Option<ink_lang::MissingMass>,
+}
+
+pub(super) type EffortChecks = OnceLock<Result<Vec<EffortCheck>, Refused>>;
+
 pub(super) struct Shared {
+    pub(super) checks: Option<EffortChecks>,
     pub(super) reload: Reload,
     pub(super) gravity: [f64; 3],
     pub(super) paths: Vec<String>,
@@ -100,10 +109,29 @@ impl Shared {
         Ok(Sprung::of(&sim, model.commanded(index[a]), &self.paths[a])?)
     }
 
+    pub(super) fn check(&self, checks: &EffortChecks, a: usize) -> Option<Refused> {
+        let results = ink_kernel::once::get_or_compute(checks, || {
+            let efforts = crate::mechanism::prepared(&self.reload, "root", 0.0, &self.held).and_then(|mut v| Model::check_efforts(&mut v, self.gravity)).map_err(refusal)?;
+            self.paths
+                .iter()
+                .map(|p| {
+                    efforts
+                        .iter()
+                        .find(|(path, _)| path == p)
+                        .map(|(_, why)| why.clone())
+                        .ok_or_else(|| Refused::from(format!("actuator {p} is not placed in the load with coordinates")))
+                })
+                .collect()
+        });
+        match results {
+            Ok(all) => all[a].refusal.clone(),
+            Err(why) => Some(why.clone()),
+        }
+    }
+
     pub(super) fn model(&self) -> Result<&(Model, Vec<usize>), Refused> {
         let m = ink_kernel::once::get_or_compute(&self.model, || {
-            let model = build_as(&self.reload, "root", self.gravity, 0.0, &self.reactions, true, true, &self.held)
-                .map_err(|e| Refused { why: e.hint.as_ref().map_or(e.message.clone(), |h| format!("{}: {h}", e.message)), open: e.open })?;
+            let model = build_as(&self.reload, "root", self.gravity, 0.0, &self.reactions, true, true, &self.held).map_err(refusal)?;
             let index = self
                 .paths
                 .iter()
@@ -113,6 +141,10 @@ impl Shared {
         });
         m.as_ref().map_err(Clone::clone)
     }
+}
+
+fn refusal(e: ink_lang::InkError) -> Refused {
+    Refused { why: e.hint.as_ref().map_or(e.message.clone(), |h| format!("{}: {h}", e.message)), open: e.open }
 }
 
 pub(super) const FIXED_SHORTFALL: &str = "where a fixed-effort drive's required effort differs from its rating within the rounding of its load (its effort claim \

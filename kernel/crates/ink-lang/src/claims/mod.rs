@@ -17,6 +17,7 @@ pub use ink_kernel::progress::progress;
 
 mod asking;
 mod asserts;
+mod ball;
 mod convergence;
 mod deciding;
 mod estimate;
@@ -27,6 +28,7 @@ mod types;
 
 pub use asking::*;
 pub use asserts::*;
+pub(crate) use ball::{contains_ball, try_ball};
 pub use convergence::*;
 pub(crate) use deciding::*;
 pub use estimate::*;

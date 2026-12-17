@@ -63,7 +63,7 @@ pub(super) fn load_frame(r: &mut Reader, items: &[ink_lang::Item], s: &str, at: 
     let frame_of = |r: &mut Reader, p: &str| {
         let sym = |x: &str| Sexp { k: ink_lang::sexp::SK::Sym(x.into()), line: at.line, col: at.col };
         match r.value(&Sexp { k: ink_lang::sexp::SK::List(vec![sym("frame-of"), sym(p), sym("load")].into()), line: at.line, col: at.col }) {
-            Ok(Value::Frame(x)) => Some(x),
+            Ok(Value::Frame(x, _)) => Some(x),
             _ => None,
         }
     };
@@ -101,8 +101,88 @@ pub(super) struct Support {
     pub(super) given: Option<(Arc<[Num; 12]>, Vec<usize>)>,
 }
 
+fn has_own_load_frame(doc: &ink_lang::Doc, target: &str, path: &str) -> bool {
+    if !under(path, target) {
+        return false;
+    }
+    let mut parts = path.split('/');
+    let Some(mut current) = parts.next() else { return false };
+    let mut is_body = doc.bodies.iter().any(|b| b.name == current);
+    for seg in parts {
+        if is_body {
+            return false;
+        }
+        let Some(asm) = doc.assemblies.iter().find(|a| a.name == current) else { return false };
+        let Some(inst) = asm.instances.iter().find(|i| i.name == seg) else { return false };
+        current = &inst.child;
+        is_body = doc.bodies.iter().any(|b| b.name == current);
+    }
+    if is_body {
+        doc.bodies.iter().find(|b| b.name == current).is_some_and(|b| b.frames.iter().any(|(f, _)| f == "load"))
+    } else {
+        doc.assemblies.iter().find(|a| a.name == current).is_some_and(|a| a.frames.iter().any(|(f, _)| f == "load") || a.frame_on.iter().any(|(f, ..)| f == "load"))
+    }
+}
+
+fn has_load_frame(doc: &ink_lang::Doc, items: &[ink_lang::Item], target: &str, path: &str) -> bool {
+    if has_own_load_frame(doc, target, path) {
+        return true;
+    }
+    let below = format!("{path}/");
+    let mut inner: Vec<&str> = Vec::new();
+    for p in items.iter().flat_map(|it| it.links.iter().map(|l| l.path.as_str()).chain(std::iter::once(it.label.as_str()))).filter(|p| p.starts_with(&below)) {
+        if !inner.contains(&p) && has_own_load_frame(doc, target, p) {
+            inner.push(p);
+        }
+    }
+    inner.len() == 1
+}
+
+fn is_support(doc: &ink_lang::Doc, items: &[ink_lang::Item], target: &str, path: &str) -> bool {
+    if !has_load_frame(doc, items, target, path) {
+        return false;
+    }
+    let mut own: Vec<&serde_json::Value> = Vec::new();
+    let mut spaces: Vec<String> = Vec::new();
+    for it in items.iter().filter(|it| under(&it.label, path)) {
+        if let Some((_, Value::Data(d))) = it.attrs.iter().find(|(n, _)| n == "spec")
+            && d.value().get("load-ratings").is_some()
+            && !own.contains(&d.value())
+        {
+            own.push(d.value());
+        }
+        if let Some((name, _)) = &it.instance
+            && let Some(b) = doc.bodies.iter().find(|b| b.name == *name)
+        {
+            let base = b.of.as_deref().unwrap_or(&b.name);
+            let space = base.rsplit_once('.').map_or(String::new(), |x| format!("{}.", x.0));
+            if !spaces.contains(&space) {
+                spaces.push(space);
+            }
+        }
+    }
+    let record = match own.as_slice() {
+        [one] => Some(*one),
+        [_, _, ..] => None,
+        [] => match spaces.as_slice() {
+            [space] => {
+                let name = format!("{space}spec");
+                doc.defs.iter().rev().find(|(k, _)| *k == name).and_then(|(_, v)| match v {
+                    Value::Data(d) => Some(d.value()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        },
+    };
+    record.and_then(|r| r.get("load-ratings")).is_some_and(|r| split::Carries::of(r).is_some())
+}
+
 pub fn sits_on(v: &mut ModelView, target: &str, place: &str) -> Option<(String, Vec<String>)> {
     let items = v.doc.items(target).ok()?;
+    if !is_support(&v.doc, &items, target, place) {
+        return None;
+    }
     type Box3 = ([f64; 3], [f64; 3]);
     let extent = |v: &mut ModelView, path: &str| -> Result<Option<Box3>, Stopped> {
         let mut boxes = Vec::new();
@@ -138,15 +218,22 @@ pub fn sits_on(v: &mut ModelView, target: &str, place: &str) -> Option<(String, 
     }
     let (_, joint, o, u) = best?;
     let jointed: Vec<&str> = items.iter().flat_map(|it| &it.links).filter(|l| l.joint.is_some()).map(|l| l.path.as_str()).collect();
+    let mut candidates: Vec<&str> = Vec::new();
+    for p in items.iter().flat_map(|it| it.links.iter().map(|l| l.path.as_str()).chain(std::iter::once(it.label.as_str()))) {
+        if p != target && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    // Check outermost paths first so a wrapped bearing assembly (e.g. a mounted unit) is named as one part.
+    candidates.sort_by_key(|p| p.matches('/').count());
     let mut others: Vec<String> = Vec::new();
-    for it in &items {
-        let rated = it.attrs.iter().any(|(n, value)| match (n.as_str(), value) {
-            ("spec", Value::Data(d)) => d.value().get("load-ratings").is_some(),
-            ("ratings", Value::Data(d)) => d.value().as_object().is_some_and(|o| !o.is_empty()),
-            _ => false,
-        });
-        let top = it.label.as_str();
-        if !rated || under(top, place) || under(place, top) || jointed.iter().any(|j| under(top, j)) || others.iter().any(|o| o == top) {
+    for top in candidates {
+        if under(top, place)
+            || under(place, top)
+            || jointed.iter().any(|j| under(top, j) || under(j, top))
+            || others.iter().any(|o| under(top, o) || under(o, top))
+            || !is_support(&v.doc, &items, target, top)
+        {
             continue;
         }
         if let Some(b) = extent(v, top).ok()?

@@ -1,45 +1,60 @@
 use super::*;
+use ink_core::interval::{div_o, mul_o};
 
 pub(super) type Part = (u32, Vec<Option<u32>>, Option<Placed>);
 
 pub(super) struct Summed {
     pub(super) sums: Vec<f64>,
+    pub(super) bounds: Option<Vec<(f64, f64)>>,
     pub(super) res: f64,
     pub(super) whole: bool,
     pub(super) status: Status,
 }
 
-fn estimate_parts(v: &mut ModelView, parts: &[Part], res: Option<f64>, decided: impl Fn(&[f64], &[f64]) -> bool) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64, bool) {
+fn estimate_parts(v: &mut ModelView, parts: &[Part], res: Option<f64>, status: impl Fn(&[f64]) -> Status) -> Summed {
+    let decided = |lo: &[f64], hi: &[f64]| {
+        let corner = |a: bool, b: bool| status(&(0..lo.len()).map(|k| if (k == 0 && a) || (k > 0 && b) { hi[k] } else { lo[k] }).collect::<Vec<f64>>());
+        let st = corner(false, false);
+        st != Status::Unknown && [(true, true), (true, false), (false, true)].iter().all(|&(a, b)| corner(a, b) == st)
+    };
     let n = parts.first().map_or(0, |p| p.1.len());
-    let mut alike: Vec<((u32, Vec<Option<u32>>), f64)> = Vec::new();
+    let mut alike: Vec<((u32, Vec<Option<u32>>), f64, I)> = Vec::new();
     for (shape, gs, frame) in parts {
         let local = frame.and_then(|f| in_frame(v, &f, gs)).filter(|f| v.whole(f.shape));
         let (key, scale) = match local {
-            Some(f) => ((f.shape, f.gs), f.inv_det.mid()),
-            None => ((*shape, gs.clone()), 1.0),
+            Some(f) => ((f.shape, f.gs), f.inv_det),
+            None => ((*shape, gs.clone()), I::point(1.0)),
         };
         match alike.iter_mut().find(|a| a.0 == key) {
-            Some(a) => a.1 += scale,
-            None => alike.push((key, scale)),
+            Some(a) => {
+                a.1 += scale.mid();
+                a.2 = add_o(a.2, scale);
+            }
+            None => alike.push((key, scale.mid(), scale)),
         }
     }
-    let whole = alike.iter().all(|((s, _), _)| v.whole(*s));
+    let whole = alike.iter().all(|((s, _), _, _)| v.whole(*s));
     let mut each = Vec::new();
-    for ((shape, gs), scale) in alike {
+    for ((shape, gs), scale, enclosure) in alike {
         let Some((lo, hi, _)) = v.bounds(shape).filter(|_| v.whole(shape)) else { continue };
         let tapes: Vec<Option<Tape>> = gs.iter().map(|g| g.map(|g| Tape::new(&v.doc.g, g))).collect();
-        each.push((v.clipped(shape), tapes, lo, hi, scale));
+        each.push((v.clipped(shape), tapes, lo, hi, scale, enclosure));
     }
     let steps = measure_steps(res);
     let (mut sums, mut coarsest): (Vec<f64>, f64) = (vec![0.0; n], 0.0);
     let (mut lo, mut hi) = (vec![0.0; n], vec![0.0; n]);
+    // Keep the existing decision arithmetic, but enclose the full determinant
+    // interval and round outwards when reporting the measurement.
+    let mut reported = vec![I::point(0.0); n];
     for (i, &until) in steps.iter().enumerate() {
+        reported.fill(I::point(0.0));
         (lo, hi) = (vec![0.0; n], vec![0.0; n]);
         (sums, coarsest) = (vec![0.0; n], 0.0);
-        for (tape, tapes, blo, bhi, scale) in &each {
+        for (tape, tapes, blo, bhi, scale, enclosure) in &each {
             let gs: Vec<Option<&Tape>> = tapes.iter().map(Option::as_ref).collect();
             let m = query::measured(tape, &gs, false, &v.ctx, *blo, *bhi, until);
             for k in 0..n {
+                reported[k] = add_o(reported[k], mul_o(*enclosure, I::new(m.lo[k], m.hi[k])));
                 (sums[k], lo[k], hi[k]) = (sums[k] + scale * m.sums[k], lo[k] + scale * m.lo[k], hi[k] + scale * m.hi[k]);
             }
             coarsest = coarsest.max(m.res);
@@ -48,7 +63,9 @@ fn estimate_parts(v: &mut ModelView, parts: &[Part], res: Option<f64>, decided: 
             break;
         }
     }
-    (sums, lo, hi, coarsest, whole)
+    let status = if whole && decided(&lo, &hi) { status(&lo) } else { Status::Unknown };
+    let bounds = whole.then(|| reported.into_iter().map(|i| (i.lo, i.hi)).collect());
+    Summed { sums, bounds, res: coarsest, whole, status }
 }
 
 pub(crate) fn measure_steps(res: Option<f64>) -> Vec<query::Until> {
@@ -104,16 +121,7 @@ pub(super) fn estimate_scope(v: &mut ModelView, parts: &[Part], res: Option<f64>
         }
     }
     let read = v.ranged_reads(&fields);
-    let summed = |v: &mut ModelView| {
-        let decided = |lo: &[f64], hi: &[f64]| {
-            let corner = |a: bool, b: bool| status(&(0..lo.len()).map(|k| if (k == 0 && a) || (k > 0 && b) { hi[k] } else { lo[k] }).collect::<Vec<f64>>());
-            let st = corner(false, false);
-            st != Status::Unknown && [(true, true), (true, false), (false, true)].iter().all(|&(a, b)| corner(a, b) == st)
-        };
-        let (sums, lo, hi, res, whole) = estimate_parts(v, parts, res, decided);
-        let status = if whole && decided(&lo, &hi) { status(&lo) } else { Status::Unknown };
-        Summed { sums, res, whole, status }
-    };
+    let summed = |v: &mut ModelView| estimate_parts(v, parts, res, &status);
     if read.is_empty() {
         return (summed(v), None);
     }
@@ -157,7 +165,19 @@ pub(super) fn mean(v: &mut ModelView, parts: &[(u32, u32, Vec<u32>)], frames: &[
     let (s, sampled) = estimate_scope(v, &split, res, |i| all_of(each(i).into_iter().map(|m| m.1)));
     let means = each(&s.sums);
     let sampled_scope = sampled.is_some();
-    let mut c = checked(s.status, Evidence::Mean { weight: s.sums[0], means, res: s.res, sampled });
+    let proven = s.bounds.as_ref().filter(|_| !sampled_scope);
+    let weight_bounds = proven.map(|b| b[0]);
+    let bounds = proven.filter(|b| b[0].0 > 0.0).map(|b| {
+        let weight = I::new(b[0].0, b[0].1);
+        b[1..]
+            .iter()
+            .map(|&(lo, hi)| {
+                let ratio = div_o(I::new(lo, hi), weight);
+                (ratio.lo, ratio.hi)
+            })
+            .collect()
+    });
+    let mut c = checked(s.status, Evidence::Mean { weight: s.sums[0], weight_bounds, means, bounds, res: s.res, sampled });
     if sampled_scope {
         c = c.estimate();
     }

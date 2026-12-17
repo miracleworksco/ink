@@ -25,6 +25,66 @@ fn ranged_switches_cover_poles_and_large_integers() {
     }
 }
 
+/// 54.05 + 1 - 50.15 - 4.5 is 0.4, and its floats' 0.3999999999999986: with the gap's params ranged, that centre
+/// was once a proven violation of >= 0.4, and a 0.1 mm design change followed it.
+#[test]
+fn a_claim_on_its_limit_fails_by_no_rounding_of_its_numbers() {
+    let s = Scratch::new("limit-rounding");
+    let gap = "(value (- (+ guard shift) orbit 4.5) >= 0.4)";
+    let m = s.model(
+        "gap.ink",
+        &format!("(param guard 54.05)\n(param shift 1)\n(param orbit 50 (tol -0.15 0.15))\n(require gap {gap})\n(require short (value (- (+ guard shift) orbit 4.5) >= 0.41))\n"),
+    );
+    let by = |d: &Value, name: &str| d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+    // Moved so the band runs 50 to 50.3: its centre sits on the limit, and the violation is found beyond it.
+    let d = ink(["require", &m, "--param", "orbit=50.15"]);
+    let over = by(&d, "gap");
+    assert!(verdict(&over) == "fails" && over["params"]["orbit"].as_f64().unwrap() > 50.15 && over["value"].as_f64().unwrap() < 0.39 && over.get("on_limit").is_none(), "{over}");
+    assert_eq!(verdict(&by(&d, "short")), "fails", "0.01 short of its limit is a violation: {d}");
+    // With no violation either side, the claim is undecided and says where it sits on its limit.
+    let edge = s.model("edge.ink", &format!("(param guard 54.05)\n(param shift 1)\n(param orbit 50.15 (tol 0 0))\n(require gap {gap})\n"));
+    let on = ink(["require", &edge])["requirements"][0].clone();
+    assert!(on["status"] == "unknown" && on["on_limit"]["params"]["orbit"] == 50.15 && on["hint"].as_str().unwrap().starts_with("the claim sits on its limit"), "{on}");
+    // A literal's float is no violation either, and a real one is found whatever its numbers round to.
+    let mixed = s.model(
+        "mixed.ink",
+        "(param p 54.5 (tol -0.1 0.1))\n(param whole 54)\n(param q 0.3 (tol -0.2 0.2))\n\
+         (require literal (value (- 54.05 (floor p)) >= 0.05))\n(require real (value (+ (floor whole) q) <= 53.75))\n",
+    );
+    let d = ink(["require", &mixed]);
+    assert!(verdict(&by(&d, "literal")) != "fails" && verdict(&by(&d, "real")) == "fails", "{d}");
+    // Written exactly, with no range, the same numbers hold.
+    let exact = s.model("exact.ink", &format!("(param guard 54.05)\n(param shift 1)\n(param orbit 50.15)\n(require gap {gap})\n"));
+    assert_eq!(verdict(&ink(["require", &exact])["requirements"][0]), "holds");
+}
+
+/// An 80 mm step at service = 0.57 reads a slope of 0 either side: a bound on it over the range once held,
+/// proven, as if the part moved smoothly.
+#[test]
+fn a_derivative_along_a_param_is_not_bounded_across_a_jump() {
+    let s = Scratch::new("param-jump");
+    let m = s.model(
+        "step.ink",
+        "(param service 0 (tol 0 1))\n(param clear 0 (tol 0 0.5))\n(def lift (select (- service 0.57) 0 80))\n\
+         (require step (value (abs (diff lift service)) <= 1))\n\
+         (require stairs (value (abs (diff (* 10 (floor (* 4 service))) service)) <= 1))\n\
+         (require smooth (value (abs (diff (* 80 service) service)) <= 81))\n\
+         (require ramp (value (abs (diff (select (- service 0.5) (* 2 service) 1) service)) <= 3))\n\
+         (require clear-of-it (value (abs (diff (select (- clear 0.57) 0 80) clear)) <= 1))\n\
+         (require steep (value (abs (diff (* 80 service) service)) <= 79))\n\
+         (require two (value (abs (diff (select (- service clear) 0 80) service)) <= 1))\n",
+    );
+    let d = ink(["require", &m]);
+    let got: Vec<(String, String)> = d["requirements"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_string(), verdict(r))).collect();
+    let want = [("step", "unknown"), ("stairs", "unknown"), ("smooth", "holds"), ("ramp", "holds"), ("clear-of-it", "holds"), ("steep", "fails"), ("two", "unknown")];
+    assert_eq!(got, want.map(|(n, v)| (n.to_string(), v.to_string())), "{d}");
+    let said = d["requirements"][0]["note"].as_str().unwrap();
+    assert!(said.contains("may jump by up to 80 within the ranged params"), "{said}");
+    // At one value of the param the slope is its branch's, and is claimed as it is.
+    let at = s.model("at.ink", "(param service 0.3)\n(require step (value (abs (diff (select (- service 0.57) 0 80) service)) <= 1))\n");
+    assert_eq!(verdict(&ink(["require", &at])["requirements"][0]), "holds");
+}
+
 #[test]
 fn constructed_numbers_retain_their_bounds_in_claims() {
     let s = Scratch::new("real-coefficients");
@@ -141,6 +201,13 @@ fn a_failed_clearance_gives_its_gap_and_a_failed_overlap_its_depth() {
     let pair = (0..3).map(|k| (num(&p[k]) - num(&q[k])).powi(2)).sum::<f64>().sqrt();
     let gap = num(&fit["gap"]);
     assert!(verdict(fit) == "fails" && (gap - pair).abs() < 1e-6 && (0.1 - 1e-6..0.2).contains(&gap) && (gap - num(&fit["value"])).abs() < 1e-9, "{}", pretty(fit));
+    let note = fit["gap_note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("gap estimates") && note.contains("value rounds it up to give an upper bound on minimum separation") && note.contains("ink distance FILE --a A --b B"),
+        "{}",
+        pretty(fit)
+    );
+    assert!(apart.get("gap_note").is_none(), "{}", pretty(apart));
     let depth = num(&apart["depth"]);
     assert!(verdict(apart) == "fails" && (2.5 - 1e-6..=2.5).contains(&depth) && depth >= -num(&apart["value"]), "{}", pretty(apart));
 }
@@ -223,6 +290,20 @@ fn an_overlapping_clearance_fails_with_value_and_gap_zero() {
     );
     let d = &ink(["require", &m])["requirements"][0];
     assert!(verdict(d) == "fails" && d["value"] == 0.0 && d["gap"] == 0.0, "{}", pretty(d));
+    assert!(d["gap_note"].as_str().is_some_and(|s| s.contains("penetration depth")), "{}", pretty(d));
+}
+
+#[test]
+fn a_clearance_witness_can_be_measured_at_its_time_and_param_value() {
+    let m = root("tests/motion/jump-across-t-and-p.ink");
+    let d = ink(["require", &m, "--name", "clear-cross-low"]);
+    let r = &d["requirements"][0];
+    assert_eq!(verdict(r), "fails", "{r}");
+    let (t, p) = (num(&r["t"]), num(&r["params"]["p"]));
+    let distance = ink(["distance", &m, "--a", "root/cross-arm", "--b", "root/cross-low", "--t", &t.to_string(), "--param", &format!("p={p}")]);
+    assert!(num(&distance["distance"]["upper_witness"]) < 1.0, "{r}\n{distance}");
+    let note = r["gap_note"].as_str().unwrap_or_default();
+    assert!(note.contains("--t") && note.contains("--param"), "{r}");
 }
 
 #[test]
@@ -285,11 +366,40 @@ fn a_clearance_to_a_polygon_built_within_its_allowance_fails_where_it_is_short()
     let s = Scratch::new("clearance-allowance");
     let m = s.model(
         "m.ink",
-        "(import \"std\")\n(def p (max (polygon (vec (vec 0 0 0) (vec 10 0 0) (vec 10 4 0) (vec 0 4 0))) (- (abs z) 1)))\n(def q (move (box 5 5 2) 12.6 2 0))\n(require short (clearance p q 0.11))\n(require clear (clearance p q 0.09))\n",
+        "(import \"std\")\n(def p (max (polygon (vec (vec 0 0 0) (vec 10 0 0) (vec 10 4 0) (vec 1 4 0))) (- (abs z) 1)))\n(def q (move (box 5 5 2) 12.6 2 0))\n(require short (clearance p q 0.11))\n(require clear (clearance p q 0.09))\n",
     );
     let d = Ink::new(["require", &m]).env("INK_NO_CACHE", "1").any();
     let st = statuses(&d);
     assert!(st["short"] == "fails" && st["clear"] == "holds", "{}", pretty(&d));
+}
+
+/// `a` reads its polygon's allowance both ways (the polygon itself, and a hole of it), so no end
+/// of the band is its smallest shape. Only the far left edge slopes, leaving the right face at x = 100.
+/// The gap to `q` is 0.1 within that allowance (1.1e-5).
+#[test]
+fn a_clearance_short_by_more_than_an_allowance_read_both_ways_fails() {
+    let s = Scratch::new("clearance-allowance-both-ways");
+    let m = s.model(
+        "m.ink",
+        "(import \"std\")\n(def p (max (polygon (vec (vec 0 0 0) (vec 100 0 0) (vec 100 40 0) (vec 1 40 0))) (- (abs z) 1)))\n\
+         (def a (min p (subtract (move (box 6 6 2) 0 -30 0) (move p -50 -50 0))))\n\
+         (def r (max (polygon (vec (vec 0 0) (vec 100 0) (vec 100 40) (vec 0 40))) (- (abs z) 1)))\n\
+         (def rect (min r (subtract (move (box 6 6 2) 0 -30 0) (move r -50 -50 0))))\n\
+         (def exact (min (move (box 100 40 2) 50 20 0) (subtract (move (box 6 6 2) 0 -30 0) (move (box 100 40 2) 0 -30 0))))\n\
+         (def q (move (box 5 5 2) 102.6 20 0))\n\
+         (require short (clearance a q 0.11) (accuracy 1e-6))\n\
+         (require clear (clearance a q 0.09) (accuracy 1e-6))\n\
+         (require inside-the-band (clearance a q 0.100005) (accuracy 1e-6))\n\
+         (require inside-the-band-rect (clearance rect q 0.100005) (accuracy 1e-6))\n\
+         (require inside-the-band-exact (clearance exact q 0.100005) (accuracy 1e-6))\n",
+    );
+    let d = Ink::new(["require", &m]).env("INK_NO_CACHE", "1").any();
+    let st = statuses(&d);
+    assert!(st["short"] == "fails" && st["clear"] == "holds", "{}", pretty(&d));
+    // A rectangular polygon has no band. Even this small shortfall is a proven failure.
+    assert_eq!(st["inside-the-band-rect"], "fails", "{}", pretty(&d));
+    // Short by half the allowance: the shape built may clear it, though the one written does not.
+    assert!(st["inside-the-band"] == "unknown" && st["inside-the-band-exact"] == "fails", "{}", pretty(&d));
 }
 
 #[test]
@@ -371,24 +481,50 @@ fn a_drafted_corner_off_its_neighbours_line_is_kept() {
 }
 
 #[test]
-fn a_drafted_section_that_changes_within_its_span_is_refused() {
+fn a_drafted_section_that_changes_within_its_span_is_cut_there() {
+    // Two of its edges drafted to nothing (at z = 0.013 and 0.017), their
+    // neighbours meeting past there.
     let pts = "(vec (vec 0.029209085768858924 0.012671456905397274 0 0) (vec -8.581149304262623e-05 0.02682450207275581 0 0) (vec -0.006701061811055517 0.01742338768871102 0 0) (vec -0.012781097462207888 0.01327952064104351 0 0) (vec -0.020837383092469172 -0.003692253093367565 0 0) (vec -0.009568482445898521 -0.031182100045671863 0 0) (vec 0.03463492335699023 -0.015127474559352197 0 0) (vec 0.01884209069273787 -0.0020143964319454728 0 0)) (vec -20 0 -20 5 -20 -20 0 0)";
+    // A chamfer leaning out until it vanishes at z = 0.7071, leaving the corner
+    // (0, 0): (-0.1, -0.1) is outside it below there and inside past there.
     let trim = "(vec (vec -10 -10) (vec 0 -10) (vec 0 -1) (vec -1 0) (vec -3 0) (vec -3 -2) (vec -7 -2) (vec -7 0) (vec -10 0)) (vec 0 0 45 0 0 0 0 0 0)";
-    for (tag, text, said) in [
-        ("change", format!("(def a (polygon {pts} 0 0.019479422232880274))\n(require a (subset (probe -0.01775 0.00325 0.015) a))\n"), "walls cross, at z = 0.013"),
-        ("trim", format!("(def b (polygon {trim} 0 1))\n(require b (subset (probe -5 -5 0.5) b))\n"), "walls cross, at z = 0.7071"),
-        (
-            "round",
-            "(def f (polygon (vec (vec 0 0 0 0.1) (vec 1e70 0) (vec 1e70 1e70) (vec 0 1e70)) 1 0 1))\n(require f (subset (probe 1 1 0) f))\n".into(),
-            "round at (0, 0) (point 1) vanishes",
+    let s = Scratch::new("drafted-changes");
+    let m = s.model(
+        "m.ink",
+        &format!(
+            "(import \"std\")\n(def a (polygon {pts} 0 0.019479422232880274))\n(def b (polygon {trim} 0 1))\n\
+             (require change (subset (probe -0.01775 0.00325 0.015) a))\n(require body (subset (probe -5 -5 0.5) b))\n\
+             (require corner (subset (probe -0.1 -0.1 0.9) b))\n(require chamfer (disjoint (probe -0.1 -0.1 0.5) b))\n"
         ),
-    ] {
-        let s = Scratch::new(&format!("drafted-refused-{tag}"));
-        let m = s.model("m.ink", &format!("(import \"std\")\n{text}"));
-        let d = Ink::new(["require", &m]).env("INK_NO_CACHE", "1").any();
-        let e = d["error"]["message"].as_str().unwrap_or("");
-        assert!(d["ok"] == false && e.contains(said), "{tag}: {d}");
+    );
+    let d = Ink::new(["require", &m]).env("INK_NO_CACHE", "1").ok();
+    for (name, v) in statuses(&d) {
+        assert_eq!(v, "holds", "{name}: {d}");
     }
+    // A trapezoid whose top edge vanishes at z = 1.2, the triangle left closing at
+    // its apex (0, 0, 6): its sections 72 - 20 z, then (25/12) (6 - z)^2, so 148.8
+    // between z = 0 and the apex.
+    let m = s.model("apex.ink", "(import \"std\")\n(body apex (shape (max (polygon (vec (vec -10 0) (vec 10 0) (vec 2 6) (vec -2 6)) (vec 0 -45 0 -45) -1 8) (- z))))\n");
+    let v = ink(["mass", &m, "--res", "0.1"])["targets"][0]["volume"].clone();
+    let (lo, hi) = (num(&v["bounds"][0]), num(&v["bounds"][1]));
+    assert!(lo <= 148.8 && 148.8 <= hi && (num(&v["estimate"]) - 148.8).abs() <= 1e-3 * 148.8, "volume {v}, want 148.8");
+    for (at, want) in [("0.6", 60.0), ("1.2", 48.0), ("3", 18.75)] {
+        let a = num(&ink(["slice", &m, "--axis", "z", "--at", at])["area"]);
+        assert!((a - want).abs() <= 0.005 * want, "section at z = {at}: {a}, want {want}");
+    }
+    let mesh = s.ink(["mesh", &m, "--res", "0.2", "--out", &s.path("apex.stl")]).ok();
+    for o in mesh["objects"].as_array().unwrap() {
+        assert!(o["watertight"] == true && o["shells"] == 1, "{mesh}");
+    }
+}
+
+#[test]
+fn a_drafted_round_its_rounding_hides_is_refused() {
+    let s = Scratch::new("drafted-refused-round");
+    let m = s.model("m.ink", "(import \"std\")\n(def f (polygon (vec (vec 0 0 0 0.1) (vec 1e70 0) (vec 1e70 1e70) (vec 0 1e70)) 1 0 1))\n(require f (subset (probe 1 1 0) f))\n");
+    let d = Ink::new(["require", &m]).env("INK_NO_CACHE", "1").any();
+    let e = d["error"]["message"].as_str().unwrap_or("");
+    assert!(d["ok"] == false && e.contains("round at (0, 0) (point 1) vanishes"), "{d}");
 }
 
 #[test]
@@ -552,6 +688,16 @@ fn declared_case_starts_at_the_runs_moment_after_an_imported_span() {
     let clock = &d["requirements"][1]["cases"][0];
     assert_eq!(clock["status"], "holds");
     assert_eq!(clock["motion"]["span"], json!([5.0, 6.0]));
+
+    let m = s.model(
+        "assembly.ink",
+        r#"(import "std") (import "clock.ink") (t-span 0 10s)
+        (body block (shape (box 2 2 2)))
+        (assembly root (instance a block) (instance b block (at (move (* 2mm/s t) 0 0))))
+        (require load (within-ratings root))"#,
+    );
+    let all = s.ink(["require", &m, "--imports"]).ok();
+    assert_eq!(all["placement"]["clashes"], json!(["root/a and root/b overlap in solid"]), "{all}");
 }
 
 #[test]

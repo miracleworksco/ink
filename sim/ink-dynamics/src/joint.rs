@@ -2,7 +2,6 @@ use ink_core::graph::{NodeId, Var};
 use ink_lang::sexp::Sexp;
 use ink_lang::{InkError, Joint, Quantity, Reader};
 use std::any::Any;
-use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -10,7 +9,7 @@ pub struct EffortLimits {
     pub lo: NodeId,
     pub hi: NodeId,
     pub accuracy: Option<f64>,
-    pub file: Rc<str>,
+    pub file: Arc<str>,
     pub scope: ink_lang::Scope,
     pub line: u32,
     pub declared_at: String,

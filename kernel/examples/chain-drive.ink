@@ -1,8 +1,8 @@
 ; A #25 roller chain on two 16-tooth sprockets, every link a part. Link i
 ; rides the chain's pitch path at i pitches plus how far the chain has moved
 ; (std's roller-chain-path and path-link-at). So the links circulate, the
-; wheels turn with them, interference sees each link, and the parts list
-; counts 16 inner and 16 pin links. t is seconds; the chain runs at 20 mm/s.
+; wheels turn with them, interference sees each link, and on ink.build
+; `ink bom` counts 16 inner and 16 pin links. t is seconds; the chain runs at 20 mm/s.
 (import "std")
 
 ; ANSI B29.1 #25, rollerless: 6.35 pitch, 3.3 bushes 3.1 apart inside,

@@ -53,21 +53,26 @@ impl Assembly for Asm<'_, '_> {
         for (c, m) in self.sys.cells.iter_mut().zip(mult) {
             c.mult = *m;
         }
+        self.sys.rebuild_fast_op();
         self.sys.across = self.model.across_of(self.sys);
         let (fr, lr) = self.model.freeing(self.sys).map_err(|e| e.to_string())?;
         self.sys.lowrank = self.sys.folded(lr);
         self.sys.hold(self.holds);
         let sys = &*self.sys;
         let mg = Multigrid::build(sys, &self.model.mesh.final_idx);
-        let pre = |r: &[f64]| mg.vcycle(0, sys, r);
-        let (its, res) = pcg(sys, &[], &pre, self.f, self.x, tol, MAX_ITER);
+        let mut scratch = mg.scratch::<1>(sys);
+        let mut pre = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch);
+        let (its, res) = pcg(sys, &[], &mut pre, self.f, self.x, tol, MAX_ITER);
+        // Broken off at the call's time limit: the redesign ends here, and `run_redesign` stops.
+        super::halt().map_err(|e| e.to_string())?;
         sys.expand(self.x, 3);
         (self.freed, self.iters, self.res) = (Some(fr), self.iters + its, res);
         Ok(dot(self.f_loads, self.x))
     }
     fn energies(&self) -> Vec<f64> {
         let (sys, x) = (&*self.sys, &*self.x);
-        let (clamps, clamp_cells, final_pos) = (&self.model.holds.clamps, &self.model.mesh.clamp_cells, &self.model.mesh.final_pos);
+        let (clamps, cross, clamp_cells, cross_cells, final_pos) =
+            (&self.model.holds.clamps, &self.model.holds.cross, &self.model.mesh.clamp_cells, &self.model.mesh.cross_cells, &self.model.mesh.final_pos);
         let fixes = &self.model.st.s.fixes;
         let mut energy: Vec<f64> = sys
             .cells
@@ -85,12 +90,14 @@ impl Assembly for Asm<'_, '_> {
             })
             .collect();
         let mut turns = vec![None; fixes.len()];
+        let form = |a: &[f64], v: &[f64], w: &[f64]| (0..24).map(|i| v[i] * (0..24).map(|j| a[i * 24 + j] * w[j]).sum::<f64>()).sum::<f64>();
         for fr in self.freed.iter().flatten() {
             let k = fr.b.len();
-            let fx = &fixes[fr.fix];
             let btu: Vec<f64> = fr.b.iter().zip(&fr.moved).map(|(b, m)| dot(b, x) - m).collect();
             let q: Vec<f64> = (0..k).map(|i| (0..k).map(|j| fr.cpinv[i * k + j] * btu[j]).sum()).collect();
             if let Some(mean) = &fr.mean {
+                let fi = fr.fixes[0].0;
+                let fx = &fixes[fi];
                 // Difference of two best fits (all rigid motions, then the free ones); at each optimum the
                 // fitted motion's change cancels, so each fit w contributes 2 u^T W w - w^T W w.
                 let mut coeff = [0.0; 6];
@@ -101,7 +108,7 @@ impl Assembly for Asm<'_, '_> {
                     }
                 }
                 let mut balance_grad = 0.0;
-                let mine = || clamp_cells.iter().filter(|c| clamps[c.1].fix == fr.fix);
+                let mine = || clamp_cells.iter().filter(|c| clamps[c.1].fix == fi);
                 for &(cell, kc) in mine() {
                     let cl = &clamps[kc];
                     let nodes = sys.cells[cell].nodes;
@@ -140,15 +147,26 @@ impl Assembly for Asm<'_, '_> {
                 continue;
             }
             // A rigid hold's energy at its fitted turn w = Phi q: u^T uu u + 2 u^T uw w + w^T ww w.
-            for &(cell, kc) in clamp_cells.iter().filter(|c| clamps[c.1].fix == fr.fix) {
-                let cl = &clamps[kc];
-                let (uw, ww, nodes) = (&cl.t.kuw(), cl.t.kww(), sys.cells[cell].nodes);
-                let ue: Vec<f64> = (0..24).map(|i| x[nodes[i / 3] as usize * 3 + i % 3]).collect();
-                let we: Vec<f64> = (0..24).map(|i| (0..k).map(|m| q[m] * fx.free[m].at(final_pos[nodes[i / 3] as usize])[i % 3]).sum::<f64>()).collect();
-                let form = |a: &[f64], v: &[f64], w: &[f64]| (0..24).map(|i| v[i] * (0..24).map(|j| a[i * 24 + j] * w[j]).sum::<f64>()).sum::<f64>();
-                energy[cell] += 2.0 * form(uw, &ue, &we) + form(ww, &we, &we);
+            for &(fi, off, len) in &fr.fixes {
+                let fx = &fixes[fi];
+                let q_fi = &q[off..off + len];
+                for &(cell, kc) in clamp_cells.iter().filter(|c| clamps[c.1].fix == fi) {
+                    let cl = &clamps[kc];
+                    let (uw, ww, nodes) = (&cl.t.kuw(), cl.t.kww(), sys.cells[cell].nodes);
+                    let ue: Vec<f64> = (0..24).map(|i| x[nodes[i / 3] as usize * 3 + i % 3]).collect();
+                    let we: Vec<f64> = (0..24).map(|i| (0..len).map(|m| q_fi[m] * fx.free[m].at(final_pos[nodes[i / 3] as usize])[i % 3]).sum::<f64>()).collect();
+                    energy[cell] += 2.0 * form(uw, &ue, &we) + form(ww, &we, &we);
+                }
+                turns[fi] = Some(q_fi.to_vec());
             }
-            turns[fr.fix] = Some(q);
+        }
+        for &(cell, kc) in cross_cells {
+            let cr = &cross[kc];
+            let (Some(qa), Some(qb)) = (&turns[cr.fix_a], &turns[cr.fix_b]) else { continue };
+            let (fa, fb, nodes) = (&fixes[cr.fix_a], &fixes[cr.fix_b], sys.cells[cell].nodes);
+            let wa: Vec<f64> = (0..24).map(|i| fa.free.iter().zip(qa).map(|(mo, q)| q * mo.at(final_pos[nodes[i / 3] as usize])[i % 3]).sum()).collect();
+            let wb: Vec<f64> = (0..24).map(|i| fb.free.iter().zip(qb).map(|(mo, q)| q * mo.at(final_pos[nodes[i / 3] as usize])[i % 3]).sum()).collect();
+            energy[cell] += 2.0 * form(&cr.kww, &wa, &wb);
         }
         lent_energies(self.model, sys, x, &turns, &mut energy);
         energy
@@ -196,7 +214,9 @@ pub(super) fn run_redesign(
         return Err("a redesign applies to static elastic studies".into());
     }
     let mut a = Asm { model, sys, x: &mut run.x, freed: None, iters: 0, res: 0.0, f: &rhs.f, f_loads: &rhs.f_loads, holds };
-    redesign(&mut a)?;
+    let done = redesign(&mut a);
+    super::halt()?;
+    done?;
     (run.iters, run.res) = (a.iters, a.res);
     if let Some(fr) = a.freed {
         *freed = fr;

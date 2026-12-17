@@ -109,3 +109,37 @@ fn a_remainder_floats_take_past_its_divisors_step_is_in_its_bounds() {
         assert!(v.lo > -1e-14 && v.hi < 0.1 + 1e-14, "{v:?}");
     }
 }
+
+#[test]
+fn rounded_intervals_enclose_polar_folds_and_overflowing_operands() {
+    let mut g = Graph::new();
+    let (x, y, half) = (g.var(Var::X), g.var(Var::Y), g.constant(0.5));
+    let sum = g.add(x, half);
+    let floor = g.un(UnOp::Floor, sum);
+    let fold = g.sub(x, floor);
+    let a = g.add(x, x);
+    let b = g.add(y, y);
+    let add = g.add(a, b);
+    let sub = g.sub(a, b);
+    let mul = g.mul(a, b);
+    let square = g.un(UnOp::Square, a);
+    let sqrt = g.un(UnOp::Sqrt, square);
+    let ctx = Ctx::new(0.0, vec![]);
+    for root in [fold, add, sub, mul, square, sqrt] {
+        let tape = Tape::new(&g, root);
+        for samples in [[-1.5, -0.5, 0.5f64.next_down(), 0.5], [-f64::MAX, -1.0, 0.0, f64::MAX], [0.0, f64::from_bits(1), f64::MAX / 2.0, f64::MAX]] {
+            for xs in samples.windows(2) {
+                for ys in samples.windows(2) {
+                    let domain = [I::new(xs[0], xs[1]), I::new(ys[0], ys[1]), I::point(0.0)];
+                    let range = super::eval_interval_rounded_while(&tape, &ctx, domain, &[], &mut Vec::new(), || Ok::<_, ()>(())).unwrap().unwrap();
+                    for &x in xs {
+                        for &y in ys {
+                            let value = eval_point(&tape, &ctx, [x, y, 0.0]);
+                            assert!(range.contains(value), "{value} outside {range:?} at {x}, {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,10 +1,13 @@
 mod access;
 mod claims;
+mod fasteners;
 mod interfere;
+mod loose;
 mod mesh;
 mod print;
 mod queries;
 mod require;
+mod sliced;
 mod zip;
 
 use crate::common::*;

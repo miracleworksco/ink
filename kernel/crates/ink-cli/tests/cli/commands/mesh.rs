@@ -10,6 +10,261 @@ fn f(v: &Value, k: &str) -> f64 {
 }
 
 #[test]
+fn a_painted_part_is_cut_at_its_paint_only_where_the_file_holds_paint() {
+    let s = Scratch::new("stl-paint");
+    let shape = "(shape (move (box 20 20 10) 0 0 5))";
+    let painted = s.model("painted.ink", &format!("(import \"std\")\n(body b {shape} (attr color (select (- z 5.3) (vec 1 0 0) (vec 0 0 1))))\n"));
+    let plain = s.model("plain.ink", &format!("(import \"std\")\n(body b {shape})\n"));
+    let made = |model: &str, out: &str| ink(["mesh", model, "--res", "1", "--out", &s.path(out)])["objects"][0].clone();
+    let (stl, bare) = (made(&painted, "painted.stl"), made(&plain, "plain.stl"));
+    assert!(stl["watertight"] == true && stl["shells"] == 1 && stl["triangles"] == bare["triangles"], "an STL holds no paint: {}", pretty(&stl));
+    // What holds paint is cut where it steps and stays closed there: the step's vertices are shared, each
+    // triangle's corner on it with its own side's colour.
+    let (tmf, glb) = (made(&painted, "painted.3mf"), made(&painted, "painted.glb"));
+    for (o, what) in [(&tmf, "3MF"), (&glb, "GLB")] {
+        assert!(o["watertight"] == true && o["boundary_edges"] == 0 && o["shells"] == 1, "a painted {what} is closed along its paint: {}", pretty(o));
+    }
+    check_pair(&s, &[&painted, "--res", "1"], 2, [("painted.3mf", &json!([tmf])), ("painted.stl", &json!([stl]))]);
+    let files = super::zip::entries(&std::fs::read(s.path("painted.3mf")).unwrap());
+    let model = std::str::from_utf8(&files.iter().find(|(n, _)| n == "3D/3dmodel.model").unwrap().1).unwrap();
+    let colour: Vec<&str> = tags(model, "m:color").iter().map(|c| c["color"]).collect();
+    assert!(colour.iter().all(|c| ["#FF0000", "#0000FF"].contains(c)) && colour.contains(&"#FF0000") && colour.contains(&"#0000FF"), "a 3MF holds the paint: {colour:?}");
+    let (vertices, triangles) = (tags(model, "vertex"), tags(model, "triangle"));
+    assert_eq!(vertices.len() as u64, tmf["vertices"].as_u64().unwrap(), "the 3MF's vertices are the answer's");
+    let corner = |t: &HashMap<&str, &str>, k: usize| (t[["v1", "v2", "v3"][k]].parse::<usize>().unwrap(), colour[t[["p1", "p2", "p3"][k]].parse::<usize>().unwrap()]);
+    let mut at: HashMap<usize, Vec<&str>> = HashMap::new();
+    for t in &triangles {
+        let c = [0, 1, 2].map(|k| corner(t, k));
+        assert!(c[0].1 == c[1].1 && c[1].1 == c[2].1, "a triangle of two colours: {t:?}");
+        let z = |k: usize| vertices[c[k].0]["z"].parse::<f64>().unwrap();
+        let (low, high) = ((0..3).map(z).fold(f64::INFINITY, f64::min), (0..3).map(z).fold(f64::NEG_INFINITY, f64::max));
+        assert!(if c[0].1 == "#FF0000" { high < 5.3 + 1e-4 } else { low > 5.3 - 1e-4 }, "a {} triangle from z = {low} to {high}", c[0].1);
+        c.iter().for_each(|&(v, colour)| at.entry(v).or_default().push(colour));
+    }
+    let both = at.values().filter(|c| c.contains(&"#FF0000") && c.contains(&"#0000FF")).count();
+    assert!(both >= 4, "{both} vertices shared by a red and a blue triangle");
+}
+
+fn check_pair(s: &Scratch, args: &[&str], jobs: usize, files: [(&str, &Value); 2]) -> Value {
+    let paths = files.map(|(file, _)| s.path(&format!("pair/{file}")));
+    let mut cmd = vec!["mesh"];
+    cmd.extend_from_slice(args);
+    cmd.extend(["-o", &paths[0], "--out", &paths[1]]);
+    let log = s.path("pair.progress");
+    let answer = s.ink(cmd).env("INK_PROGRESS", &log).env("INK_NO_CACHE", "1").ok();
+    let made = std::fs::read_to_string(log).unwrap().lines().filter(|line| serde_json::from_str::<Value>(line).unwrap()["status"] == "made").count();
+    assert_eq!(made, jobs);
+    assert_eq!(answer["outputs"].as_array().unwrap().len(), 2);
+    for (i, (file, expected)) in files.into_iter().enumerate() {
+        let report = &answer["outputs"][i];
+        assert_eq!(report["out"], paths[i]);
+        assert_eq!(report["distinct_meshes"], 1);
+        let bytes = std::fs::read(&paths[i]).unwrap();
+        assert_eq!(report["bytes"], bytes.len());
+        assert!(bytes == std::fs::read(s.path(file)).unwrap(), "{file} changed");
+        assert_eq!(&report["objects"], expected);
+        assert_eq!(report.get("print_check").is_some(), args.contains(&"--print-check"));
+    }
+    answer
+}
+
+#[test]
+fn print_advice_uses_each_files_placed_rounded_triangles_without_remeshing() {
+    let s = Scratch::new("print-placed");
+    let model = s.model(
+        "paint.ink",
+        r#"(import "std")
+        (body b (shape (move (box 10.1234567 5 2.234567) 0 0 1)) (attr color (select (- z 1.3) (vec 1 0 0) (vec 0 0 1))))
+        (assembly root (instance low b (at (move 1 2 24.1122334455)))
+                       (instance high b (at (rot-y 90) (move 0 0 300.1234567))))"#,
+    );
+    let export = |file: &str| ink(["mesh", &model, "--res", "0.5", "-o", &s.path(file)]);
+    let (tmf, stl) = (export("b.3mf"), export("b.stl"));
+    assert!(tmf.get("print_check").is_none() && stl.get("print_check").is_none());
+    let pair = check_pair(&s, &[&model, "--res", "0.5", "--print-check"], 2, [("b.3mf", &tmf["objects"]), ("b.stl", &stl["objects"])]);
+    assert_ne!(tmf["objects"][0]["triangles"], stl["objects"][0]["triangles"]);
+    for i in 0..2 {
+        let targets = &pair["outputs"][i]["print_check"]["targets"];
+        let objects = &pair["outputs"][i]["objects"];
+        for k in 0..2 {
+            assert_eq!(targets[k]["target"], objects[k]["target"]);
+            assert_eq!(targets[k]["triangles"], objects[k]["triangles"]);
+            assert_eq!(targets[k]["status"], "clear", "{targets}");
+            assert_eq!(targets[k]["z_min"], objects[k]["mesh_extents"]["min"][2]);
+        }
+        assert!(num(&targets[0]["bed_contact_area"]) > 50.0 && num(&targets[1]["bed_contact_area"]) < 12.0);
+    }
+    assert_eq!(tmf["objects"][0]["mesh_extents"]["min"][2], 24.1122334455 - 0.11728);
+    assert_ne!(tmf["objects"][0]["mesh_extents"]["min"][2], stl["objects"][0]["mesh_extents"]["min"][2]);
+}
+
+#[test]
+fn print_advice_keeps_lost_detail_and_uncertainty_separate_from_fdm_issues() {
+    let s = Scratch::new("print-detail");
+    let fin = s.model("fin.ink", r#"(import "std") (body fin (shape (min (box 20 20 4) (move (box 0.3 10 10) 0.35 0 5))))"#);
+    for (res, detail) in [("1", "loss_detected"), ("0.5", "unverified")] {
+        let d = ink(["mesh", &fin, "--res", res, "--print-check", "-o", &s.path("fin.stl")]);
+        let obj = &d["objects"][0];
+        let t = &d["print_check"]["targets"][0];
+        assert_eq!(num(&obj["mesh_extents"]["max"][2]) < 3.0, res == "1");
+        assert_eq!(num(&obj["unresolved"]["material"]) > 0.0, res == "1");
+        assert!(t["detail"] == detail && t["status"] == "review" && t["issues"] == json!([]), "{d}");
+    }
+}
+
+#[test]
+fn print_advice_does_not_pass_a_part_collapsed_by_stl_precision() {
+    let s = Scratch::new("print-collapse");
+    let m = s.model("far.ink", r#"(import "std") (body b (shape (box 2 3 4))) (assembly root (instance far b (at (move 100000000 100000000 100000000))))"#);
+    let d = ink(["mesh", &m, "--res", "0.5", "--print-check", "-o", &s.path("far.stl"), "-o", &s.path("far.3mf")]);
+    ink_err(["mesh", &m, "--res", "0.5", "--strict", "-o", &s.path("far.stl")]);
+    assert_eq!(d["outputs"][0]["objects"][0]["vertices"], 0);
+    assert_eq!(d["outputs"][0]["watertight"], false);
+    assert_eq!(d["outputs"][1]["watertight"], true);
+    let t = |i: usize| &d["outputs"][i]["print_check"]["targets"][0];
+    assert!(t(0)["status"] == "unchecked" && t(0)["unread"].is_string(), "{d}");
+    assert!(t(1)["unread"].is_null() && num(&t(1)["bed_contact_area"]) > 5.9, "{d}");
+}
+
+#[test]
+fn strict_mesh_rejects_confirmed_loss_before_replacing_either_file() {
+    let s = Scratch::new("strict-mesh");
+    let model = s.model(
+        "fins.ink",
+        r#"(import "std")
+        (body fin (shape (min (box 20 20 4) (move (box 0.3 10 10) 0.35 0 5))))
+        (assembly root (instance left fin) (instance right fin (at (move 30 0 0))))"#,
+    );
+    let (stl, tmf) = (s.path("fins.stl"), s.path("fins.3mf"));
+    let d = ink(["mesh", &model, "--res", "1", "-o", &stl]);
+    assert_eq!(d["watertight"], true);
+    assert_eq!(d["distinct_meshes"], 1);
+    assert!(num(&d["objects"][0]["unresolved"]["material"]) > 0.0);
+    let previous = b"existing STL";
+    std::fs::write(&stl, previous).unwrap();
+    for outputs in [vec!["-o", &stl], vec!["-o", &tmf], vec!["-o", &tmf, "-o", &stl]] {
+        let d = ink_err(["mesh", &model, "--res", "1", "--strict"].into_iter().chain(outputs));
+        let message = d["error"]["message"].as_str().unwrap();
+        assert!(message.contains("'root/left' (+ 1 more instance)") && message.contains("material") && message.contains("smaller --res"), "{message}");
+        assert_eq!(std::fs::read(&stl).unwrap(), previous);
+        assert!(!s.join("fins.3mf").exists());
+        assert_eq!(std::fs::read_dir(&s).unwrap().count(), 2);
+    }
+
+    // Finer sampling recovers the fin. Uncertain cells alone remain advisory.
+    let d = ink(["mesh", &model, "--strict", "--res", "0.5", "-o", &stl, "-o", &tmf]);
+    for report in d["outputs"].as_array().unwrap() {
+        let u = &report["objects"][0]["unresolved"];
+        assert_eq!(u["material"], 0);
+        assert!(num(&u["cells"]) > 0.0 && report["warnings"].is_array());
+    }
+    assert_ne!(std::fs::read(&stl).unwrap(), previous);
+    assert!(s.join("fins.3mf").exists());
+}
+
+#[test]
+fn strict_mesh_writes_the_same_glb_for_a_closed_sphere() {
+    let s = Scratch::new("strict-glb");
+    let out = s.path("ball.glb");
+    let normal = ink(["mesh", &sphere(), "--res", "2", "-o", &out]);
+    let bytes = std::fs::read(&out).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    let strict = ink(["mesh", &sphere(), "--res", "2", "-o", &out, "--strict"]);
+    assert_eq!(strict["objects"], normal["objects"]);
+    assert_eq!(strict["watertight"], true);
+    assert_eq!(std::fs::read(out).unwrap(), bytes);
+}
+
+#[test]
+fn invalid_print_options_leave_the_destination_alone() {
+    let s = Scratch::new("print-options");
+    let out = s.model("old.stl", "old");
+    let m = sphere();
+    for args in [&["--print-check", "--layer-height", "0"][..], &["--bead-width", "1"], &["--print-check", "--max-overhang", "90"]] {
+        let mut cmd = vec!["mesh", &m, "-o", &out];
+        cmd.extend_from_slice(args);
+        ink_err(cmd);
+    }
+    assert_eq!(std::fs::read(out).unwrap(), b"old");
+    let glb = s.path("out.glb");
+    ink_err(["mesh", &sphere(), "--print-check", "-o", &glb]);
+    assert!(!s.join("out.glb").exists());
+}
+
+#[test]
+fn paired_prints_refuse_bad_destinations_before_replacing_a_file() {
+    let s = Scratch::new("pair-errors");
+    let first = s.model("keep.stl", "previous");
+    let dir = s.path("folder.3mf");
+    std::fs::create_dir(&dir).unwrap();
+    for second in [&dir, &s.path("new/../folder.3mf"), &s.path("other.glb"), &s.path("keep.stl/child.3mf"), &s.path("other.stl")] {
+        ink_err(["mesh", &sphere(), "--res", "2", "-o", &first, "-o", second]);
+        assert_eq!(std::fs::read(&first).unwrap(), b"previous");
+    }
+    assert_eq!(std::fs::read_dir(&s).unwrap().count(), 2);
+    let nested = s.path("new/part.3mf");
+    ink_err(["mesh", &sphere(), "--target", "absent", "-o", &first, "-o", &nested]);
+    assert!(!s.join("new").exists());
+    ink_err(["mesh", &sphere(), "-o", &s.path("new/part.stl"), "-o", &dir]);
+    assert!(!s.join("new").exists());
+    ink_err(["mesh", &sphere(), "-o", &s.path("folder.3mf/../part.stl"), "-o", &s.path("part.stl/other.3mf")]);
+    ink_err(["mesh", &sphere(), "-o", &s.path("new/../part.stl"), "-o", &s.path("part.stl/other.3mf")]);
+    assert!(!s.join("part.stl").exists());
+    assert!(!s.join("new").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_prints_only_traverse_existing_directories_before_dot_dot() {
+    let s = Scratch::new("pair-parent");
+    let first = s.model("keep.stl", "previous");
+    let second = s.path("new/other.3mf");
+    ink_err(["mesh", &sphere(), "--res", "2", "-o", &s.path("new/../keep.stl"), "-o", &second]);
+    assert_eq!(std::fs::read(&first).unwrap(), b"previous");
+    assert!(!s.join("new").exists());
+    std::fs::create_dir(s.join("new")).unwrap();
+    ink(["mesh", &sphere(), "--res", "2", "-o", &s.path("new/../keep.stl"), "-o", &second]);
+    assert!(std::fs::metadata(first).unwrap().len() > 84);
+    assert!(std::fs::metadata(second).unwrap().len() > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_prints_reject_a_broken_parent_link_before_making_it_resolve() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let s = Scratch::new("pair-parent-link");
+    let old = s.model("keep.3mf", "previous");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o444)).unwrap();
+    symlink("new/..", s.join("alias")).unwrap();
+    let first = s.path("new/part.stl");
+    let second = s.path("alias/keep.3mf");
+    for (a, b) in [(&first, &second), (&second, &first)] {
+        ink_err(["mesh", &sphere(), "--res", "2", "-o", a, "-o", b]);
+        assert!(!s.join("new").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"previous");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_prints_preserve_existing_modes_and_respect_umask_for_new_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("pair-modes");
+    let old = s.model("group.stl", "previous");
+    let new = s.path("new.3mf");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let result = std::process::Command::new("sh")
+        .args(["-c", r#"umask 077 && exec "$@""#, "sh", INK, "mesh", &sphere(), "--res", "2", "-o", &old, "-o", &new])
+        .env("INK_NO_PLUGINS", "1")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(old), 0o660);
+    assert_eq!(mode(new), 0o600);
+}
+
+#[test]
 fn an_stl_is_closed_says_how_it_was_made_and_matches_the_answer() {
     let s = Scratch::new("stl");
     let stl = s.path("sphere.stl");
@@ -25,6 +280,84 @@ fn an_stl_is_closed_says_how_it_was_made_and_matches_the_answer() {
     assert!((f(dev, "simplified_within") - 1.0 / 30.0).abs() < 1e-9 && f(o, "triangles") * 2.0 < f(o, "uniform_triangles"), "{}", pretty(o));
     assert!(f(dev, "simplification") <= f(dev, "simplified_within") && 0.0 < f(dev, "max") && f(dev, "max") < 0.1 && dev["beyond"] == 0, "{}", pretty(dev));
     assert!(o["unresolved"]["cells"] == 0, "no features thinner than res: {}", pretty(&o["unresolved"]));
+}
+
+fn extents(points: impl Iterator<Item = [f64; 3]>) -> Value {
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in points {
+        for i in 0..3 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    json!({"min": min, "max": max})
+}
+
+#[test]
+fn print_extents_measure_the_exported_triangles_of_each_placed_lid() {
+    let help = Ink::new(["help", "mesh"]).text();
+    assert!(help.contains("mesh_extents") && help.contains("root/lid") && help.contains("assembled"), "{help}");
+    let s = Scratch::new("mesh-extents");
+    // An L has no vertex at its box's far corner. Turning the box would overstate max Y.
+    let model = s.model(
+        "lids.ink",
+        r#"(import "std")
+        (body lid (shape (min (box-bounds 0 10.1234567 0 3 0 2) (box-bounds 0 3 0 8 0 2))))
+        (assembly root (instance lid lid (at (move 0 0 24)))
+                       (instance turned lid (at (rot-z 33) (move 20 -4 7))))"#,
+    );
+    let export = |target: &str, file: &str| ink(["mesh", &model, "--target", target, "--res", "0.5", "--out", &s.path(file)]);
+    for (target, z) in [("lid", 0.0), ("root/lid", 24.0)] {
+        let d = export(target, "lid.stl");
+        let e = &d["objects"][0]["mesh_extents"];
+        assert!((num(&e["min"][2]) - z).abs() < 1e-6 && (num(&e["max"][2]) - z - 2.0).abs() < 1e-6, "{target}: {e}");
+    }
+    let stl = export("root", "both.stl");
+    let triangles = ink::grid::read_stl(&std::fs::read(s.path("both.stl")).unwrap()).unwrap();
+    let mut tris = triangles.into_iter();
+    assert_eq!(stl["distinct_meshes"], 1);
+    for object in stl["objects"].as_array().unwrap() {
+        let points = tris.by_ref().take(acc(&object["triangles"])).flatten();
+        assert_eq!(object["mesh_extents"], extents(points), "{}", object["target"]);
+    }
+    assert_eq!(tris.len(), 0);
+
+    let tmf = export("root", "both.3mf");
+    let pair = check_pair(&s, &[&model, "--target", "root", "--res", "0.5", "--print-check"], 1, [("both.stl", &stl["objects"]), ("both.3mf", &tmf["objects"])]);
+    let warning = "root/lid starts 17 mm above the bed";
+    assert!(pair["outputs"][0]["warnings"].to_string().contains(warning), "{pair}");
+    assert!(!pair["outputs"][1]["warnings"].to_string().contains(warning));
+    assert!(!stl["warnings"].to_string().contains(warning));
+    for output in pair["outputs"].as_array().unwrap() {
+        for i in 0..2 {
+            assert_eq!(output["print_check"]["targets"][i]["z_min"], output["objects"][i]["mesh_extents"]["min"][2]);
+        }
+    }
+    let files = super::zip::entries(&std::fs::read(s.path("both.3mf")).unwrap());
+    let xml = std::str::from_utf8(&files.iter().find(|(n, _)| n == "3D/3dmodel.model").unwrap().1).unwrap();
+    assert_eq!(bodies(xml, "object").len(), 1);
+    let verts: Vec<_> = tags(xml, "vertex").iter().map(|v| ["x", "y", "z"].map(|k| v[k].parse::<f64>().unwrap())).collect();
+    let triangles = tags(xml, "triangle");
+    let items = tags(xml, "item");
+    assert_eq!(items.len(), 2);
+    for (i, item) in items.iter().enumerate() {
+        let object = &tmf["objects"][i];
+        assert_eq!(object["target"], item["partnumber"]);
+        let t: Vec<f64> = item["transform"].split_whitespace().map(|x| x.parse().unwrap()).collect();
+        let points = triangles.iter().flat_map(|tri| ["v1", "v2", "v3"].map(|k| verts[tri[k].parse::<usize>().unwrap()]));
+        let placed = points.map(|[x, y, z]| std::array::from_fn(|j| x * t[j] + y * t[j + 3] + z * t[j + 6] + t[j + 9]));
+        assert_eq!(object["mesh_extents"], extents(placed), "{}", object["target"]);
+    }
+}
+
+#[test]
+fn print_extents_are_null_without_triangles() {
+    let s = Scratch::new("empty-extents");
+    let model = s.model("touch.ink", r#"(import "std") (body face (shape (max (box 4 4 2) (move (box 4 4 2) 0 0 2))))"#);
+    let d = ink(["mesh", &model, "--res", "0.5", "--out", &s.path("face.stl"), "--print-check"]);
+    assert_eq!(d["print_check"]["targets"][0]["status"], "unchecked");
+    let object = &d["objects"][0];
+    assert!(object["triangles"] == 0 && object.get("mesh_extents") == Some(&Value::Null), "{d}");
 }
 
 #[test]
@@ -82,7 +415,8 @@ fn a_smooth_union_is_its_polynomial_with_its_slopes() {
     let mut pts = vec![json!([1, 0, 0]), json!([0, 1, 0]), json!([0, 0, 0]), json!([0.5, 0.5, 0]), json!([-1, 0, 0])];
     pts.extend((0..400).map(|_| json!([r(-3.0, 5.0), r(-3.0, 3.0), r(-2.0, 12.0)])));
     let pts = Value::Array(pts).to_string();
-    let rows = |t: &str| ink(["eval", &m, "--target", t, "--points", &pts, "--t", "0.5", "--keys", "value,grad,d_dt,d_dparams"])["targets"][0]["results"]["rows"].clone();
+    let rows =
+        |t: &str| ink(["eval", &m, "--target", t, "--points", &pts, "--t", "0.5", "--keys", "value,grad,d_dt,d_dparams", "--all-params"])["targets"][0]["results"]["rows"].clone();
     let (new, old) = (rows("new"), rows("old"));
     let leaves = |v: &Value| v.as_array().unwrap().iter().flat_map(|c| c.as_array().cloned().unwrap_or_else(|| vec![c.clone()])).map(|x| num(&x)).collect::<Vec<f64>>();
     for (i, (a, b)) in new.as_array().unwrap().iter().zip(old.as_array().unwrap()).enumerate() {
@@ -192,6 +526,123 @@ fn acc(v: &Value) -> usize {
     v.as_u64().unwrap() as usize
 }
 
+// A viewer's node transforms, in Ink mm before the common Z-up to Y-up root.
+fn check_glb_mirrors(src: &str, rotating: bool) {
+    use ink::v3::{add, cross, dot, norm, normal, scale, sub};
+    let s = Scratch::new("glb-mirrors");
+    let path = s.model("tabs.ink", src);
+    let out = s.path("tabs.glb");
+    let report = ink(["mesh", &path, "--res", "0.2", "--accuracy", "0.02", "--out", &out]);
+    assert_eq!(report["watertight"], true);
+    let doc = ink::load_file(std::path::Path::new(&path)).unwrap();
+    let g = Glb::read(&out);
+    let nodes = g.json["nodes"].as_array().unwrap();
+    let track = tracks(&g);
+    let primitive = |n: &Value| &g.json["meshes"][acc(&n["mesh"])]["primitives"][0];
+    let vectors = |p: &Value, attr: &str| g.floats(acc(&p["attributes"][attr])).iter().map(|v| [v[0], v[1], v[2]].map(f64::from)).collect::<Vec<_>>();
+    let plain = nodes.iter().find(|n| n["name"] == "root/plain").unwrap();
+    let local = vectors(primitive(plain), "POSITION");
+    assert!(!local.is_empty());
+    for part in &doc.assemblies.last().unwrap().instances {
+        let name = format!("root/{}", part.name);
+        let i = nodes.iter().position(|n| n["name"] == name).unwrap();
+        let node = &nodes[i];
+        let tr = track.get(&(i as u64, "translation".into())).unwrap_or_else(|| panic!("{name} lost its translation"));
+        let times = g.floats(acc(&tr["input"]));
+        let translations = g.floats(acc(&tr["output"]));
+        let rotations = if rotating {
+            let rot = &track[&(i as u64, "rotation".into())];
+            assert_eq!(rot["input"], tr["input"]);
+            g.floats(acc(&rot["output"]))
+        } else {
+            let q = node["rotation"].as_array().unwrap().iter().map(|v| num(v) as f32).collect::<Vec<_>>();
+            assert_eq!(q, [0., 0., 0., 1.]);
+            vec![q; times.len()]
+        };
+        assert!(node["scale"].is_null() && node["matrix"].is_null());
+        let p = primitive(node);
+        let positions = vectors(p, "POSITION");
+        let normals = vectors(p, "NORMAL");
+        assert_eq!(positions.len(), local.len());
+        // Weld coincident vertices split for shading before counting edges.
+        let mut weld = HashMap::new();
+        let mut tris = Vec::new();
+        let mut volume = 0.;
+        for t in g.indices(acc(&p["indices"])).chunks_exact(3) {
+            let ids = [t[0], t[1], t[2]].map(|j| j as usize);
+            let xyz = ids.map(|j| positions[j]);
+            let face = normal(xyz);
+            volume += dot(xyz[0], face) / 6.;
+            assert!(ids.iter().all(|&j| dot(face, normals[j]) > 0.), "{name} has an inverted normal");
+            tris.push(xyz.map(|v| {
+                let next = weld.len() as u32;
+                *weld.entry(v.map(f64::to_bits)).or_insert(next)
+            }));
+        }
+        assert_eq!(ink::mesh::edge_counts(&tris), (0, 0));
+        assert!(volume > 0., "{name} signed volume {volume}");
+        // Proper rotations preserve the above winding and edge incidence at every key.
+        for t in [0., 0.5, 1.] {
+            assert!(times.iter().any(|v| v[0] == t));
+        }
+        for (k, time) in times.iter().enumerate() {
+            let t = f64::from(time[0]);
+            if !rotating && ![0., 0.5, 1.].contains(&t) {
+                continue;
+            }
+            let ctx = doc.ctx(&[], t).unwrap();
+            let eval = |id| doc.scalar(id, &ctx);
+            let native = ink::rigid::Rigid { r: part.at.r.map(|row| row.map(eval)), t: part.at.t.map(eval) };
+            assert_eq!(node["mesh"] == plain["mesh"], native.det() > 0.);
+            let translation = std::array::from_fn(|j| f64::from(translations[k][j]));
+            if !rotating {
+                assert_eq!(translation[1], 40. * t);
+            }
+            let q = &rotations[k];
+            let axis = [q[0], q[1], q[2]].map(f64::from);
+            let w = f64::from(q[3]);
+            let len2 = dot(axis, axis) + w * w;
+            assert!((len2 - 1.).abs() < 1e-6);
+            for (&v, &original) in positions.iter().zip(&local) {
+                let turned = add(v, scale(cross(axis, add(cross(axis, v), scale(v, w))), 2. / len2));
+                let error = norm(sub(add(turned, translation), native.apply(original)));
+                assert!(error < 1e-6, "{name} at {t}s: {error} mm");
+            }
+        }
+    }
+    assert_eq!(g.json["meshes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn glb_two_tabs_share_a_body_and_both_travel_40_mm() {
+    check_glb_mirrors(
+        r#"(import "std")
+        (t-span 0 1s)
+        (body tab (shape (box-bounds 0 8 -2 2 0 3)))
+        (assembly root
+          (instance plain tab (at (move 5 0 0)) (slide y (* 40mm (/ t 1s))))
+          (instance reflected tab (at (mirror-x) (move -5 0 0)) (slide y (* 40mm (/ t 1s)))))"#,
+        false,
+    );
+}
+
+#[test]
+fn glb_turns_before_after_and_between_mirrors_match_native_placements() {
+    check_glb_mirrors(
+        r#"(import "std")
+        (t-span 0 1s)
+        (def u (/ t 1s))
+        (def angle (* 210deg u))
+        (body tab (shape (box-bounds 0 2 -1 1 0 1)))
+        (assembly root
+          (instance plain tab (at (rot-z angle) (move 0 0 u)))
+          (instance before tab (at (mirror-x) (rot-z angle) (move 4 0 u)))
+          (instance after tab (at (rot-z angle) (mirror-x) (move -4 0 u)))
+          (instance twice tab (at (mirror-x) (rot-z angle) (mirror-x) (move 0 4 u))))"#,
+        true,
+    );
+}
+
 #[test]
 fn a_glb_moves_each_instance_over_the_span_and_is_made_again_from_the_cache() {
     let s = Scratch::new("glb-motion");
@@ -231,7 +682,7 @@ fn a_glb_moves_each_instance_over_the_span_and_is_made_again_from_the_cache() {
         let d2 = ink(["mesh", &crank, "--res", "1", "--out", &again]);
         assert!(d2["meshes_made"] == 0 && std::fs::read(&again).unwrap() == data, "every mesh from the cache, the same file: {}", pretty(&d2));
     }
-    _ = d;
+    assert!(d["objects"].as_array().unwrap().iter().all(|o| o.get("mesh_extents").is_none()));
 }
 
 #[test]
@@ -411,19 +862,28 @@ fn a_chain_on_a_path_is_a_node_per_link_moving_smoothly_round_its_sprockets() {
 #[test]
 fn the_window_cannot_cut_off_a_twisted_part_in_an_export() {
     let s = Scratch::new("window-export");
+    // `part` crosses the window's face and is proven whole past it. `runaway`'s angle overflows above
+    // z = 1.8, where sin and cos read 0 and the box's axis fills the plane: it has no bound to prove.
     let model = s.model(
         "edge.ink",
         r#"(import "std")
-        (body part (shape (move (twist-z (box 20 20 40) 2) 495 0 0)))"#,
+        (body part (shape (move (twist-z (box 20 20 40) 2) 495 0 0)))
+        (body runaway (shape (move (twist-z (box 20 20 40) (* 1e100 1e100 1e100 1e8)) 495 0 0)))"#,
     );
     assert!(value_at(&model, "part", &json!([505, 0, 15]), &[]) < 0.0);
+    assert!(value_at(&model, "runaway", &json!([5000, 700, 15]), &[]) < 0.0);
     for (cmd, ext) in [("mesh", "stl"), ("mesh", "3mf"), ("mesh", "glb"), ("render", "png"), ("slice", "dxf")] {
         let out = s.path(&format!("edge.{ext}"));
-        let d = s.ink([cmd, &model, "--res", "1", "--out", &out]).err();
+        s.ink([cmd, &model, "--target", "part", "--res", "1", "--out", &out]).ok();
+        assert!(std::path::Path::new(&out).exists(), "{cmd} {ext}");
+        let out = s.path(&format!("runaway.{ext}"));
+        let d = s.ink([cmd, &model, "--target", "runaway", "--res", "1", "--out", &out]).err();
         let why = d["error"]["message"].as_str().unwrap();
-        assert!(why.contains("part") && why.contains("not proven bounded") && why.contains("window"), "{d}");
+        assert!(why.contains("runaway") && why.contains("not proven bounded") && why.contains("window"), "{d}");
         assert!(!std::path::Path::new(&out).exists());
     }
+    let (triangles, bad_edges, volume) = stl_edges(&s.path("edge.stl"));
+    assert!(triangles > 0 && bad_edges == 0 && (volume - 16000.0).abs() < 160.0, "{triangles}, {bad_edges}, {volume}");
 }
 
 #[test]
@@ -461,14 +921,15 @@ fn a_twisted_box_exports_whole_at_the_origin_and_after_a_move() {
 }
 
 #[test]
-fn a_twisted_sphere_exports_and_counts_cavities_inside_the_window() {
+fn a_twisted_sphere_exports_and_counts_cavities_inside_and_across_the_window() {
     let s = Scratch::new("twist-sphere-export");
     let model = s.model(
         "sphere.ink",
         r#"(import "std")
         (body solid (shape (move (twist-z (sphere 300) 1) 100 0 0)))
         (body hollow (shape (move (twist-z (subtract (sphere 300) (sphere 100)) 1) 100 0 0)))
-        (body crossing (shape (move (twist-z (sphere 300) 1) 200.001 0 0)))"#,
+        (body crossing (shape (move (twist-z (sphere 300) 1) 200.001 0 0)))
+        (body far (shape (twist-z (sphere 1800) 1)))"#,
     );
     let b = s.ink(["bounds", &model, "--target", "solid"]).ok();
     assert!(b["targets"][0].get("unbounded").is_none(), "{b}");
@@ -483,9 +944,376 @@ fn a_twisted_sphere_exports_and_counts_cavities_inside_the_window() {
     let proof = &c["targets"][0]["proven"]["cavities"];
     assert!(proof["at_least"] == 1 && proof["at_most"] == 1, "{c}");
 
-    let bad = s.path("crossing.stl");
-    let err = s.ink(["mesh", &model, "--target", "crossing", "--res", "20", "--out", &bad]).err();
-    let why = err["error"]["message"].as_str().unwrap();
-    assert!(why.contains("crossing") && why.contains("not proven bounded") && why.contains("window"), "{err}");
-    assert!(!std::path::Path::new(&bad).exists());
+    // 0.001 mm past the window's face, and a ball 3.6 m across: each is whole.
+    let b = s.ink(["bounds", &model, "--target", "crossing"]).ok();
+    let (reach, cell) = (b["targets"][0]["max"][0].as_f64().unwrap(), b["targets"][0]["cell"].as_f64().unwrap());
+    assert!(b["targets"][0].get("unbounded").is_none() && (500.001..500.001 + 3.0 * cell).contains(&reach), "{b}");
+    for (body, res, r) in [("crossing", "20", 300f64), ("far", "100", 1800.0)] {
+        let out = s.path(&format!("{body}.stl"));
+        s.ink(["mesh", &model, "--target", body, "--res", res, "--out", &out]).ok();
+        let (triangles, bad_edges, volume) = stl_edges(&out);
+        let expected = 4.0 / 3.0 * std::f64::consts::PI * r.powi(3);
+        assert!(triangles > 0 && bad_edges == 0 && (volume - expected).abs() < 0.01 * expected, "{body}: {triangles}, {bad_edges}, {volume}");
+    }
+}
+
+#[test]
+fn mesh_refuses_accuracy_that_underflows_the_search_step() {
+    let d = ink_err(["mesh", &sphere(), "--accuracy", "5e-324", "--timeout", "1"]);
+    assert!(d["error"]["message"].as_str().is_some_and(|m| m.contains("--accuracy") && m.contains("too small")), "{d}");
+}
+
+#[test]
+fn mesh_warnings_report_each_shared_defect_once() {
+    let s = Scratch::new("mesh-shared");
+    let m = s.model(
+        "shared.ink",
+        r#"(import "std")
+        (body g (shape (min (box 10 10 10) (move (box 10 10 10) 10.2 0 0))))
+        (body face (shape (max (box 4 4 2) (move (box 4 4 2) 0 0 2))))
+        (assembly root (instance nw g) (instance a face) (instance ne g (at (move 30 0 0)))
+                       (instance b face (at (move 10 0 0))) (instance sw g (at (move 0 30 0))) (instance se g (at (move 30 30 0))))"#,
+    );
+    let d = ink(["mesh", &m, "--res", "0.5", "-o", &s.path("shared.stl")]);
+    assert_eq!(d["instances"], 6);
+    assert_eq!(d["distinct_meshes"], 2);
+    let w = d["warnings"].as_array().unwrap();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].as_str().unwrap().starts_with("'root/nw' (+ 3 more instances)") && w[0].as_str().unwrap().contains("hold a gap"), "{w:?}");
+    assert!(w[1].as_str().unwrap().starts_with("'root/a' (+ 1 more instance)") && w[1].as_str().unwrap().contains("no triangles"), "{w:?}");
+}
+
+#[test]
+fn mesh_warning_does_not_advise_looping_smaller_res_on_seams_or_sharp_corners() {
+    let s = Scratch::new("mesh-warning-advice");
+
+    // Genuine thin gap: at coarse res, warns to use a smaller --res; at finer res, resolves cleanly.
+    let gap = s.model("gap.ink", "(import \"std\")\n(body g (shape (min (box 10 10 10) (move (box 10 10 10) 10.2 0 0))))\n");
+    let coarse = s.ink(["mesh", &gap, "--res", "0.5", "--out", &s.path("gap_coarse.stl")]).ok();
+    assert!(
+        coarse["warnings"][0].as_str().is_some_and(|w| w.contains("hold a gap thinner than res") && w.contains("use a smaller --res")),
+        "genuine thin gap should advise a smaller --res: {}",
+        pretty(&coarse)
+    );
+    let fine = s.ink(["mesh", &gap, "--res", "0.05", "--out", &s.path("gap_fine.stl")]).ok();
+    assert!(fine.get("warnings").is_none() && fine["objects"][0]["unresolved"]["cells"] == 0, "thin gap resolves at finer res: {}", pretty(&fine));
+
+    // Select seam: stays flagged across resolutions, must NOT advise looping with smaller --res.
+    let seam = s.model("seam.ink", "(import \"std\")\n(body stepf (shape (select (- (len3 x y z) 10) -1 1)))\n");
+    for res in ["1.0", "0.5"] {
+        let d = s.ink(["mesh", &seam, "--res", res, "--out", &s.path(&format!("seam_{res}.stl"))]).ok();
+        let w = d["warnings"][0].as_str().unwrap_or("");
+        assert!(
+            d["objects"][0]["unresolved"]["seams_at_least"].as_u64().unwrap_or(0) > 0
+                && w.contains("a smaller --res will not clear seam cells")
+                && !w.contains("use a smaller --res")
+                && !w.contains("a smaller --res searches finer"),
+            "seam at res {res}: {}",
+            pretty(&d)
+        );
+    }
+
+    // Sharp concave CSG corner: stays flagged on the drawn surface at both resolutions, must NOT emit looping --res advice.
+    let corner = s.model("corner.ink", "(import \"std\")\n(body fin (shape (min (box 20 20 4) (move (box 0.3 10 10) 0 0 5))))\n");
+    for res in ["1.0", "0.5"] {
+        let d = s.ink(["mesh", &corner, "--res", res, "--out", &s.path(&format!("corner_{res}.stl"))]).ok();
+        let w = d["warnings"][0].as_str().unwrap_or("");
+        assert!(
+            d["objects"][0]["unresolved"]["away"] == 0
+                && w.contains("sharp corners and apexes stay flagged at any --res")
+                && !w.contains("use a smaller --res")
+                && !w.contains("a smaller --res searches finer"),
+            "sharp corner at res {res}: {}",
+            pretty(&d)
+        );
+    }
+}
+
+#[test]
+fn dock_tip_stl_counts_the_edges_of_the_written_triangles() {
+    let s = Scratch::new("dock-tip");
+    let dock = r#"(import "std")
+(param tilt 65)
+(param throat 14.6)
+(param span 44)
+(param gap 22)
+(param rise 40)
+(def a (deg->rad tilt))
+(def c (cos a))
+(def s (sin a))
+(fn pt (u n r) (vec (- (* u c) (* n s)) (+ rise (* u s) (* n c)) 0 r))
+(def outline (polygon (vec
+ (vec -20 0 0 0) (vec 74 0 0 0) (pt 90 -6 2) (pt 90 0 1.5)
+ (pt 0 0 0) (pt 0 throat 0) (pt 5 throat 1.4)
+ (pt 5 (+ throat 4.4) 1.6) (pt -5 (+ throat 4.4) 2)
+ (vec -20 32 0 2))))
+(def window (polygon (vec
+ (pt (/ (+ (- 5 rise) (* 5 c)) s) -5 4) (vec 67 5 0 4) (vec 38 109.4 0 0))))
+(def profile (subtract outline window))
+(def half-span (/ span 2))
+(def half-gap (/ gap 2))
+(def cradle (min
+ (extrude-x profile (neg half-span) (neg half-gap))
+ (extrude-x profile half-gap half-span)
+ (move (box (+ gap 4) 12 5) 0 59 2.5)))
+(body print (shape (move cradle half-span 20 0)))"#;
+    for tip in ["109.4", "109.43"] {
+        let model = s.model("dock.ink", &dock.replace("109.4 ", &format!("{tip} ")));
+        for res in ["0.2", "0.1"] {
+            let path = s.path("dock.stl");
+            let d = ink(["mesh", &model, "--res", res, "-o", &path]);
+            let (count, bad, _) = stl_edges(&path);
+            let tris = ink::grid::read_stl(&std::fs::read(&path).unwrap()).unwrap();
+            let collapsed = tris.iter().filter(|[a, b, c]| a == b || a == c || b == c).count();
+            assert_eq!((collapsed, bad), (0, 0), "tip {tip}, res {res}");
+            assert!(count > 0 && d["objects"][0]["triangles"] == count);
+            for r in [&d, &d["objects"][0]] {
+                assert!(r["watertight"] == true && r["nonmanifold_edges"] == 0 && r["boundary_edges"] == 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn coincident_instances_share_edges_only_in_the_combined_stl() {
+    let s = Scratch::new("shared-edges");
+    let model = s.model("pair.ink", r#"(import "std") (body b (shape (box 2 3 4))) (assembly root (instance a b) (instance b b))"#);
+    let path = s.path("pair.stl");
+    let d = ink(["mesh", &model, "--res", "0.5", "-o", &path]);
+    let (_, bad, _) = stl_edges(&path);
+    assert!(bad > 0 && d["nonmanifold_edges"] == bad && d["watertight"] == false);
+    assert!(d["objects"].as_array().unwrap().iter().all(|o| o["watertight"] == true));
+    let written = std::fs::read(&path).unwrap();
+    let e = ink_err(["mesh", &model, "--strict", "--res", "0.5", "-o", &path]);
+    // The refusal names a placement and an edge the two share, on the box they both fill.
+    let message = e["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("No files written") && message.contains("combined STL is not watertight across placements: 'root/a' shares an edge with another placement at ["),
+        "{message}"
+    );
+    let p = located(message, "'root/a' shares");
+    assert!(p[0].abs() <= 1.0 && p[1].abs() <= 1.5 && p[2].abs() <= 2.0 && (p[0].abs() == 1.0 || p[1].abs() == 1.5 || p[2].abs() == 2.0), "{p:?} is on the box: {message}");
+    assert!(std::fs::read(&path).unwrap() == written && std::fs::read_dir(&s).unwrap().count() == 2, "the earlier STL is left as it was, with nothing beside it");
+}
+
+/// The point a refusal gives after `after` in `message`.
+fn located(message: &str, after: &str) -> [f64; 3] {
+    let rest = &message[message.find(after).unwrap_or_else(|| panic!("no {after} in {message}"))..];
+    let open = rest.find("at [").unwrap_or_else(|| panic!("no place after {after} in {message}")) + 4;
+    let p: Vec<f64> = rest[open..open + rest[open..].find(']').unwrap()].split(", ").map(|x| x.parse().unwrap()).collect();
+    p.try_into().unwrap()
+}
+
+/// Every way of asking for `model` strictly is refused with `check`'s message, replaces no file
+/// and leaves nothing beside the model and the file that was there.
+fn refused_whole(s: &Scratch, model: &str, res: &str, check: impl Fn(&str)) {
+    let (stl, tmf) = (s.path("part.stl"), s.path("part.3mf"));
+    let previous = b"existing STL";
+    std::fs::write(&stl, previous).unwrap();
+    let before = std::fs::read_dir(s).unwrap().count();
+    for outputs in [vec!["-o", &stl], vec!["-o", &tmf], vec!["-o", &tmf, "-o", &stl], vec!["-o", &stl, "-o", &tmf]] {
+        let d = ink_err(["mesh", model, "--res", res, "--strict"].into_iter().chain(outputs.iter().copied()));
+        let message = d["error"]["message"].as_str().unwrap();
+        assert!(message.contains("--strict refused") && message.contains("No files written"), "{message}");
+        check(message);
+        assert_eq!(std::fs::read(&stl).unwrap(), previous, "{outputs:?} replaced the STL");
+        assert!(!s.join("part.3mf").exists(), "{outputs:?} wrote a 3MF");
+        assert_eq!(std::fs::read_dir(s).unwrap().count(), before, "{outputs:?} left a file behind");
+    }
+    std::fs::remove_file(&stl).unwrap();
+}
+
+#[test]
+fn a_strict_refusal_locates_the_loss_on_a_mirrored_instance_and_a_clean_mirror_is_wound_outward() {
+    let s = Scratch::new("strict-mirror");
+    // A fin 0.3 mm thick from x = 0.2 to 0.5, up to z = 10: left out at res 1.
+    let fins = s.model(
+        "fins.ink",
+        r#"(import "std")
+        (body fin (shape (min (box 20 20 4) (move (box 0.3 10 10) 0.35 0 5))))
+        (assembly root (instance left fin (at (move 30 0 0))) (instance right fin (at (mirror-x) (move -30 0 0))))"#,
+    );
+    refused_whole(&s, &fins, "1", |message| {
+        for (who, sign) in [("'root/left'", 1.0), ("'root/right'", -1.0)] {
+            let p = located(message, who);
+            // Where the placement puts the fin: mirrored, it is on the other side of its plate.
+            assert!((30.2..=30.5).contains(&(sign * p[0])) && p[1].abs() <= 5.0 && (2.0..=10.0).contains(&p[2]), "{who} at {p:?}: {message}");
+        }
+        assert!(message.contains("mesh omits material in") && message.contains("across at the thinnest") && message.contains("a smaller --res draws it: --res 0.15"), "{message}");
+    });
+
+    let block = s.model("block.ink", "(import \"std\")\n(body b (shape (move (box 4 6 8) 10 0 0)))\n(assembly root (instance a b) (instance m b (at (mirror-x))))\n");
+    let (tmf, stl) = (s.path("block.3mf"), s.path("block.stl"));
+    let d = ink(["mesh", &block, "--res", "1", "--strict", "-o", &tmf, "-o", &stl]);
+    for (i, path) in [&tmf, &stl].into_iter().enumerate() {
+        let tris = file_triangles(path);
+        let (shells, euler, volume) = solid(path, &tris);
+        // A mirrored copy wound inward would take its volume away: the two would sum to nothing.
+        assert!(shells == 2 && euler == 4 && (volume - 2.0 * 4.0 * 6.0 * 8.0).abs() < 2.0, "{path}: {shells} shells, volume {volume}");
+        for side in [-1.0, 1.0] {
+            let half: Vec<_> = tris.iter().filter(|t| t[0][0] * side > 0.0).copied().collect();
+            let (_, _, volume) = solid(path, &half);
+            assert!((volume - 192.0).abs() < 1.0, "{path}: the copy at x {side} encloses {volume}");
+        }
+        assert!(d["outputs"][i]["watertight"] == true, "{}", pretty(&d));
+    }
+}
+
+#[test]
+fn a_painted_part_is_closed_at_its_seam_in_a_strict_3mf_and_refused_whole_when_it_loses_material() {
+    let s = Scratch::new("strict-paint");
+    let paint = "(attr color (select (- z 5.3) (vec 1 0 0) (vec 0 0 1)))";
+    let clean = s.model("clean.ink", &format!("(import \"std\")\n(body b (shape (move (box 20 20 10) 0 0 5)) {paint})\n"));
+    let (tmf, stl) = (s.path("clean.3mf"), s.path("clean.stl"));
+    let d = ink(["mesh", &clean, "--res", "1", "--strict", "-o", &tmf, "-o", &stl]);
+    for path in [&tmf, &stl] {
+        let (shells, euler, volume) = solid(path, &file_triangles(path));
+        assert!(shells == 1 && euler == 2 && (volume - 4000.0).abs() < 1.0, "{path}: {shells} shells, Euler {euler}, volume {volume}");
+    }
+    // The seam cuts the 3MF's triangles only: it holds both colours and more triangles than the STL.
+    let files = super::zip::entries(&std::fs::read(&tmf).unwrap());
+    let model = std::str::from_utf8(&files.iter().find(|(n, _)| n == "3D/3dmodel.model").unwrap().1).unwrap();
+    let colours: std::collections::HashSet<&str> = tags(model, "m:color").iter().map(|c| c["color"]).collect();
+    assert!(colours.contains("#FF0000") && colours.contains("#0000FF"), "{colours:?}");
+    assert!(num(&d["outputs"][0]["objects"][0]["triangles"]) > num(&d["outputs"][1]["objects"][0]["triangles"]), "{}", pretty(&d));
+
+    let fin = s.model("fin.ink", &format!("(import \"std\")\n(body fin (shape (min (box 20 20 4) (move (box 0.3 10 10) 0.35 0 5))) {paint})\n"));
+    refused_whole(&s, &fin, "1", |message| {
+        let p = located(message, "'fin'");
+        assert!((0.2..=0.5).contains(&p[0]) && p[1].abs() <= 5.0 && (2.0..=10.0).contains(&p[2]), "{p:?}: {message}");
+        assert!(message.contains("'fin': mesh omits material in") && message.contains("0.3"), "{message}");
+    });
+}
+
+#[test]
+fn a_strict_refusal_of_a_tip_that_tapers_to_nothing_says_where_and_does_not_send_one_after_a_finer_mesh() {
+    let s = Scratch::new("strict-tip");
+    // A cone from 0.3 mm across down to a point at z = 12, on a plate.
+    let model = s.model("tip.ink", "(import \"std\")\n(body b (shape (min (box 20 20 4) (cone-z 0.3 0 2 12))))\n");
+    refused_whole(&s, &model, "1", |message| {
+        let p = located(message, "'b': mesh omits material in");
+        assert!(p[0].abs() < 0.5 && p[1].abs() < 0.5 && (10.0..=12.0).contains(&p[2]), "the tip is near [0, 0, 12], not {p:?}: {message}");
+        assert!(
+            message.contains("across at the thinnest")
+                && message.contains("it tapers away there")
+                && message.contains("left out at any --res")
+                && message.contains("Truncate or thicken it"),
+            "{message}"
+        );
+        assert!(!message.contains("smaller --res"), "a finer mesh finds a taper thinner still: {message}");
+    });
+    // Without --strict the file is written and the loss is still said.
+    let d = ink(["mesh", &model, "--res", "1", "-o", &s.path("tip.3mf")]);
+    assert!(d["watertight"] == true && num(&d["objects"][0]["unresolved"]["material"]) > 0.0 && d["warnings"].is_array(), "{}", pretty(&d));
+}
+
+/// The placed triangles a reader of a 3MF or binary STL gets, from the file's own text or bytes.
+fn file_triangles(path: &str) -> Vec<[[f64; 3]; 3]> {
+    let bytes = std::fs::read(path).unwrap();
+    if path.ends_with(".stl") {
+        return ink::grid::read_stl(&bytes).unwrap();
+    }
+    let files = super::zip::entries(&bytes);
+    let model = std::str::from_utf8(&files.iter().find(|(n, _)| n == "3D/3dmodel.model").unwrap().1).unwrap();
+    let objects: HashMap<&str, Vec<[[f64; 3]; 3]>> = bodies(model, "object")
+        .into_iter()
+        .map(|(tag, body)| {
+            let verts: Vec<[f64; 3]> = tags(body, "vertex").iter().map(|v| ["x", "y", "z"].map(|k| v[k].parse().unwrap())).collect();
+            (tags(tag, "object")[0]["id"], tags(body, "triangle").iter().map(|t| ["v1", "v2", "v3"].map(|k| verts[t[k].parse::<usize>().unwrap()])).collect())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for item in tags(model, "item") {
+        // Twelve numbers, row vectors: [x y z 1] M.
+        let m: Vec<f64> = item.get("transform").map_or(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], |t| t.split(' ').map(|x| x.parse().unwrap()).collect());
+        let place = |p: [f64; 3]| std::array::from_fn(|k| p[0] * m[k] + p[1] * m[3 + k] + p[2] * m[6 + k] + m[9 + k]);
+        let turned = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]) < 0.0;
+        out.extend(objects[item["objectid"]].iter().map(|t| {
+            let [a, b, c] = t.map(place);
+            // A reader turns the triangles of a mirrored item over.
+            if turned { [a, c, b] } else { [a, b, c] }
+        }));
+    }
+    out
+}
+
+/// Shells, Euler characteristic and enclosed volume of triangles joined where their coordinates
+/// are equal. Panics unless every vertex is finite, every triangle has area and every edge is
+/// used once in each direction.
+fn solid(what: &str, tris: &[[[f64; 3]; 3]]) -> (usize, i64, f64) {
+    let mut ids: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut edges: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut parent: Vec<usize> = Vec::new();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut volume = 0.0;
+    for (i, t) in tris.iter().enumerate() {
+        assert!(t.iter().flatten().all(|x| x.is_finite()), "{what}: triangle {i} is not finite: {t:?}");
+        let (u, v) = (std::array::from_fn::<f64, 3, _>(|k| t[1][k] - t[0][k]), std::array::from_fn::<f64, 3, _>(|k| t[2][k] - t[0][k]));
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        assert!(n.iter().map(|x| x * x).sum::<f64>() > 0.0, "{what}: triangle {i} has no area: {t:?}");
+        volume += (t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0]) + t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0])) / 6.0;
+        let id = t.map(|p| {
+            let next = ids.len();
+            let id = *ids.entry(p.map(|x| (x + 0.0).to_bits())).or_insert(next);
+            if id == parent.len() {
+                parent.push(id);
+            }
+            id
+        });
+        for k in 0..3 {
+            *edges.entry((id[k], id[(k + 1) % 3])).or_default() += 1;
+            let (a, b) = (find(&mut parent, id[0]), find(&mut parent, id[k]));
+            parent[b] = a;
+        }
+    }
+    for (&(a, b), &n) in &edges {
+        assert!(n == 1 && edges.get(&(b, a)) == Some(&1), "{what}: an edge is used {n} times one way and {:?} the other", edges.get(&(b, a)));
+    }
+    let shells = (0..parent.len()).filter(|&v| find(&mut parent, v) == v).count();
+    (shells, ids.len() as i64 - edges.len() as i64 / 2 + tris.len() as i64, volume)
+}
+
+/// A plate with one horizontal bore whose axis lies on the 0.125 mm mesh: the mesher gives one
+/// position two vertices there. The strict 3MF once held the two triangles of no area between
+/// them (562 triangles on 281 vertices at 280 positions) while the STL of the same call was clean.
+#[test]
+fn a_strict_3mf_and_stl_of_one_call_hold_the_same_closed_bored_plate() {
+    let s = Scratch::new("coupon");
+    let exact = 16.0 * 2.4 * 16.0 - PI * 9.0 * 2.4;
+    for (name, centre, removed) in [("coupon", "8 8", 2), ("shift", "8.03 8.03", 0)] {
+        let model = s.model(&format!("{name}.ink"), &format!("(import \"std\")\n(body root (shape (subtract (box-bounds 0 16 0 2.4 0 16) (rod-y 3 -1 4 {centre}))))\n"));
+        let (tmf, stl) = (s.path(&format!("{name}.3mf")), s.path(&format!("{name}.stl")));
+        let d = ink(["mesh", &model, "--res", "0.125", "--strict", "--out", &tmf, "--out", &stl]);
+        let mut counts = Vec::new();
+        for (i, path) in [&tmf, &stl].into_iter().enumerate() {
+            let report = &d["outputs"][i];
+            let tris = file_triangles(path);
+            let (shells, euler, volume) = solid(&format!("{name} {path}"), &tris);
+            assert_eq!((shells, euler), (1, 0), "{path}: one closed shell with its bore");
+            assert!((volume - exact).abs() < 0.01 * exact, "{path}: volume {volume}, the plate less its bore is {exact}");
+            let o = &report["objects"][0];
+            assert!(report["watertight"] == true && o["watertight"] == true && o["shells"] == 1 && o["triangles"] == tris.len(), "{path}: {}", pretty(report));
+            assert!((num(&o["mesh_volume"]) - volume).abs() < 1e-3, "{path}: the answer's volume is the file's");
+            counts.push(tris.len());
+        }
+        let o = &d["outputs"][0]["objects"][0];
+        assert_eq!(counts[0], counts[1], "{name}: the two files hold the same triangles");
+        assert_eq!(o.get("collapsed_triangles_removed").map_or(0, |n| n.as_u64().unwrap()), removed, "{name}: {}", pretty(o));
+        if removed == 0 {
+            assert_eq!(counts, [528, 528], "the control, which needs no repair, is written as it was");
+        } else {
+            assert_eq!(counts, [560, 560], "the two triangles of no area are gone from the 3MF, as from the STL");
+            let files = super::zip::entries(&std::fs::read(&tmf).unwrap());
+            let model = std::str::from_utf8(&files.iter().find(|(n, _)| n == "3D/3dmodel.model").unwrap().1).unwrap();
+            let vertices = tags(model, "vertex");
+            let positions: std::collections::HashSet<[&str; 3]> = vertices.iter().map(|v| ["x", "y", "z"].map(|k| v[k])).collect();
+            assert!(vertices.len() == 280 && positions.len() == 280 && o["vertices"] == 280, "a vertex for each position: {} for {}", vertices.len(), positions.len());
+        }
+    }
 }

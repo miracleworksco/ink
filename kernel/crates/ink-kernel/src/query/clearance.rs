@@ -5,7 +5,7 @@ use super::ray::{Side, crossing};
 use crate::scope::{self, At};
 use crate::search;
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_interval_scope, eval_point, eval_points};
+use ink_core::eval::{Ctx, eval_grad, eval_interval, eval_interval_scope, eval_point, eval_points};
 use ink_core::interval::I;
 use ink_core::sign::inside;
 use ink_core::tape::{BOTH, Tape};
@@ -21,7 +21,7 @@ pub fn distance_up(p: V3, q: V3) -> f64 {
 
 pub fn to_surface(tape: &Tape, ctx: &Ctx, mut p: V3, tol: f64) -> Option<V3> {
     for _ in 0..30 {
-        let g = eval_grads(tape, ctx, &[p])[0];
+        let g = eval_grad(tape, ctx, p);
         let n2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
         if g[0] == 0.0 {
             return Some(p);
@@ -71,7 +71,7 @@ pub fn inside_pair(ta: &Arc<Tape>, tb: &Arc<Tape>, ctx: &Ctx, ab: (V3, V3), bb: 
 }
 
 fn slide(t: &Tape, ctx: &Ctx, p: V3, x: V3, scale: f64) -> V3 {
-    let g = eval_grads(t, ctx, &[p])[0];
+    let g = eval_grad(t, ctx, p);
     let n2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
     if !(n2 > 0.0 && n2.is_finite()) {
         return p;
@@ -118,6 +118,22 @@ fn slope_share(g: &ink_core::interval::G, l: f64, k: usize) -> f64 {
         1.0
     } else {
         m / l
+    }
+}
+
+/// A box crossing a bore axis can give sqrt an infinite rate in every angle.
+/// Halving the angles can leave the axis in both children. For split order
+/// alone, estimate such inputs' effect by the field's half-range over the
+/// scope at the spatial centre. Proofs still use the whole box and scope.
+fn rank_unbounded(blur: &mut [(ink_core::graph::Var, f64)], centre: impl FnOnce() -> I) {
+    if blur.iter().any(|&(_, x)| x == f64::INFINITY) {
+        let v = centre();
+        let spread = (0.5 * v.hi - 0.5 * v.lo).next_up();
+        for (_, x) in blur {
+            if *x == f64::INFINITY {
+                *x = spread;
+            }
+        }
     }
 }
 
@@ -176,7 +192,7 @@ impl Flat {
             return None;
         }
         let depths = still.map(|s| if s { SPAN_DEPTH } else { 0 });
-        let gap2 = match (contract_to(&ta, ctx, grown, depths), contract_to(&tb, ctx, bx, depths)) {
+        let gap2 = match (contract_to(&ta, ctx, grown, depths, false), contract_to(&tb, ctx, bx, depths, false)) {
             (Some(na), Some(nb)) => (0..3).filter(|&k| still[k]).fold(0.0, |sum: f64, k| {
                 let g = (nb[k].lo - na[k].hi).max(na[k].lo - nb[k].hi).next_down();
                 if g > 0.0 { (sum + (g * g).next_down()).next_down() } else { sum }
@@ -242,12 +258,14 @@ impl search::Question for Clear<'_> {
 
 impl Clear<'_> {
     fn near(&self, bx: [I; 3], ctx: &Ctx, d: f64, sa: &Arc<Tape>, sb: &Arc<Tape>) -> Option<(Arc<Tape>, Arc<Tape>)> {
+        // Where faces meet and cancel the field is 0 on their plane, and no box across it bounds above 0.
+        let none = |t: &Tape, b: [I; 3], r: I| r.none_inside() || (!r.all_inside() && ink_core::sign::none_inside_where_faces_meet(t, ctx, b));
         let mut chb = vec![BOTH; sb.len()];
-        if eval_interval(sb, ctx, bx, Some(&mut chb)).none_inside() {
+        if none(sb, bx, eval_interval(sb, ctx, bx, Some(&mut chb))) {
             return None;
         }
-        let mut cha = vec![BOTH; sa.len()];
-        if eval_interval(sa, ctx, grow_box(bx, d), Some(&mut cha)).none_inside() {
+        let (mut cha, grown) = (vec![BOTH; sa.len()], grow_box(bx, d));
+        if none(sa, grown, eval_interval(sa, ctx, grown, Some(&mut cha))) {
             return None;
         }
         Some((sa.narrowed(&cha), sb.narrowed(&chb)))
@@ -276,7 +294,8 @@ impl Clear<'_> {
 
         let ga = ink_core::eval::eval_interval_grad(&sa, ctx, grown);
         let la = lipschitz(&ga);
-        let ac = eval_interval_scope(&sa, ctx, c.map(I::point), None).lo;
+        let centre_a = eval_interval_scope(&sa, ctx, c.map(I::point), None);
+        let ac = centre_a.lo;
         let alo = eval_interval(&sa, ctx, bx, None).lo;
         if la.is_finite() && ac > 0.0 && (d > 0.0 && alo >= mul_up(d, la) || ac >= mul_up(la, add_up(r, d))) {
             return Settled;
@@ -289,12 +308,14 @@ impl Clear<'_> {
         ps.extend(scope::splittable(&sb, ctx, scope::PARAM_SPLITS));
         let ts = scope::spans_t(&sa, ctx) || scope::spans_t(&sb, ctx);
         if !ps.is_empty() || ts {
-            let (ra, blur_a) = ink_core::eval::eval_interval_scope_blur(&sa, ctx, grown, None);
-            let (rb, blur_b) = ink_core::eval::eval_interval_scope_blur(&sb, ctx, bx, None);
+            let (ra, mut blur_a) = ink_core::eval::eval_interval_scope_blur(&sa, ctx, grown, None);
+            let (rb, mut blur_b) = ink_core::eval::eval_interval_scope_blur(&sb, ctx, bx, None);
             if ra.none_inside() || rb.none_inside() {
                 return Settled;
             }
             let lb = lipschitz(&ink_core::eval::eval_interval_grad(&sb, ctx, bx));
+            rank_unbounded(&mut blur_a, || centre_a);
+            rank_unbounded(&mut blur_b, || eval_interval_scope(&sb, ctx, c.map(I::point), None));
             let (shares, tb) = scope_shares(ctx, &[(&blur_a, la), (&blur_b, lb)]);
             ps.sort_unstable();
             ps.dedup();
@@ -321,7 +342,7 @@ impl Clear<'_> {
     fn walk(&self, sa: &Arc<Tape>, ctx: &Ctx, q: V3) -> Option<Near> {
         let mut p = q;
         for _ in 0..12 {
-            let g = ink_core::eval::eval_grads(sa, ctx, &[p])[0];
+            let g = ink_core::eval::eval_grad(sa, ctx, p);
             if inside(g[0]) {
                 return self.confirmed(ctx, q, p);
             }
@@ -348,7 +369,7 @@ impl Clear<'_> {
         }
         let room = 0.25 * (self.d - gap);
         let deeper = |t: &Tape, x: V3| {
-            let g = eval_grads(t, ctx, &[x])[0];
+            let g = eval_grad(t, ctx, x);
             let n = (g[1] * g[1] + g[2] * g[2] + g[3] * g[3]).sqrt();
             [x[0] - room * g[1] / n, x[1] - room * g[2] / n, x[2] - room * g[3] / n]
         };
@@ -400,6 +421,102 @@ fn clear_for<'a>(w: &'a Way, a: &'a Arc<Tape>, d: f64) -> Clear<'a> {
     Clear { a, b: &w.covered, d, region: std::array::from_fn(|k| I::new(w.lo[k], w.hi[k])), scale: max_extent(w.lo, w.hi).min(f64::MAX) }
 }
 
+/// Both of the way's tapes split into a profile and a slab along the same tilted axis, and the
+/// slabs stay strictly `d` apart over the box. The `extrusions` detector reuses
+/// `feature::tilted`'s rational/interval certification, so the axis and the slab bounds are proven
+/// sound; here we bound the second extrusion's projection onto the first axis with outward
+/// interval arithmetic (taking A's axis as a sign-matched surrogate for B's and charging the
+/// mismatch to a Cauchy–Schwarz projection-error term over the whole `d`-grown box), then divide
+/// by a certified upper bound on `||u_a||` to turn the projection gap into a Euclidean distance.
+fn tilted_slabs_apart(way: &Way, ctx: &Ctx, d: f64) -> bool {
+    use ink_core::interval::{add_dir, add_o, add_up, div_o, mul_o, mul_up, sqrt_up, sub_o, sum_up};
+    let (lo, hi) = (way.lo, way.hi);
+    let ext = max_extent(lo, hi);
+    if !(ext.is_finite() && ext > 0.0 && d.is_finite() && d > 0.0) {
+        return false;
+    }
+    // `grown` can hold material up to distance `d` outside `way_box`; certifying it there misses
+    // any axial band that lies just outside. `grown_box` expands `way_box` outward by `d` on
+    // every axis. `covered` stays over `way_box`.
+    let sub_down = |a: f64, b: f64| add_dir(a, -b, false);
+    let grown_lo: V3 = std::array::from_fn(|k| sub_down(lo[k], d));
+    let grown_hi: V3 = std::array::from_fn(|k| add_up(hi[k], d));
+    if !grown_lo.iter().chain(grown_hi.iter()).all(|x| x.is_finite()) {
+        return false;
+    }
+    let h = (ext / 48.0).max(ext * 1e-12);
+    let diag = add_up(ink_core::interval::norm(std::array::from_fn(|k| (hi[k] - lo[k]).next_up())), mul_up(4.0, h));
+    let entry_reach = (1e-3 * h).max(f64::MIN_POSITIVE);
+    let eps = 0.05 * h;
+    let tol = crate::feature::surface_tolerance(ext);
+    let certify =
+        |span: &Tape, frame: &crate::feature::Frame, line: [f64; 2], s: I, lean: f64| crate::feature::certify_span(span, ctx, frame, line, s, h, tol, entry_reach, eps, lean);
+    let slack = 0.25 * entry_reach;
+    let found_a = crate::feature::extrusions(&way.grown, ctx, (grown_lo, grown_hi), h, diag, slack, certify);
+    if found_a.is_empty() {
+        return false;
+    }
+    let found_b = crate::feature::extrusions(&way.covered, ctx, (lo, hi), h, diag, slack, certify);
+    if found_b.is_empty() {
+        return false;
+    }
+    let grown_box: [I; 3] = std::array::from_fn(|k| I::new(grown_lo[k], grown_hi[k]));
+    for (frame_a, _, cert_a) in &found_a {
+        let u_a = frame_a.e[2];
+        // `unit` rounds to nearest, so `||u_a||` may differ from 1 by a few ULPs. Outward bound
+        // it; refuse at zero or non-finite length.
+        let norm_a_hi = sqrt_up(sum_up(u_a.iter().map(|&c| mul_up(c, c))));
+        if !(norm_a_hi.is_finite() && norm_a_hi > 0.0) {
+            continue;
+        }
+        let (za_lo, za_hi) = (cert_a.outer_lo, cert_a.outer_hi);
+        for (frame_b, _, cert_b) in &found_b {
+            let u_b = frame_b.e[2];
+            let (zb_lo, zb_hi) = (cert_b.outer_lo, cert_b.outer_hi);
+            for s in [1.0f64, -1.0] {
+                // `delta = u_a - s * u_b` as an interval vector via outward arithmetic; `delta`
+                // is near zero when the two extrusions truly share an axis (identical axes give
+                // all-zero components).
+                let delta: [I; 3] = std::array::from_fn(|k| sub_o(I::point(u_a[k]), I::point(s * u_b[k])));
+                // `delta · p` over every point `p` in `grown_box`. `p_a` lies in `grown_box`
+                // (grown can reach `d` past `way_box`) and `p_b` lies in `way_box ⊆ grown_box`,
+                // so this interval upper-bounds the projection mismatch for both points.
+                let delta_iv = (0..3).fold(I::point(0.0), |acc, k| add_o(acc, mul_o(delta[k], grown_box[k])));
+                if !(delta_iv.lo.is_finite() && delta_iv.hi.is_finite()) {
+                    continue;
+                }
+                let proj_err = delta_iv.lo.abs().max(delta_iv.hi.abs());
+                if !proj_err.is_finite() {
+                    continue;
+                }
+                // B's certified outer brackets live in `u_b`-coord; sign-matched they sit in
+                // `[s_b_lo, s_b_hi]` in `s * u_b`-coord. `u_a · p_b = s * u_b · p_b + delta · p_b`,
+                // so `u_a · p_b ∈ [s_b_lo - proj_err, s_b_hi + proj_err]` outward.
+                let (s_b_lo, s_b_hi) = if s > 0.0 { (zb_lo, zb_hi) } else { (-zb_hi, -zb_lo) };
+                let b_lo_in_ua = sub_down(s_b_lo, proj_err);
+                let b_hi_in_ua = add_up(s_b_hi, proj_err);
+                // A's certified outer brackets in `u_a`-coord: `u_a · p_a ∈ [za_lo, za_hi]`. The
+                // gap along `u_a` is the larger of the two one-sided gaps (either B above A or
+                // A above B), each rounded down so the lower bound is sound.
+                let gap_above = sub_down(b_lo_in_ua, za_hi);
+                let gap_below = sub_down(za_lo, b_hi_in_ua);
+                let gap_lo = gap_above.max(gap_below);
+                if !(gap_lo.is_finite() && gap_lo > 0.0) {
+                    continue;
+                }
+                // Cauchy–Schwarz: `||p_a - p_b|| >= |u_a · (p_a - p_b)| / ||u_a||`. Dividing a
+                // positive numerator by its upper bound denominator and taking `.lo` rounds the
+                // Euclidean lower bound down. Refuse non-finite or non-positive results.
+                let dist_lo = div_o(I::point(gap_lo), I::point(norm_a_hi)).lo;
+                if dist_lo.is_finite() && dist_lo >= d {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn start_searches(ways: &[Way], ctx: &Arc<Ctx>, d: f64, finest: f64) -> (Vec<Arc<Tape>>, Vec<search::Search<Pair, Near>>) {
     let near: Vec<Arc<Tape>> = ways.iter().map(|w| focus(&w.grown, ctx, w.lo.map(|x| (x - d).next_down()), w.hi.map(|x| (x + d).next_up()))).collect();
     let searches = ways
@@ -445,6 +562,13 @@ pub(super) fn best(ended: &[Option<search::Undecided>]) -> Option<(usize, search
 
 pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget: usize) -> (Verdict, Option<(V3, V3)>, f64, usize) {
     let ctx = Arc::new(in_span(ctx));
+    // A tilted extrusion each way splits into a slab and a profile; where the two shapes share an
+    // axis and their slabs along it do not overlap by d, no point of one is within d of the other.
+    for way in ways {
+        if tilted_slabs_apart(way, &ctx, d) {
+            return (Verdict::Proven, None, finest, 0);
+        }
+    }
     let (near, mut searches) = start_searches(ways, &ctx, d, finest);
     let mut ended: Vec<Option<search::Undecided>> = vec![None; ways.len()];
     for hunt in [false, true] {

@@ -46,13 +46,35 @@ impl ParamProvider for Effort {
         false
     }
 
+    fn feasibility(&self, params: &[f64], t: f64, _: Option<&[ink_lang::ProvidedParam]>) -> Result<Option<String>, Refused> {
+        if let Some(checks) = &self.shared.checks
+            && self.shared.model.get().is_none()
+        {
+            return self.shared.check(checks, self.actuator).map_or(Ok(None), Err);
+        }
+        self.refusal(params, t).map_or(Ok(None), Err)
+    }
+
+    fn missing_mass(&self, error: &ink_lang::InkError) -> Option<ink_lang::MissingMass> {
+        // Only annotate the refusal actually returned, including when a spring or load
+        // required the full model. Never build a model just to format a warning.
+        let full;
+        let check = if let Some(Ok((model, index))) = self.shared.model.get() {
+            full = model.effort_check(index[self.actuator]);
+            &full
+        } else {
+            &self.shared.checks.as_ref()?.get()?.as_ref().ok()?[self.actuator]
+        };
+        if check.refusal.as_ref()?.why == error.message { check.missing.clone() } else { None }
+    }
+
     fn refusal(&self, params: &[f64], t: f64) -> Option<Refused> {
         match self.shared.sprung(self.actuator) {
             Err(why) => Some(why),
             Ok(Sprung::Spring { .. }) => self.provide(&mut params.to_vec(), t).err(),
             Ok(Sprung::No) => match self.shared.model() {
                 Err(why) => Some(why),
-                Ok((model, index)) => model.missing_mass(index[self.actuator]).or_else(|| model.left_out(index[self.actuator])),
+                Ok((model, index)) => model.missing_effort_at(index[self.actuator], t).or_else(|| model.left_out(index[self.actuator])),
             },
         }
     }
@@ -121,7 +143,7 @@ impl ParamProvider for Effort {
         }
         Some(self.shared.model().and_then(|(m, index)| {
             let a = index[self.actuator];
-            if let Some(why) = m.missing_mass(a) {
+            if let Some(why) = m.missing_effort_at(a, span.0) {
                 return Err(why);
             }
             let mut s = match m.bounded(a) {
@@ -262,14 +284,14 @@ impl ParamProvider for Rmsing {
         match (model.span, self.shared.sprung(self.actuator)) {
             (None, _) | (_, Ok(Sprung::Spring { .. })) => self.provide(&mut params.to_vec(), t).err(),
             (_, Err(why)) => Some(why),
-            (Some(_), Ok(Sprung::No)) => model.missing_mass(index[self.actuator]).or_else(|| model.left_out(index[self.actuator])),
+            (Some(_), Ok(Sprung::No)) => model.missing_effort_at(index[self.actuator], t).or_else(|| model.left_out(index[self.actuator])),
         }
     }
 
     fn provide(&self, params: &mut [f64], _t: f64) -> Result<Option<String>, Refused> {
         let (model, index) = self.shared.model()?;
         let a = index[self.actuator];
-        if let Some(why) = model.missing_mass(a) {
+        if let Some(why) = model.missing_effort_at(a, _t) {
             return Err(why);
         }
         let span = model.span.ok_or_else(|| format!("an RMS effort is over the file's span: it declares no (t-span A B) ({RMS_USAGE})"))?;

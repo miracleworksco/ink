@@ -489,7 +489,7 @@ fn worked_out_in_full(m: &super::Model, t: f64, what: &str) -> (super::Moment, s
         assert_eq!(bits(a), bits(b), "{what} {t}: {name} {a:?} {b:?}");
     }
     for r in 0..m.reactions.len() {
-        assert_eq!(fast.mass_w[r].is_empty(), full.mass_w[r].is_empty(), "{what} {t}: reaction {r}");
+        assert_eq!(fast.mass_w.is_empty(r), full.mass_w.is_empty(r), "{what} {t}: reaction {r}");
         for frame in [&ident, &turned] {
             assert_eq!(bits(&fast.mass_reach(r, frame)), bits(&full.mass_reach(r, frame)), "{what} {t}: reaction {r}");
         }
@@ -506,7 +506,7 @@ fn a_still_bodys_measures_move_what_they_move_worked_out_in_full() {
         apart |= m.bodies.iter().any(|b| b.apart) && m.bodies.iter().any(|b| !b.apart);
         for t in [0.0, 0.25] {
             let (fast, full) = worked_out_in_full(&m, t, motion);
-            let count = |m: &super::Moment| m.mass_w.iter().map(Vec::len).sum::<usize>();
+            let count = |m: &super::Moment| m.mass_w.entries();
             assert!(count(&fast) < count(&full), "{motion} {t}: {} {}", count(&fast), count(&full));
             assert!(fast.unsolved.is_none(), "{motion} {t}: {:?}", fast.unsolved);
             assert!(fast.mass.iter().all(|x| *x > 0.0 && x.is_finite()), "{motion} {t}: {:?}", fast.mass);
@@ -606,4 +606,131 @@ fn an_eased_limit_eases_it_no_more() {
     assert_eq!(eased(I::point(f64::INFINITY), 0.5).1, f64::INFINITY);
     assert_eq!(eased(I::new(f64::INFINITY, f64::INFINITY), 0.5).0, f64::INFINITY);
     assert_eq!(eased(I::new(f64::NEG_INFINITY, f64::NEG_INFINITY), 0.5).1, f64::NEG_INFINITY);
+}
+
+// A benign model with no couplings must initialize `dead_point` to None and leave `coupling_refusals`
+// empty: the new field plumbs cleanly through both the unsolved and the normal Moment paths.
+#[test]
+fn the_preserved_dead_point_defaults_to_none_in_a_healthy_or_unsolved_moment() {
+    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+(body a (shape (box 10 10 10)) (attr density 1g/cm3))
+(assembly root (instance a a (at) (slide x (* 10 (/ t 1s)))))"#;
+    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    let d = ink_lang::Doc::load_str_in(&REG, src, "dp_default.ink", std::path::Path::new("."), &[]).unwrap();
+    let m = crate::build(&d.reloader().unwrap(), "root", [0.0, 0.0, -9.81], 0.0, &[], false).unwrap();
+    let moment = m.at_once(0.0);
+    assert!(moment.dead_point.is_none(), "healthy model must not report a dead point: {:?}", moment.dead_point);
+    assert!(moment.coupling.is_none(), "healthy model must not report a coupling refusal: {:?}", moment.coupling);
+    assert!(moment.coupling_refusals.is_empty() || moment.coupling_refusals.iter().all(Option::is_none));
+}
+
+const LINKS: &str = r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 1s)
+(fn pin (f) (lambda (fa fb sa sb) (relation pin (couple (vec (vec "link" (get f "origin") (get f "x")) (vec "link" (get f "origin") (get f "y"))) 0))))
+(fn pin-link (p q) (lambda (fa fb sa sb) (relation pin-link (couple (vec (vec "link" q (unit (- p q)))) 0))))
+(body cart (shape (box 10 10 10)) (attr density 1g/cm3))
+(body block (shape (box 10 10 10)) (attr density 1g/cm3))
+(body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
+(body small (shape (cylinder-z 10 6)) (attr density 2.7g/cm3))
+(body big (shape (cylinder-z 20 6)) (attr density 2.7g/cm3))
+(body tag (shape (box 1 1 1)))
+(body spring (shape (box 10 10 10)) (attr density 1g/cm3))
+(assembly motor (instance rotor rotor) (instance pulley small (at (move 0 0 40))))
+(assembly spindle (instance pulley big (at (move 0 0 40))))
+(assembly (sled (x 0))
+  (instance cart cart (at) (slide x x) (effort-limits -1e9N 1e9N))
+  (instance block block (at (move 50 0 0) (frame-of cart)) (slide y 0))
+  (relate cart block (pin-link (get (frame-of cart) "origin") (get (frame-of block) "origin"))))
+(assembly (drive (a 0))
+  (instance m motor (at (move 0 300 0)) (turn z a) (effort-limits -1e9N*mm 1e9N*mm))
+  (instance s spindle (at (move 100 300 0)) (turn z (* 0.5 a)))
+  (relate m/pulley s/pulley (belt-drive 10 20 50N 0.5 0.4)))
+(assembly held (instance post block) (instance tag tag (at (move 0 0 20))))
+(assembly hold
+  (instance base block (at (move 0 600 0)))
+  (instance h held (at (move 50 600 0)) (slide x 0))
+  (relate base h/post (pin-link (get (frame-of base) "origin") (get (frame-of h/post) "origin"))))
+(assembly (axis (c 0)) (instance b spring (at (move 0 -300 0)) (slide x c) (stiffness 100N/mm)))
+(def r 50) (def l 150)
+(body crank (shape (move (box 50 4 4) 25 0 0)) (attr density 1g/cm3) (frame pin (at (move 50 0 0))))
+(fn phi (x) (acos (/ (- (+ (* x x) (* r r)) (* l l)) (* 2 x r))))
+(assembly (ram (x 0))
+  (instance piston block (at (move 0 -600 0)) (slide x x) (effort-limits -1e9N 1e9N))
+  (instance crank crank (at (move 0 -600 0)) (turn z (rad->deg (phi x))))
+  (relate crank piston (pin-link (get (frame-of crank pin) "origin") (get (frame-of piston) "origin"))))"#;
+
+/// The models in `LINKS` under `root`, with a 900 N mm load on the belt's driven pulley.
+fn links_model(parts: &str) -> (ink_lang::Doc, super::Model) {
+    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    let src = format!("{LINKS}\n(assembly root (instance d (drive (* 360 (/ t 1s)))) (instance k (axis 0)) {parts})\n(load spin root/d/s/pulley (torque 0 0 -900N*mm))");
+    let d = ink_lang::Doc::load_str_in(&REG, &src, "links.ink", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
+    let m = crate::build(&d.reloader().unwrap(), "root", [0.0, -9.81, 0.0], 0.0, &[], false).unwrap_or_else(|e| panic!("{}", e.message));
+    (d, m)
+}
+
+fn coupling_named(m: &super::Model, part: &str) -> usize {
+    m.couplings.iter().position(|c| c.name.contains(part)).unwrap_or_else(|| panic!("no coupling {part}"))
+}
+
+// A sled's link runs along x to a block on a passive slide along y: the block's balance reads the link through an all-zero
+// row, so the link is at a dead point and its loaded joint's balance sits in a component of no lines. That unmet load is
+// the link's to refuse: the belt train beside it, which shares nothing with it, keeps its tensions, its loss and its
+// effort, and no refusal of the whole mechanism reaches it.
+#[test]
+fn a_loaded_passive_link_joint_at_a_dead_point_refuses_its_link_not_a_healthy_train() {
+    let (_, m) = links_model("(instance s (sled (* 10 (/ t 1s))))");
+    let now = m.at_once(0.0);
+    let (link, belt) = (coupling_named(&m, "root/s/block"), coupling_named(&m, "belt-drive"));
+    assert!(now.coupling.is_none(), "a dead point the link answers for refused the whole mechanism: {:?}", now.coupling);
+    let refused = now.coupling_refusals[link].as_deref().unwrap_or("");
+    assert!(refused.contains("dead point") && refused.contains("root/s/block"), "{:?}", now.coupling_refusals);
+    assert!(now.coupling_refusals[belt].is_none(), "{:?}", now.coupling_refusals);
+    let spans = &now.tensions[m.couplings[belt].line_range()];
+    assert!(spans.iter().all(|t| t.is_finite() && *t > 0.0), "{spans:?}");
+    let a = m.coords.iter().position(|c| c.name == "d.a").unwrap();
+    // 900 N mm at the 2 : 1 pulley is 450 at the motor lossless, 900 through a drive of efficiency 0.5.
+    assert!((now.effort[a] - 900.0).abs() < 1e-6 && m.refusal(a, &now).is_none(), "{} {:?}", now.effort[a], m.refusal(a, &now));
+}
+
+// A held post beside each linkage carries a massless tag, so its balance's reaction is not found and the whole mechanism is
+// rolled back before the components are solved, `joint_errors` with it. The linkage's dead point (the sled's link across
+// its block's slide, a slider-crank's rod along its crank) is kept through the rollback: `m.coupling` carries the
+// sibling's reason, and `modes()` reads the dead point from what was kept.
+#[test]
+fn a_dead_point_survives_the_early_rollback_a_sibling_balance_forces() {
+    for (parts, link) in [("(instance s (sled (* 10 (/ t 1s)))) (instance h hold)", "root/s/block"), ("(instance ram (ram 200)) (instance h hold)", "root/ram/crank")] {
+        let (d, m) = links_model(parts);
+        let now = m.at_once(0.0);
+        let why = now.coupling.as_deref().unwrap_or_default();
+        assert!(why.contains("root/h/h") && why.contains("no mass") && !why.contains("dead point"), "{parts}: {why:?}");
+        assert!(now.joint_errors.is_empty() && now.tensions.is_empty(), "{parts}: {:?}", now.joint_errors);
+        let dead = now.dead_point.as_deref().unwrap_or_else(|| panic!("{parts}: the dead point was lost in the rollback"));
+        assert!(dead.contains("dead point") && dead.contains(link), "{parts}: {dead}");
+        if link == "root/s/block" {
+            let e = crate::model::modes::modes(&d.reloader().unwrap(), "root", 0.0).err().expect("no frequency at a dead point");
+            assert!(e.message.contains("dead point") && e.message.contains(link), "{}", e.message);
+        }
+    }
+}
+
+// A refused block's unit move may be infinite: a balance reading its line through 1e-309 moves it past the largest float,
+// and its free set's lift with it. A healthy site reads none of that block's lines; taken whole, the lift times the site's
+// coefficient of 0 on them is NaN, and its friction's bound would be lost. With the block taken out, and each term the site
+// does not read adding nothing, the healthy site's held moment moves by its own block's move alone.
+#[test]
+fn a_refused_blocks_infinite_lift_leaves_a_healthy_sites_friction_bound_finite() {
+    use super::couplings::{along_move, passes_bound, without_refused};
+    use crate::couple::Moved;
+    let inf = f64::INFINITY;
+    let whole = || Moved { dx: vec![1.0, -1.0, inf], off: vec![0.0, 0.0, inf], lifts: vec![(inf, vec![(2, 1.0)]), (3.0, vec![(0, 1.0)])] };
+    let healthy = [(0usize, 10.0), (1, -10.0)];
+    assert!((inf * 0.0).is_nan(), "the product this guards");
+    // |10 x 1 - 10 x -1| = 20 from the least-norm move, 3 x |1 x 10| = 30 from the healthy block's own lift.
+    assert_eq!(along_move(&healthy, &whole()), 50.0);
+    let cleared = without_refused(whole(), |l| l == 2);
+    assert_eq!((cleared.dx.as_slice(), cleared.off.as_slice()), (&[1.0, -1.0, 0.0][..], &[0.0, 0.0, 0.0][..]));
+    assert_eq!(cleared.lifts, vec![(0.0, vec![]), (3.0, vec![(0, 1.0)])]);
+    let held = along_move(&healthy, &cleared);
+    assert_eq!(held, 50.0);
+    let bound = passes_bound(&[0.5], &[held], &[vec![]]);
+    assert!(bound.iter().all(|x| x.is_finite() && *x > 0.0), "{bound:?}");
 }

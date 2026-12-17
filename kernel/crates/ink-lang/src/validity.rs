@@ -24,7 +24,7 @@ pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64,
         Claim::Value(..) => {}
         _ => {
             for r in searched(v, claim, roots) {
-                let reach = if scope != v.ctx { v.at_point(scope.clone(), |v| v.reach(r)) } else { v.reach(r) };
+                let reach = if scope != v.ctx { v.at_point(scope.clone(), |v| v.validity_reach(r)) } else { v.validity_reach(r) };
                 far = reach.lo.iter().chain(&reach.hi).fold(far, |m, c| m.max(c.abs()));
             }
             let length = v.doc.accuracy_quantity(claim) == Some(crate::units::Quantity::Length);
@@ -46,7 +46,7 @@ pub(crate) fn scope(v: &ModelView) -> Ctx {
 fn searched(v: &mut ModelView, claim: &Claim, roots: &[u32]) -> Vec<u32> {
     let g = &mut v.doc.g;
     match *claim {
-        Claim::Empty(f) | Claim::Range(f) => vec![f],
+        Claim::Empty(f) | Claim::Range(f, _) => vec![f],
         Claim::Print(ref p) => match p.region {
             Some(r) => vec![g.max(p.shape, r), p.shape],
             None => vec![p.shape],
@@ -58,7 +58,7 @@ fn searched(v: &mut ModelView, claim: &Claim, roots: &[u32]) -> Vec<u32> {
         Claim::Integral { ref parts, .. } => parts.iter().map(|p| p.0).collect(),
         Claim::Mean { ref parts, .. } => parts.iter().map(|p| p.0).collect(),
         Claim::Metric { ref metric, .. } => metric.shape.into_iter().collect(),
-        _ => roots.iter().copied().filter(|&r| g.depends_on(r, |x| matches!(x, Var::X | Var::Y | Var::Z))).collect(),
+        _ => roots.iter().copied().filter(|&r| g.depends_on_spatial(r)).collect(),
     }
 }
 
@@ -114,7 +114,10 @@ pub(crate) fn numbers(doc: &Doc, ctx: &Ctx, fields: &[u32]) -> Option<String> {
     if let Some(t) = [ctx.t, a, b].into_iter().find(|&t| wild(t)) {
         return Some(format!("the moment {t:e} s is {RANGE}"));
     }
-    fields.iter().find_map(|&f| lost_in(doc, &Tape::new(&doc.g, f), ctx)).map(what)
+    // Placed instances share shapes and often coordinates. Preserve the first
+    // diagnostic in input order, compiling each expression only once.
+    let mut seen = std::collections::HashSet::new();
+    fields.iter().copied().filter(|&f| fields.len() == 1 || seen.insert(f)).find_map(|f| lost_in(doc, &Tape::new(&doc.g, f), ctx)).map(what)
 }
 
 fn lost_in(doc: &Doc, tape: &Tape, ctx: &Ctx) -> Option<f64> {
@@ -175,10 +178,27 @@ fn lost_in(doc: &Doc, tape: &Tape, ctx: &Ctx) -> Option<f64> {
 /// The first step a value reads whose problem is `bad`'s, skipping the dead branch
 /// of each decided select: an untaken branch never rejects or explains a claim.
 fn first_live<T>(tape: &Tape, choices: &[u8], bad: Vec<Option<T>>) -> Option<T> {
-    if tape.ssa.is_empty() {
+    if bad.iter().all(Option::is_none) {
         return None;
     }
-    let live = tape.live(choices);
+    // Tape::live simplifies a decided select to its chosen branch. Validation
+    // must also check the condition: underflow can change which branch wins.
+    let mut live = vec![false; tape.ssa.len()];
+    *live.last_mut()? = true;
+    for (i, ins) in tape.ssa.iter().enumerate().rev() {
+        if !live[i] {
+            continue;
+        }
+        if let Some(branch) = tape.pick(choices, i) {
+            live[ins.a as usize] = true;
+            live[branch as usize] = true;
+        } else {
+            let (args, n) = ins.args();
+            for &a in &args[..n] {
+                live[a as usize] = true;
+            }
+        }
+    }
     bad.into_iter().zip(live).find_map(|(b, l)| b.filter(|_| l))
 }
 

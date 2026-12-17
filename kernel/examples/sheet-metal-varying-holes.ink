@@ -19,6 +19,7 @@
 ; the cut placed within 1 of its place: it takes 1.6 to 2.6 off the tip,
 ; which stays clear of the zone over the whole band
 (param cut-at 0 (tol 0 1))
+(body lips (shape (sheet-folded (lips cut-at))))
 (require tip-toleranced-cut (empty (sheet-collisions (lips cut-at))))
 ; the cut moving 3 over the motion: at t = 1 it leaves the tip whole
 (require tip-moving-cut (empty (sheet-collisions (lips (* 3 (/ t 1s))))))

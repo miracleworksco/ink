@@ -68,7 +68,7 @@ pub(super) fn solve(m: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     Some(x)
 }
 
-fn cholesky(n: usize, entry: impl Fn(usize, usize) -> f64, min_pivot: f64) -> Option<Vec<Vec<f64>>> {
+pub(super) fn cholesky(n: usize, entry: impl Fn(usize, usize) -> f64, min_pivot: f64) -> Option<Vec<Vec<f64>>> {
     let mut l = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in 0..=i {
@@ -139,11 +139,15 @@ pub(super) fn radius(j: &[Vec<f64>]) -> f64 {
     (log / 40.0).exp()
 }
 
-pub(super) fn exp_phi(x: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+/// e^X, phi1(X) = (e^X - 1) / X, phi2(X) = (e^X - 1 - X) / X^2, phi3(X) = (e^X - 1 - X - X^2 / 2) / X^3 and so on to
+/// phi5 (phi_k the sum of X^j / (j + k)!): by their series on X halved until small, squared back (phi1(2z) = phi1(z)
+/// (e^z + 1) / 2, phi2(2z) = (phi1(z)^2 + 2 phi2(z)) / 4, and phi_k(2z) = (e^z phi_k(z) + the sum over j = 1..k of
+/// phi_j(z) / (k - j)!) / 2^k).
+pub(super) fn exp_phi(x: &[Vec<f64>]) -> [Vec<Vec<f64>>; 6] {
     let n = x.len();
     let norm = (0..n).map(|j| (0..n).map(|i| x[i][j].abs()).sum::<f64>()).fold(0.0, f64::max);
     if !norm.is_finite() {
-        return (vec![vec![f64::NAN; n]; n], vec![vec![f64::NAN; n]; n]);
+        return std::array::from_fn(|_| vec![vec![f64::NAN; n]; n]);
     }
     let s = if norm > 0.5 { (2.0 * norm).log2().ceil() as i32 } else { 0 };
     let y: Vec<Vec<f64>> = x.iter().map(|r| r.iter().map(|v| v / 2f64.powi(s)).collect()).collect();
@@ -159,12 +163,71 @@ pub(super) fn exp_phi(x: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         }
         acc
     };
-    let (mut e, mut phi) = (series(1), series(2));
+    let scaled = |m: Vec<Vec<f64>>, by: f64| -> Vec<Vec<f64>> { m.into_iter().map(|r| r.into_iter().map(|v| by * v).collect()).collect() };
+    let (mut e, mut phi, mut phi2, mut phi3) = (series(1), series(2), scaled(series(3), 0.5), scaled(series(4), 1.0 / 6.0));
+    let (mut phi4, mut phi5) = (scaled(series(5), 1.0 / 24.0), scaled(series(6), 1.0 / 120.0));
+    let each = |f: &dyn Fn(usize, usize) -> f64| -> Vec<Vec<f64>> { (0..n).map(|i| (0..n).map(|j| f(i, j)).collect()).collect() };
     for _ in 0..s {
+        let turned = mul(&e, &phi5);
+        phi5 = each(&|i, j| (turned[i][j] + phi[i][j] / 24.0 + phi2[i][j] / 6.0 + 0.5 * phi3[i][j] + phi4[i][j] + phi5[i][j]) / 32.0);
+        let turned = mul(&e, &phi4);
+        phi4 = each(&|i, j| (turned[i][j] + phi[i][j] / 6.0 + 0.5 * phi2[i][j] + phi3[i][j] + phi4[i][j]) / 16.0);
+        let turned = mul(&e, &phi3);
+        phi3 = (0..n).map(|i| (0..n).map(|j| 0.125 * (turned[i][j] + 0.5 * phi[i][j] + phi2[i][j] + phi3[i][j])).collect()).collect();
+        let square = mul(&phi, &phi);
+        phi2 = (0..n).map(|i| (0..n).map(|j| 0.25 * square[i][j] + 0.5 * phi2[i][j]).collect()).collect();
         let mut plus = e.clone();
         (0..n).for_each(|i| plus[i][i] += 1.0);
-        phi = mul(&phi, &plus).into_iter().map(|r| r.into_iter().map(|v| 0.5 * v).collect()).collect();
+        phi = scaled(mul(&phi, &plus), 0.5);
         e = mul(&e, &e);
     }
-    (e, phi)
+    [e, phi, phi2, phi3, phi4, phi5]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exp_phi;
+
+    #[test]
+    fn the_exponential_and_its_phi_functions_are_their_closed_forms() {
+        // A rotation by w: e^X is the rotation, phi1 and phi2 follow from it by X^-1 = -X / w^2.
+        for w in [0.01f64, 0.3, 2.0, 40.0] {
+            let [e, phi, phi2, phi3, ..] = exp_phi(&[vec![0.0, w], vec![-w, 0.0]]);
+            let (c, s) = (w.cos(), w.sin());
+            // phi3 = (phi2 - 1 / 2) X^-1: its even part (w - s) / w^3, its odd (w^2 / 2 - 1 + c) / w^3, by their series
+            // (the sum of X^k / (k + 3)!) where those cancel.
+            let series = |from: i32| (0..12).map(|k| (-w * w).powi(k) * w.powi(from) / (1..=2 * k + 3 + from).map(f64::from).product::<f64>()).sum::<f64>();
+            let (even, odd) = if w < 1.0 { (series(0), series(1)) } else { ((w - s) / w.powi(3), (0.5 * w * w - 1.0 + c) / w.powi(3)) };
+            let want = [
+                [[c, s], [-s, c]],
+                [[s / w, (1.0 - c) / w], [-(1.0 - c) / w, s / w]],
+                [[(1.0 - c) / (w * w), (w - s) / (w * w)], [-(w - s) / (w * w), (1.0 - c) / (w * w)]],
+                [[even, odd], [-odd, even]],
+            ];
+            for (got, want) in [e, phi, phi2, phi3].iter().zip(want) {
+                for i in 0..2 {
+                    for j in 0..2 {
+                        assert!((got[i][j] - want[i][j]).abs() < 1e-12, "w = {w}: {got:?} against {want:?}");
+                    }
+                }
+            }
+        }
+        // A place and its speed: a forcing g over a step moves the place h^2 g / 2, and one growing to g, h^2 g / 6.
+        // One bent as x^2 times g (2 phi3 of it), h^2 g / 12, its speed h g / 3.
+        let [_, phi, phi2, phi3, phi4, phi5] = exp_phi(&[vec![0.0, 1.0], vec![0.0, 0.0]]);
+        assert_eq!((phi[0][1], phi2[0][1], phi[1][1], phi2[1][1]), (0.5, 1.0 / 6.0, 1.0, 0.5));
+        assert!((2.0 * phi3[0][1] - 1.0 / 12.0).abs() < 1e-16 && (2.0 * phi3[1][1] - 1.0 / 3.0).abs() < 1e-16, "{phi3:?}");
+        // One as x^3 times g (6 phi4 of it) moves the place h^2 g / 20 and the speed h g / 4; as x^4 (24 phi5), by 30 and 5.
+        assert!((6.0 * phi4[0][1] - 0.05).abs() < 1e-16 && (6.0 * phi4[1][1] - 0.25).abs() < 1e-16, "{phi4:?}");
+        assert!((24.0 * phi5[0][1] - 1.0 / 30.0).abs() < 1e-16 && (24.0 * phi5[1][1] - 0.2).abs() < 1e-16, "{phi5:?}");
+        // Each by its closed form on a number, small (the series alone) and large (squared back five and ten times).
+        for x in [0.3f64, -7.0, 300.0] {
+            let got = exp_phi(&[vec![x]]);
+            let mut want = x.exp();
+            for (k, phi) in got.iter().enumerate() {
+                assert!((phi[0][0] / want - 1.0).abs() < 1e-9, "phi{k}({x}): {} against {want}", phi[0][0]);
+                want = (want - 1.0 / (1..=k).map(|d| d as f64).product::<f64>()) / x;
+            }
+        }
+    }
 }

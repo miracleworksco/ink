@@ -35,7 +35,9 @@ fn shaft(spans: &[f64], stall: Option<f64>, motion: &str) -> String {
     )
 }
 
-fn gantry(spans: [f64; 3], ratio: &str) -> String {
+const STAGE_Y: &str = "(+ (* 40 (cos (* 300deg/s t))) (* 30 (/ t 1s) (/ t 1s)))";
+
+fn stage(motors: &str, y_motion: &str) -> String {
     format!(
         r#"(import "std") (gravity 1m/s2 -2m/s2 -9.5m/s2) (t-span 0 1s)
         (body carriage (shape (box 80 30 20)) (attr density 2.7g/cm3))
@@ -44,12 +46,19 @@ fn gantry(spans: [f64; 3], ratio: &str) -> String {
         (assembly (stage (x 0) (y 0))
           (instance c carriage (at) (slide x x))
           (instance h head (frame-of c) (slide y y))
-          (instance mx rotor (at (move 0 -100 0)) (slide x x) (effort-limits -{}N {}N))
-          (instance my rotor (at (move 0 -150 0)) (slide x y) (effort-limits -{}N {}N))
-          (instance mxy rotor (at (move 0 -200 0)) (slide x {ratio}) (effort-limits -{}N {}N)))
-        (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) (+ (* 40 (cos (* 300deg/s t))) (* 30 (/ t 1s) (/ t 1s))))))"#,
-        spans[0], spans[0], spans[1], spans[1], spans[2], spans[2]
+          {motors})
+        (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) {y_motion})))"#
     )
+}
+
+fn gantry(spans: [f64; 3], ratio: &str) -> String {
+    let motors = format!(
+        "(instance mx rotor (at (move 0 -100 0)) (slide x x) (effort-limits -{0}N {0}N))
+          (instance my rotor (at (move 0 -150 0)) (slide x y) (effort-limits -{1}N {1}N))
+          (instance mxy rotor (at (move 0 -200 0)) (slide x {ratio}) (effort-limits -{2}N {2}N))",
+        spans[0], spans[1], spans[2]
+    );
+    stage(&motors, STAGE_Y)
 }
 
 #[test]
@@ -167,19 +176,14 @@ fn drives_whose_ratio_moves_are_inside_their_bounds() {
 }
 
 fn stages(third: &str) -> String {
-    format!(
-        r#"(import "std") (gravity 1m/s2 -2m/s2 -9.5m/s2) (t-span 0 1s)
-        (body carriage (shape (box 80 30 20)) (attr density 2.7g/cm3))
-        (body head (shape (box 30 30 30)) (attr density 7.8g/cm3))
-        (body rotor (shape (cylinder-z 6 10)) (attr density 7.8g/cm3))
-        (assembly (stage (x 0) (y 0))
-          (instance c carriage (at) (slide x x))
-          (instance h head (frame-of c) (slide y y))
-          (instance m1 rotor (at (move 0 -100 0)) (slide x (+ x (* 0.3 y) (* 10 (sin (* 0.02 y))))) (effort-limits -15N 15N))
+    stage(
+        &format!(
+            "(instance m1 rotor (at (move 0 -100 0)) (slide x (+ x (* 0.3 y) (* 10 (sin (* 0.02 y))))) (effort-limits -15N 15N))
           (instance m2 rotor (at (move 0 -150 0)) (slide x (+ y (* -0.2 x) (* 0.001 x x)))
             (effort-limits (- (* 0.05N (abs (/ (+ 0mm/s (diff y t)) 1mm/s))) 25N) (- 25N (* 0.05N (abs (/ (+ 0mm/s (diff y t)) 1mm/s))))))
-          {third})
-        (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) (+ (* 40 (cos (* 300deg/s t))) (* 30 (/ t 1s) (/ t 1s))))))"#
+          {third}"
+        ),
+        STAGE_Y,
     )
 }
 
@@ -187,18 +191,13 @@ fn stages(third: &str) -> String {
 #[test]
 fn nearly_parallel_strong_drives_beside_a_weak_one_are_inside_their_bounds() {
     for e in ["1e-6", "1e-9", "1e-12", "1e-15"] {
-        let src = format!(
-            r#"(import "std") (gravity 1m/s2 -2m/s2 -9.5m/s2) (t-span 0 1s)
-            (body carriage (shape (box 80 30 20)) (attr density 2.7g/cm3))
-            (body head (shape (box 30 30 30)) (attr density 7.8g/cm3))
-            (body rotor (shape (cylinder-z 6 10)) (attr density 7.8g/cm3))
-            (assembly (stage (x 0) (y 0))
-              (instance c carriage (at) (slide x x))
-              (instance h head (frame-of c) (slide y y))
-              (instance m1 rotor (at (move 0 -100 0)) (slide x x) (effort-limits -100N 100N))
+        let src = stage(
+            &format!(
+                "(instance m1 rotor (at (move 0 -100 0)) (slide x x) (effort-limits -100N 100N))
               (instance m2 rotor (at (move 0 -150 0)) (slide x (+ x (* {e} y))) (effort-limits -100N 100N))
-              (instance m3 rotor (at (move 0 -200 0)) (slide y y) (effort-limits -1N 1N)))
-            (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) (+ (* 40 (cos (* 300deg/s t))) (* 30 (/ t 1s) (/ t 1s))))))"#
+              (instance m3 rotor (at (move 0 -200 0)) (slide y y) (effort-limits -1N 1N))"
+            ),
+            STAGE_Y,
         );
         let mut m = model(&src);
         let e: f64 = e.parse().unwrap();
@@ -220,18 +219,13 @@ fn nearly_parallel_strong_drives_beside_a_weak_one_are_inside_their_bounds() {
 
 #[test]
 fn strong_and_weak_drives_with_high_weight_ratio_are_inside_their_bounds() {
-    let src = r#"(import "std") (gravity 1m/s2 -2m/s2 -9.5m/s2) (t-span 0 1s)
-        (body carriage (shape (box 80 30 20)) (attr density 2.7g/cm3))
-        (body head (shape (box 30 30 30)) (attr density 7.8g/cm3))
-        (body rotor (shape (cylinder-z 6 10)) (attr density 7.8g/cm3))
-        (assembly (stage (x 0) (y 0))
-          (instance c carriage (at) (slide x x))
-          (instance h head (frame-of c) (slide y y))
-          (instance m1 rotor (at (move 0 -100 0)) (slide x (* 100 (+ x (* 0.5 y)))) (effort-limits -10000N 10000N))
+    let src = stage(
+        "(instance m1 rotor (at (move 0 -100 0)) (slide x (* 100 (+ x (* 0.5 y)))) (effort-limits -10000N 10000N))
           (instance m2 rotor (at (move 0 -150 0)) (slide x (* 100 (+ x (* 0.51 y)))) (effort-limits -10000N 10000N))
-          (instance m3 rotor (at (move 0 -200 0)) (slide x (+ (* 0.3 x) y)) (effort-limits -0.01N 0.01N)))
-        (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) (+ (* 40 (cos (* 300deg/s t))) (* 30 (/ t 1s) (/ t 1s))))))"#;
-    let mut m = model(src);
+          (instance m3 rotor (at (move 0 -200 0)) (slide x (+ (* 0.3 x) y)) (effort-limits -0.01N 0.01N))",
+        STAGE_Y,
+    );
+    let mut m = model(&src);
     for a in 0..3 {
         let width = every_moment_inside(&mut m, a, (0.0, 1.0), 200);
         assert!(width.is_finite(), "motor {a}: {width}");
@@ -285,11 +279,11 @@ fn a_fast_rotor_held_by_shared_motors_is_bounded() {
     assert!((e[1] / e[0] - 1.0 / 9.0).abs() < 1e-9, "{e:?}");
 }
 
-#[test]
-fn shared_and_moving_drives_drawn_at_random_are_inside_their_bounds() {
+/// The first six draws hold every count of coordinates and drives (everyday); the slow set draws thirty.
+fn shared_and_moving(cases: usize) {
     let mut draw = draws(0xd1b5_4a32_d192_ed03);
     let mut shared = 0;
-    for case in 0..30 {
+    for case in 0..cases {
         let nq = 1 + case % 2;
         let nd = nq + (case / 2) % 3;
         shared += usize::from(nd > nq);
@@ -312,7 +306,18 @@ fn shared_and_moving_drives_drawn_at_random_are_inside_their_bounds() {
             assert!(width.is_finite(), "case {case}, motor {a}: {width}\n{src}");
         }
     }
-    assert!(shared >= 15, "{shared} cases share a coordinate");
+    assert!(2 * shared >= cases, "{shared} of {cases} cases share a coordinate");
+}
+
+#[test]
+fn shared_and_moving_drives_drawn_at_random_are_inside_their_bounds() {
+    shared_and_moving(6);
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
+fn shared_and_moving_drives_drawn_thirty_times_at_random_are_inside_their_bounds() {
+    shared_and_moving(30);
 }
 
 fn drawn_travel(d: usize, nq: usize, draw: &mut impl FnMut(f64, f64) -> f64) -> (&'static str, String) {
@@ -482,18 +487,13 @@ fn a_shared_drive_whose_limits_cross_is_bounded_where_it_takes_nothing() {
 
 #[test]
 fn held_drives_needed_for_balance_leave_the_split_to_its_moments() {
-    let src = r#"(import "std") (gravity 1m/s2 -2m/s2 -9.5m/s2) (t-span 0 1s)
-        (body carriage (shape (box 80 30 20)) (attr density 2.7g/cm3))
-        (body head (shape (box 30 30 30)) (attr density 7.8g/cm3))
-        (body rotor (shape (cylinder-z 6 10)) (attr density 7.8g/cm3))
-        (assembly (stage (x 0) (y 0))
-          (instance c carriage (at) (slide x x))
-          (instance h head (frame-of c) (slide y y))
-          (instance m1 rotor (at (move 0 -100 0)) (slide x x) (effort-limits -20N 20N))
+    let src = stage(
+        "(instance m1 rotor (at (move 0 -100 0)) (slide x x) (effort-limits -20N 20N))
           (instance m2 rotor (at (move 0 -150 0)) (slide x x) (effort-limits -10N 10N))
-          (instance m3 rotor (at (move 0 -200 0)) (slide x (+ x y)) (effort-limits 1N 1N)))
-        (assembly root (instance s (stage (* 60 (sin (* 200deg/s t))) (* 40 (cos (* 300deg/s t))))))"#;
-    let m = model(src);
+          (instance m3 rotor (at (move 0 -200 0)) (slide x (+ x y)) (effort-limits 1N 1N))",
+        "(* 40 (cos (* 300deg/s t)))",
+    );
+    let m = model(&src);
     let why = m.bounded(0).err().expect("not bounded");
     assert!(why.contains("do not span"), "{why}");
 }

@@ -22,7 +22,8 @@
 (body slide-middle (shape (channel 6.8 8 2 8 42.5)) (attr color steel) (attr metallic .65))
 (body slide-drawer (shape (channel 11.5 12.7 8.5 12.7 36)) (attr color steel) (attr metallic .65)
   (frame mount (at (rot-x -90) (move 0 12.7 0))))
-(assembly (drawer-slide (extension 0)) (attr mass 760g)
+; Accuride's 0.76 kg is for the pair.
+(assembly (drawer-slide (extension 0)) (attr mass 380g)
   (instance cabinet slide-cabinet)
   (instance intermediate slide-middle (frame-of cabinet) (slide x (* -0.5 extension)))
   (instance drawer slide-drawer (frame-of cabinet) (slide x (neg extension)) (limits -254 0))

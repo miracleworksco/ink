@@ -204,7 +204,8 @@ fn a_slide_gets_a_force_and_a_turn_beside_it_a_torque_from_the_same_run() {
     let (effort, design) = (plug("slider-loads.ink"), Design::default());
     let tools: &[&dyn Tool] = &[&effort];
     let mut claims = Claims::new(&design, tools);
-    // `ink effort examples/slider-loads.ink`, 2026-11-20: 86 steps; the belt's peak 3.424 N, the pan's 97.63 N mm.
+    // `ink effort examples/slider-loads.ink`: 86 steps + 2 endpoints = 88 moments with round-flat
+    // mass bounds (was 86 on 2026-11-20); the belt's peak 3.424 N, the pan's 97.63 N mm.
     let pull = claims.answer(&about("peak-force", "root/s/c"));
     printed(pull.value, "3.424");
     assert_eq!((pull.unit.as_str(), &pull.covers), ("N", &vec![("t".to_string(), Covers::These(88))]));
@@ -400,6 +401,7 @@ fn a_speed_needs_no_mass_and_a_body_without_one_blocks_only_the_efforts_it_would
         for fact in [at(0, "torque", on), Claims::new(&design, &[&effort]).answer(&about("peak-torque", on))] {
             assert_eq!((fact.held, fact.value, fact.strength), (lacks, None, None), "{fact:?}");
             assert!(fact.notes[0].starts_with("these moving bodies its effort rests on have no mass: bare (") && fact.notes[0].contains(on), "{fact:?}");
+            assert!(fact.notes[0].contains("(attr mass M)"), "the note says what to write: {fact:?}");
         }
         assert!(at(5, "speed", on).value.is_some());
     }
@@ -508,9 +510,10 @@ fn a_supports_share_and_a_joints_load_are_offered_at_each_moment() {
         assert_eq!(share.left_out, ["a reaction's peak between the moments read: they are chosen for the efforts"]);
     }
     // `ink effort examples/slider-loads.ink --t 0`, 2026-11-20: the pan's reaction is 1.0959 N across and 15.0174 N
-    // along its axis, with 523.64 N mm across it. The thrust bearing takes the 15.0174; the radial two, 20 mm
-    // apart, push opposite ways to hold the moment, and differ by the 1.0959 across.
-    printed(thrust.value, "15.0174");
+    // along its axis, with 523.64 N mm across it (15.0175 since 2026-12-06: the shaft's measure stops at coarser
+    // boxes, its estimate 0.004 g heavier, inside its band). The thrust bearing takes the 15.0175; the radial two,
+    // 20 mm apart, push opposite ways to hold the moment, and differ by the 1.0959 across.
+    printed(thrust.value, "15.0175");
     printed(low.value, "24.6478");
     printed(high.value, "25.7436");
     printed(high.value.zip(low.value).map(|(h, l)| h - l), "1.0959");
@@ -734,4 +737,58 @@ fn a_locating_bearing_with_no_thrust_carries_its_masses_band() {
     let back = fact(&format!("(load back root/h/shaft (force 0 0 {weight:e}N) (at (move 0 0 40)))"));
     assert!(back.value.is_some_and(|v| v.abs() <= 1e-9), "{back:?}");
     assert!(back.band.is_some_and(|b| b.1 >= 0.5 * masses), "{back:?}");
+}
+
+#[test]
+fn unknown_pretension_never_becomes_a_zero_load_or_a_lossless_estimate() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unknown-belt.ink");
+    std::fs::write(
+        &file,
+        r#"(import "std") (gravity 0 0 0)
+(body wheel (shape (box 20 20 5)) (attr density 2.7g/cm3))
+(assembly (pair (a 0))
+  (instance m wheel (at) (turn z a) (effort-limits -500N*mm 500N*mm))
+  (instance out wheel (at (move 100 0 0)) (turn z a))
+  (relate m out (belt-drive 10 10 "unknown")))
+(assembly root (instance p (pair 0)))
+(load drag root/p/out (torque 0 0 -200N*mm))"#,
+    )
+    .unwrap();
+    let effort = load(&file);
+    let design = Design::default();
+    let at = effort.at(0).unwrap();
+    let ask = |tool: &dyn Tool, what: &str| Claims::new(&design, &[tool]).answer(&about(what, "root/p/m"));
+    near(ask(&at, "speed").value, 0.0);
+    for fact in [ask(&at, "torque"), ask(&at, "tension"), ask(&at, "radial-load"), ask(&effort, "peak-torque")] {
+        assert!(fact.value.is_none() && fact.held == Some(Verdict::NotSettled(Unsettled::Lacks)) && fact.notes.iter().any(|n| n.contains("pretension")), "{fact:?}");
+    }
+
+    let crossed = std::fs::read_to_string(&file).unwrap().replace("(turn z a))", "(turn z (neg a)))");
+    std::fs::write(&file, crossed).unwrap();
+    let effort = load(&file);
+    let at = effort.at(0).unwrap();
+    for fact in [ask(&at, "torque"), ask(&at, "tension"), ask(&at, "radial-load"), ask(&effort, "peak-torque")] {
+        assert!(
+            fact.value.is_none() && fact.held == Some(Verdict::NotSettled(Unsettled::Undecided)) && fact.notes.iter().any(|n| n.contains("does not match the joints' motion")),
+            "{fact:?}"
+        );
+    }
+}
+
+#[test]
+fn a_shared_coordinate_without_a_transmission_has_one_specific_coverage_gap() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared-coordinate.ink");
+    std::fs::write(
+        &file,
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+        (body part (shape (box 10 10 10)) (attr mass 8g))
+        (assembly (lift (angle 0deg))
+          (instance drive part (at) (turn y angle) (effort-limits -1N*m 1N*m))
+          (instance payload part (at (move 20 0 0)) (slide z (* 10mm (/ angle 1rad)))))
+        (assembly root (instance a (lift (* 10rad/s t))))"#,
+    )
+    .unwrap();
+    let gaps = load(&file).unheld();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(gaps[0].starts_with("root/a/payload moves by root/a/drive's coordinate"), "{gaps:?}");
 }

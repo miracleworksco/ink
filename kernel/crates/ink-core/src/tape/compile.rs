@@ -1,3 +1,5 @@
+use super::instruction::{APART, FRAME, JUMP, KINDS, REMAINDER, SELECT, SLOPE, SPACE, TIME};
+use super::program::{Opposite, UnitRemainder};
 use super::{Ins, Op, Tape};
 use crate::graph::{BinOp, Fingerprint, Graph, Node, NodeId, UnOp, Var};
 
@@ -6,12 +8,12 @@ static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 /// A commutative operation's operands alike up to names (Graph::tied) by
 /// `named_shape`, so the tape and its param numbering do not depend on which the
 /// graph made first, nor where the model declared them.
-fn ordered(g: &Graph, n: NodeId, memo: &mut std::collections::HashMap<NodeId, u128>) -> [NodeId; 3] {
+fn ordered(g: &Graph, n: NodeId, memo: &mut rustc_hash::FxHashMap<NodeId, u128>) -> [NodeId; 3] {
     let (ch, _) = g.nodes[n as usize].children();
     if g.tied(n) && named_shape(g, ch[1], memo) < named_shape(g, ch[0], memo) { [ch[1], ch[0], 0] } else { ch }
 }
 
-fn named_shape(g: &Graph, n: NodeId, memo: &mut std::collections::HashMap<NodeId, u128>) -> u128 {
+fn named_shape(g: &Graph, n: NodeId, memo: &mut rustc_hash::FxHashMap<NodeId, u128>) -> u128 {
     let mut stack = vec![(n, false)];
     while let Some((m, operands_done)) = stack.pop() {
         if memo.contains_key(&m) {
@@ -51,11 +53,18 @@ impl Tape {
     /// So the tape of an expression is the same however the graph holding it was
     /// built, and whatever else it holds.
     pub fn new(g: &Graph, root: NodeId) -> Tape {
-        let mut idx: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+        Self::from_roots(g, &[root])
+    }
+
+    /// Like `Tape::many` for expressions in one graph. Compile their shared nodes once,
+    /// keeping outputs in the order requested, including repeats.
+    pub fn from_roots(g: &Graph, roots: &[NodeId]) -> Tape {
+        assert!(!roots.is_empty(), "a tape of none");
+        let mut idx: rustc_hash::FxHashMap<NodeId, u32> = rustc_hash::FxHashMap::default();
         let mut ids: Vec<NodeId> = Vec::new();
-        let mut memo: std::collections::HashMap<NodeId, u128> = std::collections::HashMap::new();
-        let mut swapped: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-        let mut stack: Vec<(NodeId, [NodeId; 3], usize)> = vec![(root, ordered(g, root, &mut memo), 0)];
+        let mut memo: rustc_hash::FxHashMap<NodeId, u128> = rustc_hash::FxHashMap::default();
+        let mut swapped: rustc_hash::FxHashSet<NodeId> = rustc_hash::FxHashSet::default();
+        let mut stack: Vec<(NodeId, [NodeId; 3], usize)> = roots.iter().rev().map(|&r| (r, ordered(g, r, &mut memo), 0)).collect();
         while let Some((n, ch, k)) = stack.last_mut() {
             let count = g.nodes[*n as usize].children().1;
             if *k < count {
@@ -78,7 +87,7 @@ impl Tape {
         }
         let mut ssa = Vec::with_capacity(ids.len());
         let mut forms: Vec<std::sync::Arc<Tape>> = Vec::new();
-        let mut form_index: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+        let mut form_index: rustc_hash::FxHashMap<NodeId, u32> = rustc_hash::FxHashMap::default();
         let mut form_of = |node: NodeId| {
             *form_index.entry(node).or_insert_with(|| {
                 forms.push(std::sync::Arc::new(Tape::new(g, node)));
@@ -126,8 +135,10 @@ impl Tape {
             };
             ssa.push(ins);
         }
-        let mut t = Self::from_ssa(ssa);
-        (t.fixed, t.pmask, t.pread, t.plist) = Self::fixed_of(&t.ssa);
+        let (mut fixed, mut pmask, pread, plist) = Self::fixed_of(&ssa);
+        let outputs = if roots.len() == 1 { Vec::new() } else { roots.iter().map(|r| idx[r]).collect() };
+        let mut t = Self::from_outputs(ssa, outputs, &mut fixed, &mut pmask);
+        (t.fixed, t.pmask, t.pread, t.plist) = (fixed, pmask, pread, plist);
         t.forms = forms;
         t.grids = grids.iter().map(|&gi| g.grids[gi as usize].clone()).collect();
         t.opaque = g.opaque.iter().copied().filter(|o| tags.contains(o)).collect();
@@ -138,11 +149,17 @@ impl Tape {
     /// than written, which stalled (a tenth of the Falcon swerve check's time).
     #[inline(always)]
     pub fn reads(ssa: &[Ins], i: usize) -> ([u32; 6], usize) {
+        Self::reads_of(ssa, &ssa[i])
+    }
+
+    /// `reads` of an instruction not yet written: `ssa` holds those it reads.
+    #[inline(always)]
+    pub(crate) fn reads_of(ssa: &[Ins], ins: &Ins) -> ([u32; 6], usize) {
         // args() leaves 0 past its count, as the array's tail is.
-        let ([a, b, c], k) = ssa[i].args();
-        match ssa[i].op {
+        let ([a, b, c], k) = ins.args();
+        match ins.op {
             Op::Read | Op::CornerReach(..) => {
-                let ([x, y, z], _) = ssa[ssa[i].b as usize].args();
+                let ([x, y, z], _) = ssa[ins.b as usize].args();
                 if k == 2 { ([a, b, x, y, z, 0], 5) } else { ([a, b, c, x, y, z], 6) }
             }
             _ => ([a, b, c, 0, 0, 0], k),
@@ -157,161 +174,21 @@ impl Tape {
         j
     }
 
-    /// Their order is c's sign, so bounds of c decide it where bounds of the two,
-    /// each reading a, cannot (a smooth blend below the min of what it blends).
-    pub fn apart_of(ssa: &[Ins], i: usize) -> Option<(u32, bool)> {
-        if !matches!(ssa[i].op, Op::Bin(BinOp::Min | BinOp::Max)) {
-            return None;
+    pub(crate) fn strip_value(ssa: &[Ins], mut j: u32) -> u32 {
+        while matches!(ssa[j as usize].op, Op::Tag(_) | Op::Real) {
+            j = ssa[j as usize].a;
         }
-        let strip = |j: u32| Self::strip_tags(ssa, j);
-        let (a, b) = (strip(ssa[i].a), strip(ssa[i].b));
-        let off = |y: u32, x: u32| {
-            let ins = ssa[y as usize];
-            match ins.op {
-                Op::Bin(BinOp::Sub) if strip(ins.a) == x => Some((ins.b, true)),
-                Op::Bin(BinOp::Add) if strip(ins.a) == x => Some((ins.b, false)),
-                Op::Bin(BinOp::Add) if strip(ins.b) == x => Some((ins.a, false)),
-                _ => None,
-            }
-        };
-        if a == b {
-            return None;
-        }
-        off(b, a).or_else(|| off(a, b).map(|(c, neg)| (c, !neg)))
-    }
-
-    /// Its value lies in [0, p], which bounds reading a twice lose where the floor
-    /// takes several values.
-    pub fn remainder_of(ssa: &[Ins], i: usize) -> Option<u32> {
-        let strip = |j: u32| Self::strip_tags(ssa, j);
-        let ins = ssa[i];
-        let Op::Bin(BinOp::Sub) = ins.op else { return None };
-        let m = ssa[strip(ins.b) as usize];
-        let Op::Bin(BinOp::Mul) = m.op else { return None };
-        [(m.a, m.b), (m.b, m.a)].into_iter().find_map(|(p, f)| {
-            let f = ssa[strip(f) as usize];
-            let Op::Un(UnOp::Floor) = f.op else { return None };
-            let q = ssa[strip(f.a) as usize];
-            (matches!(q.op, Op::Bin(BinOp::Div)) && strip(q.a) == strip(ins.a) && strip(q.b) == strip(p)).then_some(p)
-        })
+        j
     }
 
     pub fn built() -> usize {
         BUILT.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(super) fn from_ssa(ssa: Vec<Ins>) -> Tape {
-        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let n = ssa.len();
-        let (mut last, mut space) = (vec![0u32; n], vec![false; n]);
-        let mut order_of = vec![u32::MAX; n];
-        let (mut apart, mut remainders, mut jumps) = (Vec::new(), Vec::new(), Vec::new());
-        let mut work = [0usize; 3];
-        let mut spatial_minmax = 0u32;
-        let mut derivs = false;
-        for (i, ins) in ssa.iter().enumerate() {
-            work[0] += ins.op.work(super::Pass::Point);
-            work[1] += ins.op.work(super::Pass::Gradient);
-            work[2] += ins.op.work(super::Pass::Box);
-            let (mut args, mut k) = Self::reads(&ssa, i);
-            space[i] = matches!(ins.op, Op::Var(Var::X | Var::Y | Var::Z)) || args[..k].iter().any(|&a| space[a as usize]);
-            match ins.op {
-                Op::Un(UnOp::Floor) | Op::Bin(BinOp::Atan2) => jumps.push(i as u32),
-                Op::Select if !space[ins.a as usize] => jumps.push(i as u32),
-                Op::Deriv(d) => derivs |= d < 3,
-                _ => {}
-            }
-            let order = match ins.op {
-                Op::Bin(BinOp::Min | BinOp::Max) => Self::apart_of(&ssa, i).map(|(c, neg)| {
-                    apart.push((i as u32, c, neg));
-                    c
-                }),
-                Op::Bin(BinOp::Sub) => Self::remainder_of(&ssa, i).inspect(|&p| remainders.push((i as u32, p))),
-                _ => None,
-            };
-            if matches!(ins.op, Op::Bin(BinOp::Min | BinOp::Max)) && order.is_none() && space[ins.a as usize] && space[ins.b as usize] {
-                spatial_minmax += 1;
-            }
-            if let Some(c) = order {
-                args[k] = c;
-                k += 1;
-                order_of[i] = c;
-            }
-            for &a in &args[..k] {
-                last[a as usize] = i as u32;
-            }
-        }
-        last[n - 1] = u32::MAX;
-
-        let mut slot = vec![0u32; n];
-        let mut free: Vec<u32> = Vec::new();
-        let mut nslots = 0u32;
-        let mut code = Vec::with_capacity(n);
-        for (i, ins) in ssa.iter().enumerate() {
-            let mut c = ins.remap_args(|a| slot[a as usize]);
-            let (mut args, mut k) = Self::reads(&ssa, i);
-            if order_of[i] != u32::MAX {
-                args[k] = order_of[i];
-                k += 1;
-            }
-            for j in 0..k {
-                let a = args[j] as usize;
-                if last[a] == i as u32 && !args[..j].contains(&args[j]) {
-                    free.push(slot[a]);
-                }
-            }
-            let s = free.pop().unwrap_or_else(|| {
-                nslots += 1;
-                nslots - 1
-            });
-            slot[i] = s;
-            c.out = s;
-            code.push(c);
-        }
-        for e in &mut apart {
-            e.1 = slot[e.1 as usize];
-        }
-        for e in &mut remainders {
-            e.1 = slot[e.1 as usize];
-        }
-        let mut slopes = Vec::new();
-        if derivs {
-            slopes = vec![false; n];
-            for i in (0..n).rev() {
-                if let Op::Deriv(k) = ssa[i].op
-                    && k < 3
-                {
-                    slopes[ssa[i].b as usize] = true;
-                }
-                if slopes[i] {
-                    let (args, k) = ssa[i].args();
-                    args[..k].iter().for_each(|&a| slopes[a as usize] = true);
-                }
-            }
-        }
-        Tape {
-            ssa,
-            code,
-            nslots: nslots as usize,
-            grids: Vec::new(),
-            opaque: Vec::new(),
-            fixed: Vec::new(),
-            pmask: Vec::new(),
-            pread: Vec::new(),
-            plist: Vec::new(),
-            slopes,
-            forms: Vec::new(),
-            jumps,
-            joins: Default::default(),
-            promises: Default::default(),
-            axes: Default::default(),
-            levels: Default::default(),
-            seams: Default::default(),
-            apart,
-            remainders,
-            work,
-            spatial_minmax,
-        }
+    pub(super) fn from_ssa(ssa: Vec<Ins>, outputs: Vec<u32>) -> Tape {
+        let mut built = Built::with_capacity(ssa.len());
+        ssa.iter().for_each(|ins| built.add(&ssa, ins, ins.op.kind()));
+        built.finish(ssa, outputs)
     }
 
     fn fixed_of(ssa: &[Ins]) -> (Vec<bool>, Vec<u64>, Vec<(u32, u32, u32)>, Vec<u32>) {
@@ -335,7 +212,13 @@ impl Tape {
             let (args, k) = ins.args();
             let mut u: Vec<u32> = match ins.op {
                 Op::Var(Var::Param(p)) => vec![p],
-                _ => args[..k].iter().flat_map(|&a| plist[range[a as usize].0 as usize..(range[a as usize].0 + range[a as usize].1) as usize].to_vec()).collect(),
+                _ => args[..k]
+                    .iter()
+                    .flat_map(|&a| {
+                        let (s, l) = range[a as usize];
+                        plist[s as usize..(s + l) as usize].iter().copied()
+                    })
+                    .collect(),
             };
             u.sort_unstable();
             u.dedup();
@@ -350,5 +233,249 @@ impl Tape {
         }
         let pread = (0..n).filter(|&i| range[i].1 > 0).map(|i| (i as u32, range[i].0, range[i].1)).collect();
         (fixed, pmask, pread, plist)
+    }
+}
+
+/// What a tape's evaluators need read off its instructions, an instruction at a
+/// time: simplifying a tape builds it as it keeps each, with no walk of its own.
+/// Each op is read as its kind (`KINDS`), with no branch on it but for the rare
+/// (a frame read, a min or max, a difference).
+pub(super) struct Built {
+    kinds: Vec<u8>,
+    /// The last instruction to read each; one read by none, itself.
+    last: Vec<u32>,
+    /// Bit 0 reads x, y or z; bit 1 reads t.
+    reads: Vec<u8>,
+    order_of: Vec<u32>,
+    apart: Vec<(u32, u32, bool)>,
+    remainders: Vec<(u32, u32)>,
+    unit_remainders: Vec<UnitRemainder>,
+    opposites: Vec<Opposite>,
+    jumps: Vec<u32>,
+    abs: Vec<u32>,
+    work: [usize; 3],
+    spatial_minmax: u32,
+    derivs: bool,
+    has_trig: bool,
+}
+
+thread_local! {
+    static BUILD_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<u32>, Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+}
+
+impl Built {
+    pub(super) fn with_capacity(n: usize) -> Built {
+        let (mut kinds, mut last, mut reads, mut order_of, slot, free) = BUILD_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
+        kinds.clear();
+        kinds.reserve(n);
+        last.clear();
+        last.reserve(n);
+        reads.clear();
+        reads.reserve(n);
+        order_of.clear();
+        order_of.reserve(n);
+        // Park `slot` and `free` back until `finish`.
+        if slot.capacity() > 0 || free.capacity() > 0 {
+            let _ = BUILD_SCRATCH.try_with(|c| c.set((Vec::new(), Vec::new(), Vec::new(), Vec::new(), slot, free)));
+        }
+        Built {
+            kinds,
+            last,
+            reads,
+            order_of,
+            apart: Vec::new(),
+            remainders: Vec::new(),
+            unit_remainders: Vec::new(),
+            opposites: Vec::new(),
+            jumps: Vec::new(),
+            abs: Vec::new(),
+            work: [0; 3],
+            spatial_minmax: 0,
+            derivs: false,
+            has_trig: false,
+        }
+    }
+
+    /// The next instruction, `ins`, of kind `kind` (`Op::kind`), every one before it
+    /// in `ssa` added already.
+    #[inline(always)]
+    pub(super) fn add(&mut self, ssa: &[Ins], ins: &Ins, kind: u8) {
+        let i = self.last.len();
+        let kd = KINDS[kind as usize];
+        (0..3).for_each(|k| self.work[k] += kd.work[k] as usize);
+        self.kinds.push(kind);
+        self.last.push(i as u32);
+        let f = kd.flags;
+        self.reads.push((f & SPACE != 0) as u8 | ((f & TIME != 0) as u8) << 1);
+        let r = if f & FRAME != 0 {
+            let (args, k) = Tape::reads_of(ssa, ins);
+            args[..k].iter().fold(self.reads[i], |r, &a| r | self.reads[a as usize])
+        } else {
+            // An operand past its count reads this instruction, as yet its own.
+            let at = |j: usize, a: u32| if j < kd.args as usize { a as usize } else { i };
+            self.reads[i] | self.reads[at(0, ins.a)] | self.reads[at(1, ins.b)] | self.reads[at(2, ins.c)]
+        };
+        self.reads[i] = r;
+        // One switching in space alone is no jump along t or a param; one t moves
+        // through space forks only where its branches meet on it (join::meet). Params
+        // are left out: a jump costs every interval run its fast paths.
+        if f & JUMP != 0 || f & SELECT != 0 && self.reads[ins.a as usize] != 1 {
+            self.jumps.push(i as u32);
+        }
+        self.derivs |= f & SLOPE != 0;
+        self.has_trig |= matches!(ins.op, Op::Un(UnOp::Sin | UnOp::Cos));
+        if matches!(ins.op, Op::Un(UnOp::Abs)) {
+            self.abs.push(i as u32);
+        }
+        let order = if f & APART != 0 {
+            let order = Tape::apart_of_ins(ssa, ins).map(|(c, neg)| {
+                self.apart.push((i as u32, c, neg));
+                c
+            });
+            if order.is_none()
+                && let Some(opp) = Tape::opposite_of_ins(ssa, i, ins)
+            {
+                self.opposites.push(opp);
+            }
+            let space = |a: u32| self.reads[a as usize] & 1 != 0;
+            self.spatial_minmax += (order.is_none() && space(ins.a) && space(ins.b)) as u32;
+            order
+        } else if f & REMAINDER != 0 {
+            let p = Tape::remainder_of_ins(ssa, ins).inspect(|&p| self.remainders.push((i as u32, p)));
+            if p.is_none()
+                && let Some(ur) = Tape::unit_remainder_of_ins(ssa, i, ins)
+            {
+                self.unit_remainders.push(ur);
+            }
+            p
+        } else {
+            None
+        };
+        self.order_of.push(order.unwrap_or(u32::MAX));
+        if f & FRAME != 0 {
+            let (args, k) = Tape::reads_of(ssa, ins);
+            args[..k].iter().for_each(|&a| self.last[a as usize] = i as u32);
+        } else {
+            // An order is read as a third operand: a min or max has two.
+            let (c, k) = (order.unwrap_or(ins.c), kd.args as usize + order.is_some() as usize);
+            for (j, a) in [ins.a, ins.b, c].into_iter().enumerate() {
+                self.last[if j < k { a as usize } else { i }] = i as u32;
+            }
+        }
+    }
+
+    pub(super) fn finish(self, ssa: Vec<Ins>, outputs: Vec<u32>) -> Tape {
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Built { kinds, mut last, reads, order_of, mut apart, mut remainders, unit_remainders, opposites, jumps, abs, work, spatial_minmax, derivs, has_trig } = self;
+        let n = ssa.len();
+        debug_assert_eq!(last.len(), n);
+        last[n - 1] = u32::MAX;
+        outputs.iter().for_each(|&o| last[o as usize] = u32::MAX);
+
+        // A value's slot is freed where it is last read, and the last freed taken
+        // first. Free slots are a stack written at every operand, raised only by one
+        // freed: no branch on which.
+        let (_, _, _, _, mut slot, mut free) = BUILD_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
+        slot.clear();
+        slot.resize(n, 0);
+        free.clear();
+        free.resize(n + 8, 0);
+        let mut top = 0usize;
+        let mut nslots = 0u32;
+        let mut code = ssa.clone();
+        for i in 0..n {
+            let kd = KINDS[kinds[i] as usize];
+            let ins = &ssa[i];
+            if kd.flags & FRAME != 0 {
+                let (args, k) = Tape::reads(&ssa, i);
+                for j in 0..k {
+                    let a = args[j] as usize;
+                    if last[a] == i as u32 && !args[..j].contains(&args[j]) {
+                        free[top] = slot[a];
+                        top += 1;
+                    }
+                }
+            } else {
+                let order = order_of[i];
+                let has = order != u32::MAX;
+                let args = [ins.a, ins.b, if has { order } else { ins.c }];
+                let k = kd.args as usize + has as usize;
+                for j in 0..3 {
+                    let a = if j < k { args[j] as usize } else { i };
+                    let once = (j < 1 || args[0] != args[j]) && (j < 2 || args[1] != args[j]);
+                    free[top] = slot[a];
+                    top += (j < k && once && last[a] == i as u32) as usize;
+                }
+            }
+            let reuse = top > 0;
+            let s = if reuse { free[top.saturating_sub(1)] } else { nslots };
+            top -= reuse as usize;
+            nslots += !reuse as u32;
+            slot[i] = s;
+            let c = &mut code[i];
+            let k = kd.args as usize;
+            let rename = |j: usize, a: u32| {
+                let r = slot[if j < k { a as usize } else { 0 }];
+                if j < k { r } else { a }
+            };
+            (c.a, c.b, c.c, c.out) = (rename(0, c.a), rename(1, c.b), rename(2, c.c), s);
+        }
+        for e in &mut apart {
+            e.1 = slot[e.1 as usize];
+            code[e.0 as usize].c = (e.1 << 2) | 1 | ((e.2 as u32) << 1);
+        }
+        for e in &mut remainders {
+            e.1 = slot[e.1 as usize];
+            code[e.0 as usize].c = e.1 + 1;
+        }
+        let mut slopes = Vec::new();
+        if derivs {
+            slopes = vec![false; n];
+            for i in (0..n).rev() {
+                if let Op::Deriv(k) = ssa[i].op
+                    && k < 3
+                {
+                    slopes[ssa[i].b as usize] = true;
+                }
+                if slopes[i] {
+                    let (args, k) = ssa[i].args();
+                    args[..k].iter().for_each(|&a| slopes[a as usize] = true);
+                }
+            }
+        }
+        let rotations = if has_trig { Tape::find_rotations(&ssa) } else { Vec::new() };
+        if n <= 65536 {
+            let _ = BUILD_SCRATCH.try_with(|c| c.set((kinds, last, reads, order_of, slot, free)));
+        }
+        Tape {
+            ssa,
+            code,
+            nslots: nslots as usize,
+            grids: Vec::new(),
+            opaque: Vec::new(),
+            fixed: Vec::new(),
+            pmask: Vec::new(),
+            pread: Vec::new(),
+            plist: Vec::new(),
+            slopes,
+            forms: Vec::new(),
+            jumps,
+            abs,
+            joins: Default::default(),
+            promises: Default::default(),
+            axes: Default::default(),
+            levels: Default::default(),
+            meets: Default::default(),
+            seams: Default::default(),
+            apart,
+            remainders,
+            unit_remainders,
+            opposites,
+            rotations,
+            work,
+            spatial_minmax,
+            outputs,
+        }
     }
 }

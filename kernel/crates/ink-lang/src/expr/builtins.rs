@@ -1,0 +1,265 @@
+use super::*;
+
+impl Doc {
+    fn cmp_node(&mut self, name: &str, a: NodeId, b: NodeId) -> NodeId {
+        let (one, zero) = (self.g.constant(1.0), self.g.constant(0.0));
+        let (ab, ba) = (self.g.sub(a, b), self.g.sub(b, a));
+        match name {
+            "<" => self.g.select(ab, one, zero),
+            ">=" => self.g.select(ab, zero, one),
+            ">" => self.g.select(ba, one, zero),
+            "<=" => self.g.select(ba, zero, one),
+            _ => {
+                let ne = self.g.select(ba, zero, one);
+                self.g.select(ab, zero, ne)
+            }
+        }
+    }
+
+    pub(super) fn eval_builtin_fast(&mut self, name: &str, b: Builtin, args: &[Sexp], at: &Sexp, env: &mut Env) -> R<Value> {
+        match (b, args) {
+            (Builtin::Un(op), [a]) => {
+                let v0 = self.eval(a, env)?;
+                if let Value::Field(f0, None) = v0 {
+                    return Ok(Value::Field(self.g.un(op, f0), None));
+                }
+                self.apply_builtin(name, vec![v0], at)
+            }
+            (Builtin::Minus, [a]) => {
+                let v0 = self.eval(a, env)?;
+                if let Value::Field(f0, None) = v0 {
+                    return Ok(Value::Field(self.g.neg(f0), None));
+                }
+                self.apply_builtin(name, vec![v0], at)
+            }
+            (Builtin::Minus, [a, b_arg]) => {
+                let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
+                if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
+                    return Ok(Value::Field(self.g.sub(*f0, *f1), None));
+                }
+                self.apply_builtin(name, vec![v0, v1], at)
+            }
+            (Builtin::Bin(op) | Builtin::Variadic(op), [a, b_arg]) => {
+                let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
+                if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
+                    return Ok(Value::Field(self.g.bin(op, *f0, *f1), None));
+                }
+                self.apply_builtin(name, vec![v0, v1], at)
+            }
+            (Builtin::Variadic(op), [a, b_arg, c]) => {
+                let (v0, v1, v2) = (self.eval(a, env)?, self.eval(b_arg, env)?, self.eval(c, env)?);
+                if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
+                    // Matches `reduce(op, &[f0, f1, f2])`: m = 3 / 2 = 1 => bin(op, f0, bin(op, f1, f2)).
+                    let r12 = self.g.bin(op, *f1, *f2);
+                    return Ok(Value::Field(self.g.bin(op, *f0, r12), None));
+                }
+                self.apply_builtin(name, vec![v0, v1, v2], at)
+            }
+            (Builtin::Select, [c, a, b_arg]) => {
+                let (v0, v1, v2) = (self.eval(c, env)?, self.eval(a, env)?, self.eval(b_arg, env)?);
+                if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
+                    return Ok(Value::Field(self.g.select(*f0, *f1, *f2), None));
+                }
+                self.apply_builtin(name, vec![v0, v1, v2], at)
+            }
+            _ => {
+                let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
+                self.apply_builtin(name, vals, at)
+            }
+        }
+    }
+
+    pub(super) fn eval_cmp_fast(&mut self, name: &str, args: &[Sexp], at: &Sexp, env: &mut Env) -> R<Value> {
+        if let [a, b_arg] = args {
+            let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
+            if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
+                return Ok(Value::Field(self.cmp_node(name, *f0, *f1), None));
+            }
+            return self.apply_builtin(name, vec![v0, v1], at);
+        }
+        let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
+        self.apply_builtin(name, vals, at)
+    }
+
+    pub(super) fn call_form(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        let sx = |k| Sexp { k, line: at.line, col: at.col };
+        let mut items = vec![sx(SK::BuiltIn(name.to_string()))];
+        let mut env: Env = Vec::with_capacity(args.len());
+        for (i, v) in args.into_iter().enumerate() {
+            let a = format!("arg-{}", i + 1);
+            items.push(sx(SK::Sym(a.clone())));
+            env.push((a, v));
+        }
+        self.inputs.push(env.len());
+        let r = self.eval(&sx(SK::List(items.into())), &mut env);
+        self.inputs.pop();
+        r
+    }
+
+    pub(crate) fn apply_builtin(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        if let Some(n) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()) } else { None }) {
+            let takes = match builtin(name) {
+                Some(Builtin::Un(_)) => Some(1),
+                Some(Builtin::Bin(_)) => Some(2),
+                Some(Builtin::Select) => Some(3),
+                Some(Builtin::Minus) if !(1..=2).contains(&args.len()) => Some(2),
+                _ if COMPARISONS.contains(&name) => Some(2),
+                _ => None,
+            };
+            if let Some(k) = takes.filter(|&k| k != args.len()) {
+                return Err(self.err(at, format!("'{name}' takes {k} argument(s), got {}", args.len())));
+            }
+            if let Some(m) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()).filter(|&m| m != n) } else { None }) {
+                return Err(self.err(at, format!("'{name}' on vecs of lengths {n} and {m}")));
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let row = args
+                    .iter()
+                    .map(|v| match v {
+                        Value::Vec(v) => v[i].clone(),
+                        other => other.clone(),
+                    })
+                    .collect();
+                out.push(self.apply_builtin(name, row, at)?);
+            }
+            return Ok(Value::list(out));
+        }
+        if let ("==", [Value::Str(a), Value::Str(b)]) = (name, args.as_slice()) {
+            return Ok(Value::Field(self.g.constant(if a == b { 1.0 } else { 0.0 }), None));
+        }
+        if let (Some(Builtin::Select), [Value::Field(c, _), Value::Frame(a, on_a), Value::Frame(b, on_b)]) = (builtin(name), args.as_slice()) {
+            let on = match self.g.constant_value(*c) {
+                Some(v) if v < 0.0 => on_a.clone(),
+                Some(_) => on_b.clone(),
+                None if on_a.is_empty() != on_b.is_empty() => crate::value::with_outer(&rests_both(on_a, on_b), self.asm_depth),
+                None => rests_both(on_a, on_b),
+            };
+            let mut pick = |p: NodeId, q: NodeId| self.g.select(*c, p, q);
+            let r = std::array::from_fn(|i| std::array::from_fn(|k| pick(a.r[i][k], b.r[i][k])));
+            return Ok(Value::Frame(Xf { r, t: std::array::from_fn(|i| pick(a.t[i], b.t[i])) }, on));
+        }
+        if matches!(builtin(name), Some(Builtin::Variadic(BinOp::Max))) && args.iter().any(|v| matches!(v, Value::Print(p) if p.bridge.is_none())) {
+            let mut print: Option<PrintRegion> = None;
+            let mut clips = Vec::new();
+            for v in &args {
+                match v {
+                    Value::Print(p) if p.bridge.is_none() && print.is_none() => print = Some(p.clone()),
+                    Value::Field(f, _) => clips.push(*f),
+                    other => {
+                        return Err(self.err(at, format!("'{name}' expects numbers or vecs, got a {}", other.kind())));
+                    }
+                }
+            }
+            if let Some(mut p) = print {
+                for r in clips {
+                    p = p.clipped(&mut self.g, r);
+                }
+                return Ok(Value::Print(p));
+            }
+        }
+        let mut fs = Vec::with_capacity(args.len());
+        for v in &args {
+            match v {
+                Value::Field(f, _) => fs.push(*f),
+                other => {
+                    let frames = if name == "select" { ", or a number and two frames" } else { "" };
+                    let got = match other {
+                        Value::Str(s) => format!("the string \"{s}\""),
+                        o => format!("a {}", o.kind()),
+                    };
+                    return Err(self.err(at, format!("'{name}' expects numbers or vecs{frames}, got {got}")));
+                }
+            }
+        }
+        let arity = |n: usize, d: &Doc| {
+            if fs.len() != n { Err(d.err(at, format!("'{name}' takes {n} argument(s), got {}", fs.len()))) } else { Ok(()) }
+        };
+        if COMPARISONS.contains(&name) {
+            arity(2, self)?;
+            return Ok(Value::Field(self.cmp_node(name, fs[0], fs[1]), None));
+        }
+        let id = match builtin(name).expect("builtin") {
+            Builtin::Un(op) => {
+                arity(1, self)?;
+                // An angle said with its unit is in degrees; sin, cos and tan take radians.
+                let angle = matches!(&args[0], Value::Field(_, Some(s)) if s.dims().is_some_and(|d| d.0 == [0, 0, 0, 0, 1]));
+                match op {
+                    UnOp::Deg if angle => fs[0],
+                    UnOp::Sin | UnOp::Cos | UnOp::Tan if angle => {
+                        let radians = self.radians(fs[0]).unwrap_or_else(|| self.g.un(UnOp::Rad, fs[0]));
+                        self.g.un(op, radians)
+                    }
+                    _ => self.g.un(op, fs[0]),
+                }
+            }
+            Builtin::Bin(op) => {
+                arity(2, self)?;
+                self.g.bin(op, fs[0], fs[1])
+            }
+            Builtin::Variadic(op) => {
+                if fs.is_empty() {
+                    return Err(self.err(at, format!("'{name}' needs at least one argument")));
+                }
+                self.reduce(op, &fs)
+            }
+            Builtin::Minus => match fs.as_slice() {
+                [] => return Err(self.err(at, "'-' needs at least one argument")),
+                [a] => self.g.neg(*a),
+                [a, rest @ ..] => rest.iter().fold(*a, |acc, b| self.g.sub(acc, *b)),
+            },
+            Builtin::Select => {
+                arity(3, self)?;
+                self.g.select(fs[0], fs[1], fs[2])
+            }
+        };
+        let (said, times) = self.said_of(name, &args, at)?;
+        let id = self.scaled(id, times);
+        Ok(Value::Field(id, said))
+    }
+
+    fn radians(&mut self, f: NodeId) -> Option<NodeId> {
+        use crate::graph::Node;
+        match self.g.nodes[f as usize] {
+            Node::Bin(BinOp::Mul, a, b) => {
+                let (k, y) = match (self.g.as_const(a), self.g.as_const(b)) {
+                    (Some(_), None) => (a, b),
+                    (None, Some(_)) => (b, a),
+                    _ => return None,
+                };
+                Some(match self.radians(y) {
+                    Some(inner) => self.g.mul(k, inner),
+                    None => {
+                        let kv = self.g.as_const(k).expect("a constant");
+                        let pi = ink_core::interval::I::new(std::f64::consts::PI.next_down(), std::f64::consts::PI.next_up());
+                        let kr = self.g.real_value(k).map_or(ink_core::interval::I::point(kv), |e| e.band);
+                        let band = ink_core::interval::bin(BinOp::Mul, kr, ink_core::interval::bin(BinOp::Div, pi, ink_core::interval::I::point(180.0)).0).0;
+                        let turned = self.g.constant(kv * (std::f64::consts::PI / 180.0));
+                        let turned = self.g.real_constant(turned, ink_core::exact::Exact { ratio: None, band });
+                        self.g.mul(turned, y)
+                    }
+                })
+            }
+            Node::Bin(BinOp::Div, a, b) => {
+                let over = self.radians(a)?;
+                Some(self.g.bin(BinOp::Div, over, b))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scaled(&mut self, id: NodeId, times: f64) -> NodeId {
+        if (times - 1.0).abs() <= 1e-12 {
+            return id;
+        }
+        let over = (1.0 / times).round();
+        let whole = over >= 10.0 && (over * times - 1.0).abs() < 1e-12 && (over.log10() - over.log10().round()).abs() < 1e-9;
+        if whole {
+            let by = self.g.constant(over);
+            self.g.bin(BinOp::Div, id, by)
+        } else {
+            let by = self.g.constant(times);
+            self.g.mul(id, by)
+        }
+    }
+}

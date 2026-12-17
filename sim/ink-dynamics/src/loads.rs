@@ -46,8 +46,9 @@ pub fn loads_to_ground(doc: &mut Doc, target: &str) -> Vec<String> {
     let mut on: Vec<(String, String)> = doc.forms::<Load>().filter(|l| l.run).map(|l| (l.name.clone(), l.path.clone())).collect();
     on.extend(clause::loads_under(doc, target).into_iter().map(|l| (l.name, l.path)));
     let under = |path: &str| path == target || path.strip_prefix(target).is_some_and(|rest| rest.starts_with('/'));
+    let mut items: Option<Option<Vec<ink_lang::Item>>> = None;
     on.into_iter()
-        .filter(|(_, path)| under(path) && model::riding(doc, target, path).is_none())
+        .filter(|(_, path)| under(path) && items.get_or_insert_with(|| doc.items(target).ok()).as_deref().and_then(|items| model::riding(items, target, path)).is_none())
         .map(|(name, path)| {
             format!(
                 "the load '{name}' is on {path}, which is on no joint: it goes into the ground through a part taken as fixed, and no part here carries it. Put {path} \
@@ -86,7 +87,8 @@ pub(super) const LOAD_USAGE: &str = "(load NAME PATH (force fx fy fz) [(torque t
 
 pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn Form>> {
     let [name, path, rest @ ..] = args else { return Err(r.err_hint(form, "bad load", Some(LOAD_USAGE.into()))) };
-    let (name, path) = (r.name(name)?, r.name(path)?);
+    // The path as the document names it; `written`, as this file does, is what the file's own lookups take.
+    let (name, written, path) = (r.name(name)?, r.name(path)?, r.path(path)?);
     let run = r.in_file_run();
     if let Some(line) = r.forms::<Load>().into_iter().find(|l| l.name == name && l.run == run).map(|l| l.form.line) {
         return Err(r.err_hint(
@@ -108,9 +110,9 @@ pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn
                 }
             }
             (Some("at"), [f, ..]) => match (l.len() == 2).then(|| r.value(f)).and_then(Result::ok) {
-                Some(Value::Frame(x)) => at = Some(x),
+                Some(Value::Frame(x, _)) => at = Some(x),
                 _ => match r.value(c)? {
-                    Value::Frame(x) => at = Some(x),
+                    Value::Frame(x, _) => at = Some(x),
                     other => return Err(r.err_hint(f, format!("a load's (at FRAME) takes a frame, not a {}", other.kind()), Some(LOAD_USAGE.into()))),
                 },
             },
@@ -120,7 +122,10 @@ pub(super) fn read_load(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Arc<dyn
     if force.is_none() && torque.is_none() {
         return Err(r.err_hint(form, "a load needs (force fx fy fz) or (torque tx ty tz)", Some(LOAD_USAGE.into())));
     }
-    let places =
-        if run { Vec::new() } else { r.items(&path).map(|items| items.iter().filter_map(|it| it.instance.as_ref().map(|(body, _)| body.clone())).collect()).unwrap_or_default() };
+    let places = if run {
+        Vec::new()
+    } else {
+        r.items(&written).map(|items| items.iter().filter_map(|it| it.instance.as_ref().map(|(body, _)| body.clone())).collect()).unwrap_or_default()
+    };
     Ok(Arc::new(Load { name, path, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at, run, places, form: form.clone() }))
 }

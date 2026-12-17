@@ -20,12 +20,12 @@ fn every_answer_is_the_same_at_any_thread_count() {
         vec![2, 4],
         1,
         Box::new(|| {
-            let (d, shape) = super::geometry::field("(param r 3.7) (def f (sphere r))", "f");
+            let (d, shape) = super::field("(param r 3.7) (def f (sphere r))", "f");
             let ctx = d.ctx(&[], 0.0).unwrap();
             let shape = Arc::new(shape);
-            let (_, touch) = super::geometry::field("(def f (max (move (box 7.4 5.3 2.9) 0.123 0.234 0.355) (move (box 7.4 5.3 2.9) 7.523 0.234 0.355)))", "f");
-            let (_, a) = super::geometry::field("(def f (sphere 3.7))", "f");
-            let (_, b) = super::geometry::field("(def f (move (sphere 2.9) 7.13 0.234 0.355))", "f");
+            let (_, touch) = super::field("(def f (max (move (box 7.4 5.3 2.9) 0.123 0.234 0.355) (move (box 7.4 5.3 2.9) 7.523 0.234 0.355)))", "f");
+            let (_, a) = super::field("(def f (sphere 3.7))", "f");
+            let (_, b) = super::field("(def f (move (sphere 2.9) 7.13 0.234 0.355))", "f");
             let (touch, a, b) = (Arc::new(touch), Arc::new(a), Arc::new(b));
             let mut bits = Vec::new();
             let m = integrate(&shape, &[None, None], true, &ctx, [-4.1; 3], [4.2; 3], Until::Res(0.35));
@@ -50,7 +50,7 @@ fn every_answer_is_the_same_at_any_thread_count() {
         vec![2, 7, 16],
         1,
         Box::new(|| {
-            let (d, t) = super::geometry::field("(def f (max (box 10 10 10) (move (box 10 10 10) 9.9 0.5 0)))", "f");
+            let (d, t) = super::field("(def f (max (box 10 10 10) (move (box 10 10 10) 9.9 0.5 0)))", "f");
             let (lo, hi) = d.domain();
             let opts = ProofOptions { res: None, finest: 0.025, depth: 0, tol: 0.05, boxes: ink::query::BOXES };
             let p = computed(|| prove(&Arc::new(t), &Ctx::new(0.0, Vec::new()), lo, hi, &opts));
@@ -69,7 +69,7 @@ fn every_answer_is_the_same_at_any_thread_count() {
 (def upper (max (- (abs x) 30) (- (abs y) 30) (- (abs (- z 2.05)) 1)))
 (fn post (cx cy) (max (- (abs (- (- x p) cx)) 1) (- (abs (- y cy)) 1) (- (abs z) 2)))
 (def both (max lower (min (post -20 -20) (post 20 -20) (post -20 20) (post 20 20))))";
-            let tape = |n: &str| Arc::new(super::geometry::field(src, n).1);
+            let tape = |n: &str| Arc::new(super::field(src, n).1);
             let (lower, upper, both) = (tape("lower"), tape("upper"), tape("both"));
             let at = Ctx::new(0.0, vec![0.0]);
             let ranged = Ctx { p_spans: ParamSpans::new([(0, (0.0, 0.5))]), ..Ctx::new(0.0, vec![0.25]) };
@@ -105,4 +105,35 @@ fn every_answer_is_the_same_at_any_thread_count() {
         let failed: Vec<_> = runs.into_iter().filter_map(|(name, r)| r.join().is_err().then_some(*name)).collect();
         assert!(failed.is_empty(), "differs with the thread count: {failed:?}");
     });
+}
+
+#[test]
+fn a_spent_helical_probe_cannot_cache_a_coarser_root_answer() {
+    use ink::query::{Ended, prove_empty_unlimited_within, prove_empty_within};
+    // In the screw frame the nut turns once per 6 mm. One section box is
+    // inconclusive, but the ordinary root alone would meet this loose tolerance.
+    let (doc, tape) = crate::field(
+        "(t-span 0 1s)
+         (def travel (* 24 (/ t 1s)))
+         (def radius (len2 x y))
+         (def phase (- z (* (/ 6 (* 2 pi)) (atan2 y x))))
+         (def q (abs (- phase (* 2 (floor (+ (/ phase 2) 0.5))))))
+         (def h (* pi z))
+         (def a (* 3 (atan2 y x)))
+         (def w (/ (atan2 (abs (- (* (sin h) (cos a)) (* (cos h) (sin a))))
+                          (+ (* (cos h) (cos a)) (* (sin h) (sin a)))) pi))
+         (def s (sin (* (/ pi 3) travel))) (def c (cos (* (/ pi 3) travel)))
+         (def nut (warp (- (- 4.04 w) radius) (+ (* c x) (* s y)) (+ (* c y) (* (neg s) x)) (- z travel)))
+         (def both (max nut (- radius (- 4 q))))",
+        "both",
+    );
+    let tape = Arc::new(tape);
+    let ctx = Ctx { t_span: Some((0., 1.)), ..doc.ctx(&[], 0.5).unwrap() };
+    let (lo, hi) = ([-5.; 3], [5.; 3]);
+    let probe = |n| prove_empty_unlimited_within(&tape, &ctx, lo, hi, None, 10., 20., n);
+    assert!(probe(1).is_none(), "{:?}", probe(1));
+    let limited = prove_empty_within(&tape, None, &ctx, lo, hi, None, 10., 20., 1);
+    assert!(matches!(limited.verdict, Verdict::Unknown { ended: Ended::Limit, .. }));
+    let full = probe(100_000).unwrap();
+    assert!(matches!(full.verdict, Verdict::Proven) && full.exact, "{full:?}");
 }

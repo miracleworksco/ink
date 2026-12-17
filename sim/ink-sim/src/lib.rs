@@ -14,6 +14,8 @@ mod forms;
 mod receipt;
 pub use self::forms::*;
 pub use ink_fem::*;
+/// The call's time limit a solve stops at, for a plug that reads solves (ink-study) to tell a stop.
+pub use ink_kernel::stop;
 
 use crate::eval::Ctx;
 use crate::tape::Tape;
@@ -55,7 +57,7 @@ pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: Setu
         return Ok((named(kept.sol.clone(), doc), kept.reads.clone()));
     }
     // Kept at the tolerance it was solved to, which a tighter stored solve that served it sets.
-    let (sol, tol) = solve_cached_at(setup, ctx).map_err(|m| InkError::msg(format!("study '{name}': {m}")))?;
+    let (sol, tol) = solve_cached_at(setup, ctx).map_err(|e| solve_error(name, e))?;
     let reads = Arc::new(Readings::new());
     if let Some((k, _)) = key
         && sol.report.failure.is_none()
@@ -65,12 +67,18 @@ pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: Setu
     Ok((named(sol, doc), reads))
 }
 
+/// A solve stopped by the call's time limit is the claim's stop (`Open::Stopped`: `ink require` says
+/// "stopped"), not a failure of the study.
+pub(crate) fn solve_error(name: &str, e: SolveError) -> InkError {
+    if e.is_stopped() { InkError::time_limit(format!("the solve of study '{name}'")) } else { InkError::msg(format!("study '{name}': {e}")) }
+}
+
 /// Study `name` set up and not solved, with its shape's tape, and the report of its solve where one
 /// is held (in this document or on disk) as a whole `ink solve` would find it. Cached apart from the
-/// solves: a later solve finds nothing of it.
+/// solves: a later solve finds its cells to start from (`set_up_cached`), and nothing else of it.
 pub fn set_up_study(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>) -> Result<(Landing, StudyPhysics, Arc<Tape>, Option<Report>), InkError> {
     let (setup, physics, _) = study_setup(doc, ctx, name, res, lang::RunOpts::default().tol)?;
-    let mut landing = set_up_cached(&setup, ctx).map_err(|m| InkError::msg(format!("study '{name}': {m}")))?;
+    let mut landing = set_up_cached(&setup, ctx).map_err(|e| solve_error(name, e))?;
     let st = doc.form::<Study>(name).expect("a study set up");
     name_report(&mut landing.report, st);
     // Only a settled solve at exactly this tolerance: it sets how pressure is integrated, so its
@@ -83,22 +91,67 @@ pub fn set_up_study(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>
     Ok((landing, physics, setup.shape.clone(), solved))
 }
 
-/// Pre-solves study `name` at each moment of `at`, as many at once as memory allows (sized by a held
-/// solve on the same cells, else the first solved alone), so `solve_setup` then finds each. A failed
-/// one is left for `solve_setup` to report.
-pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) -> Result<(), InkError> {
-    let mut todo: Vec<(u128, RefinedSetup, &Ctx)> = Vec::new();
-    for (ctx, opts) in at {
-        let (mut setup, _, _) = study_setup(doc, ctx, name, opts.res, opts.tol)?;
+struct StudyCase<'a> {
+    ctx: &'a Ctx,
+    opts: lang::RunOpts,
+    setup: RefinedSetup,
+    physics: StudyPhysics,
+    ys: Option<u32>,
+    moved: bool,
+}
+
+impl<'a> StudyCase<'a> {
+    fn new(doc: &mut lang::Doc, ctx: &'a Ctx, name: &str, opts: lang::RunOpts, rate: Option<&[f64]>) -> Result<Self, InkError> {
+        let (mut setup, physics, ys) = study_setup(doc, ctx, name, opts.res, opts.tol)?;
         (setup.split_as, setup.both_ways) = (opts.split_as, opts.both_ways);
+        let moved = rate.is_none() && doc.form::<Study>(name).expect("a study set up").moved;
+        if let Some(rate) = rate {
+            let zero = doc.g.constant(0.0);
+            let study = doc.form::<Study>(name).expect("a study set up");
+            if rate.len() != 3 * study.loads.iter().filter(|l| l.from_model.is_some()).count() {
+                return Err(InkError::msg(format!("study '{name}': expected three rate components per modelled load")));
+            }
+            if let Some((_, gravity)) = &mut setup.body {
+                *gravity = [0.0; 3];
+            }
+            for fix in &mut setup.fixes {
+                fix.value.fill(Held::Number(0.0));
+            }
+            let mut triples = rate.as_chunks::<3>().0.iter();
+            for (load, source) in setup.loads.iter_mut().zip(&study.loads) {
+                let vector = if source.from_model.is_some() { *triples.next().expect("checked component count") } else { [0.0; 3] };
+                load.total = if source.torque.is_some() { [0.0; 3] } else { vector };
+                load.torque = source.torque.map(|_| vector);
+                load.total_t = None;
+                // Keep pressure regions on the same surface grid as the moment cases.
+                if load.pressure.is_some() {
+                    load.pressure = Some(Arc::new(Tape::new(&doc.g, zero)));
+                }
+            }
+        }
+        Ok(Self { ctx, opts, setup, physics, ys, moved })
+    }
+}
+
+/// Pre-solve the moments and any pure rates in one batch, keyed by each complete setup.
+/// A failed solve is left for solve_kept to report.
+fn study_cases<'a>(doc: &mut lang::Doc, at: &'a [(Ctx, lang::RunOpts)], rates: &[&[f64]], name: &str) -> Result<Vec<StudyCase<'a>>, InkError> {
+    let mut cases = at.iter().map(|(ctx, opts)| StudyCase::new(doc, ctx, name, *opts, None)).collect::<Result<Vec<_>, _>>()?;
+    if let Some((ctx, opts)) = at.first() {
+        for &rate in rates {
+            cases.push(StudyCase::new(doc, ctx, name, lang::RunOpts { both_ways: true, ..*opts }, Some(rate))?);
+        }
+    }
+    let mut todo = Vec::new();
+    for case in &cases {
+        let (setup, ctx) = (&case.setup, case.ctx);
         let Some((k, _)) = setup.key(ctx) else { continue };
-        let held = solved(doc, (&setup).into(), ctx).is_some();
-        if !held && todo.iter().all(|t| t.0 != k) {
+        if solved(doc, setup.into(), ctx).is_none() && todo.iter().all(|&(key, _, _)| key != k) {
             todo.push((k, setup, ctx));
         }
     }
     if todo.len() < 2 {
-        return Ok(());
+        return Ok(cases);
     }
     let keep = |doc: &mut lang::Doc, k: u128, sol: Result<(Solution, f64), SolveError>| -> Option<f64> {
         let (sol, tol) = sol.ok().filter(|(s, _)| s.report.failure.is_none())?;
@@ -106,32 +159,31 @@ pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) 
         doc.solved.insert(k, Arc::new(Kept { tol, sol, reads: Arc::new(Readings::new()) }));
         Some(need)
     };
-    let (k, setup, ctx) = &todo[0];
+    let (k, setup, ctx) = todo[0];
     let like =
         doc.solved.values().filter_map(|v| v.downcast_ref::<Kept>()).find(|k| k.sol.h == setup.h && k.sol.bounds == (setup.lo, setup.hi)).map(|k| k.sol.report.memory_estimate);
     let (need, from) = match like {
         Some(need) => (need, 0),
-        None => match keep(doc, *k, solve_cached_at(setup, ctx)) {
+        None => match keep(doc, k, solve_cached_at(setup, ctx)) {
             Some(need) => (need, 1),
-            None => return Ok(()),
+            None => return Ok(cases),
         },
     };
-    let rest: Vec<_> = todo[from..].iter().map(|(k, s, c)| (*k, s, *c)).collect();
-    for (k, sol) in at_once(solves_at_once(need), &rest, |(k, setup, ctx)| (*k, solve_cached_at(*setup, ctx))) {
+    for (k, sol) in at_once(solves_at_once(need), &todo[from..], |&(k, setup, ctx)| (k, solve_cached_at(setup, ctx))) {
         keep(doc, k, sol);
     }
-    Ok(())
+    Ok(cases)
+}
+
+/// Pre-solve study `name` at each moment, as many at once as memory allows.
+pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) -> Result<(), InkError> {
+    study_cases(doc, at, &[], name).map(|_| ())
 }
 
 /// A held solve at this setup's tolerance or tighter: its own, or its `both_ways` twin, which holds all its own does.
 fn solved<'a>(doc: &'a lang::Doc, setup: SetupRef<'_>, ctx: &Ctx) -> Option<&'a Kept> {
     let held = |key: Option<(u128, Ctx)>| doc.solved.get(&key?.0).and_then(|v| v.downcast_ref::<Kept>()).filter(|k| k.tol <= setup.tol());
     held(setup.key(ctx)).or_else(|| held(setup.key_both_ways(ctx)))
-}
-
-/// Solve a setup, cached on disk by `Setup::key` where it has one.
-pub fn solve_cached<'a>(setup: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Solution, String> {
-    solve_cached_checked(setup, ctx).map_err(|e| e.to_string())
 }
 
 /// A solve is keyed by content, not names, so a cached report carries the
@@ -397,6 +449,43 @@ mod tests {
         }
         REGISTRY.check_command(&args(&["solve", "missing.ink", "--setup", "--plain"])).unwrap();
         REGISTRY.check_command(&args(&["check", "missing.ink", "--setup", "--points", "[[0,0,0]]"])).unwrap();
+    }
+
+    #[test]
+    fn a_solve_past_the_time_limit_is_the_calls_stop() {
+        // Re-runs itself alone: the deadline is process-wide.
+        const CHILD: &str = "INK_SIM_TEST_STOPPED_SOLVE";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_solve_past_the_time_limit_is_the_calls_stop"])
+                .env(CHILD, "1")
+                .env("INK_NO_CACHE", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let src = "(import \"std\")
+(study press
+  (shape (move (box 40 10 10) 20 0 0))
+  (elastic (material aluminum-6061))
+  (fix wall (- x 1))
+  (load push (force 0 0 -100N) (region (- 39 x)))
+  (res 2))";
+        let mut doc = ink_lang::Doc::load_str_in(&REGISTRY, src, "stopped", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let (setup, _, _) = study_setup(&mut doc, &ctx, "press", None, ink_lang::RunOpts::default().tol).unwrap();
+        // Set up, then the limit passes: the solve says the call stopped (`ink require`'s
+        // "stopped"), not that the study failed, and the document keeps nothing of it.
+        ink_kernel::stop::at(1.0);
+        let Err(e) = solve_setup(&mut doc, &ctx, "press", &setup) else { panic!("solved past the time limit") };
+        assert_eq!(e.open, Some(ink_lang::Open::Stopped), "{}", e.message);
+        assert_eq!(e.message, "the solve of study 'press' was stopped by the time limit");
+        assert!(doc.solved.is_empty());
+        ink_kernel::stop::reset();
+        assert!(solve_setup(&mut doc, &ctx, "press", &setup).unwrap().report.settled());
     }
 
     #[test]

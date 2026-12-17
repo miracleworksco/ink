@@ -1,11 +1,22 @@
 use super::*;
 
-pub(super) fn may_jump(span: (f64, f64), mut bounded: impl FnMut((f64, f64)) -> bool) -> Option<(f64, f64)> {
+/// Where in `span` a drive may jump: the first piece `bounded` cannot clear. Past the
+/// deadline what is left unchecked may jump, so it answers the span from there on.
+pub(super) fn may_jump(span: (f64, f64), stopped: impl Fn() -> bool, mut bounded: impl FnMut((f64, f64)) -> bool) -> Option<(f64, f64)> {
     let least = (span.1 - span.0) / MAX_STEPS as f64;
     let mut todo = vec![span];
+    let merged = |s: (f64, f64), todo: &[(f64, f64)]| todo.iter().fold(s, |a, r| (a.0.min(r.0), a.1.max(r.1)));
     while let Some(s) = todo.pop() {
+        if stopped() {
+            return Some(merged(s, &todo));
+        }
         if bounded(s) {
             continue;
+        }
+        // The probe may have expired the deadline; checking again before returning a
+        // narrow span keeps what else was pending from going unchecked.
+        if stopped() {
+            return Some(merged(s, &todo));
         }
         let m = ink_core::eval::span_mid(s);
         if s.1 - s.0 <= least || !(s.0 < m && m < s.1) {
@@ -39,7 +50,7 @@ pub(super) fn with_nodes(c: &Claim, f: &mut impl FnMut(u32) -> u32) -> Option<Cl
     Some(match c {
         Claim::Empty(a) => Claim::Empty(f(*a)),
         Claim::Print(p) => Claim::Print(p.map_nodes(&mut *f)),
-        Claim::Range(a) => Claim::Range(f(*a)),
+        Claim::Range(a, r) => Claim::Range(f(*a), f(*r)),
         Claim::Disjoint(a, b) => Claim::Disjoint(f(*a), f(*b)),
         Claim::Subset(a, b) => Claim::Subset(f(*a), f(*b)),
         Claim::Overlaps(a, b) => Claim::Overlaps(f(*a), f(*b)),
@@ -212,7 +223,7 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
     };
     let reads_t = match claim {
         Claim::Value(..) => reads_t_itself(v, roots),
-        _ => roots.iter().any(|&f| v.doc.g.depends_on(f, |x| x == Var::T)),
+        _ => roots.iter().any(|&f| v.doc.g.depends_on_t(f)),
     };
     let mut own: Vec<(f64, f64)> = Vec::new();
     let (mut asked, mut shown) = (0, 0);
@@ -305,4 +316,53 @@ fn measured_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, roots: &[u3
     }
     let c = finish(deciding, m, false, None);
     Check { motion: c.motion.map(|s| Stepped { basis: Some(steps.basis), between: between.filter(|_| c.status == Status::Unknown), ..s }), ..c }
+}
+
+#[cfg(test)]
+mod may_jump_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// At minimum width, a probe that expires the deadline before the narrow return
+    /// must still merge what is left pending, else what lies above never gets answered.
+    #[test]
+    fn deadline_at_min_width_merges_pending_stack() {
+        let span = (0.0, 1.0);
+        let probes = Cell::new(0);
+        // Cleared above 0.5, never below: forces repeated splitting of the lower half.
+        let bounded = |s: (f64, f64)| {
+            probes.set(probes.get() + 1);
+            s.0 >= 0.5
+        };
+        // Starting at (0, 1), MAX_STEPS steps down to width 1/MAX_STEPS take ⌈log2 MAX_STEPS⌉
+        // bounded probes of the lower half. The deadline passes during that last probe,
+        // when the top-of-loop check has already read false but the pending upper halves
+        // still sit on the stack.
+        let narrow_probe = (MAX_STEPS as f64).log2().ceil() as usize + 1;
+        let stopped = || probes.get() >= narrow_probe;
+        let got = may_jump(span, stopped, bounded).expect("a jump somewhere");
+        assert!(got.1 >= 0.5, "pending upper halves not merged: got {got:?} after {} probes", probes.get());
+        assert!(got.0 <= 0.0, "merged region should start at the span's lower end: got {got:?}");
+    }
+
+    /// Without any stop, the search splits the lower half all the way down to the
+    /// minimum width. Nothing stacked above is left unmerged.
+    #[test]
+    fn finds_a_narrow_lower_jump_when_deadline_never_fires() {
+        let span = (0.0, 1.0);
+        let probes = Cell::new(0);
+        let bounded = |s: (f64, f64)| {
+            probes.set(probes.get() + 1);
+            s.0 >= 0.5
+        };
+        let got = may_jump(span, || false, bounded).expect("a jump somewhere");
+        assert!(got.0 >= 0.0 && got.1 <= 0.5, "narrow result should be in the lower half: {got:?}");
+        assert!(got.1 - got.0 <= 1.0 / MAX_STEPS as f64, "width exceeded minimum: {got:?}");
+    }
+
+    /// At entry the deadline is already past: everything is unchecked and may jump.
+    #[test]
+    fn deadline_at_entry_returns_the_whole_span() {
+        assert_eq!(may_jump((0.0, 1.0), || true, |_| false), Some((0.0, 1.0)));
+    }
 }

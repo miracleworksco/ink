@@ -17,6 +17,7 @@ fn summary(rows: &[Value]) -> Vec<(String, String, bool)> {
 fn seated_screws_hold_to_the_accuracy_and_threads_are_excused_by_their_zones() {
     let shelf = shelf();
     let d = ink(["interfere", &shelf, "--target", "bracket-set"]);
+    assert_eq!(d["all_pairs_proven_clear"], true);
     let rows = pairs(&d);
     assert!(
         d["overlapping_pairs"] == 0 && !rows.is_empty() && rows.iter().all(|p| verdict(p) == "holds" && p["accuracy"] == 0.05),
@@ -201,10 +202,18 @@ fn interfere_asks_to_a_claims_default_accuracy_or_the_one_given() {
     );
     let (d, claim) = (ink(["interfere", &m, "--target", "fit"]), &ink(["require", &m])["requirements"][0]);
     assert!(d["accuracy"] == claim["accuracy"] && d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails" && verdict(claim) == "fails", "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false);
     let d = ink(["interfere", &m, "--target", "fit", "--accuracy", "0.25"]);
+    assert_eq!(d["all_pairs_proven_clear"], true);
     let p = &d["pairs"][0];
     assert!(d["accuracy"] == 0.25 && p["accuracy"] == 0.25 && verdict(p) == "holds" && p["held"] == "to the accuracy", "{}", pretty(&d));
     assert!(p["near"]["depth"].as_f64().is_some_and(|x| (x - 0.1).abs() <= 0.01) && d["near_pairs"] == 1, "{}", pretty(p));
+    let edit = ink(["check", &m, "--stage", "edit", "--param", "shaft-d=10.1"]);
+    let clear = &edit["checks"]["clearance"];
+    assert_eq!(clear["verdict"], "passed", "{edit}");
+    assert_eq!(clear["near_pairs"], 1);
+    assert_eq!(clear["pairs"][0]["pair"], p["pair"]);
+    assert_eq!(clear["pairs"][0]["accuracy"], clear["accuracy"]);
     let bad = ink_err(["interfere", &m, "--target", "fit", "--accuracy", "0"]);
     assert!(bad["error"]["message"].as_str().is_some_and(|m| m.contains("--accuracy expects a depth above 0")), "{bad}");
     let far = ink_err(["interfere", &m, "--target", "fit", "--accuracy", "1e101"]);
@@ -341,6 +350,7 @@ fn an_undecided_pair_is_counted_and_its_hint_names_what_interfere_takes() {
     let d = ink(["interfere", &m, "--target", "fit", "--accuracy", "0.1"]);
     let rows: Vec<&Value> = pairs(&d).iter().filter(|p| verdict(p) == "unknown").collect();
     assert!(d["undecided_pairs"] == rows.len() && !rows.is_empty(), "{}", pretty(&d));
+    assert_eq!(d["all_pairs_proven_clear"], false);
     assert!(rows.iter().all(|p| p["hint"].as_str().is_some_and(|h| !h.contains("(accuracy x)") && h.contains("A smaller --accuracy looks finer"))), "{}", pretty(&d));
 }
 
@@ -487,4 +497,31 @@ fn how_a_pair_in_a_shared_frame_held_is_said_where_its_placement_reads_a_ranged_
     let s = Scratch::new("held-framed-ranged");
     let m = s.model("ranged.ink", &format!("(param dx 100 (tol -1e-09 1e-09))\n(param r 5.05)\n{FIT}(assembly root (instance unit fit (at (move dx 0 0))))\n"));
     held_near(&ink(["interfere", &m]), (100.0, 0.0));
+}
+
+#[test]
+fn no_reported_clashes_still_needs_proof_for_every_pair() {
+    let s = Scratch::new("pair-coverage");
+    let model = |name: &str, shape: &str, x: i32| {
+        s.model(
+            name,
+            &format!(
+                r#"(import "std")
+(body ball (shape (sphere 2)))
+(body other (shape {shape}))
+(assembly root (instance a ball) (instance b other (at (move {x} 3 0))))"#
+            ),
+        )
+    };
+    let sampled = "(grid-bake (sphere 2) (res 0.25))";
+    let estimates = ink(["interfere", &model("estimates.ink", sampled, 3)]);
+    assert_eq!(estimates["holding_pairs_estimated"], 1, "{estimates}");
+    let boxed = ink(["interfere", &model("boxed.ink", sampled, 10)]);
+    assert_eq!(boxed["pairs_apart_by_estimated_boxes"], 1, "{boxed}");
+    let empty = ink(["interfere", &model("empty.ink", "(max (sphere 2) 1)", 10)]);
+    assert!(pairs(&empty).is_empty() && empty["pairs_apart_by_bounding_boxes"] == 0, "{empty}");
+    for d in [estimates, boxed, empty] {
+        assert!(d["ok"] == true && d["overlapping_pairs"] == 0 && d["undecided_pairs"] == 0, "{d}");
+        assert_eq!(d["all_pairs_proven_clear"], false, "{d}");
+    }
 }

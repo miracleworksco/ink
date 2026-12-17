@@ -208,7 +208,7 @@ impl Doc {
             _ => return Err(self.err_hint(test, "unknown check test", Some(usage.into()))),
         };
         let nodes = test.nodes();
-        if nodes.iter().any(|&n| self.g.depends_on(n, |v| matches!(v, Var::X | Var::Y | Var::Z))) {
+        if nodes.iter().any(|&n| self.g.depends_on_spatial(n)) {
             return Err(self.err_hint(e, "a check's test takes numbers (constants, params, t), not fields of x y z", Some(usage.into())));
         }
         let value = self.eval(value, env)?;
@@ -228,7 +228,7 @@ impl Doc {
                      it; d a number (constants, params, t). ink check warns where F's value is not the distance this reads";
         let [fe, de] = args else { return Err(self.err_hint(e, "bad offset-shape", Some(usage.into()))) };
         let (f, d) = (self.field(fe, env)?, self.field(de, env)?);
-        if self.g.depends_on(d, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
+        if self.g.depends_on_spatial(d) {
             return Err(self.err_hint(de, "an offset's distance is a number (constants, params, t), not a field of x y z", Some(usage.into())));
         }
         let f = ink_core::distance::exact(&mut self.g, f);
@@ -255,7 +255,7 @@ impl Doc {
             let nodes = x.test.shown();
             let calls = if x.calls.is_empty() { String::new() } else { format!(", in {}", x.calls.join(" > ")) };
             let mut values: Vec<String> = self.params_read(&nodes).into_iter().map(|k| format!("{} = {}", self.params[k].name, ctx.params[k])).collect();
-            if nodes.iter().any(|&n| self.g.depends_on(n, |v| matches!(v, Var::T))) {
+            if nodes.iter().any(|&n| self.g.depends_on_t(n)) {
                 values.insert(0, format!("t = {}", ctx.t));
             }
             let values = if values.is_empty() { String::new() } else { format!(" (at {})", values.join(", ")) };

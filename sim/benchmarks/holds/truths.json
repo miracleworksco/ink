@@ -301,7 +301,7 @@
   "within": 4.41e-05
  },
  "hd-buck-cf-tension": {
-  "how": "pulled: no buckle; the hunt copied the compression value",
+  "how": "pulled: no buckle; the original case copied the compression value",
   "truths": {
    "q": null
   }
@@ -489,31 +489,31 @@
   "within": 1e-06
  },
  "hs-b1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 9.5
   }
  },
  "hs-b2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 9.5
   }
  },
  "hs-b3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 9.5
   }
  },
  "hs-b4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 9.0
   }
  },
  "hs-b5": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 9.5
   }
@@ -546,31 +546,31 @@
   }
  },
  "hs-f1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 10
   }
  },
  "hs-f2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 10
   }
  },
  "hs-f3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 10
   }
  },
  "hs-f4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 10
   }
  },
  "hs-f5": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "stress": 10
   }
@@ -600,73 +600,73 @@
   }
  },
  "hs-h1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 64.49760765550239
   }
  },
  "hs-h2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 64.49760765550239
   }
  },
  "hs-h3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 64.49760765550239
   }
  },
  "hs-h4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 64.49760765550239
   }
  },
  "hs-h5": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 48.56459330143541
   }
  },
  "hs-h6": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 47.175925925925924
   }
  },
  "hs-h7": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 35.21531100478469
   }
  },
  "hs-h8": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 753.3333333333334
   }
  },
  "hs-k1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 22.001272269814258
   }
  },
  "hs-k2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 22.001272269814258
   }
  },
  "hs-k3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 22.238116387229777
   }
  },
  "hs-l1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 19.157523622428936,
    "disp": 0.12215197415102427,
@@ -674,7 +674,7 @@
   }
  },
  "hs-l2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 19.157523622428936,
    "disp": 0.12215197415102427,
@@ -682,7 +682,7 @@
   }
  },
  "hs-l3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 21.07327598467183,
    "disp": 0.12219212814795881,
@@ -690,7 +690,7 @@
   }
  },
  "hs-l4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 50.240663555229425,
    "disp": 0.3213006437160865,
@@ -698,7 +698,7 @@
   }
  },
  "hs-m1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 1.5498000000000003,
    "disp": 0.041,
@@ -706,7 +706,7 @@
   }
  },
  "hs-m2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 1.5195600000000002,
    "disp": 0.0402,
@@ -714,7 +714,7 @@
   }
  },
  "hs-m3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 10.621800000000002,
    "disp": 0.281,
@@ -722,79 +722,79 @@
   }
  },
  "hs-q0": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.0
   }
  },
  "hs-q1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.25
   }
  },
  "hs-q10": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 32.875
   }
  },
  "hs-q11": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 62.5
   }
  },
  "hs-q2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.625
   }
  },
  "hs-q3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 71.0
   }
  },
  "hs-q4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 71.22500000000001
   }
  },
  "hs-q5": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.625
   }
  },
  "hs-q6": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.25
   }
  },
  "hs-q7": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 68.125
   }
  },
  "hs-q8": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 182.5
   }
  },
  "hs-q9": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 70.0
   }
  },
  "hs-r1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 3.0133333333333336,
    "disp": 0.0765,
@@ -802,7 +802,7 @@
   }
  },
  "hs-r2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 3.148933333333333,
    "disp": 0.0765,
@@ -810,7 +810,7 @@
   }
  },
  "hs-r3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 2.9333333333333336,
    "disp": 0.07500000000000001,
@@ -818,7 +818,7 @@
   }
  },
  "hs-s1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 18.530765607846767,
    "disp": 0.04718820713225765,
@@ -826,7 +826,7 @@
   }
  },
  "hs-s2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 18.530765607846767,
    "disp": 0.04718820713225765,
@@ -834,128 +834,128 @@
   }
  },
  "hs-t1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 86.97264168722467
   }
  },
  "hs-t2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 86.97264168722467
   }
  },
  "hs-t3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 91.55536739186964
   }
  },
  "hs-t4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 87.14083524946085
   }
  },
  "hs-th1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 55.00000000000001
   }
  },
  "hs-th2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 56.0
   }
  },
  "hs-th3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 56.85
   }
  },
  "hs-th4": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 51.5
   }
  },
  "hs-th5": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 52.653061224489804,
    "temp": 52.653061224489804
   }
  },
  "hs-th5a": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 51.74603174603175,
    "temp": 51.74603174603175
   }
  },
  "hs-th5b": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 53.333333333333336,
    "temp": 53.333333333333336
   }
  },
  "hs-th5c": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 52.653061224489804,
    "temp": 52.653061224489804
   }
  },
  "hs-th5d": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 52.653061224489804,
    "temp": 52.653061224489804
   }
  },
  "hs-th5e": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 50.8390022675737,
    "temp": 50.8390022675737
   }
  },
  "hs-th5f": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "cool-enough": 52.653061224489804,
    "temp": 52.653061224489804
   }
  },
  "hs-th6": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 53.75
   }
  },
  "hs-tm1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 85.81481546555774
   }
  },
  "hs-tm2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 90.07860082309963
   }
  },
  "hs-tm3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "temp": 92.9681195192725
   }
  },
  "hs-u1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "a": 6.894757,
    "b": 6.894757,
@@ -966,7 +966,7 @@
   }
  },
  "hs-u2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "a": 64.4976,
    "b": 64.4976,
@@ -976,7 +976,7 @@
   }
  },
  "hs-u3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "a": 64.4976,
    "b": 64.4976,
@@ -986,7 +986,7 @@
   }
  },
  "hs-x1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "hi": 11.906465725554302,
    "lo": 11.906465725554302,
@@ -994,7 +994,7 @@
   }
  },
  "hs-x2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "hi": 11.906465725554302,
    "lo": 11.906465725554302,
@@ -1002,7 +1002,7 @@
   }
  },
  "hs-x3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "hi": 13.783222385544802,
    "lo": 13.783222385544802,
@@ -1010,7 +1010,7 @@
   }
  },
  "hs-z1": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 3149.0333333333333,
    "disp": 0.09425,
@@ -1018,7 +1018,7 @@
   }
  },
  "hs-z2": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 1.4688e-05,
    "disp": 3.45e-05,
@@ -1026,7 +1026,7 @@
   }
  },
  "hs-z3": {
-  "how": "closed form (statics hunt)",
+  "how": "closed form (statics)",
   "truths": {
    "comp": 209935555.55555555,
    "disp": 6283.333333333334,

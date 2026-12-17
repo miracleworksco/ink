@@ -13,8 +13,9 @@ resolver = "3"
 # (../kernel/Cargo.toml), the oldest toolchain these build and test with, and
 # clippy lints for no method newer.
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 rust-version = "1.95"
+repository = "https://github.com/miracleworksco/ink"
 
 # Lints, for every crate here (each says `[lints] workspace = true`).
 # Clippy's default set stays at warn: `cargo clippy --workspace
@@ -46,11 +47,68 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Aligned with ../kernel/Cargo.toml so a shared CARGO_TARGET_DIR reuses compiled crates.
 [profile.test]
+opt-level = 0
+debug = "line-tables-only"
+codegen-units = 16
+incremental = true
+debug-assertions = false
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.test.package.ink-core]
 opt-level = 3
-# No debug info: a failed assertion names its line without it, and the
-# build and link are quicker (a hosted machine builds from nothing each time).
-debug = false
+
+[profile.test.package.ink-kernel]
+opt-level = 3
+
+[profile.test.package.ink-mma]
+opt-level = 3
+
+[profile.test.package.ink-fem]
+opt-level = 3
+
+[profile.test.package.ink-dynamics]
+opt-level = 3
+
+[profile.test.package.ink-effort]
+opt-level = 3
+
+[profile.test.package.ink-study]
+opt-level = 3
+
+[profile.test.package.ink-topology]
+opt-level = 3
+
+[profile.test.package.ink-gpu-readback]
+opt-level = 3
+
+[profile.test.package.ink-lbm]
+opt-level = 3
+
+[profile.test.package.ink-flow]
+opt-level = 3
+
+[profile.test.package.ink-lang]
+opt-level = 1
+
+[profile.test.package.ink-io]
+opt-level = 3
+
+[profile.test.package.ink-cli]
+opt-level = 0
+
+[profile.test.package.ink-claims]
+opt-level = 0
+
+[profile.test.package.ink-formula]
+opt-level = 0
+
+[profile.test.package.ink-ratings]
+opt-level = 0
 
 # As the kernel's (../kernel/Cargo.toml): the dev loop's build (target/fast/ink).
 [profile.fast]

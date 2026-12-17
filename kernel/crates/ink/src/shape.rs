@@ -1,4 +1,5 @@
 use ink_core::graph::NodeId;
+use ink_kernel::query::Ended;
 use ink_lang::claims::Held;
 use ink_lang::sexp::Sexp;
 use ink_lang::view::ModelView;
@@ -23,6 +24,7 @@ impl Package for Shape {
     fn metrics(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("min-thickness", "the thinnest wall of a shape (mm), by rays from surface samples: (min-thickness part > t); of (air-around part m), the narrowest gap"),
+            ("single-solid", "1 for exactly one material component deeper than the accuracy, 0 for none or several, by proof: (single-solid part > 0)"),
             ("cavities", "how many enclosed voids a shape has (air no path leads out of) with air deeper than the accuracy, by proof: (cavities part < 1)"),
         ]
     }
@@ -32,7 +34,7 @@ impl Package for Shape {
     }
 
     fn shape_metrics(&self) -> &'static [&'static str] {
-        &["min-thickness", "cavities"]
+        &["min-thickness", "cavities", "single-solid"]
     }
 
     fn exclusions(&self) -> &'static [(&'static str, &'static str)] {
@@ -40,11 +42,11 @@ impl Package for Shape {
     }
 
     fn shape_accuracy(&self, metric: &str) -> bool {
-        metric == "cavities"
+        matches!(metric, "cavities" | "single-solid")
     }
 
-    fn plane_metric(&self, _metric: &str) -> bool {
-        true
+    fn plane_metric(&self, metric: &str) -> bool {
+        metric != "single-solid"
     }
 
     fn rigid_metric(&self, _metric: &str) -> bool {
@@ -78,6 +80,33 @@ impl Package for Shape {
                     ..measured(Ok(t), Some(at), Some(h))
                 },
             },
+            "single-solid" => {
+                let Some(c) = v.solids(f, res, accuracy)? else {
+                    return Ok(Measured { proven: true, held: Some(Held::Outright), ..measured(Ok(0.0), None, None) });
+                };
+                let value = match (c.at_least, c.at_most) {
+                    (1, Some(1)) => Ok(1.0),
+                    (2.., _) | (0, Some(0)) => Ok(0.0),
+                    _ => {
+                        let why = match c.ended {
+                            _ if c.cells == 0 => "the grid cannot represent the requested resolution or the field lacks a certified finite slope bound",
+                            Some(Ended::Limit) => "the search reached or forecast its cell limit",
+                            Some(Ended::Stopped) => "the time limit expired",
+                            _ => "a seam, gap or piece remains unresolved. Try a finer (res r) or a smaller (accuracy x)",
+                        };
+                        Err(format!("material connectivity undecided at {accuracy} mm accuracy because {why}"))
+                    }
+                };
+                let held = value.is_ok().then_some(if c.thin > 0 { Held::ToAccuracy { near: None } } else { Held::Outright });
+                let at = if value == Ok(1.0) { c.thin_at } else { c.at };
+                let mut m = Measured { proven: true, held, ..measured(value, at, None) };
+                if c.at_least >= 2 {
+                    m.warnings.push(format!("at least {} separate solids at {accuracy} mm accuracy", c.at_least));
+                } else if c.at_most == Some(0) {
+                    m.warnings.push(format!("no solid deeper than {accuracy} mm"));
+                }
+                m
+            }
             _ => match v.voids(f, res, accuracy)? {
                 None => Measured { proven: true, held: Some(Held::Outright), ..measured(Ok(0.0), None, None) },
                 Some(c) => {

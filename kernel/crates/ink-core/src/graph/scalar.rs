@@ -122,10 +122,8 @@ pub fn exact_un(op: UnOp, a: f64) -> Option<f64> {
         UnOp::Neg | UnOp::Abs | UnOp::Floor => true,
         UnOp::Square => a == 0.0 || (v.is_finite() && v >= EXACT_TINY && a.mul_add(a, -v) == 0.0),
         UnOp::Sqrt => a <= 0.0 || (a >= EXACT_TINY && v.mul_add(v, -a) == 0.0),
-        UnOp::Exp | UnOp::Cos => a == 0.0,
-        UnOp::Sin | UnOp::Tan => a == 0.0,
+        UnOp::Exp | UnOp::Cos | UnOp::Sin | UnOp::Tan | UnOp::Rad | UnOp::Deg => a == 0.0,
         UnOp::Ln => a == 1.0,
-        UnOp::Rad | UnOp::Deg => a == 0.0,
     };
     exact.then_some(v)
 }
@@ -159,6 +157,13 @@ pub fn exact_bin(op: BinOp, a: f64, b: f64) -> Option<f64> {
 // Derivatives: each formula under the value rules, on the branch the value took;
 // at an exact tie the average of both sides, so argument order does not matter.
 
+/// `dun`'s sine (or cosine) from the library's `sin` and `cos` of its operand: a
+/// sine and a cosine of one operand need the two between them, not two each.
+#[inline]
+pub fn dwave(sine: bool, sin: f64, cos: f64) -> (f64, f64) {
+    if sine { (defined(sin), defined(cos)) } else { (defined(cos), defined(-sin)) }
+}
+
 #[inline]
 pub fn dun(op: UnOp, a: f64) -> (f64, f64) {
     match op {
@@ -183,8 +188,8 @@ pub fn dun(op: UnOp, a: f64) -> (f64, f64) {
             (e, e)
         }
         UnOp::Ln => (ln_f64(a), if a > 0.0 { 1.0 / a } else { 0.0 }),
-        UnOp::Sin => (defined(libm::sin(a)), defined(libm::cos(a))),
-        UnOp::Cos => (defined(libm::cos(a)), defined(-libm::sin(a))),
+        UnOp::Sin => dwave(true, libm::sin(a), libm::cos(a)),
+        UnOp::Cos => dwave(false, libm::sin(a), libm::cos(a)),
         UnOp::Tan => {
             let t = defined(libm::tan(a));
             (t, 1.0 + t * t)

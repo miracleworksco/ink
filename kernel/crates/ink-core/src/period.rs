@@ -153,10 +153,11 @@ pub enum Shown {
 enum Is {
     Free(Option<Q>),
     Lin(Coef),
-    /// c v plus what the shifts allowed keep (a floor of a form); its c v may cancel
-    /// against another's in a sum (s - p floor(s / p)).
+    /// c v plus a periodic term, e.g. the argument of sin(v + sin(v)).
     LinKept(Coef),
     Kept,
+    /// A floor and its consumers have no period until a proven remainder consumes them.
+    UnprovenFloor,
 }
 
 pub fn period(tapes: &[&Tape], v: Var, ctx: &Ctx) -> Option<Shown> {
@@ -171,7 +172,7 @@ pub fn period_kept(tapes: &[&Tape], v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef
     }
     let mut seen: Vec<Coef> = kept.iter().filter_map(|k| k.1).collect();
     for tape in tapes {
-        if matches!(read(tape, v, ctx, kept, &mut seen)?, Is::Lin(_) | Is::LinKept(_)) {
+        if matches!(read(tape, v, ctx, kept, &mut seen)?, Is::Lin(_) | Is::LinKept(_) | Is::UnprovenFloor) {
             return None;
         }
     }
@@ -185,7 +186,7 @@ pub fn form(tape: &Tape, v: Var, ctx: &Ctx) -> Option<Option<Coef>> {
     match read(tape, v, ctx, &[], &mut Vec::new())? {
         Is::Lin(c) => Some(Some(c)),
         Is::Free(_) => Some(None),
-        Is::Kept | Is::LinKept(_) => None,
+        Is::Kept | Is::LinKept(_) | Is::UnprovenFloor => None,
     }
 }
 
@@ -205,10 +206,10 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
         if let Op::CornerReach(fa, fb) = ins.op {
             let a = read(&tape.forms[fa as usize], v, ctx, kept, seen)?;
             let b = read(&tape.forms[fb as usize], v, ctx, kept, seen)?;
-            if matches!(a, Is::Lin(_) | Is::LinKept(_)) || matches!(b, Is::Lin(_) | Is::LinKept(_)) {
+            if [a, b].iter().any(|a| matches!(a, Is::Lin(_) | Is::LinKept(_) | Is::UnprovenFloor)) {
                 return None;
             }
-            if (0..n).any(|j| matches!(arg(j), Is::Lin(_) | Is::LinKept(_))) {
+            if (0..n).any(|j| matches!(arg(j), Is::Lin(_) | Is::LinKept(_) | Is::UnprovenFloor)) {
                 return None;
             }
             let any_kept = matches!(a, Is::Kept) || matches!(b, Is::Kept) || (0..n).any(|j| matches!(arg(j), Is::Kept));
@@ -234,6 +235,14 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
                 Op::Tag(_) | Op::Real => exact(0),
                 _ => None,
             }),
+            _ if (0..n).any(|j| matches!(arg(j), Is::UnprovenFloor)) => {
+                if let Some(pitch) = exact_drive_remainder(tape, i, v, ctx, &floats) {
+                    seen.push(Coef { q: Q::new(2, 1)?.div(Q::of(pitch)?)?, pi: 1 });
+                    Is::Kept
+                } else {
+                    Is::UnprovenFloor
+                }
+            }
             _ if !(0..n).any(|j| matches!(arg(j), Is::Lin(_) | Is::LinKept(_))) => Is::Kept,
             Op::Un(UnOp::Neg) => again(arg(0), lin(arg(0))?.by(Q { n: -1, d: 1 }, false)?),
             Op::Un(UnOp::Rad) => {
@@ -250,21 +259,17 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
                     b @ (Is::Lin(c) | Is::LinKept(c)) if matches!(ins.op, Op::Bin(BinOp::Sub)) => again(b, c.by(Q { n: -1, d: 1 }, false)?),
                     b => b,
                 };
-                // What is kept beside a form rides with it: its c v may yet cancel.
                 let kept = matches!(arg(0), Is::LinKept(_) | Is::Kept) || matches!(b, Is::LinKept(_) | Is::Kept);
                 let of = |c: Coef| if kept { Is::LinKept(c) } else { Is::Lin(c) };
                 match (arg(0), b) {
                     (Is::Lin(c) | Is::LinKept(c), Is::Free(..) | Is::Kept) | (Is::Free(..) | Is::Kept, Is::Lin(c) | Is::LinKept(c)) => of(c),
-                    (Is::Lin(c) | Is::LinKept(c), Is::Lin(e) | Is::LinKept(e)) => match c.plus(e)? {
-                        None if kept => Is::Kept,
-                        None => Is::Free(None),
-                        Some(c) => of(c),
-                    },
+                    (Is::Lin(c) | Is::LinKept(c), Is::Lin(e) | Is::LinKept(e)) => of(c.plus(e)??),
                     _ => return None,
                 }
             }
             Op::Bin(BinOp::Mul) => match (arg(0), arg(1)) {
-                (a @ (Is::Lin(c) | Is::LinKept(c)), Is::Free(Some(x))) | (Is::Free(Some(x)), a @ (Is::Lin(c) | Is::LinKept(c))) if x.n != 0 => again(a, c.by(x, false)?),
+                (a @ (Is::Lin(c) | Is::LinKept(c)), Is::Free(Some(x))) if x.n != 0 => again(a, c.by(x, false)?),
+                (Is::Free(Some(x)), a @ (Is::Lin(c) | Is::LinKept(c))) if x.n != 0 => again(a, c.by(x, false)?),
                 _ => return None,
             },
             Op::Bin(BinOp::Div) => match (arg(0), arg(1)) {
@@ -281,18 +286,60 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
                 seen.push(lin(arg(0))?.by(Q { n: 2, d: 1 }, false)?);
                 Is::Kept
             }
-            // floor(c v + f) is the form less its fraction, which every shift by 1 / c
-            // keeps.
-            Op::Un(UnOp::Floor) => {
-                let c = lin(arg(0))?;
-                seen.push(Coef { q: c.q.mul(Q { n: 2, d: 1 })?, pi: c.pi.checked_add(1)? });
-                Is::LinKept(c)
-            }
+            Op::Un(UnOp::Floor) => Is::UnprovenFloor,
             _ => return None,
         };
         is.push(out);
     }
     Some(is.last().copied().unwrap_or(Is::Free(None)))
+}
+
+/// A floor difference whose float is the rounded value of its periodic real expression.
+fn exact_drive_remainder(tape: &Tape, i: usize, drive: Var, ctx: &Ctx, floats: &[f64]) -> Option<f64> {
+    let ins = tape.ssa[i];
+    if !matches!(ins.op, Op::Bin(BinOp::Sub)) {
+        return None;
+    }
+    let strip = |j| Tape::strip_value(&tape.ssa, j);
+    let a = strip(ins.a);
+    if !matches!(tape.ssa[a as usize].op, Op::Var(w) if same(w, drive)) {
+        return None;
+    }
+    let (lo, hi) = match drive {
+        Var::T => ctx.t_span?,
+        Var::Param(k) => ctx.p_spans.get(k)?,
+        _ => return None,
+    };
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    let b = tape.ssa[strip(ins.b) as usize];
+    if matches!(b.op, Op::Un(UnOp::Floor)) {
+        let arg = strip(b.a);
+        if arg == a {
+            return Some(1.0);
+        }
+        let shifted = tape.ssa[arg as usize];
+        if matches!(shifted.op, Op::Bin(BinOp::Sub)) && strip(shifted.a) == a {
+            let c = floats[shifted.b as usize];
+            // d and the integer c share d's float grid. With 0 <= c <= d the
+            // result has no greater magnitude, so the subtraction is exact.
+            return (0.0 <= c && c.fract() == 0.0 && c <= lo && hi <= (1u64 << 52) as f64).then_some(1.0);
+        }
+        return None;
+    }
+    let p = floats[Tape::remainder_of(&tape.ssa, i)? as usize];
+    exact_integer_remainder(I::new(lo, hi), p).then_some(p)
+}
+
+/// Whether a - p floor(a/p) computes the rounded real remainder everywhere in a.
+/// All bounding multiples are exactly representable integers. Immediately below
+/// a positive multiple m*p, one input ulp divided by p is more than half an ulp
+/// below m (exactly one for a power of two). Nearest rounding cannot cross that
+/// floor boundary. Subtracting the exact multiple rounds the remainder just once.
+/// Nonnegative inputs exclude a negative quotient underflowing to -0.
+pub fn exact_integer_remainder(a: I, p: f64) -> bool {
+    p >= 1.0 && p.fract() == 0.0 && a.lo >= 0.0 && interval::add_up(a.hi, p) <= (1u64 << 52) as f64
 }
 
 fn lin(a: Is) -> Option<Coef> {
@@ -366,6 +413,100 @@ mod tests {
         let c = g.constant(k);
         let a = if over { g.bin(BinOp::Div, t, c) } else { g.mul(c, t) };
         g.un(op, a)
+    }
+
+    fn floor_difference(d: Var, shifted: bool) -> Tape {
+        let mut g = Graph::new();
+        let d = g.var(d);
+        let multiple = if shifted {
+            let four = g.constant(4.0);
+            let shifted = g.sub(d, four);
+            g.un(UnOp::Floor, shifted)
+        } else {
+            let three = g.constant(3.0);
+            let q = g.bin(BinOp::Div, d, three);
+            let f = g.un(UnOp::Floor, q);
+            g.mul(three, f)
+        };
+        let root = g.sub(d, multiple);
+        Tape::new(&g, root)
+    }
+
+    #[test]
+    fn shifted_floor_keeps_the_rounded_endpoint() {
+        let tape = floor_difference(Var::T, true);
+        let end = 2f64.powi(56);
+        let value = |t| crate::eval::eval_point(&tape, &Ctx::new(t, vec![]).point(), [0.0; 3]);
+        assert_eq!(value(end), 0.0);
+        for start in [0.0, 4.0] {
+            assert_eq!(value(start), 4.0);
+            let ctx = Ctx { t_span: Some((start, end)), ..Ctx::new(start, vec![]) };
+            assert!(quotient(&[&tape], &ctx).is_none());
+        }
+    }
+
+    #[test]
+    fn integer_remainder_keeps_the_rounded_endpoint() {
+        let tape = floor_difference(Var::T, false);
+        let end = 2f64.powi(56) - 8.0;
+        let value = |t| crate::eval::eval_point(&tape, &Ctx::new(t, vec![]).point(), [0.0; 3]);
+        assert_eq!(value(0.0), 0.0);
+        assert_eq!(value(end), -8.0);
+        let ctx = Ctx { t_span: Some((0.0, end)), ..Ctx::new(0.0, vec![]) };
+        assert!(quotient(&[&tape], &ctx).is_none());
+    }
+
+    #[test]
+    fn integer_pitch_folds_a_drive_with_exact_multiples() {
+        for (shifted, start, pitch) in [(false, 0.0, 3.0), (true, 4.0, 1.0)] {
+            let tape = floor_difference(Var::Param(0), shifted);
+            for end in [3600.0, 10000.0] {
+                let ctx = Ctx::new(0.0, vec![start]).with_band(0, (start, end));
+                let (lo, hi) = quotient(&[&tape], &ctx).unwrap().p_spans.get(0).unwrap();
+                assert_eq!(lo, start);
+                assert!((start + pitch..=(start + pitch).next_up()).contains(&hi));
+            }
+        }
+    }
+
+    /// Stairs whose floats are not the real expression's one period along: the sum
+    /// d + 3 2^-34 rounds up onto 2^20 + 1 just below it, 2^54 + d rounds by whole
+    /// steps, a fractional pitch's multiples round, and -5e-324 / 3 is -0. None is
+    /// periodic here (motion/stair.rs bounds their rounding and writes them over
+    /// one step).
+    #[test]
+    fn a_stair_rounded_off_its_reals_has_no_period() {
+        let over = |travel: (f64, f64), f: &dyn Fn(&mut Graph, u32) -> u32| {
+            let mut g = Graph::new();
+            let t = g.var(Var::T);
+            let root = f(&mut g, t);
+            let ctx = Ctx { t_span: Some(travel), ..Ctx::new(span_mid(travel), vec![]) };
+            period(&[&Tape::new(&g, root)], Var::T, &ctx)
+        };
+        let shifted = |c: f64| {
+            move |g: &mut Graph, d: u32| {
+                let c = g.constant(c);
+                let a = g.add(c, d);
+                let whole = g.un(UnOp::Floor, a);
+                let back = g.sub(whole, c);
+                g.sub(d, back)
+            }
+        };
+        let rem = |p: f64| {
+            move |g: &mut Graph, d: u32| {
+                let p = g.constant(p);
+                let q = g.bin(BinOp::Div, d, p);
+                let whole = g.un(UnOp::Floor, q);
+                let m = g.mul(p, whole);
+                g.sub(d, m)
+            }
+        };
+        assert_eq!(over((0.0, 2f64.powi(20) + 1.0), &shifted(3.0 * 2f64.powi(-34))), None);
+        assert_eq!(over((0.0, 8.0), &shifted(2f64.powi(54))), None);
+        let p = 1.0 + 2f64.powi(-33);
+        assert_eq!(over((0.0, (2f64.powi(20) + 4.0) * p), &rem(p)), None);
+        assert_eq!(over((-6.0, 0.0), &rem(3.0)), None);
+        assert!(over((0.0, 6.0), &rem(3.0)).is_some());
     }
 
     #[test]

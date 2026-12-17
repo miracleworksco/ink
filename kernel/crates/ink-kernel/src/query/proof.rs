@@ -1,6 +1,6 @@
 use crate::search;
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval};
+use ink_core::eval::{Ctx, eval_grad, eval_interval};
 use ink_core::interval::I;
 use ink_core::tape::{BOTH, Tape};
 use std::sync::Arc;
@@ -56,12 +56,22 @@ pub(super) fn in_span(ctx: &Ctx) -> Ctx {
 }
 
 pub(crate) fn signed(t: &Arc<Tape>, ctx: &Ctx, b: [I; 3]) -> Arc<Tape> {
-    let mut vals = Vec::new();
-    let mut ch = vec![BOTH; t.len()];
-    match ink_core::eval::eval_interval_clamped(t, ctx, b, &[], &mut vals) {
-        Some(_) if t.sign_choices(&vals, &mut ch) => t.narrowed(&ch),
-        _ => t.clone(),
+    // A search signs a tape per box: its values and choices over buffers the thread keeps.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<I>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
+    let run = |(vals, ch): &mut (Vec<I>, Vec<u8>)| {
+        ch.clear();
+        ch.resize(t.len(), BOTH);
+        match ink_core::eval::eval_interval_clamped(t, ctx, b, &[], vals) {
+            Some(_) if t.sign_choices(vals, ch) => t.narrowed(ch),
+            _ => t.clone(),
+        }
+    };
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut s) => run(&mut s),
+        Err(_) => run(&mut Default::default()),
+    })
 }
 
 pub(super) fn scope_shares(ctx: &Ctx, blurs: &[(&Vec<(ink_core::graph::Var, f64)>, f64)]) -> (Vec<(u32, f64)>, f64) {
@@ -135,7 +145,7 @@ pub fn confirm_inside(tape: &Tape, ctx: &Ctx, p: V3, scale: f64) -> Option<V3> {
     if ok(&mut confirm, p) {
         return Some(p);
     }
-    let g = eval_grads(tape, ctx, &[p])[0];
+    let g = eval_grad(tape, ctx, p);
     let n = (g[1] * g[1] + g[2] * g[2] + g[3] * g[3]).sqrt();
     if !(n > 0.0 && n.is_finite()) {
         return None;
@@ -152,12 +162,23 @@ pub fn confirm_inside(tape: &Tape, ctx: &Ctx, p: V3, scale: f64) -> Option<V3> {
     None
 }
 
-/// The tape is above 0 at every point of b past the box returned.
-pub(super) fn contract(t: &Tape, ctx: &Ctx, b: [I; 3]) -> Option<[I; 3]> {
-    contract_to(t, ctx, b, [8; 3])
+/// The tape is above 0 at every point of b past the box returned. Its terms' cones are
+/// kept: a search contracts box after box of one tape.
+pub(super) fn contract(t: &Arc<Tape>, ctx: &Ctx, b: [I; 3]) -> Option<[I; 3]> {
+    contract_by(t, ctx, b, [8; 3], false, &|i| t.kept_cone(i))
 }
 
-pub(super) fn contract_to(t: &Tape, ctx: &Ctx, b: [I; 3], depths: [u32; 3]) -> Option<[I; 3]> {
+/// As `contract`, by the terms under a Lipschitz promise too: a printability proof
+/// settles an extrusion's faces outright by them.
+pub(super) fn contract_in_promises(t: &Tape, ctx: &Ctx, b: [I; 3]) -> Option<[I; 3]> {
+    contract_to(t, ctx, b, [8; 3], true)
+}
+
+pub(super) fn contract_to(t: &Tape, ctx: &Ctx, b: [I; 3], depths: [u32; 3], promises: bool) -> Option<[I; 3]> {
+    contract_by(t, ctx, b, depths, promises, &|i| Arc::new(t.cone(i)))
+}
+
+fn contract_by(t: &Tape, ctx: &Ctx, b: [I; 3], depths: [u32; 3], promises: bool, cone: &dyn Fn(usize) -> Arc<Tape>) -> Option<[I; 3]> {
     fn end(may: &dyn Fn(I) -> bool, x: I, depth: u32, up: bool) -> Option<f64> {
         if !may(x) {
             return None;
@@ -170,9 +191,9 @@ pub(super) fn contract_to(t: &Tape, ctx: &Ctx, b: [I; 3], depths: [u32; 3]) -> O
         end(may, first, depth - 1, up).or_else(|| end(may, then, depth - 1, up))
     }
     let mut b = b;
-    for (i, below, axes) in t.conjuncts() {
+    for (i, below, axes) in t.conjuncts_in(promises) {
         let Some(k) = (0..3).find(|&k| axes == 1 << k && depths[k] > 0) else { continue };
-        let term = t.cone(i);
+        let term = cone(i);
         let may = |x: I| {
             let mut c = b;
             c[k] = x;

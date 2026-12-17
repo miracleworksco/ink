@@ -1,3 +1,4 @@
+use super::target::reach_all;
 use crate::{Args, CliView, InkError, J, Records, Session, Value, json, n, query, v3};
 
 pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
@@ -8,10 +9,23 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let res = a.cell("res")?;
     let shape = Records::new(a);
     let tensor = a.get("keys").is_some_and(|k| k.split(',').any(|x| TENSOR.contains(&x.trim())));
+    let mut densities = Vec::with_capacity(items.len());
+    for it in &items {
+        let who = s.doc.named(it);
+        let density = match fixed {
+            Some(v) => Some((s.doc.g.constant(v), String::new())),
+            None => ink::lang::materials::mass_density(&mut s.doc, &who, &it.attrs, asked)?,
+        };
+        if let (Some(key), Some((field, _))) = (asked, &density) {
+            s.doc.check_density_attribute(key, &who, &it.attrs, it.shape, *field, &s.ctx)?;
+        }
+        densities.push(density);
+    }
+    reach_all(s, &items);
     let mut out = Vec::new();
     let mut total: Option<ink::rigid::Moments> = None;
     let mut without: Vec<(String, Vec<String>)> = Vec::new();
-    for it in &items {
+    for (it, density) in items.iter().zip(densities) {
         let who = s.doc.named(it);
         let density_of = |attrs: &[(String, Value)], d: &mut ink::lang::Doc| -> Result<Option<(u32, String)>, InkError> {
             match fixed {
@@ -19,10 +33,6 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 None => ink::lang::materials::mass_density(d, &who, attrs, asked),
             }
         };
-        let density = density_of(&it.attrs, &mut s.doc)?;
-        if let (Some(key), Some((field, _))) = (asked, &density) {
-            s.doc.check_density_attribute(key, &who, &it.attrs, it.shape, *field, &s.ctx)?;
-        }
         let label = match (fixed, &density) {
             (Some(v), _) => json!(v),
             (None, Some((_, what))) => json!(what),
@@ -33,7 +43,7 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
         let whole = reach.whole;
         let stopped = |_| InkError::bounds_stopped(&it.label);
         let found = if let Some(l) = local {
-            let rho = density_of(&it.attrs, &mut s.doc)?.map(|d| d.0);
+            let rho = density.as_ref().map(|d| d.0);
             let body = s.moments_checked(l.shape, rho, res, tensor).map_err(stopped)?;
             let none = query::Measured {
                 sums: vec![0.0; 11],

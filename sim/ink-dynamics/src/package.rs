@@ -104,8 +104,9 @@ impl Form for Pull {
 }
 
 const TENSION_USAGE: &str = "(tension A B): the tension of each line of the coupling relating the instance paths A and B, N, at each moment, \
-    (vec T ...) in its lines' order (a belt's two spans, a gear's two flanks, a screw's push and pull): their relation's (couple ...), as std's \
-    belt-drive, chain-drive, belt-span, gear-mesh, bevel-mesh, rack-mesh and lead-screw give one; its root assembly placed above";
+    (vec T ...) in its lines' order (a belt's two spans, a gear's two flanks, a screw's push and pull; a shaft coupling's torque each way, N mm; a loop's links' forces, of either sign): \
+    their relation's (couple ...), as std's belt-drive, chain-drive, belt-span, gear-mesh, bevel-mesh, rack-mesh, lead-screw and shaft-coupling give one; its root \
+    assembly placed above";
 
 struct Rms {
     path: String,
@@ -124,7 +125,7 @@ fn placed(items: &[ink_lang::Item], path: &str) -> bool {
     items.iter().any(|it| it.links.iter().any(|l| l.path == path))
 }
 
-fn actuators(items: &[ink_lang::Item]) -> Vec<(String, ink_lang::Joint)> {
+pub(crate) fn actuators(items: &[ink_lang::Item]) -> Vec<(String, ink_lang::Joint)> {
     let mut out: Vec<(String, ink_lang::Joint)> = Vec::new();
     for l in items.iter().flat_map(|it| &it.links) {
         if let Some(j) = l.joint.as_ref().filter(|j| joint::effort(j).is_some())
@@ -140,8 +141,7 @@ pub fn not_checked(doc: &mut Doc) -> Vec<String> {
     Dynamics.unchecked_claims(doc).unwrap_or_default().into_iter().map(|c| c.name).collect()
 }
 
-const EFFORT_CLAIM: &str =
-    "lo <= effort <= hi, the effort the actuator supplies along its motion (inverse dynamics of the bodies it moves), as value = min(effort - lo, hi - effort) >= 0";
+const EFFORT_CLAIM: &str = "lo <= effort <= hi, the effort the actuator supplies along its motion (inverse dynamics of the bodies it moves), as value = min(effort - lo, hi - effort) >= 0. This rates the modeled joint only. Check loaded_motion in ink effort for transmission to the load over time";
 
 pub const NOT_CHECKED: &str = "the file declares no (gravity gx gy gz), so its actuators' effort-limits claims are not made: add one (z up: (gravity 0 0 -9.81m/s2))";
 
@@ -240,6 +240,11 @@ impl Package for Dynamics {
     fn check(&self, s: &mut ModelView) -> serde_json::Map<String, serde_json::Value> {
         use serde_json::json;
         let mut out = serde_json::Map::new();
+        if s.doc.assembly("root").is_some()
+            && let Some(report) = crate::loaded::check(s)
+        {
+            out.insert("loaded_motion".into(), report);
+        }
         let unplaced = unplaced(&s.doc);
         if !unplaced.is_empty() {
             out.insert(
@@ -271,22 +276,39 @@ impl Package for Dynamics {
     }
 
     fn unchecked_claims(&self, doc: &mut Doc) -> R<Vec<ink_lang::UncheckedClaim>> {
-        if gravity(doc).is_some() || doc.assembly("root").is_none() {
+        if doc.assembly("root").is_none() {
             return Ok(Vec::new());
         }
         let items = doc.items("root").map_err(InkError::msg)?;
-        Ok(actuators(&items)
-            .into_iter()
-            .filter_map(|(path, joint)| Some((path, joint::effort(&joint).filter(|limit| limit.claimed)?)))
-            .map(|(path, limit)| ink_lang::UncheckedClaim {
-                name: format!("effort-limits:{path}"),
+        let mut out = Vec::new();
+        let drives = actuators(&items);
+        // Keep each joint claim intact. A plausible margin can coexist with a
+        // missing transmission, which must remain visible to ink require.
+        for gap in crate::path::bypasses(doc, "root", &items) {
+            let Some(limit) = drives.iter().find(|(p, _)| *p == gap.drive).and_then(|(_, j)| joint::effort(j)).filter(|l| l.claimed) else { continue };
+            out.push(ink_lang::UncheckedClaim {
+                name: format!("loaded-motion:{}:{}", gap.drive, gap.load),
                 file: limit.file,
                 line: limit.line,
-                reason: NOT_CHECKED,
-                claim: EFFORT_CLAIM,
+                reason: "The placement and actuator share an input without a demonstrated load path. Use the driven frame or model a joint and transmission. Inspect loaded_motion in ink effort.",
+                claim: "the actuator drives the prescribed placement under load",
                 declared_at: Some(limit.declared_at),
-            })
-            .collect())
+            });
+        }
+        if gravity(doc).is_none() {
+            for (path, j) in drives {
+                let Some(limit) = joint::effort(&j).filter(|l| l.claimed) else { continue };
+                out.push(ink_lang::UncheckedClaim {
+                    name: format!("effort-limits:{path}"),
+                    file: limit.file,
+                    line: limit.line,
+                    reason: NOT_CHECKED,
+                    claim: EFFORT_CLAIM,
+                    declared_at: Some(limit.declared_at),
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn values(&self) -> &'static [&'static str] {
@@ -328,7 +350,7 @@ impl Package for Dynamics {
                     Some(SPRINGS_USAGE.into()),
                 ));
             }
-            let path = r.name(p)?;
+            let path = r.path(p)?;
             let again = nth(r.forms::<Following>().into_iter().filter(|f| f.path == path).count());
             let run = run_of(r);
             let (owns, field) = taylor(r, &format!("following-error:{path}{again}"));
@@ -337,10 +359,12 @@ impl Package for Dynamics {
         }
         if head == "effort-rms" {
             let [p] = args else { return Err(r.err_hint(e, "bad effort-rms", Some(RMS_USAGE.into()))) };
-            let path = r.name(p)?;
+            let path = r.path(p)?;
             let items = r.items("root").map_err(|m| r.err(e, m))?;
-            let Some(turn) = actuators(&items).into_iter().find(|(a, _)| *a == path).map(|(_, j)| j.turn) else {
-                return Err(r.err_hint(e, format!("{path} is no actuator under root (a joint with effort-limits)"), Some(RMS_USAGE.into())));
+            let drives = actuators(&items);
+            let Some(turn) = drives.iter().find(|(a, _)| *a == path).map(|(_, j)| j.turn) else {
+                let named = ink_lang::choices(&path, "the actuators under root", drives.iter().map(|(a, _)| a.as_str()));
+                return Err(r.err_hint(e, format!("{path} is no actuator under root (a joint with effort-limits): {named}"), Some(RMS_USAGE.into())));
             };
             let again = nth(r.forms::<Rms>().into_iter().filter(|x| x.path == path).count());
             let owns = r.derived(&format!("effort-rms:{path}{again}"));
@@ -352,13 +376,13 @@ impl Package for Dynamics {
         }
         if head == "tension" {
             let [a, b] = args else { return Err(r.err_hint(e, "bad tension", Some(TENSION_USAGE.into()))) };
-            let (a, b) = (r.name(a)?, r.name(b)?);
+            let (a, b) = (r.path(a)?, r.path(b)?);
             let related = r.relations_under("root").map_err(|m| r.err(e, m))?;
-            let Some(lines) = related
+            let Some((lines, torque)) = related
                 .iter()
                 .filter_map(|x| Some((x, coupling::Couple::of(x.kind.as_deref()?)?)))
                 .find(|(x, _)| (x.a == a && x.b == b) || (x.a == b && x.b == a))
-                .map(|(_, c)| c.lines.len())
+                .map(|(_, c)| (c.lines.len(), c.torque()))
             else {
                 return Err(InkError { hint: Some(TENSION_USAGE.into()), ..r.err(e, format!("no coupling relates {a} and {b}")) });
             };
@@ -371,7 +395,7 @@ impl Package for Dynamics {
                 .iter()
                 .map(|&k| {
                     let f = r.graph().var(Var::Param(k as u32));
-                    r.worked(f, Quantity::Force, e)
+                    r.worked(f, if torque { Quantity::Torque } else { Quantity::Force }, e)
                 })
                 .collect();
             return Ok(Value::list(lines));
@@ -381,7 +405,7 @@ impl Package for Dynamics {
             [p, f] => (p, Some(f)),
             _ => return Err(r.err_hint(e, "bad reaction", Some(REACTION_USAGE.into()))),
         };
-        let path = r.name(p)?;
+        let path = r.path(p)?;
         let mut by: Vec<(String, Option<Xf>)> = Vec::new();
         let frame = match frame {
             Some(f) if f.head_args().is_some_and(|(h, _)| h == "by") => {
@@ -389,7 +413,7 @@ impl Package for Dynamics {
                 for s in ss {
                     let (name, at) = match s.list() {
                         Some([n, x]) => match r.value(x)? {
-                            Value::Frame(x) => (r.name(n)?, Some(x)),
+                            Value::Frame(x, _) => (r.name(n)?, Some(x)),
                             other => return Err(r.err_hint(x, format!("a support's frame must be a frame, not a {}", other.kind()), Some(REACTION_USAGE.into()))),
                         },
                         _ => (r.name(s)?, None),
@@ -405,7 +429,7 @@ impl Package for Dynamics {
                 None
             }
             Some(f) => match r.value(f)? {
-                Value::Frame(x) => Some(x),
+                Value::Frame(x, _) => Some(x),
                 other => return Err(r.err_hint(e, format!("a reaction's FRAME must be a frame, not a {}", other.kind()), Some(REACTION_USAGE.into()))),
             },
             None => None,
@@ -450,7 +474,7 @@ impl Package for Dynamics {
             if by.is_empty() {
                 return Err(r.err_hint(form, "supports names the parts that hold it", Some(SUPPORTS_USAGE.into())));
             }
-            let name = r.name(path)?;
+            let name = r.path(path)?;
             self.value(r, form, "supports", &[path.clone(), listed(form, "by", by)])?;
             return Ok(Arc::new(Supports { path: name }));
         }
@@ -466,7 +490,7 @@ impl Package for Dynamics {
         }
         if head == "command" {
             let [path, effort] = args else { return Err(r.err_hint(form, "bad command", Some(COMMAND_USAGE.into()))) };
-            let path = r.name(path)?;
+            let path = r.path(path)?;
             let effort = r.field(effort)?;
             if r.graph().depends_on(effort, |x| matches!(x, Var::X | Var::Y | Var::Z)) {
                 return Err(r.err_hint(form, "a command is a field of params, t and the simulated coordinates, not of x y z", Some(COMMAND_USAGE.into())));
@@ -627,6 +651,16 @@ impl Package for Dynamics {
                 return Err(InkError { hint: Some(hint), ..r.err(at, format!("no instance {path} is placed under root")) });
             }
         }
+        // A supports' PATH is a joint, whose reaction its parts share: of a part placed rigidly the run reads none,
+        // and each support's rating then had no load to judge, with nothing said until a rating was asked.
+        let joints = || items.iter().flat_map(|it| &it.links).filter(|l| l.joint.is_some()).map(|l| l.path.as_str());
+        if let Some((path, at)) = wants.iter().filter(|w| w.5).map(|w| (&w.0, &w.3)).find(|(path, _)| !joints().any(|j| j == *path)) {
+            let hint = ink_lang::choices(path, "the joints under root", joints());
+            return Err(InkError {
+                hint: Some(hint),
+                ..r.err(at, format!("supports names a joint, and {path} is placed with none (no (turn ...) or (slide ...)): name the joint whose load these parts hold"))
+            });
+        }
         let Some((g, at)) = gravity else {
             let at = &wants.first().map(|w| &w.3).or(loads.first().map(|l| &l.1)).or(pulls.first().map(|p| &p.3)).unwrap_or_else(|| &rms[0].2);
             return Err(InkError {
@@ -683,7 +717,9 @@ impl Package for Dynamics {
         }
         let run = springs_said(r).then(|| run_of(r));
         let held = wants.iter().filter(|w| !w.4.is_empty()).map(|w| (w.0.clone(), w.4.iter().map(|(s, _)| s.clone()).collect())).collect();
-        let shared = Arc::new(Shared { reload, gravity: g, paths: acts.into_iter().map(|(p, _)| p).collect(), reactions: paths.clone(), held, names, model: OnceLock::new(), run });
+        let checks = (run.is_none() && wants.is_empty() && pulls.is_empty() && rms.is_empty()).then(OnceLock::new);
+        let shared =
+            Arc::new(Shared { checks, reload, gravity: g, paths: acts.into_iter().map(|(p, _)| p).collect(), reactions: paths.clone(), held, names, model: OnceLock::new(), run });
         for (a, (k, tol)) in owns.into_iter().enumerate() {
             r.keep("dynamics", "effort-limits", &at, Arc::new(Effort { shared: shared.clone(), actuator: a, owns: [k], tol }))?;
         }

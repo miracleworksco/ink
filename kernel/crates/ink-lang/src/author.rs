@@ -2,13 +2,16 @@ use super::*;
 
 use sexp::LoopBinding;
 
-fn interpolate(s: &str, bindings: &[LoopBinding]) -> String {
+fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some((prefix, tail)) = rest.split_once('$') {
         out.push_str(prefix);
-        if let Some(b) =
-            bindings.iter().filter(|b| tail.strip_prefix(&b.name).is_some_and(|end| !end.starts_with(|c: char| c.is_alphanumeric() || c == '_'))).max_by_key(|b| b.name.len())
+        if let Some(b) = bindings
+            .iter()
+            .filter(|b| !hidden.contains(&b.name))
+            .filter(|b| tail.strip_prefix(&b.name).is_some_and(|end| !end.starts_with(|c: char| c.is_alphanumeric() || c == '_')))
+            .max_by_key(|b| b.name.len())
         {
             out.push_str(&b.text);
             rest = &tail[b.name.len()..];
@@ -21,24 +24,163 @@ fn interpolate(s: &str, bindings: &[LoopBinding]) -> String {
     out
 }
 
-fn substitute(e: &Sexp, bindings: &[LoopBinding]) -> Sexp {
-    let k = match &e.k {
-        SK::Sym(s) => match bindings.iter().rev().find(|b| &b.name == s) {
-            Some(b) => b.value.k.clone(),
-            None if s.contains('$') => SK::Sym(interpolate(s, bindings)),
-            None => return e.clone(),
-        },
-        SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, bindings)),
-        SK::List(items) if for_parts(e).is_some() => {
-            let mut items = items.to_vec();
-            items[0].k = SK::For(bindings.into());
-            items[2] = substitute(&items[2], bindings);
-            SK::List(items.into())
+/// What a loop puts into a form: `$var` in every word and string, and the loop's value where `var` stands as a value.
+/// A name bound inside the form hides the loop's in both.
+/// A word that names rather than computes keeps its spelling: a form's head or a clause's keyword ((z 0 1 0) in axes),
+/// a name being defined, an axis ((turn z deg)), diff's variable, and a let, lambda, fn or argument list's names, which
+/// shadow the loop's in what they scope. A corner tuple ((x 0 0) in within) is all values, its first word too.
+struct Loop<'a> {
+    bindings: &'a [LoopBinding],
+    hidden: Vec<String>,
+}
+
+/// The heads whose first argument is a name, or a keyword, when a bare word.
+const NAMED: &[&str] = &["def", "fn", "param", "body", "assembly", "frame", "attr", "instance", "require", "mark", "turn", "slide"];
+
+impl Loop<'_> {
+    fn value(&self, s: &str) -> Option<&LoopBinding> {
+        self.bindings.iter().rev().find(|b| b.name == s).filter(|_| !self.hidden.iter().any(|h| h == s))
+    }
+
+    fn with(&self, names: impl IntoIterator<Item = String>) -> Self {
+        Loop { bindings: self.bindings, hidden: self.hidden.iter().cloned().chain(names).collect() }
+    }
+
+    fn at(e: &Sexp, k: SK) -> Sexp {
+        Sexp { k, line: e.line, col: e.col }
+    }
+
+    /// A word that names: only its `$var` are replaced.
+    fn name(&self, e: &Sexp) -> Sexp {
+        match &e.k {
+            SK::Sym(s) if s.contains('$') => Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden))),
+            SK::Sym(_) => e.clone(),
+            _ => self.sub(e),
         }
-        SK::List(items) => SK::List(items.iter().map(|x| substitute(x, bindings)).collect()),
-        _ => return e.clone(),
-    };
-    Sexp { k, line: e.line, col: e.col }
+    }
+
+    /// A list of names, as (x y) of a lambda.
+    fn names(&self, e: &Sexp) -> (Sexp, Vec<String>) {
+        match e.list() {
+            Some(l) => {
+                let l: Vec<Sexp> = l.iter().map(|n| self.name(n)).collect();
+                let names = l.iter().filter_map(|n| n.sym().map(str::to_string)).collect();
+                (Self::at(e, SK::List(l.into())), names)
+            }
+            None => (self.name(e), Vec::new()),
+        }
+    }
+
+    fn sub(&self, e: &Sexp) -> Sexp {
+        let k = match &e.k {
+            SK::Sym(s) => match self.value(s) {
+                Some(b) => b.value.k.clone(),
+                None if s.contains('$') => SK::Sym(interpolate(s, self.bindings, &self.hidden)),
+                None => return e.clone(),
+            },
+            SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, self.bindings, &self.hidden)),
+            SK::List(items) if for_parts(e).is_some() => {
+                let mut items = items.to_vec();
+                // A loop already given an enclosing one's bindings (a structural let's body) keeps them, under ours.
+                let mut visible: Vec<LoopBinding> = match &items[0].k {
+                    SK::For(outer) => outer.to_vec(),
+                    _ => Vec::new(),
+                };
+                visible.extend(self.bindings.iter().filter(|b| !self.hidden.iter().any(|h| h == &b.name)).cloned());
+                items[0].k = SK::For(visible.into());
+                items[2] = self.sub(&items[2]);
+                SK::List(items.into())
+            }
+            SK::List(items) => SK::List(self.list(items).into()),
+            _ => return e.clone(),
+        };
+        Self::at(e, k)
+    }
+
+    /// A corner tuple, whose every word is a value.
+    fn tuple(&self, e: &Sexp) -> Sexp {
+        match e.list() {
+            Some(l) if l.len() == 3 && l.first().is_some_and(|h| h.sym().is_some()) => Self::at(e, SK::List(l.iter().map(|x| self.sub(x)).collect())),
+            _ => self.sub(e),
+        }
+    }
+
+    fn list(&self, items: &[Sexp]) -> Vec<Sexp> {
+        let Some((head, args)) = items.split_first() else { return Vec::new() };
+        let mut out = vec![self.name(head)];
+        let rest = |out: &mut Vec<Sexp>, scope: &Self, from: usize| out.extend(args[from..].iter().map(|a| scope.sub(a)));
+        match (head.sym(), args) {
+            (Some("lambda"), [ps, ..]) => {
+                let (ps, names) = self.names(ps);
+                out.push(ps);
+                rest(&mut out, &self.with(names), 1);
+            }
+            (Some("fn"), [n, ps, ..]) => {
+                let (ps, names) = self.names(ps);
+                out.extend([self.name(n), ps]);
+                rest(&mut out, &self.with(names), 2);
+            }
+            (Some("let"), [binds, ..]) => {
+                let mut scope = self.with([]);
+                let binds = match binds.list() {
+                    Some(bl) => {
+                        let bl = bl
+                            .iter()
+                            .map(|b| match b.list() {
+                                Some([n, v]) => {
+                                    let made = Self::at(b, SK::List([self.name(n), scope.sub(v)].into()));
+                                    scope.hidden.extend(n.sym().map(str::to_string));
+                                    made
+                                }
+                                _ => scope.sub(b),
+                            })
+                            .collect::<Vec<_>>();
+                        Self::at(binds, SK::List(bl.into()))
+                    }
+                    None => self.sub(binds),
+                };
+                out.push(binds);
+                rest(&mut out, &scope, 1);
+            }
+            (Some("body" | "assembly"), [made, ..]) if made.list().is_some() => {
+                // (body (name (p default) ...) clause ...): its arguments shadow the loop's in its clauses.
+                let l = made.list().unwrap();
+                let mut names = Vec::new();
+                let mut sig = Vec::with_capacity(l.len());
+                for (i, p) in l.iter().enumerate() {
+                    sig.push(match p.list() {
+                        Some([n, d]) if i > 0 => {
+                            names.extend(n.sym().map(str::to_string));
+                            Self::at(p, SK::List([self.name(n), self.sub(d)].into()))
+                        }
+                        _ if i == 0 => self.name(p),
+                        _ => self.sub(p),
+                    });
+                }
+                out.push(Self::at(made, SK::List(sig.into())));
+                rest(&mut out, &self.with(names), 1);
+            }
+            (Some(h), [n, ..]) if NAMED.contains(&h) => {
+                out.push(self.name(n));
+                rest(&mut out, self, 1);
+            }
+            (Some("diff"), [f, v, ..]) => {
+                out.extend([self.sub(f), self.name(v)]);
+                rest(&mut out, self, 2);
+            }
+            (Some("within"), [f, corners @ ..]) => {
+                out.push(self.sub(f));
+                out.extend(corners.iter().map(|c| self.tuple(c)));
+            }
+            (Some("region"), corners) => out.extend(corners.iter().map(|c| self.tuple(c))),
+            _ => rest(&mut out, self, 0),
+        }
+        out
+    }
+}
+
+fn substitute(e: &Sexp, bindings: &[LoopBinding]) -> Sexp {
+    Loop { bindings, hidden: Vec::new() }.sub(e)
 }
 
 pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Sexp])> {
@@ -52,6 +194,11 @@ pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Se
         }
         _ => None,
     }
+}
+
+/// A structural (let ((name expr) ...) clause ...), at top level or among clauses.
+pub(super) fn is_let(it: &Sexp) -> bool {
+    it.list().and_then(|l| l.first()).and_then(Sexp::sym) == Some("let")
 }
 
 pub(super) fn for_made(body: &[Sexp], outer: &[LoopBinding], var: &str, value: Sexp, text: String) -> Vec<Sexp> {
@@ -68,6 +215,13 @@ impl Doc {
     pub(super) fn expand_for_in(&mut self, items: &[Sexp], env: &mut Env) -> R<Vec<Sexp>> {
         let mut out = Vec::with_capacity(items.len());
         for it in items {
+            if is_let(it) {
+                let mark = env.len();
+                let made = self.let_made(it, env).and_then(|made| self.expand_for_in(&made, env));
+                env.truncate(mark);
+                out.extend(made?);
+                continue;
+            }
             let Some((outer, var, list, body)) = for_parts(it) else {
                 out.push(it.clone());
                 continue;
@@ -85,11 +239,57 @@ impl Doc {
         let usage = "usage: (for var list form ...): repeats the forms for each element, with var and $var in names replaced";
         let var = var.sym().ok_or_else(|| self.err_hint(var, "for needs a variable name", Some(usage.into())))?.to_string();
         let values = match self.eval(list, env)? {
-            Value::Vec(v) => Rc::unwrap_or_clone(v),
+            Value::Vec(v) => Arc::unwrap_or_clone(v),
             v => vec![v],
         };
         let literals = values.iter().map(|v| self.literal(v, list)).collect::<R<Vec<_>>>()?;
         Ok((var, literals))
+    }
+
+    /// A structural let's clauses, each name standing for its value as a loop's variable does: a load-time
+    /// number, string or vec of them by its value, `$name` by its text; any other value (a frame, a param's
+    /// field) by its expression, without text. Each binding sees those before it; `env` keeps those it could evaluate.
+    pub(super) fn let_made(&mut self, it: &Sexp, env: &mut Env) -> R<Vec<Sexp>> {
+        let usage =
+            || Some("usage: (let ((name expr) ...) clause ...): the clauses, with each name standing for its value and $name in names for its text, as in (for ...)".to_string());
+        let Some([_, binds, body @ ..]) = it.list().filter(|l| l.len() > 2) else { return Err(self.err_hint(it, "a let among forms needs bindings and a form", usage())) };
+        let bl = binds.list().ok_or_else(|| {
+            let def = (binds.sym().is_some() && body.len() == 1)
+                .then(|| format!("a name for the whole file is (def {binds} {}); a let binds for its clauses: (let (({binds} {}) ...) clause ...)", body[0], body[0]));
+            self.err_hint(binds, "let bindings must be a list of (name expr)", def.or_else(usage))
+        })?;
+        let mut bindings: Vec<LoopBinding> = Vec::with_capacity(bl.len());
+        for b in bl {
+            let (n, v) = match b.list() {
+                Some([n, v]) => (n.sym().ok_or_else(|| self.err_hint(n, "a let name is a bare word", usage()))?, v),
+                _ => return Err(self.err_hint(b, "let binding must be (name expr)", usage())),
+            };
+            if is_reserved(n) {
+                return Err(self.err_hint(b, format!("'{n}' is a built-in name"), Some(reserved_hint())));
+            }
+            let v = substitute(v, &bindings);
+            // A value not known until its clause runs (a frame-of an instance these clauses place) stands as its
+            // expression too, any error it makes raised where it is used.
+            let val = self.eval(&v, env);
+            let (value, text) = match &val {
+                Ok(x) if self.load_literal(x) => self.literal(x, &v)?,
+                _ => (v, format!("${n}")),
+            };
+            if let Ok(x) = val {
+                env.push((n.to_string(), x));
+            }
+            bindings.push(LoopBinding { name: n.to_string(), value, text });
+        }
+        Ok(body.iter().map(|c| substitute(c, &bindings)).collect())
+    }
+
+    fn load_literal(&self, v: &Value) -> bool {
+        match v {
+            Value::Field(f, _) => self.g.as_const(*f).is_some(),
+            Value::Str(_) => true,
+            Value::Vec(items) => items.iter().all(|i| self.load_literal(i)),
+            _ => false,
+        }
     }
 
     fn literal(&self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
@@ -141,7 +341,7 @@ impl Doc {
             "lambda" => {
                 let [ps, body] = args else { return Err(self.err(e, "usage: (lambda (arg ...) body)")) };
                 let (params, rest) = self.arg_names(ps, "lambda")?;
-                return Ok(Value::Fn(Callable::Closure(Rc::new(Closure {
+                return Ok(Value::Fn(Callable::Closure(Arc::new(Closure {
                     params,
                     rest,
                     body: body.clone(),
@@ -289,31 +489,72 @@ impl Doc {
                 let [p] = args else { return Err(self.err(e, "usage: (read-json \"file.json\")")) };
                 let SK::Str(rel) = &p.k else { return Err(self.err(p, "read-json path must be a string")) };
                 let path = self.dir().join(rel);
-                let key = path.canonicalize().unwrap_or(path.clone());
+                let key = canonical(&path);
                 let data = match self.json.get(&key).cloned() {
                     Some(d) => {
+                        let f_start = self.files_read.len();
+                        let s_start = self.sources_read.len();
                         self.read_again(&path);
-                        d
-                    }
-                    None if let Some(record) = self.member_record(&path).map_err(|m| self.err(p, m))? => {
-                        let d = crate::Data::new(record);
-                        self.json.insert(key, d.clone());
+                        if self.files_read.len() > f_start
+                            && let Some(draw) = &mut self.drawing
+                        {
+                            draw.json_reads.push(drawing::JsonRead {
+                                path: path.clone(),
+                                canon: key.clone(),
+                                files: f_start..self.files_read.len(),
+                                source: (self.sources_read.len() > s_start).then_some(s_start),
+                                member: false,
+                            });
+                        }
                         d
                     }
                     None => {
-                        let text = std::fs::read_to_string(&path)
-                            .inspect_err(|_| self.files_read.push((path.clone(), None)))
-                            .map_err(|er| self.err(p, format!("cannot read {}: {er}", shown(&path))))?;
-                        self.read(&shown(&path), Some(&path), text.as_bytes());
-                        let json: serde_json::Value = serde_json::from_str(&text).map_err(|er| self.err(p, format!("invalid JSON in {}: {er}", shown(&path))))?;
-                        let d = crate::Data::new(json);
-                        self.json.insert(key, d.clone());
-                        d
+                        let f_start = self.files_read.len();
+                        let s_start = self.sources_read.len();
+                        if let Some(record) = self.member_record(&path).map_err(|m| self.err(p, m))? {
+                            if let Some(draw) = &mut self.drawing {
+                                draw.json_reads.push(drawing::JsonRead {
+                                    path: path.clone(),
+                                    canon: key.clone(),
+                                    files: f_start..self.files_read.len(),
+                                    source: (self.sources_read.len() > s_start).then_some(s_start),
+                                    member: true,
+                                });
+                            }
+                            let d = crate::Data::new(record);
+                            self.json.insert(key, d.clone());
+                            d
+                        } else {
+                            let (bytes, d) = read_json_cached(&path).map_err(|er| match er {
+                                JsonReadErr::Io(e) => {
+                                    self.files_read.push((path.clone(), None));
+                                    self.err(p, format!("cannot read {}: {e}", shown(&path)))
+                                }
+                                JsonReadErr::Parse(bytes, e) => {
+                                    self.read(&shown(&path), Some(&path), &bytes);
+                                    self.err(p, format!("invalid JSON in {}: {e}", shown(&path)))
+                                }
+                            })?;
+                            let f_idx = self.files_read.len();
+                            let s_idx = self.sources_read.len();
+                            self.read(&shown(&path), Some(&path), &bytes);
+                            if let Some(draw) = &mut self.drawing {
+                                draw.json_reads.push(drawing::JsonRead {
+                                    path: path.clone(),
+                                    canon: key.clone(),
+                                    files: f_idx..self.files_read.len(),
+                                    source: (self.sources_read.len() > s_idx).then_some(s_idx),
+                                    member: false,
+                                });
+                            }
+                            self.json.insert(key, d.clone());
+                            d
+                        }
                     }
                 };
                 if let Some(loc) = path.file_name().map(|n| {
                     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(n)
+                    crate::load::real_dir(dir).unwrap_or_else(|| dir.to_path_buf()).join(n)
                 }) {
                     self.json_by_loc.entry(loc).or_insert_with(|| data.clone());
                 }
@@ -327,7 +568,7 @@ impl Doc {
                 };
                 let obj = match self.eval(d, env)? {
                     Value::Data(obj) => obj,
-                    Value::Frame(xf) => {
+                    Value::Frame(xf, _) => {
                         let Value::Str(key) = self.eval(k, env)? else { return Err(self.err(k, "get key must be a string")) };
                         let v = match key.as_str() {
                             "origin" => xf.t,
@@ -359,11 +600,11 @@ impl Doc {
                 let lost = match &of {
                     Value::Field(g, Some(_)) if v.sym() == Some("t") => {
                         let second =
-                            Value::Field(*g, Some(Rc::new(crate::units::Said::worked(crate::units::unit("s").expect("the second is a unit"), None, None, &self.file, e.line))));
+                            Value::Field(*g, Some(Arc::new(crate::units::Said::worked(crate::units::unit("s").expect("the second is a unit"), None, None, &self.file, e.line))));
                         let (said, times) = self.product_said("/", &[of.clone(), second], e)?;
                         Some((said, times))
                     }
-                    Value::Field(_, Some(_)) => Some((Some(Rc::new(crate::units::Said::worked(&crate::units::OTHER, None, None, &self.file, e.line))), 1.0)),
+                    Value::Field(_, Some(_)) => Some((Some(Arc::new(crate::units::Said::worked(&crate::units::OTHER, None, None, &self.file, e.line))), 1.0)),
                     _ => None,
                 };
                 let f = self.as_field(of, f)?;
@@ -385,6 +626,7 @@ impl Doc {
                     },
                 };
                 let rate = self.derivative(f, var);
+                let rate = if matches!(var, Var::Param(_)) { self.g.along_param(rate, f) } else { rate };
                 return Ok(match lost {
                     Some((said, times)) if times != 1.0 => Value::Field(self.scaled(rate, times), said),
                     Some((said, _)) => Value::Field(rate, said),
@@ -405,4 +647,57 @@ impl Doc {
         }
         Ok(v)
     }
+}
+
+enum JsonReadErr {
+    Io(std::io::Error),
+    Parse(Vec<u8>, serde_json::Error),
+}
+
+fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data), JsonReadErr> {
+    use std::sync::Mutex;
+    #[cfg(unix)]
+    type Stamp = (u64, std::time::SystemTime, i64, i64);
+    #[cfg(not(unix))]
+    type Stamp = (u64, std::time::SystemTime);
+    #[cfg(unix)]
+    type Id = (u64, u64);
+    #[cfg(not(unix))]
+    type Id = PathBuf;
+    type Entry = (Stamp, Arc<[u8]>, crate::Data);
+    const MAX_KEPT: usize = 4096;
+    static KEPT: Mutex<Option<HashMap<Id, Entry>>> = Mutex::new(None);
+
+    let meta = std::fs::metadata(path).map_err(JsonReadErr::Io)?;
+    if !meta.is_file() {
+        let bytes = std::fs::read(path).map_err(JsonReadErr::Io)?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| JsonReadErr::Parse(bytes.clone(), e))?;
+        return Ok((Arc::from(bytes), crate::Data::new(json)));
+    }
+    #[cfg(unix)]
+    let (id, stamp): (Id, Stamp) = {
+        use std::os::unix::fs::MetadataExt;
+        ((meta.dev(), meta.ino()), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let (id, stamp): (Id, Stamp) = (canonical(path), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+    {
+        let guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, bytes, data)) = guard.as_ref().and_then(|m| m.get(&id))
+            && *s == stamp
+        {
+            return Ok((bytes.clone(), data.clone()));
+        }
+    }
+    let bytes = std::fs::read(path).map_err(JsonReadErr::Io)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| JsonReadErr::Parse(bytes.clone(), e))?;
+    let bytes: Arc<[u8]> = Arc::from(bytes);
+    let data = crate::Data::new(json);
+    let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_KEPT {
+        map.clear();
+    }
+    map.insert(id, (stamp, bytes.clone(), data.clone()));
+    Ok((bytes, data))
 }

@@ -1,10 +1,12 @@
-use super::{MOMENTS, Measured, about, box_volume, centred, eval_integrand, gauss_points, intersect};
-use crate::octree::{Cell, Grid, descend, root_for};
-use crate::query::{box_samples, max_extent, occupancy};
+use super::bounds::{box_volume, centred, intersect};
+use super::sampling::{box_samples_2, eval_integrand, gauss_points, moment_sums};
+use super::{Measured, about};
+use crate::octree::{Cell, Grid, root_for};
+use crate::query::{max_extent, occupancy};
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval};
+use ink_core::eval::{Ctx, eval_grads_at_live_in, eval_interval, eval_interval_in};
 use ink_core::interval::{I, mag, mul_o};
-use ink_core::tape::Tape;
+use ink_core::tape::{BOTH, Tape};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -15,7 +17,28 @@ struct Sums {
     cells: [usize; 2],
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct CellScratch {
+    ch: Vec<u8>,
+    slots: Vec<I>,
+    live: Vec<bool>,
+    grads: Vec<[f64; 4]>,
+    vals: Vec<f64>,
+}
+
+thread_local! {
+    static CELL_SCRATCH: std::cell::Cell<CellScratch> = std::cell::Cell::new(CellScratch::default());
+}
+
+fn with_cell_scratch<R>(f: impl FnOnce(&mut CellScratch) -> R) -> R {
+    let mut s = CELL_SCRATCH.with(std::cell::Cell::take);
+    let out = f(&mut s);
+    if s.slots.capacity() <= 65536 {
+        CELL_SCRATCH.with(|cell| cell.set(s));
+    }
+    out
+}
+
 pub(super) fn estimate(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &Ctx, lo: V3, hi: V3, a: f64, known: (Vec<f64>, Vec<f64>)) -> Measured {
     let mut h = max_extent(lo, hi) / 100.0;
     let mut last = sums(shape, gs, moments, ctx, lo, hi, h);
@@ -50,65 +73,165 @@ fn full_integral(g: &Tape, ctx: &Ctx, grid: &Grid, c: Cell) -> (I, bool) {
     (intersect(plain, cent), linear)
 }
 
+fn add_at(gs: &[Option<&Tape>], moments: bool, ctx: &Ctx, o: V3, pts: &[V3; 8], w: &[f64; 8], vals: &mut Vec<f64>, out: &mut [f64]) {
+    let mut k = 0;
+    for (i, g) in gs.iter().enumerate() {
+        eval_integrand(*g, ctx, pts, vals);
+        let v = vals.as_slice();
+        if i == 0 && moments {
+            let s = moment_sums(pts, v, w, &[], o);
+            for j in 0..10 {
+                out[k + j] += s[j];
+            }
+            k += 10;
+        } else {
+            let mut sum = 0.0;
+            for p in 0..8 {
+                sum += v[p] * w[p];
+            }
+            out[k] += sum;
+            k += 1;
+        }
+    }
+}
+
 fn sums(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &Ctx, lo: V3, hi: V3, h: f64) -> Sums {
     let (grid, root) = root_for(lo, hi, h, 1);
     let o = about(lo, hi);
     let n = gs.len() + if moments && !gs.is_empty() { 9 } else { 0 };
-    let at = |pts: &[V3], w: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; n];
-        let mut k = 0;
-        let mut v = Vec::new();
-        for (i, g) in gs.iter().enumerate() {
-            eval_integrand(*g, ctx, pts, &mut v);
-            let terms: &[fn(V3) -> f64] = if i == 0 && moments { &MOMENTS } else { &MOMENTS[..1] };
-            for term in terms {
-                out[k] = v.iter().zip(pts).zip(w).map(|((a, p), b)| a * term(std::array::from_fn(|i| p[i] - o[i])) * b).sum();
-                k += 1;
-            }
-        }
-        out
-    };
-    let gauss = |c: Cell| -> Vec<f64> {
+    let first = gs.first().copied().flatten();
+    let gauss = |c: Cell, vals: &mut Vec<f64>, out: &mut [f64]| {
         let pts = gauss_points(grid.cell_box(c));
-        at(&pts, &[(grid.h * c.size as f64).powi(3) / 8.0; 8])
+        add_at(gs, moments, ctx, o, &pts, &[(grid.h * c.size as f64).powi(3) / 8.0; 8], vals, out);
     };
-    fn full(first: Option<&Tape>, ctx: &Ctx, grid: &Grid, c: Cell, gauss: &(dyn Fn(Cell) -> Vec<f64> + Sync)) -> ([usize; 2], Vec<f64>) {
+    fn full(
+        first: Option<&Tape>,
+        ctx: &Ctx,
+        grid: &Grid,
+        c: Cell,
+        n: usize,
+        gauss: &(dyn Fn(Cell, &mut Vec<f64>, &mut [f64]) + Sync),
+        count: &mut [usize; 2],
+        out: &mut [f64],
+        vals: &mut Vec<f64>,
+    ) {
         if let Some(r) = first
             && c.size > 1
         {
             let (b, linear) = full_integral(r, ctx, grid, c);
             if !linear && !(b.hi - b.lo <= super::ACCURACY * mag(b)) {
-                let halves: Vec<([usize; 2], Vec<f64>)> = c.children().par_iter().map(|&k| full(first, ctx, grid, k, gauss)).collect();
-                return add_sums(halves);
+                let halves: Vec<([usize; 2], Vec<f64>)> = c
+                    .children()
+                    .par_iter()
+                    .map(|&k| {
+                        let mut c_acc = [0; 2];
+                        let mut s_acc = vec![0.0; n];
+                        let mut v = Vec::new();
+                        full(first, ctx, grid, k, n, gauss, &mut c_acc, &mut s_acc, &mut v);
+                        (c_acc, s_acc)
+                    })
+                    .collect();
+                for (m, x) in halves {
+                    count[0] += m[0];
+                    count[1] += m[1];
+                    for (a, b) in out.iter_mut().zip(&x) {
+                        *a += *b;
+                    }
+                }
+                return;
             }
         }
-        ([1, 0], gauss(c))
+        count[0] += 1;
+        gauss(c, vals, out);
     }
-    let first = gs.first().copied().flatten();
-    let parts: Vec<([usize; 2], Vec<f64>)> = descend(
-        shape,
-        ctx,
-        &grid,
-        root,
-        1,
-        &|t: &Arc<Tape>, c| {
-            let pts = box_samples(grid.cell_box(c), 2);
-            let fg = eval_grads(t, ctx, &pts);
-            let vol = grid.cell_sides(c).iter().product::<f64>() / pts.len() as f64;
-            let s = grid.cell_sides(c).map(|x| x / 2.0);
-            let w: Vec<f64> = fg.iter().map(|f| occupancy(f, s) * vol).collect();
-            Some(([0, 1], at(&pts, &w)))
-        },
-        &|_: &Arc<Tape>, c| Some(full(first, ctx, &grid, c, &gauss)),
-    );
-    let (cells, mut sums) = add_sums(parts);
-    sums.resize(n, 0.0);
+    fn descend_into(
+        tape: &Arc<Tape>,
+        gs: &[Option<&Tape>],
+        moments: bool,
+        first: Option<&Tape>,
+        ctx: &Ctx,
+        grid: &Grid,
+        o: V3,
+        n: usize,
+        cell: Cell,
+        gauss: &(dyn Fn(Cell, &mut Vec<f64>, &mut [f64]) + Sync),
+        count: &mut [usize; 2],
+        out: &mut [f64],
+    ) {
+        if !grid.meets(cell) {
+            return;
+        }
+        let b = grid.cell_box(cell);
+        enum Step {
+            Skip,
+            Full,
+            Leaf,
+            Sub(Arc<Tape>),
+        }
+        let step = with_cell_scratch(|sc| {
+            sc.ch.clear();
+            sc.ch.resize(tape.len(), BOTH);
+            let r = eval_interval_in(tape, ctx, b, Some(&mut sc.ch), &mut sc.slots);
+            if r.clear_of_surface() {
+                return Step::Skip;
+            }
+            if r.all_inside() {
+                return Step::Full;
+            }
+            if cell.size <= 1 {
+                let any_pick = sc.ch.iter().any(|&c| c != BOTH);
+                let picked = if any_pick {
+                    let kept = tape.live_into(&sc.ch, &mut sc.live);
+                    (kept < tape.len()).then_some((sc.ch.as_slice(), sc.live.as_slice()))
+                } else {
+                    None
+                };
+                let pts = box_samples_2(b);
+                eval_grads_at_live_in(tape, ctx, &pts, &[tape.len() - 1], picked, &mut sc.grads);
+                let sides = grid.cell_sides(cell);
+                let vol = (sides[0] * sides[1] * sides[2]) / 8.0;
+                let s = sides.map(|x| x * 0.5);
+                let w: [f64; 8] = std::array::from_fn(|p| occupancy(&sc.grads[p], s) * vol);
+                count[1] += 1;
+                add_at(gs, moments, ctx, o, &pts, &w, &mut sc.vals, out);
+                return Step::Leaf;
+            }
+            Step::Sub(tape.narrowed(&sc.ch))
+        });
+        match step {
+            Step::Skip | Step::Leaf => {}
+            Step::Full => {
+                with_cell_scratch(|sc| full(first, ctx, grid, cell, n, gauss, count, out, &mut sc.vals));
+            }
+            Step::Sub(sub) => {
+                if cell.size <= 2 {
+                    for k in cell.children() {
+                        descend_into(&sub, gs, moments, first, ctx, grid, o, n, k, gauss, count, out);
+                    }
+                } else {
+                    let parts: Vec<([usize; 2], Vec<f64>)> = cell
+                        .children()
+                        .par_iter()
+                        .map(|&k| {
+                            let mut c_acc = [0; 2];
+                            let mut s_acc = vec![0.0; n];
+                            descend_into(&sub, gs, moments, first, ctx, grid, o, n, k, gauss, &mut c_acc, &mut s_acc);
+                            (c_acc, s_acc)
+                        })
+                        .collect();
+                    for (m, x) in parts {
+                        count[0] += m[0];
+                        count[1] += m[1];
+                        for (a, b) in out.iter_mut().zip(&x) {
+                            *a += *b;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut cells = [0; 2];
+    let mut sums = vec![0.0; n];
+    descend_into(shape, gs, moments, first, ctx, &grid, o, n, root, &gauss, &mut cells, &mut sums);
     Sums { sums, cells }
-}
-
-fn add_sums(parts: Vec<([usize; 2], Vec<f64>)>) -> ([usize; 2], Vec<f64>) {
-    parts.into_iter().fold(([0; 2], Vec::new()), |(n, s), (m, x)| {
-        let s = if s.is_empty() { x } else { s.iter().zip(&x).map(|(a, b)| a + b).collect() };
-        ([n[0] + m[0], n[1] + m[1]], s)
-    })
 }

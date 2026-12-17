@@ -1,5 +1,5 @@
 use super::context::Ctx;
-use super::fork::{Fork, forked_live};
+use super::fork::{Fork, forked_live, unique_window_ins};
 use super::gradient::Slopes;
 use super::promise::Frames;
 use super::range::interval_ins;
@@ -201,6 +201,7 @@ impl Lin<'_> {
 impl Fork for Lin<'_> {
     type Out = (I, Option<Linear>, Option<interval::G>, Option<Far>);
     type Args = (I, I);
+    type Keep = Vec<(usize, Self::Out)>;
     /// atan2 does not see a positive scale.
     fn args(&self, i: usize) -> (I, I) {
         let ins = &self.tape.code[i];
@@ -225,7 +226,7 @@ impl Fork for Lin<'_> {
         self.s[k as usize]
     }
     #[inline(always)]
-    fn step(&mut self, i: usize, choices: Option<&mut [u8]>) -> I {
+    fn step(&mut self, i: usize, choices: Option<&mut [u8]>, _: Option<(&[u8], &[bool])>) -> I {
         let (tape, ctx, region, b) = (self.tape, self.ctx, self.region, self.b);
         let (s, lin) = (&self.s, &self.lin);
         let ins = &tape.code[i];
@@ -325,6 +326,16 @@ impl Fork for Lin<'_> {
         }
         if let (Some(sl), Some(g)) = (&mut self.slopes, g) {
             sl.0[o] = g;
+        }
+    }
+    fn save_window(&mut self, tape: &Tape, from: usize, to: usize) -> Self::Keep {
+        let mut out = Vec::new();
+        unique_window_ins(&self.tape.code, self.slot_count(tape), from, to, |k| out.push((k, self.out(k))));
+        out
+    }
+    fn restore_window(&mut self, keep: Self::Keep) {
+        for (k, o) in keep {
+            self.put(k, o);
         }
     }
     fn join(&mut self, i: usize, a: Self::Out, b: Self::Out) {

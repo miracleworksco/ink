@@ -176,25 +176,65 @@ fn a_trapezoid_s_corners_are_bounded_and_its_margin_settles() {
     assert_eq!(claims(&src("0.159"))[0].1, Status::Fails);
 }
 
+fn block_axis(limits: &str, defs: &str, drive: &str, load: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body block (shape (box 50 50 50)) (attr mass 1000g))
+        (assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits {limits})))
+        {defs}
+        (assembly root (instance m (axis {drive})))
+        {load}"#
+    )
+}
+
+fn arm_joint(limits: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
+        (body arm (shape (move (box 200 20 10) 100 0 0)) (attr material "aluminum-6061"))
+        (assembly (joint (angle 0)) (instance arm arm (at) (turn y angle) (effort-limits {limits})))
+        (assembly root (instance j (joint (* 45deg (sin (* 180deg/s t))))))"#
+    )
+}
+
+fn screw_lift(gravity: &str, limits: &str, load: &str) -> String {
+    format!(
+        r#"(import "std") (gravity {gravity}) (t-span 0 1s)
+        (body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
+        (body block (shape (box 40 40 20)) (attr density 2.7g/cm3))
+        (assembly (lift (a 0))
+          (instance rotor rotor (at) (turn z a) (effort-limits {limits}))
+          (instance c block (at (move 0 0 100)) (slide z (* 8 (/ a 360))))
+          (relate rotor c (lead-screw 8 (+ 0.4 (* 1e-12 (/ t 1s))) 0.3)))
+        (assembly root (instance l (lift (* 360 (/ t 1s)))))
+        {load}"#
+    )
+}
+
+fn motor_rotor(shape: &str, frames: &str, limit: f64, angle: &str, extra: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
+        (body rotor (shape {shape}) (attr density 7.8g/cm3) {frames})
+        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)))
+        (assembly root (instance m (motor {angle})))
+        {extra}"#
+    )
+}
+
+fn assert_hidden_spike_caught(tight: &Model, even: &Steps, min_mid_margin: f64, center: f64, half_width: f64, what: &str) {
+    assert!(even.ends.windows(2).all(|w| tight.at(span_mid((w[0], w[1]))).margin(0) > min_mid_margin), "every even step's middle holds");
+    let plan = tight.bounded(0).unwrap();
+    let b = tight.bound_steps(0, 0.0, &plan, even);
+    assert!(b.failed, "the {what} fails");
+    let inside = b.steps.ends.windows(2).map(|w| span_mid((w[0], w[1]))).filter(|t| (t - center).abs() < half_width);
+    assert!(inside.clone().any(|t| tight.at(t).margin(0) < 0.0), "a moment read inside the {what}: {:?}", inside.collect::<Vec<_>>());
+}
+
 #[test]
 fn a_bump_between_the_moments_read_is_caught() {
-    let src = |limit: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits -{limit}N {limit}N)))
-        (assembly root (instance m (axis 0)))
-        (load push root/m/c (force (* 1N (+ 10 (* 5 (exp (neg (square (/ (- t 0.3141s) 0.0002s))))))) 0 0))"#
-        )
-    };
+    let src =
+        |limit: &str| block_axis(&format!("-{limit}N {limit}N"), "", "0", "(load push root/m/c (force (* 1N (+ 10 (* 5 (exp (neg (square (/ (- t 0.3141s) 0.0002s))))))) 0 0))");
     let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), basis: String::new() };
-    let tight = model(&src("14"));
-    assert!(even.ends.windows(2).all(|w| tight.at(span_mid((w[0], w[1]))).margin(0) > 3.9), "every even step's middle holds");
-    let plan = tight.bounded(0).unwrap();
-    let b = tight.bound_steps(0, 0.0, &plan, &even);
-    assert!(b.failed, "the bump fails");
-    let inside = b.steps.ends.windows(2).map(|w| span_mid((w[0], w[1]))).filter(|t| (t - 0.3141).abs() < 0.0002);
-    assert!(inside.clone().any(|t| tight.at(t).margin(0) < 0.0), "a moment read inside the bump: {:?}", inside.collect::<Vec<_>>());
+    assert_hidden_spike_caught(&model(&src("14")), &even, 3.9, 0.3141, 0.0002, "bump");
     let wide = model(&src("16"));
     let plan = wide.bounded(0).unwrap();
     let b = wide.bound_steps(0, 0.0, &plan, &even);
@@ -206,15 +246,7 @@ fn a_bump_between_the_moments_read_is_caught() {
 
 #[test]
 fn a_bump_past_limits_eased_by_their_accuracy_is_caught() {
-    let src = |limits: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits {limits})))
-        (assembly root (instance m (axis 0)))
-        (load push root/m/c (force (* 1N (+ 10.999995 (* 0.00001 (exp (neg (square (/ (- t 0.3162s) 0.0002s))))))) 0 0))"#
-        )
-    };
+    let src = |limits: &str| block_axis(limits, "", "0", "(load push root/m/c (force (* 1N (+ 10.999995 (* 0.00001 (exp (neg (square (/ (- t 0.3162s) 0.0002s))))))) 0 0))");
     for (limits, tol) in [("-11N 11N", 0.0), ("-9N 9N (accuracy 2N)", 2.0)] {
         let m = model(&src(limits));
         let b = m.bound_steps(0, tol, &m.bounded(0).unwrap(), &m.steps((0.0, 1.0)));
@@ -226,23 +258,9 @@ fn a_bump_past_limits_eased_by_their_accuracy_is_caught() {
 
 #[test]
 fn an_acceleration_pulse_between_the_moments_read_is_caught() {
-    let src = |limit: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits -{limit}N {limit}N)))
-        (def u (/ (- t 0.3141s) 0.0002s))
-        (assembly root (instance m (axis (* 0.0016 (- (* u (atan2 u 1)) (* 0.5 (ln (+ 1 (square u)))))))))"#
-        )
-    };
+    let src = |limit: &str| block_axis(&format!("-{limit}N {limit}N"), "(def u (/ (- t 0.3141s) 0.0002s))", "(* 0.0016 (- (* u (atan2 u 1)) (* 0.5 (ln (+ 1 (square u))))))", "");
     let even = Steps { ends: (0..=16).map(|k| k as f64 / 16.0).collect(), unchecked: Vec::new(), loose: Vec::new(), basis: String::new() };
-    let tight = model(&src("35"));
-    assert!(even.ends.windows(2).all(|w| tight.at(span_mid((w[0], w[1]))).margin(0) > 30.0), "every even step's middle holds");
-    let plan = tight.bounded(0).unwrap();
-    let b = tight.bound_steps(0, 0.0, &plan, &even);
-    assert!(b.failed, "the pulse fails");
-    let inside = b.steps.ends.windows(2).map(|w| span_mid((w[0], w[1]))).filter(|t| (t - 0.3141).abs() < 0.0002);
-    assert!(inside.clone().any(|t| tight.at(t).margin(0) < 0.0), "a moment read inside the pulse: {:?}", inside.collect::<Vec<_>>());
+    assert_hidden_spike_caught(&model(&src("35")), &even, 30.0, 0.3141, 0.0002, "pulse");
     assert_eq!(claims(&src("35"))[0].1, Status::Fails);
     let c = claims(&src("45"));
     assert!(c[0].1 == Status::Holds && c[0].3.contains("at every moment of the span"), "{c:?}");
@@ -250,14 +268,7 @@ fn an_acceleration_pulse_between_the_moments_read_is_caught() {
 
 #[test]
 fn a_pendulum_s_peak_close_under_its_limit_is_proven() {
-    let src = |limit: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body arm (shape (move (box 200 20 10) 100 0 0)) (attr material "aluminum-6061"))
-        (assembly (joint (angle 0)) (instance arm arm (at) (turn y angle) (effort-limits -{limit}N*mm {limit}N*mm)))
-        (assembly root (instance j (joint (* 45deg (sin (* 180deg/s t))))))"#
-        )
-    };
+    let src = |limit: &str| arm_joint(&format!("-{limit}N*mm {limit}N*mm"));
     let c = claims(&src("108"));
     assert!(c[0].1 == Status::Holds && c[0].3.contains("at every moment of the span"), "{c:?}");
     assert_eq!(claims(&src("106"))[0].1, Status::Fails);
@@ -266,14 +277,7 @@ fn a_pendulum_s_peak_close_under_its_limit_is_proven() {
 #[test]
 fn a_motor_s_torque_speed_line_is_held_over_each_step_s_speeds() {
     let src = |stall: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body arm (shape (move (box 200 20 10) 100 0 0)) (attr material "aluminum-6061"))
-        (assembly (joint (angle 0))
-          (instance arm arm (at) (turn y angle)
-            (effort-limits (dc-torque-min {stall}N*mm 60rpm 1.4 1.4 (+ 0deg/s (diff angle t))) (dc-torque-max {stall}N*mm 60rpm 1.4 1.4 (+ 0deg/s (diff angle t))))))
-        (assembly root (instance j (joint (* 45deg (sin (* 180deg/s t))))))"#
-        )
+        arm_joint(&format!("(dc-torque-min {stall}N*mm 60rpm 1.4 1.4 (+ 0deg/s (diff angle t))) (dc-torque-max {stall}N*mm 60rpm 1.4 1.4 (+ 0deg/s (diff angle t)))"))
     };
     let m = model(&src("300"));
     assert!(m.bounded(0).is_ok(), "{:?}", m.bounded(0).err());
@@ -284,29 +288,13 @@ fn a_motor_s_torque_speed_line_is_held_over_each_step_s_speeds() {
 
 #[test]
 fn what_the_bound_does_not_cover_is_read_at_its_moments() {
-    let screw = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
-        (body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
-        (body block (shape (box 40 40 20)) (attr density 2.7g/cm3))
-        (assembly (lift (a 0))
-          (instance rotor rotor (at) (turn z a) (effort-limits -2000N*mm 2000N*mm))
-          (instance c block (at (move 0 0 100)) (slide z (* 8 (/ a 360))))
-          (relate rotor c (lead-screw 8 (+ 0.4 (* 1e-12 (/ t 1s))) 0.3)))
-        (assembly root (instance l (lift (* 360 (/ t 1s)))))"#;
-    let c = claims(screw);
+    let c = claims(&screw_lift("0 0 -9.81m/s2", "-2000N*mm 2000N*mm", ""));
     assert!(c[0].1 == Status::Holds && c[0].3.contains("not bounded between its moments (") && c[0].3.contains("efficiency moves with t"), "{c:?}");
 }
 
 #[test]
 fn a_ripple_s_crest_fails_a_rating_its_moments_clear() {
-    let src = |rating: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits -{rating}N {rating}N)))
-(assembly root (instance m (axis 0)))
-(load push root/m/c (force (* 1N (+ 10 (* 0.00001 (sin (* 32 180deg/s t))))) 0 0))"#
-        )
-    };
+    let src = |rating: &str| block_axis(&format!("-{rating}N {rating}N"), "", "0", "(load push root/m/c (force (* 1N (+ 10 (* 0.00001 (sin (* 32 180deg/s t))))) 0 0))");
     let effort = |rating: &str| asserts_at(&src(rating), &[]).into_iter().find(|x| x.name == "effort-limits:root/m/c").unwrap().check;
     for (rating, want) in [("10.000005", Status::Fails), ("10.3", Status::Holds), ("10.5", Status::Holds), ("9.9", Status::Fails)] {
         assert_eq!(effort(rating).status, want, "{rating}");
@@ -339,12 +327,11 @@ fn a_velocity_jump_in_a_placement_is_not_proven() {
 #[test]
 fn a_crossing_within_claim_accuracy_keeps_safeguards_on_unsettled_steps() {
     for post in ["9.9", "9.0"] {
-        let src = format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(assembly (axis (s 0)) (instance c block (at) (slide x s) (effort-limits -10N 10N (accuracy 0.5N))))
-(assembly root (instance m (axis 0)))
-(load push root/m/c (force (* 1N (+ (select (- t 0.5s) 10.2 {post}) (* 3 (max 0 (- 1 (* 10000 (/ (abs (- t 0.7s)) 1s))))))) 0 0))"#
+        let src = block_axis(
+            "-10N 10N (accuracy 0.5N)",
+            "",
+            "0",
+            &format!("(load push root/m/c (force (* 1N (+ (select (- t 0.5s) 10.2 {post}) (* 3 (max 0 (- 1 (* 10000 (/ (abs (- t 0.7s)) 1s))))))) 0 0))"),
         );
         let c = asserts_at(&src, &[]).into_iter().find(|x| x.name == "effort-limits:root/m/c").unwrap().check;
         assert_eq!(c.status, Status::Fails, "hidden bump over {post} N baseline must fail under accuracy 0.5 N: {c:?}");
@@ -353,19 +340,8 @@ fn a_crossing_within_claim_accuracy_keeps_safeguards_on_unsettled_steps() {
 
 #[test]
 fn an_unbounded_effort_inside_its_rating_by_less_than_a_peak_between_moments_may_add_is_undecided() {
-    let src = |rating: f64| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
-(body block (shape (box 40 40 20)) (attr density 2.7g/cm3))
-(assembly (lift (a 0))
-  (instance rotor rotor (at) (turn z a) (effort-limits -{rating:.12}N*mm {rating:.12}N*mm))
-  (instance c block (at (move 0 0 100)) (slide z (* 8 (/ a 360))))
-  (relate rotor c (lead-screw 8 (+ 0.4 (* 1e-12 (/ t 1s))) 0.3)))
-(assembly root (instance l (lift (* 360 (/ t 1s)))))
-(load push root/l/c (force 0 0 (* -1N (+ 10 (* 0.00001 (sin (* 32 180deg/s t)))))))"#
-        )
-    };
+    let src =
+        |rating: f64| screw_lift("0 0 0", &format!("-{rating:.12}N*mm {rating:.12}N*mm"), "(load push root/l/c (force 0 0 (* -1N (+ 10 (* 0.00001 (sin (* 32 180deg/s t)))))))");
     let m = model(&src(1e6));
     assert!(m.bounded(0).is_err(), "a coupling is not bounded over a step");
     let k = m.at_once(0.0).effort[0].abs() / 10.0;
@@ -431,14 +407,7 @@ const PITCH: &str = "(+ 10 (* 30 (sin (* 300deg/s t))))";
 /// 4500 degrees a step: a bound following the rotation (2900 N mm) never proves +-100; read round it does.
 #[test]
 fn a_round_rotor_is_bounded_however_fast_it_spins() {
-    let src = |angle: &str, limit: f64| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (cylinder-z 10 30)) (attr density 7.8g/cm3))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)))
-        (assembly root (instance m (motor {angle})))"#
-        )
-    };
+    let src = |angle: &str, limit: f64| motor_rotor("(cylinder-z 10 30)", "", limit, angle, "");
     for rpm in [6000.0, 60000.0, 600000.0] {
         let mut m = model(&src(&format!("(* {} (/ t 1s))", 6.0 * rpm), 100.0));
         let (halved, proven, unsettled) = settled(&m, 0, (0.0, 2.0));
@@ -581,20 +550,13 @@ fn a_rotor_not_round_keeps_its_departure_in_its_bound() {
 
 #[test]
 fn what_departs_from_round_about_a_spin_is_never_read_as_round() {
-    let eccentric = |limit: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (move (cylinder-z 10 30) 0.05 0 0)) (attr density 7.8g/cm3))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)))
-        (assembly root (instance m (motor (* 36000 (/ t 1s)))))"#
-        )
-    };
-    let m = model(&eccentric("1"));
+    let eccentric = |limit: f64| motor_rotor("(move (cylinder-z 10 30) 0.05 0 0)", "", limit, "(* 36000 (/ t 1s))", "");
+    let m = model(&eccentric(1.0));
     let peak = dense_peak(&m, 0, (0.0, 2.0), 2880);
     assert!((peak - 0.0361).abs() < 2e-4, "m g r: {peak}");
     moments_inside(&m, 0, &even((0.0, 2.0), 16), 64);
-    assert_ne!(claims(&eccentric("0.03"))[0].1, Status::Holds);
-    let c = claims(&eccentric("0.05"));
+    assert_ne!(claims(&eccentric(0.03))[0].1, Status::Holds);
+    let c = claims(&eccentric(0.05));
     assert!(c[0].1 == Status::Holds && c[0].3.contains("at every moment of the span"), "{c:?}");
     let child = |limit: &str| {
         format!(
@@ -629,12 +591,12 @@ fn what_departs_from_round_about_a_spin_is_never_read_as_round() {
 #[test]
 fn a_load_on_a_spinning_rotor_is_bounded_where_it_reads_no_angle() {
     let src = |frame: &str, load: &str, limit: f64| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body rotor (shape (cylinder-z 10 30)) (attr density 7.8g/cm3) (frame nose (at (move 0 0 30))) (frame rim (at (move 8 0 15))))
-        (assembly (motor (angle 0)) (instance r rotor (at (rot-x 90)) (turn z angle) (effort-limits -{limit}N*mm {limit}N*mm)))
-        (assembly root (instance m (motor (* 9000 (/ t 1s) (/ t 1s)))))
-        (load drag root/m/r {load} (at (frame-of root/m/r {frame})))"#
+        motor_rotor(
+            "(cylinder-z 10 30)",
+            "(frame nose (at (move 0 0 30))) (frame rim (at (move 8 0 15)))",
+            limit,
+            "(* 9000 (/ t 1s) (/ t 1s))",
+            &format!("(load drag root/m/r {load} (at (frame-of root/m/r {frame})))"),
         )
     };
     for (frame, load) in [("nose", "(torque 0 40N*mm 0)"), ("nose", "(force 3N 0 -2N) (torque 0 40N*mm 0)")] {

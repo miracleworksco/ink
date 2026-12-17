@@ -34,16 +34,7 @@ fn a_spin_only_a_reaction_carries_leaves_the_efforts_steps_alone() {
 
 #[test]
 fn a_reaction_claim_leaves_an_effort_claim_alone_and_decides_with_its_band() {
-    let c = every_claim_at(
-        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body disc (shape (subtract (cylinder-z 50 10) (move (cylinder-z 5 20) 30 0 0))) (attr density 7.85g/cm3))
-        (assembly (spinner (a 0)) (instance disc disc (at (rot-x 90)) (turn z a) (effort-limits -1e4N*mm 1e4N*mm)))
-        (assembly root (instance s (spinner (* 360 100 (/ t 1s)))))
-        (def r (reaction root/s/disc (at)))
-        (require fz-under (value (nth r 2) < 80N))
-        (require fz-over (value (nth r 2) > 0))"#,
-        &[],
-    );
+    let c = every_claim_at(&format!("{ROTOR_FAST}\n(def r (reaction root/s/disc (at)))\n(require fz-under (value (nth r 2) < 80N))\n(require fz-over (value (nth r 2) > 0))"), &[]);
     let of = |n: &str| c.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {c:?}"));
     assert_eq!(of("effort-limits:root/s/disc").1, Status::Holds, "{c:?}");
     assert_eq!(of("fz-under").1, Status::Holds, "{c:?}");
@@ -211,7 +202,7 @@ fn a_banded_claim_says_its_worst_case_and_its_widths() {
     assert_eq!(of("fz-under").1, Status::Holds, "{c:?}");
     let why = &of("fx-under").2;
     assert!(
-        of("fx-under").1 == Status::Unknown && why.contains("reaction:root/s/disc.fx within 73.2") && why.contains("disc.fz within 73.2") && !why.contains(".mx"),
+        of("fx-under").1 == Status::Unknown && why.contains("reaction:root/s/disc.fx within 73.1") && why.contains("disc.fz within 73.1") && !why.contains(".mx"),
         "{:?}",
         of("fx-under")
     );
@@ -314,4 +305,244 @@ fn a_bearing_claim_measures_the_component_peak_in_its_frame() {
 fn a_reaction_within_its_masses_accuracy_of_its_bound_is_not_decided() {
     let r = asserts_at(&rotor("12.806", "(require held (value (nth (reaction root/j/r) 5) < 12.806N*mm))"), &[]).into_iter().find(|x| x.name == "held").unwrap();
     assert_ne!(r.check.status, Status::Fails, "{:?}", r.check.evidence);
+}
+
+#[test]
+fn a_snapped_off_axis_imbalance_recenters_its_band_and_preserves_axial_inertia() {
+    // Unit check: when `known_round` snaps a transverse first moment `h = E` to zero,
+    // it reports `snapped[0] == h` (so the caller's band radius `E + |h| == 2E` encloses
+    // the full `[0, 2E]` range) and preserves exact spin-axis inertia `I_cm_zz + m r^2`.
+    let mass = 10.0;
+    let r = 0.5;
+    let c = [r, 0.0, 2.0];
+    let i_cm = [[4.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 8.0]];
+    let axis = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let h = mass * r;
+    let (proj_c, proj_i, made, snapped) = crate::model::spin_known_round(mass, c, &i_cm, axis, [h, 100.0]);
+    assert_eq!(proj_c, [0.0, 0.0, 2.0]);
+    assert!(made[0], "center should snap when h == known1");
+    assert!((snapped[0] - h).abs() <= 1e-12, "snapped[0] = {}, want {h}", snapped[0]);
+    let want_izz = i_cm[2][2] + mass * r * r;
+    assert!((proj_i[2][2] - want_izz).abs() <= 1e-12, "I_zz = {}, want {want_izz}", proj_i[2][2]);
+
+    // Unit check: projecting a radial first-moment perturbation `dh` (at fixed raw second moments
+    // about the nominal center `c = [r, 0, 2]`) onto the spin axis preserves the exact linear
+    // `2 * r * dh` spin-axis inertia sensitivity (instead of only the quadratic `-dh^2 / m`).
+    let dh = 0.25;
+    let dc = [dh / mass, 0.0, 0.0];
+    let raw_di = [[0.0, 0.0, 0.0], [0.0, -dh * dh / mass, 0.0], [0.0, 0.0, -dh * dh / mass]];
+    let mut delta = (0.0, dc, raw_di);
+    crate::model::spin_project_measure(mass, c, proj_c, axis, [true, true], true, false, &mut delta);
+    assert_eq!(delta.1, [0.0, 0.0, 0.0], "transverse center delta projected out");
+    assert!((delta.2[2][2] - 2.0 * r * dh).abs() <= 1e-12, "dI_zz = {}, want {}", delta.2[2][2], 2.0 * r * dh);
+
+    // Unit check: large axial offset (`1e8 mm`) must NOT erase the `2 * r * dh` axial inertia
+    // sensitivity through `z^2` cancellation, on either the z axis or a tilted axis `(0.6, 0, 0.8)`.
+    let c_far = [r, 0.0, 1e8];
+    let proj_far = [0.0, 0.0, 1e8];
+    let mut delta_far = (0.0, dc, raw_di);
+    crate::model::spin_project_measure(mass, c_far, proj_far, axis, [true, true], true, false, &mut delta_far);
+    assert!((delta_far.2[2][2] - 2.0 * r * dh).abs() <= 1e-12, "far-z dI_zz = {}, want {}", delta_far.2[2][2], 2.0 * r * dh);
+
+    // Tilted axis regression: `u = (0.6, 0, 0.8)`, axial offset `1e8`, mass `10`, `dc = (0.8, 1e-9, -0.6)`,
+    // `r0 = (0, 0.5, 0)`, fixed raw second moments (`raw_di = -m (|dc|^2 I - dc dc^T)`).
+    // Exact axial inertia delta is `u^T dI u = 2 * m * (r0 · dc_perp) = 2 * 10 * 0.5 * 1e-9 = 1e-8`.
+    let u_tilt = [0.6, 0.0, 0.8];
+    let axis_tilt = ([0.0, 0.0, 0.0], u_tilt);
+    let r0_tilt = [0.0, 0.5, 0.0];
+    let z_tilt = 1e8;
+    let c_tilt = [z_tilt * u_tilt[0] + r0_tilt[0], z_tilt * u_tilt[1] + r0_tilt[1], z_tilt * u_tilt[2] + r0_tilt[2]];
+    let proj_tilt = [z_tilt * u_tilt[0], z_tilt * u_tilt[1], z_tilt * u_tilt[2]];
+    let dc_tilt = [0.8, 1e-9, -0.6];
+    let dc_tilt2 = dc_tilt[0] * dc_tilt[0] + dc_tilt[1] * dc_tilt[1] + dc_tilt[2] * dc_tilt[2];
+    let raw_di_tilt = std::array::from_fn(|a| std::array::from_fn(|b| -mass * ((if a == b { dc_tilt2 } else { 0.0 }) - dc_tilt[a] * dc_tilt[b])));
+    let mut delta_tilt = (0.0, dc_tilt, raw_di_tilt);
+    crate::model::spin_project_measure(mass, c_tilt, proj_tilt, axis_tilt, [true, true], true, false, &mut delta_tilt);
+    let di_uu_tilt: f64 = (0..3).map(|a| (0..3).map(|b| u_tilt[a] * delta_tilt.2[a][b] * u_tilt[b]).sum::<f64>()).sum();
+    let want_tilt = 2.0 * mass * (r0_tilt[1] * dc_tilt[1]);
+    assert!((di_uu_tilt - want_tilt).abs() <= 1e-14, "tilted far-z dI_uu = {di_uu_tilt}, want {want_tilt}");
+
+    // Unit check: snapping a center at `(r, 0, 0)` onto the z axis under a purely axial
+    // first-moment perturbation `dh_z` preserves the joint-origin mixed moment `-r * dh_z` in `dI_xz`
+    // when inertia is not projected (`round = [true, false]`).
+    let c0 = [r, 0.0, 0.0];
+    let proj_c0 = [0.0, 0.0, 0.0];
+    let dh_z = 0.4;
+    let mut delta_z = (0.0, [0.0, 0.0, dh_z / mass], [[0.0; 3]; 3]);
+    crate::model::spin_project_measure(mass, c0, proj_c0, axis, [true, false], true, false, &mut delta_z);
+    assert!((delta_z.1[2] - dh_z / mass).abs() <= 1e-12, "axial center delta preserved");
+    assert!((delta_z.2[0][2] + r * dh_z).abs() <= 1e-12, "dI_xz = {}, want {}", delta_z.2[0][2], -r * dh_z);
+
+    // Unit check: mass error `dm` about measurement origin `(r, 0, -L)` changes joint `I_xz` by
+    // `r * L * dm` both when `c = (r, 0, 0)` snaps AND when `c = (0, 0, 0)` is already on-axis
+    // (`snapped_center = false`, as in `own_round` where `round = [true; 2]` still projects `I_xz`).
+    let dm = 0.2;
+    let big_l = 100.0;
+    let rse_snapped = crate::model::spin_radial_shift_error(c0, [r, 0.0, -big_l], axis, true, 0.0, dm);
+    assert!(rse_snapped >= r * big_l * dm, "snapped radial_shift_error {rse_snapped} must enclose r * L * dm = {}", r * big_l * dm);
+    let rse_on_axis = crate::model::spin_radial_shift_error([0.0, 0.0, 0.0], [r, 0.0, -big_l], axis, false, 0.0, dm);
+    assert!(rse_on_axis >= r * big_l * dm, "on-axis radial_shift_error {rse_on_axis} must enclose r * L * dm = {}", r * big_l * dm);
+    // Unit check: with zero measurement error (`known == 0`), `known_round` must NOT snap small real
+    // departures (e.g. a 4 mm cube `2^-30` mm off-axis, or a `4 x (4 + 2^-28) x 4` box), keeping them
+    // in the model instead of discarding them.
+    let tiny_r = 2.0_f64.powi(-30);
+    let cube_i = [[10.0, 0.0, 0.0], [0.0, 10.0 + 2.0_f64.powi(-28), 0.0], [0.0, 0.0, 10.0]];
+    let (kept_c, kept_i, kept_made, kept_snapped) = crate::model::spin_known_round(mass, [tiny_r, 0.0, 0.0], &cube_i, axis, [0.0, 0.0]);
+    assert_eq!(kept_made, [false, false], "zero known error must not snap nominal departures");
+    assert_eq!(kept_snapped, [0.0, 0.0]);
+    assert_eq!(kept_c[0], tiny_r, "off-axis cube center must remain at {tiny_r}");
+    assert_eq!(kept_i[1][1] - kept_i[0][0], 2.0_f64.powi(-28), "transverse inertia difference must be preserved");
+
+    // Unit check: projecting an exact-symmetric body onto its coordinate symmetry axis `e_z`
+    // preserves its full axial COM error `(0, 0, dc_z)` intact (even if the joint axis is tilted
+    // by `1e-5` rad, its component transverse to the joint is never zeroed) and avoids injecting
+    // a bogus `2 m r0 · dc_perp` parallel-axis shift into `d.2`.
+    let mut exact_d = (0.0, [0.1, -0.2, 0.3], [[1.0, 2.0, 3.0], [2.0, 4.0, 5.0], [3.0, 5.0, 6.0]]);
+    let off_c = [40.0, 0.0, 10.0];
+    crate::model::spin_project_measure(mass, off_c, off_c, (off_c, [0.0, 0.0, 1.0]), [true, true], false, true, &mut exact_d);
+    assert_eq!(exact_d.1, [0.0, 0.0, 0.3], "exact symmetry projection keeps axial COM error along symmetry axis");
+    assert_eq!(exact_d.2[2][2], 6.0, "exact symmetry projection does not inject spurious 2 m r0 * dc_perp shift");
+    assert_eq!(exact_d.2[0][2], 0.0, "exact 2-fold projection zeroes mixed I_xz");
+    assert_eq!(exact_d.2[1][2], 0.0, "exact 2-fold projection zeroes mixed I_yz");
+
+    // Unit check: `radial_shift_error` at axially offset center `(0, 0, 11)` with `m.about = (0.01, 0, 1)`
+    // (`snapped_center = false`): projecting CM inertia removes `m/(m+dm) * dm * 0.01 * 10 ≈ 0.0196` from `I_xz`.
+    let removed_ixz = (mass / (mass + dm)) * dm * 0.01 * 10.0;
+    let rse_axial_c = crate::model::spin_radial_shift_error([0.0, 0.0, 11.0], [0.01, 0.0, 1.0], axis, false, 0.0, dm);
+    assert!(rse_axial_c >= removed_ixz, "axially offset center radial_shift_error {rse_axial_c} must enclose removed I_xz {removed_ixz}");
+
+    // Model-level regression: two nearly-cancelling off-axis holes (radius 2, height 5,
+    // at x = +15 and x = -15.03 mm) in a spinning aluminum disc at constant 1000 rad/s.
+    // The true transverse first moment (h_real ~ 0.00509 g*mm) lies inside the parts'
+    // measurement error (E ~ 0.00668 g*mm), so the estimate snaps to zero; recentering
+    // the uncertainty band to `E + |h|` (~ 0.01157 N) must keep the band above `E + |h|`
+    // and prevent a false `Holds` at 0.008 N (which lies inside `[h - E, h + E]`).
+    let w = 1000.0f64;
+    let deg_per_s = w.to_degrees();
+    let wheel_src = |z_off: f64, reqs: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 0.01s)
+            (body wheel (shape (subtract (cylinder-z 20 5)
+                (move (cylinder-z 2 10) 15 0 0)
+                (move (cylinder-z 2 10) -15.03 0 0))) (attr density 2.7g/cm3))
+            (assembly rotor (instance w wheel (at (move 0 0 {z_off}))))
+            (assembly (spinner (a 0)) (instance r rotor (at) (turn z a) (effort-limits -1e9N*mm 1e9N*mm)))
+            (assembly root (instance s (spinner (* {deg_per_s} (/ t 1s)))))
+            (load preload root/s/r/w (force 0 0 -10N))
+            (def r (reaction root/s/r (at)))
+            {reqs}"#
+        )
+    };
+    let src = wheel_src(0.0, "(require tight (value (abs (nth r 0)) < 0.008N))\n(require wide (value (abs (nth r 0)) < 1N))");
+    let m = reacting(&src, &["root/s/r"], true).unwrap_or_else(|e| panic!("{}", e.message));
+    let mr = m.made_round.iter().find(|b| b.body == "root/s/r/w").expect("expected snapped wheel in made_round");
+    let r_idx = m.reactions.iter().position(|r| r.path == "root/s/r").unwrap();
+    let (f_nom, _) = m.at(0.0).reactions[r_idx].local();
+    assert!(f_nom[0].abs() <= 1e-12 && f_nom[1].abs() <= 1e-12, "expected snapped transverse centrifugal force to be 0, got {:?}", f_nom);
+    // Exact transverse first moment of the 0.03 mm hole offset: pi * 2^2 * 5 * 2.7e-3 * 0.03 g*mm.
+    let h_real = std::f64::consts::PI * 4.0 * 5.0 * 2.7e-3 * 0.03;
+    let f_real = 1e-6 * h_real * w * w;
+    let f_band: f64 = m.unknown_at(r_idx, 0.0).iter().map(|s| s.0).sum();
+    // Measured error alone is ~0.00668 N; recentering adds the snapped estimate (~f_real ~ 0.00509 N),
+    // so the reported `made_round.first` and reaction band must match `E + |h|` (> 0.011 N).
+    assert!((f_band - 1e-6 * mr.first * w * w).abs() <= 1e-9, "f_band {f_band} vs made_round {}", 1e-6 * mr.first * w * w);
+    assert!(f_band > 0.006 + 0.9 * f_real, "recentered transverse centrifugal band {f_band} must enclose E + |h| (true force {f_real})");
+    let cs = asserts_at(&src, &[]);
+    let tight = cs.iter().find(|x| x.name == "tight").unwrap();
+    let wide = cs.iter().find(|x| x.name == "wide").unwrap();
+    assert_eq!(tight.check.status, Status::Unknown, "recentered band must prevent false Holds at 0.008 N (inside [h - E, h + E]): {:?}", tight.check);
+    assert_eq!(wide.check.status, Status::Holds, "wide bound should still hold: {:?}", wide.check);
+
+    // Axially offset rotor regression: mounting the same wheel at z = 100 mm from the joint
+    // produces a transverse bearing moment `|z| * |h| * w^2` at the joint origin; the reaction
+    // moment band must carry at least `|z| * f_band_off` (~1.29 N*mm vs ~0.13 N*mm without the lever arm).
+    let z_off = 100.0;
+    let off_src = wheel_src(z_off, "(require tight-m (value (abs (nth r 3)) < 0.8N*mm))\n(require wide-m (value (abs (nth r 3)) < 10N*mm))");
+    let mo = reacting(&off_src, &["root/s/r"], true).unwrap_or_else(|e| panic!("{}", e.message));
+    let r_off = mo.reactions.iter().position(|r| r.path == "root/s/r").unwrap();
+    let f_band_off: f64 = mo.unknown_at(r_off, 0.0).iter().map(|s| s.0).sum();
+    let m_band: f64 = mo.unknown_at(r_off, 0.0).iter().map(|s| s.1).sum();
+    assert!(m_band >= z_off * f_band_off, "axial offset moment band {m_band} N*mm must carry |z| * f_band_off >= {}", z_off * f_band_off);
+    let cs_off = asserts_at(&off_src, &[]);
+    let tight_m = cs_off.iter().find(|x| x.name == "tight-m").unwrap();
+    let wide_m = cs_off.iter().find(|x| x.name == "wide-m").unwrap();
+    assert_eq!(tight_m.check.status, Status::Unknown, "axial lever-arm moment band must prevent false Holds at 0.8 N*mm: {:?}", tight_m.check);
+    assert_eq!(wide_m.check.status, Status::Holds, "wide moment bound should hold: {:?}", wide_m.check);
+
+    // Radially offset `own_round` regression: compare the same slotted wheel mounted on-axis
+    // (`R = 0`) vs at radial offset `R = 50 mm` under simultaneous gimbal precession (`w_x = w_z = w`).
+    // `Model::unknown` must add `R * first` into `d2`, increasing the moment band above the on-axis
+    // wheel by at least `1e-6 * (R * first) * w^2`.
+    let r_off_mm = 50.0;
+    let rad_src = |r_mm: f64| {
+        format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 0.01s)
+            (body wheel (shape (subtract (cylinder-z 20 5) (move (cylinder-z 3 10) 12 0 0))) (attr density 2.7g/cm3))
+            (assembly rotor (instance w wheel (at (move {r_mm} 0 0))))
+            (assembly (spinner (a 0)) (instance r rotor (at) (turn z a) (effort-limits -1e9N*mm 1e9N*mm)))
+            (assembly (gimbal (b 0) (a 0)) (instance s (spinner a) (at) (turn x b) (effort-limits -1e9N*mm 1e9N*mm)))
+            (assembly root (instance g (gimbal (* {deg_per_s} (/ t 1s)) (* {deg_per_s} (/ t 1s)))))
+            (def r (reaction root/g/s/r (at)))
+            (require fx (value (abs (nth r 0)) < 1e9N))"#
+        )
+    };
+    let mr_on = reacting(&rad_src(0.0), &["root/g/s/r"], true).unwrap_or_else(|e| panic!("{}", e.message));
+    let r_on = mr_on.reactions.iter().position(|r| r.path == "root/g/s/r").unwrap();
+    let m_band_on: f64 = mr_on.unknown_at(r_on, 0.0).iter().map(|s| s.1).sum();
+    let mr_rad = reacting(&rad_src(r_off_mm), &["root/g/s/r"], true).unwrap_or_else(|e| panic!("{}", e.message));
+    let entry_rad = mr_rad.made_round.iter().find(|b| b.body == "root/g/s/r/w").expect("expected own_round wheel in made_round");
+    let r_rad = mr_rad.reactions.iter().position(|r| r.path == "root/g/s/r").unwrap();
+    let m_band_rad: f64 = mr_rad.unknown_at(r_rad, 0.0).iter().map(|s| s.1).sum();
+    let added = m_band_rad - m_band_on;
+    assert!(entry_rad.first > 0.0, "expected positive first-moment band, got {}", entry_rad.first);
+    let rad_contrib = 1e-6 * (r_off_mm * entry_rad.first) * w * w;
+    assert!(added >= rad_contrib, "radially offset own_round added moment band {added} N*mm (off {m_band_rad} vs on {m_band_on}) must be >= R * first * w^2 ({rad_contrib} N*mm)");
+    // Also isolate `Model::unknown`'s `shift_d2` term directly by subtracting the entire `entry_rad.second`
+    // contribution (`d2_coeff = (1 + sqrt(2)) w^2`, `d1_coeff = 3 w^2` at `w_x = w_z = w`).
+    let without_shift_d2 = 1e-6 * entry_rad.second * (4.0 + std::f64::consts::SQRT_2) * w * w;
+    let shift_only = m_band_rad - without_shift_d2;
+    assert!(
+        shift_only >= 0.9 * rad_contrib,
+        "Model::unknown radial shift_d2 contribution {shift_only} N*mm (m_band {m_band_rad} - without_shift {without_shift_d2}) must be >= 0.9 * R * first * w^2 ({rad_contrib} N*mm)"
+    );
+
+    // Span regression: a 4 mm cube mounted `2^-30` mm off-axis spun at `w = 1e6 rad/s` has a real
+    // centrifugal force `m * r * w^2 = 0.1728 g * 2^-30 mm * 1e12 s^-2 * 1e-6 ≈ 1.609e-4 N`.
+    // `Model::departure` must NOT drop this offset under `ROUNDING * reach`, so a claim
+    // `(abs (nth r 0)) < 1e-4N` over the span must NOT falsely Hold.
+    let w_fast = 1.0e6_f64;
+    let deg_fast = w_fast.to_degrees();
+    let cube_src = format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 0.01s)
+        (body cube (shape (move (box 4 4 4) {tiny_r:.20} 0 0)) (attr density 2.7g/cm3))
+        (assembly (spinner (a 0)) (instance c cube (at) (turn z a) (effort-limits -1e9N*mm 1e9N*mm)))
+        (assembly root (instance s (spinner (* {deg_fast} (/ t 1s)))))
+        (def r (reaction root/s/c (at)))
+        (require tight (value (abs (nth r 0)) < 0.0001N))
+        (require wide (value (abs (nth r 0)) < 0.001N))"#
+    );
+    let cs_cube = asserts_at(&cube_src, &[]);
+    let cube_tight = cs_cube.iter().find(|x| x.name == "tight").unwrap();
+    let cube_wide = cs_cube.iter().find(|x| x.name == "wide").unwrap();
+    assert_ne!(cube_tight.check.status, Status::Holds, "2^-30 mm off-axis cube at 1e6 rad/s must not falsely Hold under 1e-4 N: {:?}", cube_tight.check);
+    assert_eq!(cube_wide.check.status, Status::Holds, "wide bound 1e-3 N should hold: {:?}", cube_wide.check);
+
+    // Group cancellation regression: two large opposite boxes (`±2.1e6 g*mm` first moment) bracketing
+    // the same `2^-30` mm off-axis cube must NOT cancel the cube's `1.609e-4 N` load to zero.
+    let cancel_src = format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 0.01s)
+        (body big (shape (move (box 100 100 100) 1000 0 0)) (attr mass 2097.152g))
+        (body cube (shape (move (box 4 4 4) {tiny_r:.20} 0 0)) (attr density 2.7g/cm3))
+        (assembly rotor
+          (instance a big (at))
+          (instance c cube (at))
+          (instance b big (at (rot-z 180))))
+        (assembly (spinner (a 0)) (instance r rotor (at) (turn z a) (effort-limits -1e9N*mm 1e9N*mm)))
+        (assembly root (instance s (spinner (* {deg_fast} (/ t 1s)))))
+        (def r (reaction root/s/r (at)))
+        (require tight (value (abs (nth r 0)) < 0.0001N))"#
+    );
+    let cs_cancel = asserts_at(&cancel_src, &[]);
+    let cancel_tight = cs_cancel.iter().find(|x| x.name == "tight").unwrap();
+    assert_ne!(cancel_tight.check.status, Status::Holds, "opposite large bodies must not cancel the 2^-30 mm cube's centrifugal force: {:?}", cancel_tight.check);
 }

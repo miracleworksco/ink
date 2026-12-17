@@ -7,11 +7,16 @@ mod cache;
 mod commands;
 mod common;
 mod docs;
+mod doctor;
 mod imports;
 mod ink_path;
 mod mcp;
 mod models;
 mod motion;
+mod pipe;
+#[cfg(unix)]
+mod plugins;
 mod queries;
 mod range;
+mod shop;
 mod text;

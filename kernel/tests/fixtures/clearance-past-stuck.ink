@@ -6,6 +6,8 @@
 ; block and finds the pair (it ended unknown at that cell; hunting lowest
 ; bounds first stayed in the undecided block).
 ; expect-status: c fails
+; zero = sin^2(x) + cos^2(x) - 1 is identically 0 in reals, so certified sign checks no longer mistake f64 roundoff for a surface.
+; expect-warning: body 'near': 'zero' was not seen forming any of its surface
 (import "std")
 (def zero (- (+ (square (sin x)) (square (cos x))) 1))
 (body wall (shape (move (box 12 6 1) 0 0 -0.5)))

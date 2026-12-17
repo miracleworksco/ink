@@ -1,6 +1,9 @@
 use super::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use rustc_hash::FxHashMap as HashMap;
 
+/// `Node::Deriv`'s axis for a derivative along a param (`Graph::along_param`): after x, y, z and t.
+pub const ALONG_PARAM: u8 = 4;
+
 impl Graph {
     /// Halving each first: the sum of constant sides can overflow where their mean
     /// does not (1e308 and 1.5e308). Below 2^-1021 the halves round (the mean of
@@ -166,26 +169,22 @@ impl Graph {
                             let fr = self.un_real(UnOp::Abs, fr);
                             let nfr = self.neg(fr);
                             let zero_here = self.max(a, nfr);
-                            if db == zero {
-                                let bm1 = self.bin_real(BinOp::Sub, b, one);
-                                let p = self.bin_real(BinOp::Pow, a, bm1);
-                                let t = self.bin_real(BinOp::Mul, b, p);
-                                let r = self.d_mul(t, da);
-                                self.select(zero_here, zero, r)
+                            let bm1 = self.bin_real(BinOp::Sub, b, one);
+                            let p = self.bin_real(BinOp::Pow, a, bm1);
+                            let fa = self.bin_real(BinOp::Mul, b, p);
+                            let x = self.d_mul(fa, da);
+                            let r = if db == zero {
+                                x
                             } else {
                                 // The ln term only where a > 0: elsewhere a^b does not vary smoothly with b.
-                                let bm1 = self.bin_real(BinOp::Sub, b, one);
-                                let p = self.bin_real(BinOp::Pow, a, bm1);
-                                let fa = self.bin_real(BinOp::Mul, b, p);
-                                let x = self.d_mul(fa, da);
                                 let la = self.un_real(UnOp::Ln, a);
                                 let vl = self.bin_real(BinOp::Mul, id, la);
                                 let na = self.neg(a);
                                 let fb = self.select(na, vl, zero);
                                 let y = self.d_mul(fb, db);
-                                let r = self.bin_real(BinOp::Add, x, y);
-                                self.select(zero_here, zero, r)
-                            }
+                                self.bin_real(BinOp::Add, x, y)
+                            };
+                            self.select(zero_here, zero, r)
                         }
                     }
                 }
@@ -243,7 +242,7 @@ impl Graph {
             Var::Z => 2,
             // A speed whose formula is constant still marks its own drive, so an
             // acceleration checks both.
-            Var::T if self.depends_on(root, |v| v == Var::T) => 3,
+            Var::T if self.depends_on_t(root) => 3,
             _ => return a,
         };
         if axis < 3 && self.as_const(a).is_some() {
@@ -252,9 +251,22 @@ impl Graph {
         self.intern(Node::Deriv(a, root, axis))
     }
 
+    /// `rate`, marked as `root`'s derivative along a param where root can switch branch (a select, a floor).
+    /// Its formula is each branch's own slope and drops the jump between them, as along t: an 80 mm step
+    /// reads 0 either side. A claim over a range of the param asks root for that jump (`ALONG_PARAM`).
+    pub fn along_param(&mut self, rate: NodeId, root: NodeId) -> NodeId {
+        let switches = self.reachable(&[root]).iter().any(|&n| matches!(self.nodes[n as usize], Node::Select(..) | Node::Un(UnOp::Floor, _)));
+        if !switches {
+            return rate;
+        }
+        // The mark is no read of root's inputs (a time derivative's is, of its drive): the rate keeps them itself.
+        let rate = self.with_reads_of(rate, root);
+        self.intern(Node::Deriv(rate, root, ALONG_PARAM))
+    }
+
     pub fn speed_read(&mut self, root: NodeId, read: &[NodeId]) -> NodeId {
         let a = self.diff(root, Var::T);
-        if !self.depends_on(root, |v| v == Var::T) {
+        if !self.depends_on_t(root) {
             // The rate folds to zero, but evaluating the reads can still require another
             // drive to be defined.
             return read.iter().fold(a, |n, &f| self.with_reads_of(n, f));

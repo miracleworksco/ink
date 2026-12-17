@@ -149,6 +149,29 @@ fn a_value_computed_from_params_or_t_is_judged_where_floats_lose_it() {
 }
 
 #[test]
+fn a_clearance_checks_what_chose_its_distance_at_one_moment_and_over_motion() {
+    let s = Scratch::new("range-clearance");
+    let m = s.model(
+        "gap.ink",
+        r#"(import "std")
+(param p 1e-85)
+(t-span 0 1s)
+(body b (shape (box 1 1 1)))
+(assembly root (instance post b) (instance tip b (at (move (+ 5 (/ t 1s)) 0 0))))
+(require gap (clearance (shape-of root/post) (shape-of root/tip) (select (neg (* p p p p)) 10 1)))"#,
+    );
+    // The gap is 4..5 mm. A nonzero p requires 10 mm, even if p^4 rounds to zero.
+    for extra in [vec!["--t", "0.5"], vec![]] {
+        let ask = |args: &[&str]| s.ink(["require", m.as_str()].into_iter().chain(extra.iter().chain(args).copied())).any();
+        outside(&ask(&[]), "an underflow");
+        for (p, expected) in [("p=1", "fails"), ("p=0", "holds")] {
+            let d = ask(&["--param", p]);
+            assert_eq!(verdict(&d["requirements"][0]), expected, "{p}: {}", pretty(&d));
+        }
+    }
+}
+
+#[test]
 fn a_witness_shows_its_value_within_what_is_proven_there() {
     let s = Scratch::new("range-witness");
     let ask = |name: &str, claim: &str| {

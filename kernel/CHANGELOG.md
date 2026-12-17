@@ -1,5 +1,44 @@
 # Changes
 
+## 0.3.0
+
+Ink 0.3.0 is the first release with GPU fluid flow, chains, cables, timing belts and the full simulation stack. An agent can design a mechanism, prove clearance through its motion, estimate the forces it needs and export parts to make.
+
+### Drives and assemblies
+
+- **Roller chains.** Ink draws each link, checks for a whole number of links and verifies sprocket geometry, engagement and wrap. On ink.build, `ink bom` counts the links and connecting link. Standard sizes span ANSI #25–#60 and ISO 04B–10B.
+- **3D cables.** Route wire rope or cord over sheaves, capstans and fairleads on different axes. Ink reports cut length and checks length through the motion, bend radius, fleet angle and capstan grip.
+- **Timing belts.** One drive definition builds the belt, couples its spans and turns free pulleys. Ink checks tooth count and engagement for closed loops and cut length for open runs. The standard library includes GT2 and HTD profiles.
+- **Assembly tools.** Offset and mirror frames, drill matching bolt patterns, check thread compatibility and share loads across parallel paths. Sheet metal gains tabs, lances, hems and per-bend K-factors.
+
+### Simulation on the design itself
+
+- **Meshless FEA.** Finite cells sample the implicit solid for stress, deflection, buckling, vibration modes and steady or transient heat. Refine around a fillet or use a solved field to vary a lattice. Study claims compare three grids to estimate numerical uncertainty.
+- **Fluid flow and heat.** `ink flow` solves incompressible flow and conjugate heat transfer by lattice Boltzmann on Vulkan and Metal GPUs or the CPU via lavapipe. Compare port pressures, flow rates, drag and temperatures across lattice placements and resolutions.
+- **Topology optimization.** Find a stiff layout for a set of supports and loads within a material budget.
+- **Inverse dynamics.** Compute joint reactions, speeds and actuator effort along a motion and check motor, gearbox and bearing ratings. Closed linkages, tension bounds, coaxial couplings and torque sharing across parallel planets cover more drivetrains.
+
+### Checks and manufacturing
+
+- **Continuous motion.** Clearance and interference checks can prove a full interval or return a point and time for a clash. Proofs now cover more flush contacts, angled faces, periodic teeth and rotated coaxial parts. Timed-out requirements report `stopped`, and partial ratings checks say `INCOMPLETE`.
+- **Printability.** `ink print-check` uses exact surface normals from the field for overhang angles. A curved 45° chamfer passes at the limit while steeper slopes and unsupported hole roofs still get flagged.
+- **Exports.** DXF sections preserve sharp corners and report inward and outward deviations for each loop. Painted GLB and 3MF meshes stay watertight across colour boundaries.
+- **Soundness.** Requirements report bounds around mass estimates. Accepted fastener contacts retain their overlap evidence, and a disjointness check still tests the bare solids. Disk caches verify 128-bit checksums.
+
+### Agent tools
+
+- **MCP 2.0.** `ink mcp` supports the 2026-07-28 protocol and 2025-11-25 clients. Choose a compact default tool set, two minimal tools or a typed tool per command. Slow checks run as cancellable tasks. Connection instructions shrink from 5.2 KB to 0.6 KB.
+- **Shop memory.** `ink shop` saves machines, stock, suppliers and preferences in Markdown, with project overrides and starter profiles.
+- **Installation and extensions.** `ink doctor` diagnoses setup problems and suggests fixes. `ink plugins` manages commands available through the CLI, language reference and MCP.
+- **Rendering.** `ink render` defaults to studio lighting. Choose a moment, isolate instances or turn on diagnostics for unresolved regions.
+
+### Performance on measured designs
+
+- Evaluating 1,155 targets at three points on a robot fell from **70 s to 3.3 s**. Batched motion evaluation ran up to **13.2× faster**.
+- Parallel bounds checks ran up to **52× faster** on multi-part claims. On a 1,081-pair CoreXY interference check, all pairs resolved within the 60 s budget that previously left 39 undecided.
+- End-to-end finite element solves ran **1.74–2.39× faster**. Cold study setup fell from 6.4 s to 0.55 s on a bracket and from 43 s to 21 s on a truss bridge.
+- Peak memory for a robot’s dynamics requirements fell from **29.9 GB to 5.0 GB**. Reusing an MCP worker sped up repeated checks by **1.8–3.5×** across three designs.
+
 ## 0.2.2
 
 ### New

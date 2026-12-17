@@ -19,7 +19,7 @@ pub(crate) struct Of<'a> {
     report: &'a Report,
     shape: (&'a std::sync::Arc<Tape>, &'a Ctx),
     holds: Box<dyn Fn(V3) -> bool + 'a>,
-    /// Fixes go in `out["reactions"]` when solved, else in `out["fixes"]`.
+    /// A setup can also carry reactions from a held solve.
     solved: bool,
 }
 
@@ -82,7 +82,8 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
                 rx["moment_about_part_centroid_nmm"] = about_center(*total, *m);
             }
         }
-    } else {
+    }
+    if out["setup_only"] == true {
         out["fixes"] = J::Array(
             st.fixes
                 .iter()

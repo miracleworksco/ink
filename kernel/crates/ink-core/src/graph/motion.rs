@@ -22,7 +22,7 @@ pub enum MotionRead {
     Drive(DriveRead),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Domains {
     pub(super) of: Vec<u32>,
     has_drives: bool,
@@ -90,7 +90,7 @@ impl Graph {
         if self.domains.of[value as usize] == domain {
             return value;
         }
-        let value = self.domains.original.get(&value).copied().unwrap_or(value);
+        let value = self.numeric(value);
         if self.domains.of[value as usize] == domain {
             return value;
         }
@@ -100,10 +100,9 @@ impl Graph {
         let i = value as usize;
         let id = self.nodes.len() as NodeId;
         self.nodes.push(self.nodes[i]);
+        self.flags.push(super::ALIAS | (self.flags[i] & (super::FIXED | super::PARTIAL | super::MARKED)));
         self.shapes.push(self.shapes[i]);
-        self.fixed.push(self.fixed[i]);
-        self.partial.push(self.partial[i]);
-        self.marked.push(self.marked[i]);
+        self.var_mask.push(self.var_mask[i]);
         self.domains.of.push(domain);
         self.domains.original.insert(id, value);
         self.domains.aliases.insert((value, domain), id);
@@ -127,6 +126,7 @@ impl Graph {
         let mut reads = Vec::new();
         let axes = [Var::X, Var::Y, Var::Z, Var::T];
         let replacements: HashMap<_, _> = map.iter().map(|&(v, n)| (self.var(v), n)).collect();
+        let params: HashMap<_, _> = map.iter().filter(|(v, _)| matches!(v, Var::Param(_))).map(|&(v, n)| (self.var(v), n)).collect();
         for read in original {
             match read {
                 MotionRead::Param(k) => match map.iter().find(|(v, _)| *v == Var::Param(k)) {
@@ -137,7 +137,6 @@ impl Graph {
                     let f = d.field;
                     let identity = axes.map(|v| self.var(v));
                     let at = d.at.unwrap_or(identity).map(|n| self.rebuild(n, &replacements));
-                    let params: HashMap<_, _> = map.iter().filter(|(v, _)| matches!(v, Var::Param(_))).map(|&(v, n)| (self.var(v), n)).collect();
                     let f = if params.is_empty() { f } else { self.rebuild(f, &params) };
                     for (axis, n) in at.into_iter().enumerate() {
                         if !self.motion_reads(n).is_empty() && self.depends_on(f, |v| v == axes[axis]) {
@@ -149,9 +148,10 @@ impl Graph {
             }
         }
         // Keep the coordinates' domains even if the formula stopped reading them (warp
-        // x - x to an undefined speed).
+        // x - x, an exact 0, to an undefined speed); a number written never read them.
+        let written = self.as_const(root).is_some() && !self.is_exact(root);
         for &(var, n) in map {
-            if !matches!(var, Var::Param(_)) {
+            if !written && !matches!(var, Var::Param(_)) {
                 reads.extend_from_slice(self.motion_reads(n));
             }
         }
@@ -259,11 +259,18 @@ mod tests {
         let named_peak = check!(with_reads_of(peak, marked));
         check!(with_emax(named_peak, &[(named_peak, vec![vec![x], vec![t]])].into_iter().collect()));
         check!(subst(p, &[(Var::Param(0), marked)]));
-        check!(subst(zero, &[(Var::X, marked)]));
+        let cancelled = g.sub(x, x);
+        check!(subst(cancelled, &[(Var::X, marked)]));
+        // A number written never read the coordinate it is given.
+        let written = g.subst(zero, &[(Var::X, marked)]);
+        assert!(g.motion_reads(written).is_empty());
         for axis in [Var::X, Var::T, Var::Param(0)] {
             check!(diff(marked, axis));
             check!(derivative(marked, axis));
         }
+        check!(along_param(marked, x));
+        let stepped = g.select(x, marked, one);
+        check!(along_param(zero, stepped));
         check!(mark_speed(marked, &[t]));
         check!(mark_speed(zero, &[marked]));
         check!(speed_read(marked, &[t]));

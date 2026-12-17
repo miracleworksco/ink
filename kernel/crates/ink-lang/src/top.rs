@@ -35,10 +35,7 @@ impl Doc {
                     let given = self.import_values(values, usage)?;
                     let (path, absent) = import_path(base, p);
                     self.files_read.extend(absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
-                    let member = family::member_of(&path).map_err(|e| {
-                        self.files_read.extend([(path.clone(), None), index_read(&path.with_file_name(family::INDEX))]);
-                        self.err(target, e)
-                    })?;
+                    let member = family::lookup(&path, Some(&mut self.lookups)).map_err(|e| self.err(target, e))?;
                     let canon = canonical(&path);
                     let source = member.as_ref().map_or(path.as_path(), |m| m.family.as_path());
                     if let Some(i) = self.running.iter().position(|&r| self.files[r as usize].path == canon) {
@@ -51,7 +48,7 @@ impl Doc {
                     }
                     let key = (canon, ns.clone());
                     let dir = path.parent().unwrap_or(base);
-                    let (i, first) = if let Some((i, first)) = self.imported.get(&key).cloned() {
+                    let (i, first) = if let Some((i, first)) = self.namespaces.get(&key).cloned() {
                         let previous = &self.files[i].dir;
                         let real_dir = |d: &Path| if d.as_os_str().is_empty() { Path::new(".") } else { d }.canonicalize();
                         if dir != previous && real_dir(dir).ok().zip(real_dir(previous).ok()).is_none_or(|(a, b)| a != b) {
@@ -63,25 +60,34 @@ impl Doc {
                         }
                         self.read_again(&path);
                         (i, Some(first))
+                    } else if as_.is_none()
+                        && given.is_empty()
+                        && member.is_none()
+                        && self.drawing.is_some()
+                        && let Some(i) = self.try_splice_lib_template(&path, &key.0, dir, ns.as_deref(), form.line)
+                    {
+                        (i, None)
                     } else {
-                        let src = std::fs::read_to_string(source).inspect_err(|_| self.files_read.push((source.to_path_buf(), None))).map_err(|e| {
+                        let src = self.read_text(source).map_err(|e| {
+                            if member.is_some() {
+                                return self.err(target, format!("cannot read {} for {}: {e}", shown(source), shown(&path)));
+                            }
                             let dirs = import_dirs();
-                            let hint = std::iter::once(path.clone()).chain(dirs.iter().map(|d| d.join(p))).find_map(|f| sibling(&f, p)).or_else(|| {
+                            let std = (!p.contains(['/', '.']) && crate::words::near(p, ["std"].into_iter()).len() == 1).then(|| "did you mean \"std\"?".to_string());
+                            let hint = std::iter::once(path.clone()).chain(dirs.iter().map(|d| d.join(p))).find_map(|f| sibling(&f, p)).or(std).or_else(|| {
                                 let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
                                 let dirs = if dirs.is_empty() { "none: INK_PATH is unset".into() } else { dirs.join(", ") };
                                 let from = if self.given_import_dirs().is_empty() { "INK_PATH's directories" } else { "the directories given its load, then INK_PATH's" };
                                 Path::new(p).is_relative().then(|| format!("an import is read beside its file, else from {from} ({dirs})"))
                             });
-                            if member.is_none() {
-                                self.files_read.push(index_read(&path.with_file_name(family::INDEX)));
-                            }
+                            self.files_read.push(index_read(&path.with_file_name(family::INDEX)));
                             self.err_hint(target, not_read(&path, &e), hint)
                         })?;
                         self.import_depth += 1;
                         self.member = member.clone();
                         let i = self.run_source_as(&src, &shown(&path), Some(&path), dir, ns.as_deref(), given.iter().map(|(v, _)| v.clone()).collect())?;
                         self.import_depth -= 1;
-                        self.imported.insert(key, (i, format!("{}:{}", self.file, form.line)));
+                        self.namespaces.insert(key, (i, format!("{}:{}", self.file, form.line)));
                         (i, None)
                     };
                     if !self.refused.is_empty() {
@@ -90,19 +96,25 @@ impl Doc {
                     for (v, at) in &given {
                         self.import_sets(i, v, at, p, first.as_deref())?;
                     }
+                    if let Some(drawing) = &mut self.drawing {
+                        drawing.imported(self.scope.file, i as u32);
+                    }
                     let named = |n: &String| as_.as_ref().map_or(n.clone(), |a| format!("{a}.{n}"));
-                    let bindings: Vec<(String, Binding)> = self.files[i].bindings.iter().map(|(n, k)| (named(n), k.clone())).collect();
-                    let objects: Vec<(String, String)> = self.files[i].objects.iter().map(|(n, o)| (named(n), o.clone())).collect();
-                    let me = self.scope.file as usize;
-                    for (name, key) in bindings {
-                        let own = self.files[me].bindings.get(&name).is_some_and(|b| b.file == self.scope.file);
-                        if !own {
-                            self.files[me].bindings.insert(name, key);
+                    // The import's names, but where this file names its own.
+                    let (from, me) = (Arc::clone(&self.files[i]), self.scope.file);
+                    let bindings = &mut self.file_mut(me).bindings;
+                    bindings.reserve(from.bindings.len());
+                    for (n, key) in &from.bindings {
+                        match bindings.entry(named(n)) {
+                            std::collections::hash_map::Entry::Occupied(own) if own.get().file == me => {}
+                            std::collections::hash_map::Entry::Occupied(mut o) => _ = o.insert(key.clone()),
+                            std::collections::hash_map::Entry::Vacant(v) => _ = v.insert(key.clone()),
                         }
                     }
-                    for (name, o) in objects {
-                        if self.files[me].objects.get(&name) != Some(&self.public(&name)) {
-                            self.files[me].objects.insert(name, o);
+                    for (n, o) in &from.objects {
+                        let name = named(n);
+                        if self.files[me as usize].objects.get(&name) != Some(&self.public(&name)) {
+                            self.file_mut(me).objects.insert(name, o.clone());
                         }
                     }
                 }
@@ -112,7 +124,10 @@ impl Doc {
                              cases: other values ink require checks every claim at. A text param: (param name \"Ada\" [(chars \"ABC...\")] [(len lo hi)] [(cases \"...\" ...)])";
                 let (name, default, opts) = match args {
                     [name, default, opts @ ..] => (name, default, opts),
-                    _ => return Err(self.err_hint(form, "bad param", Some(usage.into()))),
+                    _ => {
+                        let name = args.first().map_or("NAME".into(), |n| n.to_string());
+                        return Err(self.err_hint(form, format!("a param needs a name and a default value: (param {name} VALUE)"), Some(usage.into())));
+                    }
                 };
                 let n = self.name_of(name)?;
                 self.check_param_name(name, &n, "the param")?;
@@ -126,7 +141,12 @@ impl Doc {
                     match o.list().and_then(|l| l.first()).and_then(|h| h.sym()) {
                         Some("tol") if tol.is_none() => tol = Some(o),
                         Some("cases") if cases.is_none() => cases = Some(o),
-                        _ => return Err(self.err_hint(o, "a number param takes (tol lo hi) and (cases v ...)", Some(usage.into()))),
+                        _ => {
+                            if let (Some(u), SK::Num(_, None, _)) = (o.sym().filter(|u| crate::units::unit(u).is_some()), &default.k) {
+                                return Err(self.err(o, format!("a unit is written onto its number, with no space: {default}{u}")));
+                            }
+                            return Err(self.err_hint(o, "a number param takes (tol lo hi) and (cases v ...)", Some(usage.into())));
+                        }
                     }
                 }
                 let (w, n) = (n.clone(), self.public(&n));
@@ -183,7 +203,7 @@ impl Doc {
                         self.param_requirements.entry(n.clone()).or_insert(rule);
                     }
                     self.set_at.insert(self.params.len(), (v, format!("{}:{}", g.file, g.line)));
-                    (v, said, tol) = (g.value, g.said.or_else(|| said.map(|s| Rc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() }))), g.tol.or(tol));
+                    (v, said, tol) = (g.value, g.said.or_else(|| said.map(|s| Arc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() }))), g.tol.or(tol));
                 }
                 self.defined(&w, name.line, BoundName::Param(self.params.len()));
                 if let Some(rule) = self.param_requirements.get(&n)
@@ -218,7 +238,7 @@ impl Doc {
                 if self.files[me].members_read {
                     return Err(self.err_hint(form, "a file declares its members once", Some(usage.into())));
                 }
-                self.files[me].members_read = true;
+                self.file_mut(me as u32).members_read = true;
                 let n = self.name_of(name)?;
                 self.check_new_value_name(name, &n)?;
                 let (w, n) = (n.clone(), self.public(&n));
@@ -228,7 +248,7 @@ impl Doc {
                         let index = self.dir().join(family::INDEX);
                         let file = self.files[me].path.clone();
                         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-                        let (fams, content) = match family::in_dir(self.dir()) {
+                        let (fams, content) = match family::read_index(self.dir()) {
                             Ok(Some(f)) => f,
                             Ok(None) => {
                                 self.files_read.push((index.clone(), None));
@@ -238,16 +258,16 @@ impl Doc {
                                     Some(usage.into()),
                                 ));
                             }
-                            Err(e) => {
-                                self.files_read.push(index_read(&index));
+                            Err((e, key)) => {
+                                self.files_read.push((index, key));
                                 return Err(self.err(form, e));
                             }
                         };
-                        let Some((first, record)) = fams.family(&stem).and_then(|m| m.first()).cloned() else {
+                        let Some((first, record)) = fams.first_of_family(&stem) else {
                             self.files_read.push((index.clone(), Some(content)));
                             return Err(self.err(form, format!("{} has no members of family {stem}", shown(&index))));
                         };
-                        self.member_read(&family::Member { family: file, name: first.clone(), index, content, record: record.clone() });
+                        self.read_member_index(&index, content, &first, &record);
                         (record, first)
                     }
                 };
@@ -283,20 +303,27 @@ impl Doc {
                     }
                 }
                 if let Value::Field(f, said) = &v
-                    && self.g.depends_on(*f, |x| matches!(x, Var::X | Var::Y | Var::Z))
+                    && self.g.depends_on_spatial(*f)
                 {
+                    if let Some(sheet) = self.native_sheet(e) {
+                        self.sheet_defs.insert(self.defs.len(), sheet);
+                    }
                     v = Value::Field(self.g.tag(&n, *f), said.clone());
                 }
                 self.defined(&w, name.line, BoundName::Def(self.defs.len()));
                 self.defs.push((n, v));
             }
             "fn" => {
-                let [name, ps, body] = args else { return Err(self.err(form, "usage: (fn name (arg ...) body)")) };
+                let [name, ps, body] = args else {
+                    let brackets = args.iter().filter_map(Sexp::sym).any(|s| s.contains(['[', ']']));
+                    let hint = brackets.then(|| "its arguments go in parentheses: (fn f (x y) body), not [x y]".to_string());
+                    return Err(self.err_hint(form, "usage: (fn name (arg ...) body)", hint));
+                };
                 let n = self.name_of(name)?;
                 self.check_new_value_name(name, &n)?;
                 let (w, n) = (n.clone(), self.public(&n));
                 let (params, rest) = self.arg_names(ps, "fn")?;
-                let def = Rc::new(FnDef { params, rest, body: body.clone(), file: self.file.clone(), scope: self.scope });
+                let def = Arc::new(FnDef { params, rest, body: body.clone(), file: self.file.clone(), scope: self.scope });
                 self.defined(&w, name.line, BoundName::Function(def.clone()));
                 if !self.origin.contains_key(&n) || self.scope.file != 0 {
                     self.fns.insert(n, def);
@@ -311,10 +338,19 @@ impl Doc {
             "require" => {
                 let usage = "usage: (require NAME (within-ratings PATH [(excluding P ...)])): asks whether every rating of every part at or under PATH (an assembly or an \
                              instance path) holds, less the parts P under it left out on purpose; (require NAME CLAIM [(accuracy x)] [(res r)]): asks whether CLAIM holds (Claims)";
-                let [name, asked, options @ ..] = args else { return Err(self.err_hint(form, "wrong arguments", Some(usage.into()))) };
+                let [name, asked, options @ ..] = args else {
+                    let msg = match args {
+                        [asked] if asked.list().is_some() => format!("a requirement needs a name before what it asks: (require NAME {asked})"),
+                        _ => "a requirement is (require NAME CLAIM): a name, then what it asks".into(),
+                    };
+                    return Err(self.err_hint(form, msg, Some(usage.into())));
+                };
                 let n = self.public(&self.name_of(name)?);
                 if self.requires.iter().any(|r| r.name == n) {
                     return Err(self.err(name, format!("require '{n}' already exists")));
+                }
+                if self.drawing.is_some() && self.claim_has_no_reads(form) {
+                    return Ok(());
                 }
                 let mut excluding = Vec::new();
                 let within = match asked.list() {
@@ -368,7 +404,7 @@ impl Doc {
                 if self.import_depth == 0 {
                     self.t_span = Some((a, b));
                 }
-                self.files[self.scope.file as usize].span = Some((a, b));
+                self.file_mut(self.scope.file).span = Some((a, b));
             }
             other => {
                 if let Some((package, head)) = self.registry.package(other) {
@@ -384,7 +420,10 @@ impl Doc {
                     );
                     return Err(self.err_hint(&items[0], format!("unknown top-level form '{other}'"), Some(hint)));
                 }
-                return Err(self.err_hint(&items[0], format!("unknown top-level form '{other}'"), closest(other, all.split(", ")).or(Some(format!("top-level forms: {all}")))));
+                let claim = matches!(other, "claim" | "assert" | "check" | "constraint" | "constrain" | "ensure" | "expect" | "verify")
+                    .then(|| "a claim is asked by (require NAME CLAIM), e.g. (require light (volume b < 5000)) (`ink spec --section Claims`)".to_string());
+                let hint = claim.or_else(|| closest(other, all.split(", "))).or(Some(format!("top-level forms: {all}")));
+                return Err(self.err_hint(&items[0], format!("unknown top-level form '{other}'"), hint));
             }
         }
         Ok(())
@@ -487,7 +526,7 @@ impl Doc {
         let w = self.name_of(name)?;
         let n = self.public(&w);
         self.check_new_object_name(name, &n)?;
-        self.files[self.scope.file as usize].objects.insert(w, n.clone());
+        self.file_mut(self.scope.file).objects.insert(w.clone(), n.clone());
         let mut params: Vec<(String, Sexp)> = Vec::new();
         for p in ps {
             let Some([pn, d]) = p.list() else { return Err(self.err_hint(p, "an argument is (name default)", Some(usage.into()))) };
@@ -497,12 +536,24 @@ impl Doc {
             }
             params.push((pn, d.clone()));
         }
-        let def = Rc::new(ArgDef { params, clauses: clauses.to_vec(), file: self.file.clone(), scope: self.scope });
+        let def = Arc::new(ArgDef { params, clauses: clauses.to_vec(), file: self.file.clone(), scope: self.scope });
+        if !body && self.files[self.scope.file as usize].ns.is_some() && (w == "root" || !def.params.is_empty()) && self.defer_wrapper(&def) {
+            if !def.params.is_empty() {
+                self.arg_defs.insert(n, def);
+            }
+            return Ok(());
+        }
         let (env, texts) = self.def_args(&def, &n, Vec::new(), form)?;
-        let key = (n.clone(), format!("{env:?}"), (!body).then_some(self.scope));
+        let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
+        let site = (!body).then_some((self.scope, depth));
+        let key = (n.clone(), format!("{env:?}"), site);
+        let built_env = (!def.params.is_empty() && self.drawing.is_some()).then(|| env.clone());
         self.build(n.clone(), None, &def, env, texts, None, body, form)?;
         if !def.params.is_empty() {
             self.built.insert(key, n.clone());
+            if let (Some(draw), Some(env)) = (&mut self.drawing, built_env) {
+                draw.built_args.push((n.clone(), env, site, n.clone()));
+            }
             self.arg_defs.insert(n, def);
         }
         Ok(())

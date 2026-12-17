@@ -1,121 +1,149 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
 
-pub(super) fn exact_moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), tol: Option<f64>) -> Option<(std::collections::HashMap<u32, u32>, [u32; 3], f64)> {
+mod candidates;
+use candidates::*;
+
+/// The sides in a frame: what each instance placed is there, the world's point
+/// read in it, and the charge the frame takes.
+pub(super) type Framed = (HashMap<u32, u32>, [u32; 3], f64);
+
+pub(super) fn exact_moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), tol: Option<f64>) -> Option<Framed> {
     let (Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) | Claim::Touches(a, b) | Claim::Subset(a, b) | Claim::Overlaps(a, b)) = *claim else { return None };
     let over = Ctx { t_span: Some(span), ..v.ctx.clone() };
     let placements = v.doc.placements();
     let id = v.doc.identity();
-    let has_non_iso_const_link = |v: &mut ModelView, w: u32, at: Xf| -> bool {
-        let Some(label) = v.doc.placed_labels.get(&w).cloned() else { return false };
-        let Ok(items) = v.doc.items(&label) else { return false };
-        if items.len() != 1 || items[0].links.is_empty() {
-            return false;
-        }
-        let links = items[0].links.clone();
-        if !links.iter().all(|l| ink_kernel::rigid::finite_over(&v.doc.g, l.at.r.iter().flatten().chain(&l.at.t), &over))
-            || links.iter().fold(id, |x, l| v.doc.compose(&l.at, &x)) != at
-        {
-            return false;
-        }
-        links.iter().any(|l| {
-            (!moving(&v.doc.g, &l.at) && Isometry::over(&v.doc.g, &l.at.r, &l.at.t, &over).is_none())
-                || l.joint.as_ref().is_some_and(|j| !moving(&v.doc.g, &j.anchor) && Isometry::over(&v.doc.g, &j.anchor.r, &j.anchor.t, &over).is_none())
-        })
-    };
+    let world = moving_sides(&v.doc.g, &[a, b]);
     let mut frames: Vec<Xf> = Vec::new();
-    let mut checked_xf: std::collections::HashSet<Xf> = std::collections::HashSet::new();
+    let mut checked_xf: HashSet<Xf> = HashSet::new();
     for s in [a, b] {
-        let within: std::collections::HashSet<u32> = v.doc.g.reachable(&[s]).into_iter().collect();
+        let within: HashSet<u32> = v.doc.g.reachable(&[s]).into_iter().collect();
         let mut moving_placed: Vec<(u32, Xf)> = placements.iter().filter(|(w, p)| within.contains(w) && moving(&v.doc.g, &p.at)).map(|(w, p)| (*w, p.at)).collect();
         moving_placed.sort_by_key(|(w, _)| !v.doc.placed_labels.contains_key(w));
         for (w, xf) in moving_placed {
             if frames.contains(&xf) {
                 break;
             }
-            if !checked_xf.insert(xf) {
+            if !checked_xf.insert(xf) || links_of(v, w, xf, &over).is_some_and(|ls| ls.iter().any(|l| crooked(&v.doc.g, l, &over))) {
                 continue;
             }
-            if !has_non_iso_const_link(v, w, xf)
-                && let Some(iso) = Isometry::over(&v.doc.g, &xf.r, &xf.t, &over)
-            {
-                frames.push(Xf { r: *iso.r(), t: *iso.t() });
+            // A reflection can remove shared motion. Against a stationary
+            // object it would instead make that object sweep in a left-handed
+            // frame where the proper-turn symmetry reductions do not apply.
+            let usable = match world {
+                2 => xf.preserves_distances(&v.doc.g, &over),
+                _ => Isometry::over(&v.doc.g, &xf.r, &xf.t, &over).is_some(),
+            };
+            if usable {
+                frames.push(xf);
                 break;
             }
+        }
+    }
+    // Prefer the slide for a partial turn or when the rotor's axis stays
+    // put in the sliding frame. Even with axial travel, splitting off the
+    // round shaft then leaves only its eccentric features turning.
+    if let [first, second] = frames.as_slice() {
+        let g = &v.doc.g;
+        let turn = |xf: &Xf| motion_travel(g, xf.r.as_flattened(), &over).1;
+        let prefer_slide = |slide: &Xf, rotor: &Xf, angle: f64| {
+            angle < std::f64::consts::TAU
+                || (0..3).all(|i| {
+                    // Only relative travel across the axis makes the round seat sweep.
+                    let fixed_axis = !rotor.r[i].iter().any(|&n| g.depends_on_t(n));
+                    fixed_axis || slide.t[i] == rotor.t[i] || (!g.depends_on_t(slide.t[i]) && !g.depends_on_t(rotor.t[i]))
+                })
+        };
+        let (a, b) = (turn(first), turn(second));
+        if (a > 0.0 && b == 0.0 && prefer_slide(second, first, a)) || (a == 0.0 && b > 0.0 && !prefer_slide(first, second, b)) {
+            frames.swap(0, 1);
         }
     }
     frames.dedup();
     if frames.is_empty() {
         return None;
     }
-    let read: std::collections::HashSet<u32> = v.doc.g.reachable(&[a, b]).into_iter().collect();
-    let mut placed: Vec<((u32, Xf), u32)> = placements.iter().filter(|(w, _)| read.contains(w)).map(|(w, p)| ((p.shape, p.at), *w)).collect();
-    if !placed.iter().all(|((_, xf), _)| ink_kernel::rigid::finite_over(&v.doc.g, xf.r.iter().flatten().chain(&xf.t), &over)) {
-        return None;
-    }
-    let g = &v.doc.g;
-    for s in [a, b] {
-        let within: std::collections::HashSet<u32> = g.reachable(&[s]).into_iter().collect();
-        if !placed.iter().any(|(_, w)| within.contains(w)) && g.depends_on(s, |x| matches!(x, Var::X | Var::Y | Var::Z)) {
-            placed.push(((s, id), s));
-        }
-    }
+    let placed = placed_sides(v, &placements, [a, b], &over)?;
     frames.push(id);
-    let own = placed.iter().any(|((f, _), _)| v.doc.g.depends_on(*f, |x| matches!(x, Var::T)));
+    let (own, static_own) = own_reads(&v.doc.g, &placed);
     let empty_hints = Hints::new();
-    let mut first = None;
-    for (i, fa) in frames.into_iter().enumerate() {
-        let rels = relative(v, fa, &placed, &empty_hints, &over);
-        let axes_map = axes_of_rels(&v.doc.g, &rels, &over);
-        let may = !own && rels.iter().all(|(_, _, rel, _)| rel.as_ref().is_none_or(|rel| !moving(&v.doc.g, rel) || axes_map.get(rel).copied().flatten().is_some()));
-        if i > 0 && !may {
+    let axle = if world == 1 { axle_frame(&mut v.doc.g, &frames[0], &over) } else { None };
+    // Normally avoid setting more sides in motion. What stands still in the
+    // world (a box, an assembly's fixed parts) would
+    // sweep with t there, and a box search reads two shapes sweeping together as each
+    // sweeping the whole span on its own, so a gap between them closes only once t
+    // is cut finer than the gap.
+    let mut best: Option<(_, usize, bool)> = None;
+    for (i, fa) in frames.into_iter().chain(axle).enumerate() {
+        if static_own && wide_turn(&v.doc.g, &fa, &over) {
             continue;
         }
-        let m = in_frame(v, claim, fa, rels, &axes_map, &empty_hints, span, tol, &over, false);
+        let rels = relative(v, fa, &placed, &empty_hints, &over);
+        let axes_map = axes_of_rels(&v.doc.g, &rels, &over);
+        let may = !own && read_by_axes(&v.doc.g, &rels, &axes_map);
+        if i > 0 && !may && Some(fa) != axle {
+            continue;
+        }
+        let (m, split_hit) = in_frame(v, claim, fa, rels, &axes_map, &empty_hints, span, tol, &over, false);
+        // In the axle frame only the eccentric features still turn. Prefer
+        // this split even though both sides may still read time.
+        if Some(fa) == axle {
+            if split_hit && m.2 == 0.0 {
+                return Some(m);
+            }
+            continue;
+        }
         let g = &mut v.doc.g;
-        let still = may
-            && [a, b].into_iter().all(|s| {
-                let s = g.replace(s, &m.0);
-                !g.depends_on(s, |x| matches!(x, Var::T))
-            });
-        if still {
+        let mapped = [g.replace(a, &m.0), g.replace(b, &m.0)];
+        let moving = moving_sides(g, &mapped);
+        if may && moving == 0 {
             return Some(m);
         }
-        first.get_or_insert(m);
+        let useful = fa != id || split_hit;
+        if useful && moving <= world && best.as_ref().is_none_or(|(_, bm, bs)| moving < *bm || (moving == *bm && split_hit && !*bs)) {
+            best = Some((m, moving, split_hit));
+        }
     }
-    first
+    best.map(|(m, _, _)| m)
 }
 
-pub(super) fn moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), tol: Option<f64>) -> Option<(std::collections::HashMap<u32, u32>, [u32; 3], f64)> {
+/// Follow the translation without wrapping a stationary neighbour around
+/// the axle. Two proper rotations with the same third column differ by a
+/// local z turn. The initial orientation only chooses a basis. The search
+/// still proves the relative motion and each invariant over the whole span.
+fn axle_frame(g: &mut ink_core::graph::Graph, xf: &Xf, over: &Ctx) -> Option<Xf> {
+    let slides = xf.t.iter().any(|&n| g.depends_on_t(n));
+    let turns = xf.r.as_flattened().iter().any(|&n| g.depends_on_t(n));
+    if !slides || !turns || xf.r.iter().any(|row| g.depends_on_t(row[2])) {
+        return None;
+    }
+    let t = g.constant(over.t_span?.0);
+    let r = xf.r.map(|[x, y, z]| [g.subst(x, &[(Var::T, t)]), g.subst(y, &[(Var::T, t)]), z]);
+    Isometry::over(g, &r, &xf.t, over)?;
+    Some(Xf { r, t: xf.t })
+}
+
+pub(super) fn moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), tol: Option<f64>) -> Option<Framed> {
     let (Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) | Claim::Touches(a, b) | Claim::Subset(a, b) | Claim::Overlaps(a, b)) = *claim else { return None };
     let over = Ctx { t_span: Some(span), ..v.ctx.clone() };
     let placements = v.doc.placements();
-    let read: std::collections::HashSet<u32> = v.doc.g.reachable(&[a, b]).into_iter().collect();
-    let mut placed: Vec<((u32, Xf), u32)> = placements.iter().filter(|(w, _)| read.contains(w)).map(|(w, p)| ((p.shape, p.at), *w)).collect();
-    if !placed.iter().all(|((_, xf), _)| ink_kernel::rigid::finite_over(&v.doc.g, xf.r.iter().flatten().chain(&xf.t), &over)) {
-        return None;
-    }
-    if !placed.iter().any(|((_, xf), _)| moving(&v.doc.g, xf)) {
-        return None;
-    }
+    // A side standing as itself is placed at the identity, which never moves.
+    let placed = placed_sides(v, &placements, [a, b], &over)?;
     let mut candidates = candidate_frames(v, [a, b], &placements, span, &over);
     let identity = v.doc.identity();
-    let g = &v.doc.g;
-    for s in [a, b] {
-        let within: std::collections::HashSet<u32> = g.reachable(&[s]).into_iter().collect();
-        if !placed.iter().any(|(_, w)| within.contains(w)) && g.depends_on(s, |x| matches!(x, Var::X | Var::Y | Var::Z)) {
-            placed.push(((s, identity), s));
-        }
-    }
     if !candidates.iter().any(|(fa, _, _)| *fa == identity) {
-        candidates.push((identity, std::collections::HashMap::new(), false));
+        candidates.push((identity, HashMap::new(), false));
     }
-    let own = placed.iter().any(|((f, _), _)| v.doc.g.depends_on(*f, |x| matches!(x, Var::T)));
+    let (own, static_own) = own_reads(&v.doc.g, &placed);
     let world_score = motion_travel(&v.doc.g, &[a, b], &over);
-    let mut best: Option<((std::collections::HashMap<u32, u32>, [u32; 3], f64), (usize, f64))> = None;
+    let mut best: Option<(Framed, (usize, f64))> = None;
     for (i, (fa, hints, exact_full)) in candidates.into_iter().enumerate() {
+        if static_own && wide_turn(&v.doc.g, &fa, &over) {
+            continue;
+        }
         let rels = relative(v, fa, &placed, &hints, &over);
         let axes_map = axes_of_rels(&v.doc.g, &rels, &over);
-        let exact_may = !own && rels.iter().all(|(_, _, rel, _)| rel.as_ref().is_none_or(|rel| !moving(&v.doc.g, rel) || axes_map.get(rel).copied().flatten().is_some()));
+        let exact_may = !own && read_by_axes(&v.doc.g, &rels, &axes_map);
         let near_may = !own
             && tol.is_some()
             && rels
@@ -124,7 +152,7 @@ pub(super) fn moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), t
         if (i > 0 || !exact_full) && !exact_may && !near_may {
             continue;
         }
-        let m = in_frame(v, claim, fa, rels, &axes_map, &hints, span, tol, &over, true);
+        let (m, _) = in_frame(v, claim, fa, rels, &axes_map, &hints, span, tol, &over, true);
         let g = &mut v.doc.g;
         let mapped = [g.replace(a, &m.0), g.replace(b, &m.0)];
         let score = motion_travel(g, &mapped, &over);
@@ -164,8 +192,72 @@ pub(super) fn moving_frame(v: &mut ModelView, claim: &Claim, span: (f64, f64), t
     best.map(|(m, _)| m)
 }
 
-fn axes_of_rels(g: &ink_core::graph::Graph, rels: &[Rel], over: &Ctx) -> std::collections::HashMap<Xf, Option<Axes>> {
-    let mut map = std::collections::HashMap::new();
+/// An instance's links, where it is the one item of its label and they compose to
+/// its placement, each finite over the span.
+fn links_of(v: &mut ModelView, w: u32, at: Xf, over: &Ctx) -> Option<Vec<crate::Link>> {
+    let label = v.doc.placed_labels.get(&w)?.clone();
+    let items = v.doc.items(&label).ok()?;
+    if items.len() != 1 {
+        return None;
+    }
+    let links = items[0].links.clone();
+    let id = v.doc.identity();
+    let composed = !links.is_empty()
+        && links.iter().all(|l| ink_kernel::rigid::finite_over(&v.doc.g, l.at.r.iter().flatten().chain(&l.at.t), over))
+        && links.iter().fold(id, |x, l| v.doc.compose(&l.at, &x)) == at;
+    composed.then_some(links)
+}
+
+/// A link standing still that is no isometry, or a joint's anchor that is none.
+fn crooked(g: &ink_core::graph::Graph, l: &crate::Link, over: &Ctx) -> bool {
+    (!moving(g, &l.at) && !l.at.preserves_distances(g, over)) || l.joint.as_ref().is_some_and(|j| !moving(g, &j.anchor) && !j.anchor.preserves_distances(g, over))
+}
+
+/// The instances the sides read placed (shape and placement, and the instance),
+/// each side no instance of which is read standing as itself where it reads space.
+/// None where a placement has no finite bounds over the span.
+fn placed_sides(v: &mut ModelView, placements: &[(u32, crate::Placed)], sides: [u32; 2], over: &Ctx) -> Option<Vec<((u32, Xf), u32)>> {
+    let read: HashSet<u32> = v.doc.g.reachable(&sides).into_iter().collect();
+    let mut placed: Vec<((u32, Xf), u32)> = placements.iter().filter(|(w, _)| read.contains(w)).map(|(w, p)| ((p.shape, p.at), *w)).collect();
+    if !placed.iter().all(|((_, xf), _)| ink_kernel::rigid::finite_over(&v.doc.g, xf.r.iter().flatten().chain(&xf.t), over)) {
+        return None;
+    }
+    if !placed.iter().any(|((_, xf), _)| moving(&v.doc.g, xf)) {
+        return None;
+    }
+    let id = v.doc.identity();
+    let g = &v.doc.g;
+    for s in sides {
+        let within: HashSet<u32> = g.reachable(&[s]).into_iter().collect();
+        if !placed.iter().any(|(_, w)| within.contains(w)) && g.depends_on_spatial(s) {
+            placed.push(((s, id), s));
+        }
+    }
+    Some(placed)
+}
+
+/// Whether a shape placed reads t of its own, and whether one placed still does.
+fn own_reads(g: &ink_core::graph::Graph, placed: &[((u32, Xf), u32)]) -> (bool, bool) {
+    (placed.iter().any(|((f, _), _)| g.depends_on_t(*f)), placed.iter().any(|((f, xf), _)| g.depends_on_t(*f) && !moving(g, xf)))
+}
+
+/// A frame whose turn sweeps over a quarter of its range across the span.
+fn wide_turn(g: &ink_core::graph::Graph, xf: &Xf, over: &Ctx) -> bool {
+    xf.r.iter().flatten().any(|&n| {
+        g.depends_on_t(n) && {
+            let iv = ink_core::eval::eval_interval_scope(&Tape::new(g, n), over, [interval::I::point(0.0); 3], None);
+            !(iv.hi - iv.lo <= 0.25)
+        }
+    })
+}
+
+/// Every placement relative to the frame that moves is read through axes.
+fn read_by_axes(g: &ink_core::graph::Graph, rels: &[Rel], axes_map: &HashMap<Xf, Option<Axes>>) -> bool {
+    rels.iter().all(|(_, _, rel, _)| rel.as_ref().is_none_or(|rel| !moving(g, rel) || axes_map.get(rel).copied().flatten().is_some()))
+}
+
+fn axes_of_rels(g: &ink_core::graph::Graph, rels: &[Rel], over: &Ctx) -> HashMap<Xf, Option<Axes>> {
+    let mut map = HashMap::new();
     for (_, _, rel, _) in rels {
         if let Some(rel) = rel.filter(|r| moving(g, r)) {
             map.entry(rel).or_insert_with(|| Axes::of(g, &rel, over));
@@ -174,239 +266,19 @@ fn axes_of_rels(g: &ink_core::graph::Graph, rels: &[Rel], over: &Ctx) -> std::co
     map
 }
 
-type Hints = std::collections::HashMap<u32, (Xf, bool)>;
-
-fn signed_perm_term(g: &mut ink_core::graph::Graph, terms: impl IntoIterator<Item = (f64, u32)>) -> u32 {
-    let (s, n) = terms.into_iter().find(|(s, _)| *s != 0.0).expect("a signed permutation has one term a row");
-    if s > 0.0 { n } else { g.neg(n) }
-}
-
-fn candidate_frames(v: &mut ModelView, sides: [u32; 2], placements: &[(u32, crate::Placed)], span: (f64, f64), over: &Ctx) -> Vec<(Xf, Hints, bool)> {
-    let mut out: Vec<(Xf, Hints, bool)> = Vec::new();
-    let mut push = |xf: Xf, hint: Option<(u32, Xf, bool)>, exact_full: bool| {
-        if let Some((_, hints, ef)) = out.iter_mut().find(|(f, _, _)| *f == xf) {
-            *ef |= exact_full;
-            if let Some((w, h, exact)) = hint {
-                hints
-                    .entry(w)
-                    .and_modify(|e| {
-                        if exact && !e.1 {
-                            *e = (h, true);
-                        }
-                    })
-                    .or_insert((h, exact));
-            }
-            return;
-        }
-        let mut hints = std::collections::HashMap::new();
-        if let Some((w, h, exact)) = hint {
-            hints.insert(w, (h, exact));
-        }
-        out.push((xf, hints, exact_full));
-    };
-    let id = v.doc.identity();
-    let links_of = |v: &mut ModelView, w: u32, at: Xf| -> Option<Vec<crate::Link>> {
-        let label = v.doc.placed_labels.get(&w)?.clone();
-        let items = v.doc.items(&label).ok()?;
-        if items.len() != 1 {
-            return None;
-        }
-        let links = items[0].links.clone();
-        if !links.is_empty()
-            && links.iter().all(|l| ink_kernel::rigid::finite_over(&v.doc.g, l.at.r.iter().flatten().chain(&l.at.t), over))
-            && links.iter().fold(id, |x, l| v.doc.compose(&l.at, &x)) == at
-        {
-            Some(links)
-        } else {
-            None
-        }
-    };
-    let mut cached_links: std::collections::HashMap<(u32, Xf), Option<Vec<crate::Link>>> = std::collections::HashMap::new();
-    let mut checked_full: std::collections::HashSet<Xf> = std::collections::HashSet::new();
-    for s in sides {
-        let within: std::collections::HashSet<u32> = v.doc.g.reachable(&[s]).into_iter().collect();
-        let mut moving_placed: Vec<(u32, Xf)> = placements.iter().filter(|(w, p)| within.contains(w) && moving(&v.doc.g, &p.at)).map(|(w, p)| (*w, p.at)).collect();
-        moving_placed.sort_by_key(|(w, _)| !v.doc.placed_labels.contains_key(w));
-        for (w, xf) in moving_placed {
-            let links = cached_links.entry((w, xf)).or_insert_with(|| links_of(v, w, xf));
-            if !checked_full.insert(xf) {
-                continue;
-            }
-            let skip = links.as_ref().is_some_and(|ls| {
-                ls.len() > 1
-                    && ls.iter().any(|l| {
-                        (!moving(&v.doc.g, &l.at) && Isometry::over(&v.doc.g, &l.at.r, &l.at.t, over).is_none())
-                            || l.joint.as_ref().is_some_and(|j| !moving(&v.doc.g, &j.anchor) && Isometry::over(&v.doc.g, &j.anchor.r, &j.anchor.t, over).is_none())
-                    })
-            });
-            if !skip && let Some(iso) = Isometry::over(&v.doc.g, &xf.r, &xf.t, over) {
-                push(Xf { r: *iso.r(), t: *iso.t() }, None, true);
-                break;
-            }
-        }
-    }
-    let k = v.t_param();
-    let t_mid = ink_core::eval::span_mid(span);
-    let mut linked_ats: std::collections::HashSet<Xf> = std::collections::HashSet::new();
-    let mut unlinked_ats: Vec<Xf> = Vec::new();
-    for s in sides {
-        let within: std::collections::HashSet<u32> = v.doc.g.reachable(&[s]).into_iter().collect();
-        let moving_placed: Vec<(u32, Xf)> = placements.iter().filter(|(w, p)| within.contains(w) && moving(&v.doc.g, &p.at)).map(|(w, p)| (*w, p.at)).collect();
-        for (w, at) in moving_placed {
-            if let Some(links) = cached_links.remove(&(w, at)).flatten().or_else(|| links_of(v, w, at)) {
-                linked_ats.insert(at);
-                // Composing exact-isometry factors via `frame_bin` stays an exact isometry
-                // when finite, avoiding polynomial blowup in `Isometry::over`.
-                let mut prefix = id;
-                let mut prefix_iso = true;
-                let mut proj_prefix = id;
-                let mut proj_iso = true;
-                let mut projected = false;
-                let is_iso = |g: &ink_core::graph::Graph, xf: &Xf| Isometry::over(g, &xf.r, &xf.t, over).is_some();
-                let is_finite = |g: &ink_core::graph::Graph, xf: &Xf| ink_kernel::rigid::finite_over(g, xf.r.iter().flatten().chain(&xf.t), over);
-                for (idx, l) in links.iter().enumerate() {
-                    let rest_moves = links[idx + 1..].iter().any(|lk| moving(&v.doc.g, &lk.at));
-                    if !moving(&v.doc.g, &l.at) && !rest_moves {
-                        break;
-                    }
-                    let tail = |v: &mut ModelView, start: usize, seed: Xf| -> Xf { links[start..].iter().fold(seed, |acc, lk| v.doc.compose(&lk.at, &acc)) };
-                    let project_const = |v: &mut ModelView, xf: &Xf| -> Option<Xf> {
-                        if moving(&v.doc.g, xf) {
-                            return None;
-                        }
-                        if Isometry::over(&v.doc.g, &xf.r, &xf.t, over).is_some() {
-                            return Some(*xf);
-                        }
-                        let (rm, _) = eval_xf_at(&v.doc.g, xf, &v.ctx, k, t_mid);
-                        let r = exact_const_rotation(&mut v.doc.g, rm)?;
-                        let cand = Xf { r, t: xf.t };
-                        Isometry::over(&v.doc.g, &cand.r, &cand.t, over).map(|_| cand)
-                    };
-                    let joint_ok = l.joint.as_ref().is_some_and(|j| {
-                        let moved = v.doc.compose(&j.below, &j.motion);
-                        v.doc.compose(&moved, &j.anchor) == l.at
-                    });
-                    if let Some(j) = l.joint.as_ref().filter(|_| joint_ok) {
-                        let below_before = {
-                            let m = v.doc.compose(&j.below, &j.motion);
-                            links[idx + 1..].iter().fold(m, |acc, lk| v.doc.compose(&lk.at, &acc))
-                        };
-                        let below_after = links[idx + 1..].iter().fold(j.below, |acc, lk| v.doc.compose(&lk.at, &acc));
-                        let anc_iso = is_iso(&v.doc.g, &j.anchor);
-                        let mot_iso = is_iso(&v.doc.g, &j.motion);
-                        let bel_iso = is_iso(&v.doc.g, &j.below);
-                        let before = v.doc.compose(&j.anchor, &prefix);
-                        let before_iso = prefix_iso && anc_iso && is_finite(&v.doc.g, &before);
-                        if before_iso && moving(&v.doc.g, &before) {
-                            push(before, Some((w, below_before, true)), false);
-                        }
-                        let after = v.doc.compose(&j.motion, &before);
-                        let after_iso = before_iso && mot_iso && is_finite(&v.doc.g, &after);
-                        if after_iso && moving(&v.doc.g, &after) {
-                            push(after, Some((w, below_after, true)), false);
-                        }
-                        prefix = v.doc.compose(&l.at, &prefix);
-                        prefix_iso = after_iso && bel_iso && is_finite(&v.doc.g, &prefix);
-                        if let Some(p_anc) = project_const(v, &j.anchor) {
-                            if p_anc != j.anchor {
-                                projected = true;
-                            }
-                            let p_before = v.doc.compose(&p_anc, &proj_prefix);
-                            let p_before_iso = proj_iso && is_finite(&v.doc.g, &p_before);
-                            if projected && p_before_iso && moving(&v.doc.g, &p_before) {
-                                push(p_before, Some((w, below_before, false)), false);
-                            }
-                            let p_after = v.doc.compose(&j.motion, &p_before);
-                            let p_after_iso = p_before_iso && mot_iso && is_finite(&v.doc.g, &p_after);
-                            if projected && p_after_iso && moving(&v.doc.g, &p_after) {
-                                push(p_after, Some((w, below_after, false)), false);
-                            }
-                            let (p_below, p_bel_iso) = if rest_moves {
-                                match project_const(v, &j.below) {
-                                    Some(pb) => (pb, true),
-                                    None => (j.below, bel_iso),
-                                }
-                            } else {
-                                (j.below, bel_iso)
-                            };
-                            if p_below != j.below {
-                                projected = true;
-                            }
-                            proj_prefix = v.doc.compose(&p_below, &p_after);
-                            proj_iso = p_after_iso && p_bel_iso && is_finite(&v.doc.g, &proj_prefix);
-                        } else {
-                            let l_iso = anc_iso && mot_iso && bel_iso;
-                            proj_prefix = v.doc.compose(&l.at, &proj_prefix);
-                            proj_iso = proj_iso && l_iso && is_finite(&v.doc.g, &proj_prefix);
-                        }
-                    } else {
-                        let l_iso = is_iso(&v.doc.g, &l.at);
-                        if let Some(p_l) = project_const(v, &l.at) {
-                            if p_l != l.at {
-                                projected = true;
-                            }
-                            proj_prefix = v.doc.compose(&p_l, &proj_prefix);
-                            proj_iso = proj_iso && is_finite(&v.doc.g, &proj_prefix);
-                        } else {
-                            proj_prefix = v.doc.compose(&l.at, &proj_prefix);
-                            proj_iso = proj_iso && l_iso && is_finite(&v.doc.g, &proj_prefix);
-                        }
-                        prefix = v.doc.compose(&l.at, &prefix);
-                        prefix_iso = prefix_iso && l_iso && is_finite(&v.doc.g, &prefix);
-                    }
-                    let below = tail(v, idx + 1, id);
-                    if prefix != at && prefix_iso && moving(&v.doc.g, &prefix) {
-                        push(prefix, Some((w, below, true)), false);
-                    }
-                    if projected && proj_iso && moving(&v.doc.g, &proj_prefix) {
-                        push(proj_prefix, Some((w, below, false)), false);
-                    }
-                }
-            } else {
-                unlinked_ats.push(at);
-            }
-        }
-    }
-    let mut seen_unlinked: std::collections::HashSet<Xf> = std::collections::HashSet::new();
-    for at in unlinked_ats {
-        if linked_ats.contains(&at) || !seen_unlinked.insert(at) {
-            continue;
-        }
-        if Isometry::over(&v.doc.g, &at.r, &at.t, over).is_none()
-            && let Some(axes) = Axes::near(v, &at, span)
-        {
-            let zero = v.doc.g.constant(0.0);
-            let (_, rel_seen) = axes.seen(&mut v.doc.g, zero, &at);
-            if let Some(wound) = propose_winding(&mut v.doc.g, rel_seen.r[0][0], rel_seen.r[1][0], over) {
-                let tk = v.doc.g.var(Var::Param(k));
-                let r_spin_0 = exact_z_turn(&mut v.doc.g, &wound, 0.0);
-                let r_spin_k = Xf { r: r_spin_0.map(|row| row.map(|n| v.doc.g.subst(n, &[(Var::T, tk)]))), t: [v.doc.g.constant(0.0); 3] };
-                let at_k = Xf { r: rel_seen.r.map(|row| row.map(|n| v.doc.g.subst(n, &[(Var::T, tk)]))), t: rel_seen.t.map(|n| v.doc.g.subst(n, &[(Var::T, tk)])) };
-                let (rs, _) = eval_xf_at(&v.doc.g, &r_spin_k, &v.ctx, k, t_mid);
-                let (ra, _) = eval_xf_at(&v.doc.g, &at_k, &v.ctx, k, t_mid);
-                let r_z = exact_z_turn(&mut v.doc.g, &wound, phase_deg(&rs, &ra));
-                let (m, p) = (axes.frame, axes.own);
-                let r_world =
-                    std::array::from_fn(|i| std::array::from_fn(|j| signed_perm_term(&mut v.doc.g, (0..3).flat_map(|a| (0..3).map(move |b| (m[i][a] * p[j][b], r_z[a][b]))))));
-                let cand = Xf { r: r_world, t: at.t };
-                if moving(&v.doc.g, &cand) && Isometry::over(&v.doc.g, &cand.r, &cand.t, over).is_some() {
-                    push(cand, None, false);
-                }
-            }
-        }
-    }
-    out
+fn moving_sides(g: &ink_core::graph::Graph, roots: &[u32]) -> usize {
+    roots.iter().filter(|&&r| g.depends_on_t(r)).count()
 }
 
 fn motion_travel(g: &ink_core::graph::Graph, roots: &[u32], over: &Ctx) -> (usize, f64) {
-    let moving_sides = roots.iter().filter(|&&r| g.depends_on(r, |x| matches!(x, Var::T))).count();
+    let moving_sides = moving_sides(g, roots);
     if moving_sides == 0 {
         return (0, 0.0);
     }
-    let mut angles = std::collections::HashSet::new();
+    let mut angles = HashSet::new();
     for n in g.reachable(roots) {
         if let Node::Un(UnOp::Sin | UnOp::Cos, a) = g.nodes[n as usize]
-            && g.depends_on(a, |x| matches!(x, Var::T))
+            && g.depends_on_t(a)
         {
             angles.insert(a);
         }
@@ -422,6 +294,23 @@ fn motion_travel(g: &ink_core::graph::Graph, roots: &[u32], over: &Ctx) -> (usiz
 }
 
 type Rel = (u32, u32, Option<Xf>, Option<[u32; 3]>);
+
+fn dot(g: &mut ink_core::graph::Graph, u: [u32; 3], w: [u32; 3]) -> u32 {
+    let p: Vec<u32> = (0..3).map(|k| g.bin_real(BinOp::Mul, u[k], w[k])).collect();
+    let s = g.bin_real(BinOp::Add, p[0], p[1]);
+    g.bin_real(BinOp::Add, s, p[2])
+}
+
+fn col(m: &[[u32; 3]; 3], j: usize) -> [u32; 3] {
+    [m[0][j], m[1][j], m[2][j]]
+}
+
+pub(super) fn relative_pose(g: &mut ink_core::graph::Graph, fa: Xf, xf: Xf) -> (Xf, [u32; 3]) {
+    let d: [u32; 3] = std::array::from_fn(|k| g.bin_real(BinOp::Sub, xf.t[k], fa.t[k]));
+    let r: [[u32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| dot(g, col(&fa.r, i), col(&xf.r, j))));
+    let t: [u32; 3] = std::array::from_fn(|i| dot(g, col(&fa.r, i), d));
+    (Xf { r, t }, d)
+}
 
 fn relative(v: &mut ModelView, fa: Xf, placed: &[((u32, Xf), u32)], hints: &Hints, over: &Ctx) -> Vec<Rel> {
     let over = over.clone();
@@ -442,15 +331,7 @@ fn relative(v: &mut ModelView, fa: Xf, placed: &[((u32, Xf), u32)], hints: &Hint
             continue;
         }
         let g = &mut v.doc.g;
-        let dot = |g: &mut ink_core::graph::Graph, u: [u32; 3], w: [u32; 3]| {
-            let p: Vec<u32> = (0..3).map(|k| g.bin_real(BinOp::Mul, u[k], w[k])).collect();
-            let s = g.bin_real(BinOp::Add, p[0], p[1]);
-            g.bin_real(BinOp::Add, s, p[2])
-        };
-        let col = |m: &[[u32; 3]; 3], j: usize| [m[0][j], m[1][j], m[2][j]];
-        let d: [u32; 3] = std::array::from_fn(|k| g.bin_real(BinOp::Sub, xf.t[k], fa.t[k]));
-        let r: [[u32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| dot(g, col(&fa.r, i), col(&xf.r, j))));
-        let t: [u32; 3] = std::array::from_fn(|i| dot(g, col(&fa.r, i), d));
+        let (Xf { r, t }, d) = relative_pose(g, fa, xf);
         let is_projected = hints.values().any(|&(_, exact)| !exact);
         let rel = if is_projected {
             Xf { r, t }
@@ -461,8 +342,7 @@ fn relative(v: &mut ModelView, fa: Xf, placed: &[((u32, Xf), u32)], hints: &Hint
                 None => Xf { r, t },
             }
         };
-        let fixed = |g: &ink_core::graph::Graph, n: u32| g.enclosed_constant(n).is_some() || ink_kernel::rigid::constant_over(g, n, &over).is_some();
-        let own = xf.r.iter().flatten().chain(&d).all(|&n| fixed(g, n)).then(|| {
+        let own = xf.r.iter().flatten().chain(&d).all(|&n| fixed(g, n, &over)).then(|| {
             let zero = g.constant(0.0);
             std::array::from_fn(|i| {
                 let s = dot(g, col(&xf.r, i), d);
@@ -474,8 +354,13 @@ fn relative(v: &mut ModelView, fa: Xf, placed: &[((u32, Xf), u32)], hints: &Hint
     rels
 }
 
+/// A number throughout the span: a constant, or one enclosed as one.
+fn fixed(g: &ink_core::graph::Graph, n: u32, over: &Ctx) -> bool {
+    g.enclosed_constant(n).is_some() || ink_kernel::rigid::constant_over(g, n, over).is_some()
+}
+
 fn moving(g: &ink_core::graph::Graph, xf: &Xf) -> bool {
-    xf.r.iter().flatten().chain(&xf.t).any(|&n| g.depends_on(n, |x| matches!(x, Var::T)))
+    xf.r.iter().flatten().chain(&xf.t).any(|&n| g.depends_on_t(n))
 }
 
 // Internal frame-rewriting helper taking precomputed relative placements, axes, hints, and tolerance.
@@ -485,17 +370,17 @@ fn in_frame(
     claim: &Claim,
     fa: Xf,
     rels: Vec<Rel>,
-    axes_map: &std::collections::HashMap<Xf, Option<Axes>>,
+    axes_map: &HashMap<Xf, Option<Axes>>,
     hints: &Hints,
     span: (f64, f64),
     tol: Option<f64>,
     over: &Ctx,
     allow_near: bool,
-) -> (std::collections::HashMap<u32, u32>, [u32; 3], f64) {
+) -> ((HashMap<u32, u32>, [u32; 3], f64), bool) {
     let over = over.clone();
     let moves = |v: &ModelView, xf: &Xf| moving(&v.doc.g, xf);
     let about_z = |v: &ModelView, rel: &Xf| Isometry::over(&v.doc.g, &rel.r, &rel.t, &over).filter(|_| ink_kernel::rigid::constant_over(&v.doc.g, rel.r[2][2], &over) == Some(1.0));
-    let mut seen: std::collections::HashMap<u32, (Axes, u32, Xf, Xf)> = std::collections::HashMap::new();
+    let mut seen: HashMap<u32, (Axes, u32, Xf, Xf)> = HashMap::new();
     for (w, f, rel, _) in &rels {
         let Some(rel) = rel.filter(|rel| moves(v, rel)) else { continue };
         let Some(axes) = axes_map.get(&rel).copied().flatten() else { continue };
@@ -504,50 +389,41 @@ fn in_frame(
             seen.insert(*w, (axes, f, rel, Xf { r: *turn.r(), t: *turn.t() }));
         }
     }
-    let exact: std::collections::HashMap<u32, [u32; 3]> = rels
+    let exact: HashMap<u32, [u32; 3]> = rels
         .iter()
         .filter_map(|(w, _, rel, own)| {
             let rel = rel.as_ref().filter(|rel| moving(&v.doc.g, rel))?;
-            let unfixed = !rel.t.iter().all(|&n| v.doc.g.enclosed_constant(n).is_some() || ink_kernel::rigid::constant_over(&v.doc.g, n, &over).is_some());
+            let unfixed = !rel.t.iter().all(|&n| fixed(&v.doc.g, n, &over));
             own.filter(|_| unfixed).map(|k| (*w, k))
         })
         .collect();
-    let mut pivots: std::collections::HashMap<u32, Pivot> = std::collections::HashMap::new();
+    let mut pivots: HashMap<u32, Pivot> = HashMap::new();
     for (w, (_, f, rel, _)) in &seen {
         if !exact.contains_key(w)
-            && !rel.t.iter().all(|&n| v.doc.g.enclosed_constant(n).is_some() || ink_kernel::rigid::constant_over(&v.doc.g, n, &over).is_some())
+            && !rel.t.iter().all(|&n| fixed(&v.doc.g, n, &over))
             && let Some(p) = tol.and_then(|tol| pivot(v, *f, rel, span, tol))
         {
             pivots.insert(*w, p);
         }
     }
-    let mut near_turns: std::collections::HashMap<u32, (Axes, u32, NearTurn)> = std::collections::HashMap::new();
-    let mut near_statics: std::collections::HashMap<u32, (u32, Xf, f64)> = std::collections::HashMap::new();
+    let mut near_turns: HashMap<u32, (Axes, u32, NearTurn)> = HashMap::new();
+    let mut near_statics: HashMap<u32, (u32, Xf, f64)> = HashMap::new();
     if allow_near && let Some(tol) = tol.filter(|&t| t > 0.0 && t.is_finite()) {
-        let mut static_cache: std::collections::HashMap<(u32, Xf), Option<(Xf, f64)>> = std::collections::HashMap::new();
-        let mut turn_cache: std::collections::HashMap<(u32, Xf, Option<Xf>), Option<(Axes, u32, NearTurn)>> = std::collections::HashMap::new();
+        let mut static_cache: HashMap<(u32, Xf), Option<(Xf, f64)>> = HashMap::new();
+        let mut turn_cache: HashMap<(u32, Xf, Option<Xf>), Option<(Axes, u32, NearTurn)>> = HashMap::new();
         for &(w, f, rel, _) in &rels {
             let Some(rel) = rel.filter(|rel| moves(v, rel)) else { continue };
             if exact.contains_key(&w) || seen.contains_key(&w) {
                 continue;
             }
-            let ns = match static_cache.get(&(f, rel)) {
-                Some(&cached) => cached,
-                None => {
-                    let res = near_static(v, f, &rel, span, &over, tol);
-                    static_cache.insert((f, rel), res);
-                    res
-                }
-            };
-            if let Some((ideal, delta)) = ns {
+            if let Some((ideal, delta)) = *static_cache.entry((f, rel)).or_insert_with(|| near_static(v, f, &rel, span, &over, tol)) {
                 near_statics.insert(w, (f, ideal, delta));
                 continue;
             }
             let hint_xf = hints.get(&w).map(|(h, _)| *h);
-            let key = (f, rel, hint_xf);
-            let found = match turn_cache.get(&key) {
-                Some(cached) => cached.clone(),
-                None => {
+            let found = turn_cache
+                .entry((f, rel, hint_xf))
+                .or_insert_with(|| {
                     let try_turn = |v: &mut ModelView, orig_f: u32, rel: &Xf, hint: Option<&Xf>| -> Option<(Axes, u32, NearTurn)> {
                         let axes = Axes::near(v, rel, span)?;
                         let (f_seen, rel_seen) = axes.seen(&mut v.doc.g, orig_f, rel);
@@ -569,10 +445,9 @@ fn in_frame(
                         let hint_inner = hint_xf.as_ref().map(|h| v.doc.compose(&inner.at, h));
                         res = try_turn(v, inner.shape, &rel_inner, hint_inner.as_ref());
                     }
-                    turn_cache.insert(key, res.clone());
                     res
-                }
-            };
+                })
+                .clone();
             if let Some(found) = found {
                 near_turns.insert(w, found);
             }
@@ -581,7 +456,7 @@ fn in_frame(
     let charge = match pivots.is_empty() && near_turns.is_empty() && near_statics.is_empty() {
         true => 0.0,
         false => {
-            let mut moved: std::collections::HashMap<u32, f64> = pivots.iter().map(|(w, p)| (*w, p.delta)).collect();
+            let mut moved: HashMap<u32, f64> = pivots.iter().map(|(w, p)| (*w, p.delta)).collect();
             for (w, (_, _, nt)) in &near_turns {
                 moved.insert(*w, nt.delta);
             }
@@ -611,7 +486,8 @@ fn in_frame(
             }
         })
     };
-    let mut map = std::collections::HashMap::new();
+    let mut map = HashMap::new();
+    let mut split_hit = false;
     for (w, f, rel, _) in rels {
         let to = match rel {
             None => f,
@@ -624,7 +500,7 @@ fn in_frame(
                 let (axes, f_seen, nt) = &near_turns[&w];
                 let l = [v.doc.g.constant(nt.l[0]), v.doc.g.constant(nt.l[1])];
                 let moved = pivot_shift(&mut v.doc.g, nt.c, l);
-                let placed = split_about(v, *f_seen, &nt.ideal, nt.l, moved).unwrap_or_else(|| v.doc.warped(*f_seen, &nt.ideal));
+                let placed = split_about(v, *f_seen, &nt.ideal, nt.l, moved).inspect(|_| split_hit = true).unwrap_or_else(|| v.doc.warped(*f_seen, &nt.ideal));
                 axes.back(&mut v.doc.g, placed)
             }
             Some(rel) => match (seen.get(&w).cloned(), pivots.get(&w)) {
@@ -639,11 +515,16 @@ fn in_frame(
                     });
                     let turn = Xf { r: rel.r, t };
                     let moved = pivot_shift(g, p.c, l);
-                    let placed = split_about(v, f, &turn, p.l, moved).unwrap_or_else(|| v.doc.warped(f, &turn));
+                    let placed = split_about(v, f, &turn, p.l, moved).inspect(|_| split_hit = true).unwrap_or_else(|| v.doc.warped(f, &turn));
                     axes.back(&mut v.doc.g, placed)
                 }
                 (Some((axes, seen_f, _, turn)), None) => match split_about(v, seen_f, &turn, [0.0; 2], turn.t) {
-                    Some(placed) => axes.back(&mut v.doc.g, placed),
+                    Some(placed) => {
+                        if charge == 0.0 && turn.t.iter().all(|&n| !v.doc.g.depends_on_t(n)) {
+                            split_hit = true;
+                        }
+                        axes.back(&mut v.doc.g, placed)
+                    }
                     None => v.doc.warped(f, &rel),
                 },
                 (None, _) => v.doc.warped(f, &rel),
@@ -662,105 +543,20 @@ fn in_frame(
     for i in 0..3 {
         map.entry(p[i]).or_insert(world[i]);
     }
-    (map, world, charge)
+    ((map, world, charge), split_hit)
 }
 
-// Signed permutations P (own) and M (frame) with det = +1 map R*e_k = s*e_j to a z-turn:
-// f(R^T(p - T)) = (f o P)((M^T R P)^T(M^T p - M^T T)).
-#[derive(Clone, Copy)]
-struct Axes {
-    own: [[f64; 3]; 3],
-    frame: [[f64; 3]; 3],
-}
-
-impl Axes {
-    fn cycle(k: usize) -> [[f64; 3]; 3] {
-        std::array::from_fn(|i| std::array::from_fn(|j| if j == (i + 2 - k) % 3 { 1.0 } else { 0.0 }))
+/// Put a ranged placement's axis along z before reusing the same exact
+/// radial split as for a time-driven joint.
+pub(crate) fn split_turn(v: &mut ModelView, f: u32, rel: &Xf) -> Option<u32> {
+    let axes = Axes::of(&v.doc.g, rel, &v.ctx)?;
+    let (f, turn) = axes.seen(&mut v.doc.g, f, rel);
+    Isometry::over(&v.doc.g, &turn.r, &turn.t, &v.ctx)?;
+    if ink_kernel::rigid::constant_over(&v.doc.g, turn.r[2][2], &v.ctx) != Some(1.0) {
+        return None;
     }
-
-    fn of(g: &ink_core::graph::Graph, rel: &Xf, over: &Ctx) -> Option<Axes> {
-        let sample = match over.t_span {
-            Some((a, b)) => Ctx { t: a + 0.37 * (b - a), t_span: None, ..over.clone() },
-            None => over.clone(),
-        };
-        [2, 0, 1].into_iter().find_map(|k| {
-            let ivs: [interval::I; 3] = std::array::from_fn(|i| ink_core::eval::eval_interval_scope(&Tape::new(g, rel.r[i][k]), &sample, [interval::I::point(0.0); 3], None));
-            let axis_possible = (0..3).any(|j| (ivs[j].contains(1.0) || ivs[j].contains(-1.0)) && (0..3).all(|i| i == j || ivs[i].contains(0.0)));
-            if !axis_possible {
-                return None;
-            }
-            let col: Vec<f64> = (0..3).map(|i| ink_kernel::rigid::constant_over(g, rel.r[i][k], over)).collect::<Option<_>>()?;
-            let j = (0..3).find(|&j| col[j].abs() == 1.0 && (0..3).all(|i| i == j || col[i] == 0.0))?;
-            let s = col[j];
-            let frame = Self::cycle(j).map(|row| std::array::from_fn(|c| row[c] * if c == 0 { 1.0 } else { s }));
-            Some(Axes { own: Self::cycle(k), frame })
-        })
-    }
-
-    fn near(v: &mut ModelView, rel: &Xf, span: (f64, f64)) -> Option<Axes> {
-        const NEAR: f64 = 0.05;
-        let k_t = v.t_param();
-        let tk = v.doc.g.var(Var::Param(k_t));
-        let rel_k = Xf { r: rel.r.map(|row| row.map(|n| v.doc.g.subst(n, &[(Var::T, tk)]))), t: [v.doc.g.constant(0.0); 3] };
-        let scope = v.ctx.clone();
-        let samples: Vec<[[f64; 3]; 3]> = [0.0, 0.17, 0.41, 0.73, 1.0].into_iter().map(|u| eval_xf_at(&v.doc.g, &rel_k, &scope, k_t, span.0 + (span.1 - span.0) * u).0).collect();
-        let mut best: Option<(f64, Axes)> = None;
-        for k in [2, 0, 1] {
-            let col: [(f64, f64); 3] = std::array::from_fn(|i| {
-                let (lo, hi) = samples.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), r| (a.min(r[i][k]), b.max(r[i][k])));
-                (0.5 * (lo + hi), 0.5 * (hi - lo))
-            });
-            if !col.iter().all(|(c, d)| c.is_finite() && d.is_finite()) {
-                continue;
-            }
-            for j in 0..3 {
-                let diag = (col[j].0.abs() - 1.0).abs() + col[j].1;
-                if !(diag < NEAR) {
-                    continue;
-                }
-                let mut err = diag;
-                let mut ok = true;
-                for (i, &(c, d)) in col.iter().enumerate() {
-                    if i != j {
-                        let off = c.abs() + d;
-                        if !(off < NEAR) {
-                            ok = false;
-                            break;
-                        }
-                        err += off;
-                    }
-                }
-                if !ok || best.as_ref().is_some_and(|(be, _)| *be <= err) {
-                    continue;
-                }
-                let s = col[j].0.signum();
-                let frame = Self::cycle(j).map(|row| std::array::from_fn(|c| row[c] * if c == 0 { 1.0 } else { s }));
-                best = Some((err, Axes { own: Self::cycle(k), frame }));
-            }
-        }
-        best.map(|(_, a)| a)
-    }
-
-    fn identity(&self) -> bool {
-        let i: [[f64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| if a == b { 1.0 } else { 0.0 }));
-        self.own == i && self.frame == i
-    }
-
-    fn seen(&self, g: &mut ink_core::graph::Graph, f: u32, rel: &Xf) -> (u32, Xf) {
-        if self.identity() {
-            return (f, *rel);
-        }
-        let (p, m) = (self.own, self.frame);
-        let r = std::array::from_fn(|a| std::array::from_fn(|b| signed_perm_term(g, (0..3).flat_map(|i| (0..3).map(move |c| (m[i][a] * p[c][b], rel.r[i][c]))))));
-        let t = std::array::from_fn(|a| signed_perm_term(g, (0..3).map(|i| (m[i][a], rel.t[i]))));
-        (relabel(g, f, &p), Xf { r, t })
-    }
-
-    fn back(&self, g: &mut ink_core::graph::Graph, f: u32) -> u32 {
-        if self.identity() {
-            return f;
-        }
-        let mt = std::array::from_fn(|a| std::array::from_fn(|b| self.frame[b][a]));
-        relabel(g, f, &mt)
-    }
+    // Keep the original parameters. Substituting constants here could
+    // fold a new fraction before applying the moving coordinate map.
+    let placed = split_field(v, f, &turn, [0.0; 2], turn.t)?;
+    Some(axes.back(&mut v.doc.g, placed))
 }

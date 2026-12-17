@@ -1,29 +1,33 @@
 use super::Simulation;
 use super::forces::{Eval, forces, said};
 use super::linalg::{radius, solve};
+use super::masses::Step;
 use super::simulation::{Progress, deriv};
-use super::types::{Fail, Layout};
+use super::sticking::{Met, settle};
+use super::trajectory::quintic;
+use super::types::{Grip, Layout};
 use super::{DEVIATION, MAX_STAGES, RESOLVE, TOLERANCE, out_of_time};
 use crate::model::Model;
 
-impl Simulation {
-    pub(super) fn stop(&self, p: &Progress, t: f64, q: &[f64], v: &[f64], why: String) -> String {
-        let slow = v.iter().zip(&p.fastest).all(|(x, peak)| x.abs() <= 1e-2 * peak);
-        let rest = vec![0.0; q.len()];
-        match forces(&self.model, &self.lay, t, q, &rest, &vec![0.0; q.len()]) {
-            Err(f @ Fail::Unbalanced { .. }) if slow => format!("it comes to rest (speeds {v:?}): {}", said(&self.model, t, &rest, f)),
-            _ => why,
-        }
-    }
+/// The share of the masses' band a step may leave it off by, past what the steps' own tolerance leaves the motion off
+/// by: at its end, for how finely it reads the masses' forcing between its ends (`masses::Step::off`), and at its
+/// middle, for how far the band kept over it is from the equation there (`masses::Step::defect`). Measured 2026-12-06
+/// over this crate's 430 tests: 2096 steps are cut by it, 1974 of them by the middle alone (216 while the middle
+/// asked a quintic with its ends' accelerations by the rule, not the band kept), no test's bound on its
+/// evaluations is passed, and the tests take the 74 s they took. The slider kept still under a pulse zero at the
+/// span's ends and middle (stick_tests) is cut 6 times, to 15 steps; the one whose forcing a single step
+/// takes whole but for its middle once, to 4.
+const BAND: f64 = 1e-3;
 
-    pub(super) fn jacobian(&self, p: &mut Progress, t: f64) -> Result<Vec<Vec<f64>>, (f64, Vec<f64>, String)> {
-        jacobian_at(&self.model, &self.lay, t, &p.y, &p.last, &mut p.traj.evaluations)
+impl Simulation {
+    pub(super) fn jacobian(&self, p: &mut Progress, t: f64) -> Result<Vec<Vec<f64>>, String> {
+        jacobian_at(&self.model, &self.lay, &p.grip, t, &p.y, &p.last, &mut p.traj.evaluations)
     }
 
     pub(super) fn step(&self, p: &mut Progress, until: f64) {
         let (model, lay, (a, b)) = (&self.model, &self.lay, self.span);
         let (ns, n) = (lay.ns, lay.n());
-        let finest = 1e-9 * (b - a);
+        let finest = self.finest();
         let mut t = *p.traj.t.last().expect("a knot");
         if t < until && std::mem::take(&mut p.limited) {
             p.traj.stopped = None;
@@ -37,18 +41,25 @@ impl Simulation {
             if p.traj.evaluations > MAX_STAGES {
                 let cause = if p.switches * 8 > p.traj.t.len() {
                     format!("what drives it switched {} times, each stepped across", p.switches)
+                } else if p.sticks * 8 > p.traj.t.len() {
+                    format!("its couplings' friction took hold of it or let it go {} times, each found and stepped across", p.sticks)
                 } else {
                     "a mechanism whose motion its steps must follow in fine detail (a fast oscillation they resolve, or a force far past what it moves)".into()
                 };
                 let why = format!("past {MAX_STAGES} stages evaluated, {} steps accepted and {} rejected, its steps {:.3e} s ({cause})", p.traj.t.len() - 1, p.traj.rejected, p.h);
-                let why = self.stop(p, t, &p.y[..n], &p.y[n..], why);
                 p.traj.stopped = Some((t, why));
                 break;
             }
             let mut h = p.h.min(b - t);
             let sim: Vec<[f64; 3]> = (0..ns).map(|i| [p.y[i], p.y[n + i], p.last.acc[i]]).collect();
             let mut across = false;
-            if h > finest && model.switches((t, t + h), &sim) {
+            // The grips to settle past this knot (a speed turned back at it, or a held coordinate's drive passed what
+            // holds it): the finest step across, they settled at its end.
+            let due = p.due.take();
+            if due.is_some() {
+                p.resume.get_or_insert(p.h);
+                (h, across) = (finest.max(8.0 * (t.next_up() - t)).min(b - t), true);
+            } else if h > finest && model.switches((t, t + h), &sim) {
                 let (mut lo, mut hi) = (t, t + h);
                 while hi - lo > finest {
                     let mid = ink_core::eval::span_mid((lo, hi));
@@ -70,17 +81,15 @@ impl Simulation {
                 }
             }
             if t + h == t {
-                let why = self.stop(p, t, &p.y[..n], &p.y[n..], "its steps shrank to nothing".into());
-                p.traj.stopped = Some((t, why));
+                p.traj.stopped = Some((t, "its steps shrank to nothing".into()));
                 break;
             }
             let t1 = if b - (t + h) < 1e-12 * (b - a) { b } else { t + h };
             let attempt = if p.stiff { self.radau(p, t, h, t1, across) } else { self.dopri(p, t, h, t1, across) };
             let (mut delta, mut ev, mut hnew, cont) = match attempt {
-                Attempt::Failed(at, ys, why) => {
+                Attempt::Failed(at, why) => {
                     p.traj.rejected += 1;
                     if h < finest || across {
-                        let why = self.stop(p, at, &ys[..n], &ys[n..], why);
                         p.traj.stopped = Some((at, why));
                         break;
                     }
@@ -97,6 +106,10 @@ impl Simulation {
                 Attempt::Accept { delta, knot, hnew, cont } => (delta, knot, hnew, cont),
             };
             let mut y1: Vec<_> = p.y.iter().zip(&delta).map(|(y, dy)| y + dy).collect();
+            // A held coordinate keeps its place to the bit: what its speed's slot stepped was only watched.
+            for &(i, _) in &ev.watch {
+                (y1[i], y1[n + i], delta[i]) = (p.y[i], 0.0, 0.0);
+            }
             delta.truncate(n);
             if across && !lay.w.is_empty() {
                 for (j, &w) in lay.w.iter().enumerate() {
@@ -106,23 +119,99 @@ impl Simulation {
                     y1[n + ns + j] -= d1[1] - d0[1] - d0[2] * h;
                 }
                 p.traj.evaluations += 1;
-                ev = match forces(model, lay, t1, &y1[..n], &y1[n..], &ev.acc) {
+                ev = match forces(model, lay, &p.grip, t1, &y1[..n], &y1[n..], &ev.acc) {
                     Ok(ev) => ev,
                     Err(f) => {
-                        let why = said(model, t1, &y1[n..], f);
-                        let why = self.stop(p, t1, &y1[..n], &y1[n..], why);
-                        p.traj.stopped = Some((t1, why));
+                        p.traj.stopped = Some((t1, said(model, t1, &y1[n..], f)));
                         break;
                     }
                 };
             }
+            let settling = due.is_some();
+            match due {
+                // Every speed that turned back by this step's end is at rest there.
+                Some(mut stops) => {
+                    for i in (0..ns).filter(|&i| matches!(p.grip[i], Grip::Slip(way) if way * y1[n + i] <= 0.0)) {
+                        if !stops.contains(&i) {
+                            stops.push(i);
+                        }
+                    }
+                    p.due = Some(stops);
+                }
+                None => match self.met(p, (t, t1), &y1, &ev, &delta, across) {
+                    Ok(Some(Met::Inside(share))) => {
+                        p.resume.get_or_insert(p.h);
+                        p.h = share * h;
+                        p.cuts += 1;
+                        p.traj.rejected += 1;
+                        continue;
+                    }
+                    Ok(Some(Met::Ends(stops))) => p.due = Some(stops),
+                    Ok(None) => {}
+                    Err(f) => {
+                        p.traj.stopped = Some((t1, said(model, t1, &y1[n..], f)));
+                        break;
+                    }
+                },
+            }
+            // The masses' band over the step. The steps' error control answers for the motion and not for what forces
+            // its masses between a step's ends (a motion that is none, under a pulse of the base's acceleration and a
+            // force to match, is one step): where the forcing read at the step's ends and middle alone would leave
+            // the band off by more than its share, the step is taken again, shorter.
+            let mut carried = None;
+            if !settling {
+                carried = self.over(p, (t, t1 - t), &y1, &ev, &delta);
+                if let Some(Ok(step)) = &carried
+                    && !across
+                    && h > 4.0 * finest
+                {
+                    let scal = self.scales(p, h);
+                    let off = (0..2 * n).map(|i| step.off[i] / (BAND * step.band[i] + scal[i]));
+                    // The band kept over the step, at its middle: its acceleration there against the equation's, by
+                    // its share of the band there and what would move a speed by its tolerance over the step.
+                    let kept = (0..n).map(|i| step.defect[i] / (BAND * step.middle[i] + scal[n + i] / h));
+                    let off = off.chain(kept).fold(0.0, f64::max);
+                    // The parabola's part is off by the fifth power of the step (the kept band's, at its middle, by
+                    // the fourth: cut a little less than it could be).
+                    let fits = 0.9 * off.max(1e-10).powf(-0.2);
+                    if off > 1.0 {
+                        p.traj.rejected += 1;
+                        p.reject = true;
+                        (p.due, p.holds) = (None, None);
+                        (p.cuts, p.aimed) = (0, Vec::new());
+                        p.h = h * fits.clamp(0.2, 0.5);
+                        if let Some(resume) = p.resume.as_mut() {
+                            *resume = resume.min(p.h);
+                        }
+                        continue;
+                    }
+                    hnew = hnew.min(h * fits.clamp(0.2, 5.0));
+                }
+            }
+            (p.cuts, p.aimed) = (0, Vec::new());
+            let mut turn = None;
+            if let Some(stops) = p.due.take_if(|_| settling) {
+                // Every speed that turned back is at rest at this one moment, and the grips settled for them all:
+                // which turned first is not the steps' to say (the masses' band takes either order, `Sensitivity::turn`).
+                let stepped = y1.clone();
+                for &i in &stops {
+                    y1[n + i] = 0.0;
+                }
+                match settle(model, lay, t1, &y1[..n], &y1[n..], &ev.acc, &mut p.traj.evaluations, &[]) {
+                    Ok(settled) => {
+                        p.holds = Some(settled.holds);
+                        turn = Some((settled.grip, std::mem::replace(&mut ev, settled.ev), stops, stepped));
+                    }
+                    Err(f) => {
+                        p.traj.stopped = Some((t1, said(model, t1, &y1[n..], f)));
+                        break;
+                    }
+                }
+            }
             let inside = across.then(|| self.inside(p, (t, t1), &y1, &ev));
             p.cont = cont;
             p.hold = h;
-            p.f0 = deriv(&y1, &ev.acc);
-            for (peak, v) in p.fastest.iter_mut().zip(&y1[n..]) {
-                *peak = peak.max(v.abs());
-            }
+            p.f0 = deriv(&y1, &ev);
             p.traj.t.push(t1);
             p.traj.displacement.push(delta);
             p.traj.across.push(inside);
@@ -131,8 +220,38 @@ impl Simulation {
             p.scale = (ns..n).map(|i| lay.gyration[i] * y1[i].abs()).fold(p.scale, f64::max);
             p.traj.scale.push(p.scale);
             p.y = y1;
-            p.last = ev;
-            self.carry(p, t1 - t);
+            match turn {
+                None => {
+                    p.last = ev;
+                    self.keep(p, carried);
+                }
+                Some((grip, before, stops, stepped)) => {
+                    p.last = before;
+                    self.carry(p, t1 - t);
+                    let before = std::mem::replace(&mut p.last, ev).acc;
+                    let slipping = std::mem::replace(&mut p.grip, grip);
+                    // The accelerations with these of the speeds turning back at rest and the others slipping on yet.
+                    let mut sorted = stops.clone();
+                    sorted.sort_unstable();
+                    let mut read: Vec<(Vec<usize>, Vec<f64>)> = vec![(Vec::new(), before), (sorted.clone(), p.last.acc.clone())];
+                    let mut regime = |turned: &[usize]| -> Result<Vec<f64>, String> {
+                        if let Some(known) = read.iter().find(|r| r.0 == turned) {
+                            return Ok(known.1.clone());
+                        }
+                        let mut y = stepped.clone();
+                        turned.iter().for_each(|&i| y[n + i] = 0.0);
+                        let pending: Vec<(usize, Grip)> = stops.iter().filter(|i| !turned.contains(i)).map(|&i| (i, slipping[i])).collect();
+                        let acc = settle(model, lay, t1, &y[..n], &y[n..], &read[0].1, &mut 0, &pending).map_err(|f| said(model, t1, &y[n..], f))?.ev.acc;
+                        read.push((turned.to_vec(), acc.clone()));
+                        Ok(acc)
+                    };
+                    if let Some(Err(why)) = p.sens.as_mut().map(|s| s.turn(model, lay, &p.grip, t1, &p.y, &p.last, &sorted, &mut regime)) {
+                        (p.sens, p.traj.lost) = (None, Some((t1, why)));
+                    }
+                    (p.jac, p.cont) = (None, None);
+                    p.sticks += 1;
+                }
+            }
             if p.reject {
                 hnew = hnew.min(h);
             }
@@ -142,7 +261,7 @@ impl Simulation {
             if across {
                 p.jac = None;
                 p.cont = None;
-                p.switches += 1;
+                p.switches += usize::from(!settling);
                 p.h = p.resume.take().unwrap_or(hnew);
                 continue;
             }
@@ -166,13 +285,32 @@ impl Simulation {
         }
     }
 
-    fn carry(&self, p: &mut Progress, h: f64) {
-        let t = *p.traj.t.last().expect("a knot");
-        match p.sens.as_mut().map(|s| s.step(&self.model, &self.lay, t, h, &p.y, &p.last)) {
-            Some(Ok(groups)) => p.traj.push_mass(groups),
-            Some(Err(why)) => (p.sens, p.traj.lost) = (None, Some((t, why))),
+    /// The masses' sensitivities over a step of length `h` from the last knot at `t` to the state `y1` (`ev` there,
+    /// its places moved by `delta`), where they are carried.
+    fn over(&self, p: &Progress, (t, h): (f64, f64), y1: &[f64], ev: &Eval, delta: &[f64]) -> Option<Result<Step, String>> {
+        let (n, from) = (self.lay.n(), p.traj.x.last().expect("a knot"));
+        let motion: Vec<[f64; 6]> = (0..n).map(|i| quintic(from[i], [y1[i], y1[n + i], ev.acc[i]], delta[i], h)).collect();
+        p.sens.as_ref().map(|s| s.step(&self.model, &self.lay, &p.grip, (t, h), &motion, y1, ev))
+    }
+
+    /// The masses' band over the step just taken, to the last knot.
+    fn keep(&self, p: &mut Progress, step: Option<Result<Step, String>>) {
+        match step {
+            Some(Ok(step)) => {
+                p.traj.push_mass(step.pieces);
+                p.sens = Some(step.next);
+            }
+            Some(Err(why)) => (p.sens, p.traj.lost) = (None, Some((*p.traj.t.last().expect("a knot"), why))),
             None => {}
         }
+    }
+
+    /// The masses' band over the step just taken, to the knot `p.y` and `p.last` are at.
+    fn carry(&self, p: &mut Progress, h: f64) {
+        let (n, t, from) = (self.lay.n(), *p.traj.t.last().expect("a knot"), p.traj.x.len() - 2);
+        let motion: Vec<[f64; 6]> = (0..n).map(|i| quintic(p.traj.x[from][i], [p.y[i], p.y[n + i], p.last.acc[i]], p.traj.displacement[from][i], h)).collect();
+        let step = p.sens.as_ref().map(|s| s.step(&self.model, &self.lay, &p.grip, (t - h, h), &motion, &p.y, &p.last));
+        self.keep(p, step);
     }
 
     fn inside(&self, p: &Progress, span: (f64, f64), y1: &[f64], ev: &Eval) -> Vec<[[f64; 2]; 3]> {
@@ -222,17 +360,36 @@ impl Simulation {
             .collect()
     }
 
+    /// A step whose evaluations, taken in turn from its start, pass a loop's dead point between two of them: none need land
+    /// in the band where a moment refuses it (a loop coasting through, its link's force none on either side; or one that
+    /// turns over and back between two of them, which then read alike), so each pair's closures are held to have lost no
+    /// rank on the curve their values and rates fix between them (`Closure::may_fold_before`). Refused, the step is retried
+    /// shorter, and at the finest the simulation stops there.
+    pub(super) fn folds(&self, p: &Progress, stages: &[Eval], t: f64) -> Option<Attempt> {
+        let before = std::iter::once(&p.last).chain(stages);
+        before.zip(stages).any(|(a, b)| a.closure.may_fold_before(&b.closure)).then(|| {
+            let why = format!(
+                "a dead point past t = {t}: a loop's closure turns over within a step from there (its links come into line, where a force along \
+                 them moves nothing and the motion's rates are not defined: the simulated coordinates cannot carry the motion through)"
+            );
+            Attempt::Failed(t, why)
+        })
+    }
+
     pub(super) fn grown(&self, p: &Progress, stages: &[Eval], h: f64, across: bool) -> Option<Attempt> {
         let grows = stages.iter().any(|e| e.inertia.iter().zip(&p.last.inertia).any(|(v, last)| *v > 2.0 * last || *last > 2.0 * v));
         (grows && !across).then_some(Attempt::Reject(h * 0.5))
     }
 }
 
-pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: &Eval, evaluations: &mut usize) -> Result<Vec<Vec<f64>>, (f64, Vec<f64>, String)> {
+/// The state's rate of change by the state. A held coordinate has no speed to change its place nor to vary: what
+/// is left along it is how its place moves the rest.
+pub(super) fn jacobian_at(model: &Model, lay: &Layout, grip: &[Grip], t: f64, y: &[f64], base: &Eval, evaluations: &mut usize) -> Result<Vec<Vec<f64>>, String> {
     let n = lay.n();
     let nn = 2 * n;
+    let held = |i: usize| i < lay.ns && grip[i] == Grip::Held;
     let mut jac = vec![vec![0.0; nn]; nn];
-    for i in 0..n {
+    for i in (0..n).filter(|&i| !held(i)) {
         jac[i][n + i] = 1.0;
     }
     for j in 0..lay.w.len() {
@@ -240,17 +397,21 @@ pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: 
         for l in 0..lay.w.len() {
             rhs[lay.ns + l] = -1e6 * base.keff[l][j];
         }
-        let col = solve(&base.mss, &rhs).unwrap_or_else(|| vec![0.0; n]);
+        let col = match &base.left {
+            None => solve(&base.mss, &rhs),
+            Some(_) => base.gives().map(|lu| lu.solve(&rhs)),
+        }
+        .unwrap_or_else(|| vec![0.0; n]);
         for i in 0..n {
             jac[n + i][lay.ns + j] = col[i];
         }
     }
-    for c in (0..lay.ns).chain(n..n + lay.ns) {
+    for c in (0..lay.ns).chain((n..n + lay.ns).filter(|c| !held(c - n))) {
         let delta = 1e-7 * y[c].abs().max(1.0);
         let mut y = y.to_vec();
         y[c] += delta;
         *evaluations += 1;
-        let ev = forces(model, lay, t, &y[..n], &y[n..], &base.acc).map_err(|f| (t, y.clone(), said(model, t, &y[n..], f)))?;
+        let ev = forces(model, lay, grip, t, &y[..n], &y[n..], &base.acc).map_err(|f| said(model, t, &y[n..], f))?;
         for i in 0..n {
             jac[n + i][c] = (ev.acc[i] - base.acc[i]) / delta;
         }
@@ -261,7 +422,7 @@ pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: 
 pub(super) enum Attempt {
     Accept { delta: Vec<f64>, knot: Eval, hnew: f64, cont: Option<[Vec<f64>; 3]> },
     Reject(f64),
-    Failed(f64, Vec<f64>, String),
+    Failed(f64, String),
 }
 
 pub(super) fn folded(at: f64, fold: f64) -> String {

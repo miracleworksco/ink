@@ -1,7 +1,9 @@
 use super::bidi;
-use super::face::Face;
+use super::ext_pict;
 use std::collections::HashMap;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+type R<T> = Result<T, String>;
 
 pub(super) struct Placed {
     pub id: u16,
@@ -11,528 +13,324 @@ pub(super) struct Placed {
     pub cluster: usize,
 }
 
-pub(super) fn shape(font: &harfrust::Font, key: &str, text: &str) -> Result<(Vec<Placed>, f64, usize), String> {
-    let dir = direction(text)?.map_err(|(r, l)| {
-        format!(
-            "{text:?} runs both right to left ({}) and left to right ({}), which lettering does not order: set each direction as a lettering of its own",
-            super::char_name(r as u32),
-            super::char_name(l as u32)
-        )
-    })?;
-    shape_in(font, key, text, dir)
+// What a character is to shaping, once bidi::levels has its level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    // An isolate initiator or PDI: no glyph, and joining and context break
+    // at it, even an empty isolate's (UAX #9 §3.5).
+    Isolate,
+    // An embedding, override or PDF: no glyph and no level (X9), passed over.
+    Embedding,
+    // LRM, RLM or ALM: no glyph, but a level, so context ends where it
+    // takes another.
+    Mark,
+    // A character X9 removes but the shaper reads (ZWJ, ZWNJ, ...): of no
+    // level, so context to the letters on both sides; leading a run, only
+    // context, so it adds no cluster.
+    Ignorable,
+    Drawn,
 }
 
-pub(super) fn shape_in(font: &harfrust::Font, key: &str, text: &str, dir: harfrust::Direction) -> Result<(Vec<Placed>, f64, usize), String> {
+fn role(c: char) -> Role {
+    use bidi::Class::*;
+    match bidi::class(c) {
+        LRI | RLI | FSI | PDI => Role::Isolate,
+        LRE | RLE | LRO | RLO | PDF => Role::Embedding,
+        _ if matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}') => Role::Mark,
+        BN => Role::Ignorable,
+        _ => Role::Drawn,
+    }
+}
+
+// Whether c only directs the text around it: a mark of direction or an
+// explicit embedding, override or isolate control.
+pub(super) fn directs(c: char) -> bool {
+    matches!(role(c), Role::Isolate | Role::Embedding | Role::Mark)
+}
+
+/// Whether c draws something: not a control of direction, nor a character
+/// X9 removes (ZWJ, ZWNJ, a soft hyphen, ...).
+pub(super) fn draws(c: char) -> bool {
+    role(c) == Role::Drawn
+}
+
+// Whether Arabic joining passes over c (Joining_Type T): a nonspacing or
+// enclosing mark or a format character, but for those ArabicShaping.txt
+// gives another type (as HarfRust's table has them).
+pub(super) fn transparent(c: char) -> bool {
+    use unicode_properties::GeneralCategory::*;
+    let other = matches!(c, '\u{600}'..='\u{605}' | '\u{6dd}' | '\u{890}' | '\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200c}' | '\u{200d}' | '\u{2066}'..='\u{2069}' | '\u{110bd}' | '\u{110cd}');
+    matches!(c.general_category(), NonspacingMark | EnclosingMark | Format) && !other || c == '\u{1e94b}'
+}
+
+// Whether the shaper keeps c with the character before it when it turns a
+// run to shape it (a grapheme's continuation, as HarfRust marks one): a
+// mark, ZWJ, an emoji modifier, a halfwidth sound mark or a tag, or an
+// Extended_Pictographic character after a ZWJ (the only case HarfRust
+// extends the grapheme past ZWJ).
+fn continues(prev: char, c: char) -> bool {
+    c.general_category_group() == GeneralCategoryGroup::Mark
+        || matches!(c, '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{ff9e}' | '\u{ff9f}' | '\u{e0020}'..='\u{e007f}')
+        || (prev == '\u{200d}' && ext_pict::is(c))
+}
+
+// s in graphemes, as the shaper keeps them when it turns a run.
+fn graphemes(s: &[char]) -> Vec<&[char]> {
+    s.chunk_by(|&a, &b| continues(a, b)).collect()
+}
+
+// A line in runs of one level and one script, each shaped in its direction
+// with the text around it as context, set left to right in the order UAX #9
+// sees them (bidi::visual, which an isolate's control or a mark of direction
+// takes part in, though it draws nothing). A neutral or combining mark, or a
+// character joining passes over, takes the script before it in its run of
+// one level, or else after, so it stays with the letter it is placed on. A
+// run's context is the characters beside it at its level, up to an
+// isolate's control, as far as the one it joins to (and its grapheme): a
+// scan passes only what joining passes over, which takes no script and so
+// is in one run with the letters around it, so a line is shaped in time
+// linear in its length.
+pub(super) fn shape(font: &harfrust::Font, key: &str, text: &str) -> R<(Vec<Placed>, f64, usize)> {
+    use Role::*;
+    use harfrust::Script;
+    refuse(text)?;
+    let lv = bidi::levels(text, None);
+    let cs: Vec<char> = text.chars().collect();
+    let ro: Vec<Role> = cs.iter().map(|&c| role(c)).collect();
+    let n = cs.len();
+    let script = |c: char| {
+        Some(harfrust::unicode::script(c as u32))
+            .filter(|s| c.general_category_group() != GeneralCategoryGroup::Mark && !transparent(c) && ![Script::COMMON, Script::INHERITED, Script::UNKNOWN].contains(s))
+    };
+    let mut sc: Vec<Option<Script>> = cs.iter().map(|&c| script(c)).collect();
+    let passes = |a: usize, b: usize| lv[a] == lv[b] && ro[a] != Isolate && ro[b] != Isolate;
+    for i in 1..n {
+        if sc[i].is_none() && passes(i - 1, i) {
+            sc[i] = sc[i - 1];
+        }
+    }
+    for i in (1..n).rev() {
+        if sc[i - 1].is_none() && passes(i - 1, i) {
+            sc[i - 1] = sc[i];
+        }
+    }
+    // Runs of what is shaped, of one level and script; an isolate's control,
+    // or a mark of direction at another level, ends one and is a run of its
+    // own, ordered but not shaped.
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut open = false;
+    for i in 0..n {
+        match ro[i] {
+            Embedding => {}
+            Isolate => {
+                runs.push(i..i + 1);
+                open = false;
+            }
+            Mark if open && runs.last().is_some_and(|r| lv[r.start] == lv[i]) => {}
+            Mark => {
+                runs.push(i..i + 1);
+                open = false;
+            }
+            Ignorable | Drawn => match runs.last_mut() {
+                Some(r) if open && (lv[r.start], sc[r.start]) == (lv[i], sc[i]) => r.end = i + 1,
+                _ => {
+                    runs.push(i..i + 1);
+                    open = true;
+                }
+            },
+        }
+    }
+    // The characters beside a run on one side, nearest first, that its
+    // shaping may read: up to the first that joins and the rest of its
+    // grapheme (before: back to the grapheme's start; after: up to the
+    // next). A mark of direction at the run's level parts its grapheme,
+    // as it does in the shaped run, so joining does not cross it.
+    let context = |level: u8, at: &mut dyn Iterator<Item = usize>, before: bool| -> Vec<char> {
+        let (mut out, mut joins, mut last) = (Vec::new(), false, '\0');
+        for j in at {
+            match ro[j] {
+                Isolate => break,
+                Mark | Drawn if lv[j] != level => break,
+                Embedding => {}
+                Ignorable | Mark | Drawn => {
+                    let c = cs[j];
+                    let cont = continues(last, c);
+                    if joins && !before && !cont {
+                        break;
+                    }
+                    out.push(c);
+                    joins |= !transparent(c);
+                    last = c;
+                    if joins && before && !cont {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    };
     let sf = harfrust::ShaperFont::new(font);
+    let (mut pen, mut placed, mut clusters) = (0.0, Vec::new(), 0);
+    for k in bidi::visual(&runs.iter().map(|r| lv[r.start]).collect::<Vec<u8>>()) {
+        let r = &runs[k];
+        let level = lv[r.start];
+        let Some(first) = (r.start..r.end).find(|&i| ro[i] == Drawn) else { continue };
+        let mut pre = context(level, &mut (0..first).rev(), true);
+        pre.reverse();
+        // Marks of direction stay in the part so the shaper sees the same
+        // grapheme boundaries it would inline: dropping one can let a joiner
+        // slip across a letter when the shaper turns the run.
+        let part: String = (first..r.end).filter(|&i| matches!(ro[i], Ignorable | Mark | Drawn)).map(|i| cs[i]).collect();
+        let post = context(level, &mut (r.end..n), false);
+        let dir = if level % 2 == 1 { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight };
+        let (p, adv, c) = shape_part(&sf, key, &pre, &part, &post, dir, sc[r.start])?;
+        placed.extend(p.into_iter().map(|g| Placed { x: pen + g.x, cluster: clusters + g.cluster, ..g }));
+        (pen, clusters) = (pen + adv, clusters + c);
+    }
+    Ok((placed, pen, clusters))
+}
+
+// text shaped in dir as one. A mark of direction (LRM, RLM, ALM) or an
+// explicit embedding, override or isolate control has done its work in
+// bidi::levels: it is not shaped, so it emits no glyph and no cluster (to
+// be tracked). Characters X9 removes leading it (a ZWJ, say) are context
+// only: they join the letter after them but add no cluster.
+pub(super) fn shape_in(font: &harfrust::Font, key: &str, text: &str, dir: harfrust::Direction, script: Option<harfrust::Script>) -> R<(Vec<Placed>, f64, usize)> {
+    let cs: Vec<char> = text.chars().filter(|&c| !directs(c)).collect();
+    let lead = cs.iter().take_while(|&&c| role(c) == Role::Ignorable).count();
+    let part: String = cs[lead..].iter().collect();
+    shape_part(&harfrust::ShaperFont::new(font), key, &cs[..lead], &part, &[], dir, script)
+}
+
+// part shaped in dir between the characters before it (pre, as written) and
+// after it (post). Of each side the shaper reads only the character nearest
+// part that joins (Arabic joining passes over the rest), and that alone is
+// given it. The shaper turns a run against its script's own direction to
+// shape it, grapheme by grapheme, but not its context: so is the context
+// here, each side read from the other a grapheme at a time, each in its own
+// order (ZWNJ ZWJ before a run turned is met ZWNJ first). A character X9
+// removes (ZWJ, ZWNJ, ...) adds no cluster of its own, to be tracked: it is
+// in the cluster set before it. In a right-to-left run, U+2329 / U+232A fall
+// back to canonical U+3008 / U+3009 only when the font lacks the legacy
+// mirror and provides the canonical mirror.
+fn shape_part(
+    sf: &harfrust::ShaperFont,
+    key: &str,
+    pre: &[char],
+    part: &str,
+    post: &[char],
+    dir: harfrust::Direction,
+    script: Option<harfrust::Script>,
+) -> R<(Vec<Placed>, f64, usize)> {
+    use harfrust::Direction::RightToLeft as Rtl;
+    if part.is_empty() {
+        return Ok((Vec::new(), 0.0, 0));
+    }
+    let angle_2329 = dir == Rtl && sf.nominal_glyph(0x232a).is_none() && sf.nominal_glyph(0x3009).is_some();
+    let angle_232a = dir == Rtl && sf.nominal_glyph(0x2329).is_none() && sf.nominal_glyph(0x3008).is_some();
+    // part, as written, names a character the font lacks: map_angles(part)
+    // has its characters at the same bytes.
+    let map_angles = |s: &mut dyn Iterator<Item = char>| -> String {
+        s.map(|c| match c {
+            '\u{2329}' if angle_2329 => '\u{3008}',
+            '\u{232a}' if angle_232a => '\u{3009}',
+            c => c,
+        })
+        .collect()
+    };
     let mut buf = harfrust::Buffer::new();
-    buf.push_str(text);
+    buf.push_str(&map_angles(&mut part.chars()));
+    buf.set_script(script);
     buf.guess_segment_properties();
+    let joins = |c: &&char| !transparent(**c);
+    let (before, after) = if reversed(buf.script(), buf.direction(), dir, part) {
+        (graphemes(post).iter().flat_map(|g| g.iter().rev()).find(joins).copied(), graphemes(pre).iter().rev().flat_map(|g| g.iter()).find(joins).copied())
+    } else {
+        (pre.iter().rev().find(joins).copied(), post.iter().find(joins).copied())
+    };
+    buf.set_pre_context(&before.map_or(String::new(), String::from));
+    buf.set_post_context(&after.map_or(String::new(), String::from));
     buf.set_direction(dir);
-    harfrust::shape(&sf, &mut buf, harfrust::ShapeOptions::new()).map_err(|e| format!("font {key} cannot shape {text:?}: {e:?}"))?;
+    harfrust::shape(sf, &mut buf, harfrust::ShapeOptions::new()).map_err(|e| format!("font {key} cannot shape {part:?}: {e:?}"))?;
+    let mut starts: Vec<usize> = buf.glyph_infos().iter().map(|i| i.cluster as usize).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    // Classify each cluster once, in constant time per glyph after a linear
+    // scan: a cluster is "removed" when no character in it draws (an
+    // ignorable or a mark of direction does not advance a cluster), and
+    // "mark-only" when every character is a mark of direction or another
+    // non-drawing control (dropped: no glyph and no tracking). A cluster
+    // that holds a mark of direction beside a visible combining mark
+    // keeps its glyphs, so the sheva (U+05B0) HarfRust clusters with the
+    // LRM before it stays in the output.
+    let mut class: HashMap<u32, (bool, bool)> = HashMap::with_capacity(starts.len());
+    for (idx, &at) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(part.len());
+        let (mut all_non_drawn, mut has_mark) = (true, false);
+        for c in part[at..end].chars() {
+            match role(c) {
+                Role::Drawn => all_non_drawn = false,
+                Role::Mark => has_mark = true,
+                _ => {}
+            }
+        }
+        class.insert(at as u32, (all_non_drawn, all_non_drawn && has_mark));
+    }
     let (mut pen, mut placed, mut clusters) = (0.0, Vec::new(), Vec::<u32>::new());
     for (i, p) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
+        let (rem, mk) = class.get(&i.cluster).copied().unwrap_or((false, false));
+        if mk {
+            // A cluster of only direction marks draws nothing and takes
+            // no tracking.
+            continue;
+        }
         if i.glyph_id == 0 {
-            let c = text[i.cluster as usize..].chars().next().unwrap_or('?');
+            let c = part[i.cluster as usize..].chars().next().unwrap_or('?');
             return Err(format!("font {key} has no glyph for {}", super::char_name(c as u32)));
         }
-        if clusters.last() != Some(&i.cluster) {
+        if clusters.last() != Some(&i.cluster) && !rem {
             clusters.push(i.cluster);
         }
-        placed.push(Placed { id: i.glyph_id as u16, x: pen + p.x_offset as f64, y: p.y_offset as f64, adv: p.x_advance as f64, cluster: clusters.len() - 1 });
+        placed.push(Placed { id: i.glyph_id as u16, x: pen + p.x_offset as f64, y: p.y_offset as f64, adv: p.x_advance as f64, cluster: clusters.len().saturating_sub(1) });
         pen += p.x_advance as f64;
     }
     Ok((placed, pen, clusters.len()))
 }
 
-pub(super) fn direction(text: &str) -> R<Result<harfrust::Direction, (char, char)>> {
-    use bidi::Class::{B, X};
-    use harfrust::Direction::{LeftToRight, RightToLeft};
-    if let Some(c) = text.chars().find(|&c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}') || matches!(bidi::class(c), X | B)) {
-        let what = if bidi::class(c) == B { "the end of a paragraph" } else { "a control of the direction text runs" };
-        return Err(format!("{text:?} holds {}, {what}, which lettering does not follow", super::char_name(c as u32)));
+// Whether the shaper turns part, of script and in dir, to its script's own
+// direction (native, as guessed from script) to shape it, as HarfRust's
+// ensure_native_direction does: not for a script of no one direction, nor
+// digits (or regional indicators) without a letter in a right-to-left
+// script set left to right.
+fn reversed(script: Option<harfrust::Script>, native: harfrust::Direction, dir: harfrust::Direction, part: &str) -> bool {
+    use harfrust::{Direction::*, Script};
+    let Some(s) = script else { return false };
+    if [Script::OLD_HUNGARIAN, Script::OLD_ITALIC, Script::RUNIC, Script::TIFINAGH].contains(&s) {
+        return false;
     }
-    let lv = bidi::levels(text);
-    let (odd, even) = (lv.iter().find(|l| l.1 % 2 == 1), lv.iter().find(|l| l.1 % 2 == 0));
-    Ok(match (odd, even) {
-        (Some(r), Some(l)) => Err((r.0, l.0)),
-        (Some(_), None) => Ok(RightToLeft),
-        _ => Ok(LeftToRight),
+    let numeric = || {
+        !part.chars().any(|c| c.general_category_group() == GeneralCategoryGroup::Letter)
+            && part.chars().any(|c| c.general_category() == unicode_properties::GeneralCategory::DecimalNumber || ('\u{1f1e6}'..='\u{1f1ff}').contains(&c))
+    };
+    native != dir && !(native == RightToLeft && dir == LeftToRight && numeric())
+}
+
+// The single-line shaper must only receive one paragraph at a time.
+fn refuse(text: &str) -> R<()> {
+    match text.chars().find(|&c| bidi::paragraph_break(c)) {
+        Some(c) => Err(format!("{text:?} holds {}, the end of a paragraph, where a single line is required", super::char_name(c as u32))),
+        None => Ok(()),
+    }
+}
+
+// The direction text runs, if it runs one way, by the characters it draws.
+pub(super) fn direction(text: &str) -> R<Option<harfrust::Direction>> {
+    refuse(text)?;
+    let lv = bidi::levels(text, None);
+    let lv: Vec<u8> = text.chars().zip(lv).filter(|&(c, _)| !directs(c) && !bidi::removed(bidi::class(c))).map(|(_, l)| l).collect();
+    Ok(match (lv.iter().any(|l| l % 2 == 1), lv.iter().any(|l| l % 2 == 0)) {
+        (true, true) => None,
+        (true, false) => Some(harfrust::Direction::RightToLeft),
+        _ => Some(harfrust::Direction::LeftToRight),
     })
-}
-
-type R<T> = Result<T, String>;
-
-const ENDS_EARLY: &str = "has a layout table ink cannot read (it ends early)";
-
-fn rd(t: &[u8], at: usize) -> R<usize> {
-    t.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))).ok_or_else(|| ENDS_EARLY.into())
-}
-
-fn rd32(t: &[u8], at: usize) -> R<usize> {
-    t.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(|| ENDS_EARLY.into())
-}
-
-fn coverage(t: &[u8], at: usize) -> R<Vec<(u16, usize)>> {
-    let mut out = Vec::new();
-    match rd(t, at)? {
-        1 => {
-            for i in 0..rd(t, at + 2)? {
-                out.push((rd(t, at + 4 + 2 * i)? as u16, i));
-            }
-        }
-        2 => {
-            for r in 0..rd(t, at + 2)? {
-                let (start, end, first) = (rd(t, at + 4 + 6 * r)?, rd(t, at + 6 + 6 * r)?, rd(t, at + 8 + 6 * r)?);
-                for g in start..=end {
-                    out.push((g as u16, first + g - start));
-                }
-            }
-        }
-        f => return Err(format!("has a coverage table of format {f}")),
-    }
-    Ok(out)
-}
-
-fn classes(t: &[u8], at: usize) -> R<HashMap<u16, usize>> {
-    let mut out = HashMap::new();
-    match rd(t, at)? {
-        1 => {
-            let start = rd(t, at + 2)?;
-            for i in 0..rd(t, at + 4)? {
-                out.insert((start + i) as u16, rd(t, at + 6 + 2 * i)?);
-            }
-        }
-        2 => {
-            for r in 0..rd(t, at + 2)? {
-                let (start, end, class) = (rd(t, at + 4 + 6 * r)?, rd(t, at + 6 + 6 * r)?, rd(t, at + 8 + 6 * r)?);
-                for g in start..=end {
-                    out.insert(g as u16, class);
-                }
-            }
-        }
-        f => return Err(format!("has a class definition of format {f}")),
-    }
-    Ok(out)
-}
-
-struct Layout<'a> {
-    t: &'a [u8],
-    ext: usize,
-    name: &'static str,
-}
-
-impl<'a> Layout<'a> {
-    fn new(t: &'a [u8], gsub: bool) -> R<Layout<'a>> {
-        let name = if gsub { "GSUB" } else { "GPOS" };
-        let (major, minor) = (rd(t, 0)?, rd(t, 2)?);
-        if major != 1 || minor > 1 {
-            return Err(format!("has a {name} table of version {major}.{minor}"));
-        }
-        Ok(Layout { t, ext: if gsub { 7 } else { 9 }, name })
-    }
-
-    fn lookups(&self) -> R<Vec<(usize, Vec<usize>)>> {
-        (0..rd(self.t, rd(self.t, 8)?)?).map(|li| self.lookup(li)).collect()
-    }
-
-    fn lookup(&self, li: usize) -> R<(usize, Vec<usize>)> {
-        let t = self.t;
-        let list = rd(t, 8)?;
-        let lookup = list + rd(t, list + 2 + 2 * li)?;
-        let mut kind = rd(t, lookup)?;
-        let wrapped = kind == self.ext;
-        let mut inner = None;
-        let mut out = Vec::new();
-        for si in 0..rd(t, lookup + 4)? {
-            let mut sub = lookup + rd(t, lookup + 6 + 2 * si)?;
-            if wrapped {
-                let (f, k) = (rd(t, sub)?, rd(t, sub + 2)?);
-                if f != 1 || inner.is_some_and(|i| i != k) || k == self.ext {
-                    return Err(format!("has an extension in {} lookup {li} ink cannot read", self.name));
-                }
-                inner = Some(k);
-                sub += rd32(t, sub + 4)?;
-            }
-            out.push(sub);
-        }
-        if wrapped {
-            kind = inner.unwrap_or(0);
-        }
-        Ok((kind, out))
-    }
-
-    fn feature_versions(&self) -> R<Vec<(usize, [u8; 4], Vec<usize>)>> {
-        let t = self.t;
-        let list = rd(t, 6)?;
-        let read_lookups = |f: usize| (0..rd(t, f + 2)?).map(|j| rd(t, f + 4 + 2 * j)).collect::<R<Vec<usize>>>();
-        let mut tags = Vec::new();
-        let mut out = Vec::new();
-        for i in 0..rd(t, list)? {
-            let rec = list + 2 + 6 * i;
-            let tag: [u8; 4] = t.get(rec..rec + 4).and_then(|b| b.try_into().ok()).ok_or(ENDS_EARLY)?;
-            let lookups = read_lookups(list + rd(t, rec + 4)?)?;
-            tags.push(tag);
-            out.push((i, tag, lookups));
-        }
-        if rd(t, 2)? == 1 && rd32(t, 10)? != 0 {
-            let fv = rd32(t, 10)?;
-            for r in 0..rd32(t, fv + 4)? {
-                let subst = fv + rd32(t, fv + 8 + 8 * r + 4)?;
-                for k in 0..rd(t, subst + 4)? {
-                    let at = subst + 6 + 6 * k;
-                    let fi = rd(t, at)?;
-                    let lookups = read_lookups(subst + rd32(t, at + 2)?)?;
-                    let tag = *tags.get(fi).ok_or("has a feature variation of no feature")?;
-                    out.push((fi, tag, lookups));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn required(&self) -> R<Vec<usize>> {
-        let t = self.t;
-        let list = rd(t, 4)?;
-        let mut out = Vec::new();
-        let mut langsys = |ls: usize| -> R<()> {
-            let req = rd(t, ls + 2)?;
-            if req != 0xffff {
-                out.push(req);
-            }
-            Ok(())
-        };
-        for i in 0..rd(t, list)? {
-            let script = list + rd(t, list + 2 + 6 * i + 4)?;
-            let def = rd(t, script)?;
-            if def != 0 {
-                langsys(script + def)?;
-            }
-            for j in 0..rd(t, script + 2)? {
-                langsys(script + rd(t, script + 4 + 6 * j + 4)?)?;
-            }
-        }
-        Ok(out)
-    }
-
-    fn calls(&self, sub: usize, f: usize, chained: bool) -> R<Vec<usize>> {
-        let t = self.t;
-        let mut out = Vec::new();
-        let records = |at: usize, n: usize, out: &mut Vec<usize>| -> R<()> {
-            for k in 0..n {
-                out.push(rd(t, at + 4 * k + 2)?);
-            }
-            Ok(())
-        };
-        let rule = |r: usize, out: &mut Vec<usize>| -> R<()> {
-            if chained {
-                let back = rd(t, r)?;
-                let input = r + 2 + 2 * back;
-                let ni = rd(t, input)?;
-                let ahead = input + 2 + 2 * ni.saturating_sub(1);
-                let na = rd(t, ahead)?;
-                let recs = ahead + 2 + 2 * na;
-                records(recs + 2, rd(t, recs)?, out)
-            } else {
-                let n = rd(t, r)?;
-                records(r + 4 + 2 * n.saturating_sub(1), rd(t, r + 2)?, out)
-            }
-        };
-        match (chained, f) {
-            (_, 1 | 2) => {
-                let (count_at, first) = match (chained, f) {
-                    (_, 1) => (sub + 4, sub + 6),
-                    (false, _) => (sub + 6, sub + 8),
-                    (true, _) => (sub + 10, sub + 12),
-                };
-                for i in 0..rd(t, count_at)? {
-                    let off = rd(t, first + 2 * i)?;
-                    if off == 0 {
-                        continue;
-                    }
-                    let set = sub + off;
-                    for j in 0..rd(t, set)? {
-                        let r = rd(t, set + 2 + 2 * j)?;
-                        if r != 0 {
-                            rule(set + r, &mut out)?;
-                        }
-                    }
-                }
-            }
-            (false, 3) => {
-                let n = rd(t, sub + 2)?;
-                records(sub + 6 + 2 * n, rd(t, sub + 4)?, &mut out)?;
-            }
-            (true, 3) => {
-                let back = rd(t, sub + 2)?;
-                let input = sub + 4 + 2 * back;
-                let ahead = input + 2 + 2 * rd(t, input)?;
-                let recs = ahead + 2 + 2 * rd(t, ahead)?;
-                records(recs + 2, rd(t, recs)?, &mut out)?;
-            }
-            _ => return Err(format!("has a contextual {} subtable of format {f}", self.name)),
-        }
-        Ok(out)
-    }
-}
-
-// Default shaper runs 2 GSUB stages (rvrn + required, then rest + required) and 1 GPOS stage.
-fn applications(layout: &Layout, gsub: bool, calls: &[Vec<usize>]) -> R<Vec<u64>> {
-    let n = calls.len();
-    let required = layout.required()?;
-    let (mut first, mut rest) = (vec![false; n], vec![false; n]);
-    for (fi, tag, ls) in layout.feature_versions()? {
-        let req = required.contains(&fi);
-        for l in ls {
-            if l < n {
-                if !gsub || &tag != b"rvrn" || req {
-                    rest[l] = true;
-                }
-                if gsub && (&tag == b"rvrn" || req) {
-                    first[l] = true;
-                }
-            }
-        }
-    }
-    let stages: Vec<u64> = (0..n).map(|l| first[l] as u64 + rest[l] as u64).collect();
-    let mut m = stages.clone();
-    for (caller, cs) in calls.iter().enumerate() {
-        for &c in cs {
-            if c < n && !calls[c].is_empty() {
-                return Err(format!("has a contextual lookup ({caller}) calling another ({c})"));
-            }
-            if c < n {
-                m[c] += stages[caller];
-            }
-        }
-    }
-    Ok(m)
-}
-
-// OpenType ValueRecord: 0x8000 is VariationIndex device format.
-fn value_at(t: &[u8], at: usize, f: usize, base: usize, dev: &dyn Fn(u16, u16) -> f64) -> R<[f64; 3]> {
-    let mut v = [0.0f64; 8];
-    let mut p = at;
-    for (k, x) in v.iter_mut().enumerate() {
-        if f & (1 << k) != 0 {
-            let w = rd(t, p)?;
-            *x = if k < 4 {
-                w as u16 as i16 as f64
-            } else if w == 0 {
-                0.0
-            } else {
-                let d = base + w;
-                if rd(t, d + 4)? == 0x8000 { dev(rd(t, d)? as u16, rd(t, d + 2)? as u16) } else { 0.0 }
-            };
-            p += 2;
-        }
-    }
-    Ok([v[2] + v[6], v[0] + v[4], v[1] + v[5]])
-}
-
-// HarfBuzz casts exact values to f32 before rounding, which can shift values past 2^24.
-pub(super) fn rounded(v: f64) -> [f64; 2] {
-    let c = v as f32 as f64;
-    [v.floor().min(c.floor()), v.ceil().max(c.ceil())]
-}
-
-fn value_len(f: usize) -> usize {
-    2 * (f & 0xff).count_ones() as usize
-}
-
-pub(super) struct Bound {
-    pub per_char: u64,
-    pub advance: [f64; 2],
-    pub dx: [f64; 2],
-    pub dy: [f64; 2],
-}
-
-const SCRIPTS: &[harfrust::Script] = &[harfrust::Script::LATIN, harfrust::Script::GREEK, harfrust::Script::CYRILLIC, harfrust::Script::COMMON, harfrust::Script::INHERITED];
-
-pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
-    let refusal = |why: String| format!("{why}, which lettering-max does not bound: name the texts to check as cases");
-    let font_says = |w: String| format!("font {key} {w}");
-    let refused = |w: String| refusal(font_says(w));
-    for t in [b"morx", b"mort", b"kerx", b"trak", b"kern"] {
-        if face.table(t).is_some() {
-            return Err(refused(format!("has a {} table", String::from_utf8_lossy(t))));
-        }
-    }
-    let mut class = HashMap::new();
-    if let Some(g) = face.table(b"GDEF") {
-        let v = (rd(g, 0).map_err(font_says)?, rd(g, 2).map_err(font_says)?);
-        if !matches!(v, (1, 0) | (1, 2) | (1, 3)) {
-            return Err(refused(format!("has a GDEF table of version {}.{}", v.0, v.1)));
-        }
-        let at = rd(g, 4).map_err(font_says)?;
-        if at != 0 {
-            class = classes(g, at).map_err(refused)?;
-        }
-    }
-    let is_mark = |g: u16| class.get(&g) == Some(&3);
-    let font = face.font;
-    for c in chars.chars().filter(|&c| c != '\n') {
-        let name = super::char_name(c as u32);
-        let Some(g) = face.glyph_index(c) else { return Err(format!("font {key} has no glyph for {name}")) };
-        if c.general_category_group() == GeneralCategoryGroup::Mark || is_mark(g) {
-            return Err(refusal(format!("{name} is a combining mark, placed on the letter before it")));
-        }
-        let sf = harfrust::ShaperFont::new(font);
-        let mut buf = harfrust::Buffer::new();
-        buf.push_str(&c.to_string());
-        buf.guess_segment_properties();
-        if let Some(sc) = buf.script()
-            && !SCRIPTS.contains(&sc)
-        {
-            return Err(refusal(format!("{name} is in a script with its own shaping rules")));
-        }
-        buf.set_direction(harfrust::Direction::LeftToRight);
-        harfrust::shape(&sf, &mut buf, harfrust::ShapeOptions::new()).map_err(|e| format!("font {key} cannot shape {name}: {e:?}"))?;
-        if buf.glyph_infos().len() > 1 {
-            return Err(refusal(format!("{name} sets as {} glyphs in font {key}", buf.glyph_infos().len())));
-        }
-    }
-    let mut per_char = 1u64;
-    if let Some(t) = face.table(b"GSUB") {
-        let layout = Layout::new(t, true).map_err(refused)?;
-        let lookups = layout.lookups().map_err(refused)?;
-        let mut calls = vec![Vec::new(); lookups.len()];
-        for (li, (kind, subs)) in lookups.iter().enumerate() {
-            if matches!(kind, 5 | 6) {
-                for &sub in subs {
-                    let f = rd(t, sub).map_err(refused)?;
-                    calls[li].extend(layout.calls(sub, f, *kind == 6).map_err(refused)?);
-                }
-            }
-        }
-        let m = applications(&layout, true, &calls).map_err(refused)?;
-        for (li, (kind, subs)) in lookups.iter().enumerate() {
-            let mut longest = 1u64;
-            for &sub in subs {
-                let f = rd(t, sub).map_err(refused)?;
-                let outs = |sub: usize| -> R<Vec<(u16, Vec<u16>)>> {
-                    let cov = coverage(t, sub + rd(t, sub + 2)?)?;
-                    let list = |at: usize| -> R<Vec<u16>> { (0..rd(t, at)?).map(|k| rd(t, at + 2 + 2 * k).map(|g| g as u16)).collect() };
-                    let mut out = Vec::new();
-                    for (g, i) in cov {
-                        let o = match (kind, f) {
-                            (1, 1) => vec![(g as i32 + rd(t, sub + 4)? as u16 as i16 as i32) as u16],
-                            (1, 2) => vec![rd(t, sub + 6 + 2 * i)? as u16],
-                            (2, 1) | (3, 1) => list(sub + rd(t, sub + 6 + 2 * i)?)?,
-                            (4, 1) => {
-                                let set = sub + rd(t, sub + 6 + 2 * i)?;
-                                (0..rd(t, set)?).map(|k| Ok(rd(t, set + rd(t, set + 2 + 2 * k)?)? as u16)).collect::<R<Vec<u16>>>()?
-                            }
-                            _ => unreachable!(),
-                        };
-                        out.push((g, o));
-                    }
-                    Ok(out)
-                };
-                let pairs = match (kind, f) {
-                    (1, 1) | (1, 2) | (2, 1) | (3, 1) | (4, 1) => outs(sub).map_err(refused)?,
-                    (5, 1..=3) | (6, 1..=3) => Vec::new(),
-                    (8, 1) => {
-                        let rev = || -> R<Vec<(u16, Vec<u16>)>> {
-                            let back = rd(t, sub + 4)?;
-                            let ahead = sub + 6 + 2 * back;
-                            let subs = ahead + 2 + 2 * rd(t, ahead)?;
-                            coverage(t, sub + rd(t, sub + 2)?)?.into_iter().map(|(g, i)| Ok((g, vec![rd(t, subs + 2 + 2 * i)? as u16]))).collect()
-                        };
-                        rev().map_err(refused)?
-                    }
-                    _ => return Err(refused(format!("has a GSUB lookup ({li}) of type {kind}, format {f}, not read here"))),
-                };
-                for (g, o) in pairs {
-                    if *kind == 2 {
-                        longest = longest.max(o.len() as u64);
-                    }
-                    if m[li] > 0
-                        && !is_mark(g)
-                        && let Some(x) = o.into_iter().find(|&x| is_mark(x))
-                    {
-                        return Err(refused(format!("substitutes glyph {x}, a mark, for glyph {g}")));
-                    }
-                }
-            }
-            for _ in 0..m[li].min(64) {
-                per_char = per_char.saturating_mul(longest);
-            }
-        }
-    }
-    let (mut advance, mut dx, mut dy) = ([0.0f64; 2], [0.0f64; 2], [0.0f64; 2]);
-    if let Some(t) = face.table(b"GPOS") {
-        let layout = Layout::new(t, false).map_err(refused)?;
-        let lookups = layout.lookups().map_err(refused)?;
-        let m = applications(&layout, false, &vec![Vec::new(); lookups.len()]).map_err(refused)?;
-        let store = face.var_store().map_err(refused)?;
-        let coords = face.coords();
-        let delta = |outer: u16, inner: u16| store.as_ref().map_or(0.0, |s| Face::delta(s, coords, outer, inner));
-        let below = |outer: u16, inner: u16| rounded(delta(outer, inner))[0];
-        let above = |outer: u16, inner: u16| rounded(delta(outer, inner))[1];
-        for (li, (kind, subs)) in lookups.iter().enumerate() {
-            let mut sides: [Vec<[f64; 3]>; 2] = [Vec::new(), Vec::new()];
-            for &sub in subs {
-                let f = rd(t, sub).map_err(refused)?;
-                let read = |dev: &dyn Fn(u16, u16) -> f64, sides: &mut [Vec<[f64; 3]>; 2]| -> R<()> {
-                    match (kind, f) {
-                        (1, 1) => sides[0].push(value_at(t, sub + 6, rd(t, sub + 4)?, sub, dev)?),
-                        (1, 2) => {
-                            let vf = rd(t, sub + 4)?;
-                            for i in 0..rd(t, sub + 6)? {
-                                sides[0].push(value_at(t, sub + 8 + i * value_len(vf), vf, sub, dev)?);
-                            }
-                        }
-                        (2, 1) => {
-                            let (f1, f2) = (rd(t, sub + 4)?, rd(t, sub + 6)?);
-                            let rec = 2 + value_len(f1) + value_len(f2);
-                            for k in 0..rd(t, sub + 8)? {
-                                let set = sub + rd(t, sub + 10 + 2 * k)?;
-                                for i in 0..rd(t, set)? {
-                                    let at = set + 2 + i * rec + 2;
-                                    sides[0].push(value_at(t, at, f1, set, dev)?);
-                                    sides[1].push(value_at(t, at + value_len(f1), f2, set, dev)?);
-                                }
-                            }
-                        }
-                        (2, 2) => {
-                            let (f1, f2) = (rd(t, sub + 4)?, rd(t, sub + 6)?);
-                            let rec = value_len(f1) + value_len(f2);
-                            for i in 0..rd(t, sub + 12)? * rd(t, sub + 14)? {
-                                let at = sub + 16 + i * rec;
-                                sides[0].push(value_at(t, at, f1, sub, dev)?);
-                                sides[1].push(value_at(t, at + value_len(f1), f2, sub, dev)?);
-                            }
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                };
-                match (kind, f) {
-                    (1, 1) | (1, 2) | (2, 1) | (2, 2) => {
-                        read(&below, &mut sides).map_err(refused)?;
-                        read(&above, &mut sides).map_err(refused)?;
-                    }
-                    (3, _) => return Err(refused("joins glyphs by cursive attachment".into())),
-                    (4, 1) | (5, 1) | (6, 1) => {
-                        let cov = coverage(t, sub + rd(t, sub + 2).map_err(refused)?).map_err(refused)?;
-                        if let Some((g, _)) = cov.into_iter().find(|&(g, _)| !is_mark(g)) {
-                            return Err(refused(format!("positions glyph {g} as a mark, though it is not one")));
-                        }
-                    }
-                    (7, _) | (8, _) => return Err(refused(format!("positions glyphs by context (GPOS lookup {li})"))),
-                    _ => return Err(refused(format!("has a GPOS lookup ({li}) of type {kind}, format {f}, not read here"))),
-                }
-            }
-            let times = m[li] as f64;
-            for side in sides {
-                for (k, r) in [&mut advance, &mut dx, &mut dy].into_iter().enumerate() {
-                    let lo = side.iter().map(|x| x[k]).fold(0.0f64, f64::min);
-                    let hi = side.iter().map(|x| x[k]).fold(0.0f64, f64::max);
-                    r[0] += times * lo;
-                    r[1] += times * hi;
-                }
-            }
-        }
-    }
-    Ok(Bound { per_char, advance, dx, dy })
 }

@@ -142,6 +142,7 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                     region: Region::Field(zero),
                     dofs: std::array::from_fn(|d| d == axis),
                     value: [zero; 3],
+                    moved: false,
                     film: None,
                     normal: false,
                     free: Vec::new(),
@@ -257,10 +258,11 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                 }
                 any_move |= moved.is_some();
                 let value = moved.map_or([zero; 3], |m| m.0);
+                let is_moved = value.iter().any(|&v| r.graph().as_const(v) != Some(0.0));
                 if rigid && free.is_empty() {
                     return Err(r.err_hint(fname, "(rigid) goes with pivot or slide: a fix without them holds its region rigidly already", Some(fix_usage.into())));
                 }
-                fixes.push(StudyFix { name: r.name(fname)?, region: Region::read(r, region)?, dofs, value, film: None, normal, free, rigid, boundary });
+                fixes.push(StudyFix { name: r.name(fname)?, region: Region::read(r, region)?, dofs, value, moved: is_moved, film: None, normal, free, rigid, boundary });
             }
             ("temperature", [fname, region, value]) => {
                 let v = r.field_of(value, Quantity::Temperature, "temperature")?;
@@ -379,6 +381,7 @@ fn thermal_fix(r: &mut Reader, fname: &Sexp, region: &Sexp, v: NodeId, film: Opt
         region: Region::read(r, region)?,
         dofs: [true, false, false],
         value: [v, zero, zero],
+        moved: false,
         film,
         boundary: crate::Boundary::Support,
         normal: false,

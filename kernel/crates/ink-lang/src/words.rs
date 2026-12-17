@@ -37,8 +37,34 @@ pub(super) const BUILTINS: &[(&str, Builtin)] = {
     ]
 };
 
+#[inline]
 pub(super) fn builtin(name: &str) -> Option<Builtin> {
-    BUILTINS.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
+    use Builtin::*;
+    Some(match name {
+        "+" => Variadic(BinOp::Add),
+        "*" => Variadic(BinOp::Mul),
+        "min" => Variadic(BinOp::Min),
+        "max" => Variadic(BinOp::Max),
+        "emax" => Variadic(BinOp::Emax),
+        "-" => Minus,
+        "/" => Bin(BinOp::Div),
+        "atan2" => Bin(BinOp::Atan2),
+        "pow" => Bin(BinOp::Pow),
+        "neg" => Un(UnOp::Neg),
+        "abs" => Un(UnOp::Abs),
+        "sqrt" => Un(UnOp::Sqrt),
+        "square" => Un(UnOp::Square),
+        "exp" => Un(UnOp::Exp),
+        "ln" => Un(UnOp::Ln),
+        "sin" => Un(UnOp::Sin),
+        "cos" => Un(UnOp::Cos),
+        "tan" => Un(UnOp::Tan),
+        "floor" => Un(UnOp::Floor),
+        "deg->rad" => Un(UnOp::Rad),
+        "rad->deg" => Un(UnOp::Deg),
+        "select" => Select,
+        _ => return None,
+    })
 }
 
 pub(super) const SPECIAL: &[&str] = &[
@@ -130,7 +156,7 @@ pub(super) const FORM_FUNCTIONS: &[&str] = &[
     "glyph-reach",
 ];
 pub(super) const COMPARISONS: &[&str] = &["<", "<=", ">", ">=", "=="];
-pub(super) const CONSTANTS: &[&str] = &["x", "y", "z", "t", "pi", "inf"];
+pub(super) const CONSTANTS: &[&str] = &["x", "y", "z", "t", "pi", "inf", "true", "false"];
 
 pub(super) fn has_point(v: &Value) -> bool {
     match v {
@@ -140,8 +166,82 @@ pub(super) fn has_point(v: &Value) -> bool {
     }
 }
 
+#[inline]
+pub(super) fn is_special(name: &str) -> bool {
+    matches!(
+        name,
+        "let"
+            | "vec"
+            | "unit"
+            | "sin-cos-deg"
+            | "nth"
+            | "data"
+            | "warp"
+            | "estimate-when"
+            | "shape-of"
+            | "lambda"
+            | "map"
+            | "reduce"
+            | "apply"
+            | "range"
+            | "len"
+            | "concat"
+            | "char-codes"
+            | "slice"
+            | "if"
+            | "read-json"
+            | "get"
+            | "at"
+            | "axes"
+            | "frame-of"
+            | "place"
+            | "fold"
+            | "flatten"
+            | "bounds"
+            | "tag"
+            | "real"
+            | "lipschitz"
+            | "corner-reach"
+            | "grid-bake"
+            | "import-stl"
+            | "redistance"
+            | "study-field"
+            | "diff"
+            | "material"
+            | "by-body"
+            | "attr"
+            | "attr-of"
+            | "met-by"
+            | "check"
+            | "offset-shape"
+            | "error"
+            | "profile-reach"
+            | "polygon"
+            | "revolve-z"
+            | "probe"
+            | "relation"
+            | "ranged"
+            | "font"
+            | "glyph-2d"
+            | "glyph-metrics"
+            | "glyph-run"
+            | "glyph-reach"
+    )
+}
+
+#[inline]
+pub(super) fn is_constant(name: &str) -> bool {
+    matches!(name, "x" | "y" | "z" | "t" | "pi" | "inf" | "true" | "false")
+}
+
+#[inline]
+pub(super) fn is_comparison(name: &str) -> bool {
+    matches!(name, "<" | "<=" | ">" | ">=" | "==")
+}
+
+#[inline]
 pub(super) fn is_reserved(name: &str) -> bool {
-    builtin(name).is_some() || SPECIAL.contains(&name) || CONSTANTS.contains(&name) || COMPARISONS.contains(&name)
+    builtin(name).is_some() || is_special(name) || is_constant(name) || is_comparison(name)
 }
 
 pub fn builtin_words() -> Vec<&'static str> {
@@ -213,9 +313,16 @@ pub fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Opt
     near(name, candidates).first().map(|c| format!("did you mean '{c}'?"))
 }
 
+/// The name `name` may mean, else `what` lists them: a dozen and how many, of a big design's thousands.
 pub fn choices<'a>(name: &str, what: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
-    let all = names.clone().collect::<Vec<_>>().join(", ");
-    closest(name, names).unwrap_or_else(|| format!("{what}: {}", if all.is_empty() { "none" } else { &all }))
+    closest(name, names.clone()).unwrap_or_else(|| {
+        let all: Vec<&str> = names.collect();
+        match all.len() {
+            0 => format!("{what}: none"),
+            1..=12 => format!("{what}: {}", all.join(", ")),
+            n => format!("{what}: {}, ... ({n} in all)", all[..10].join(", ")),
+        }
+    })
 }
 
 pub(super) fn near<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
@@ -226,14 +333,46 @@ pub(super) fn near<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) ->
         .filter(|(_, k)| k.abs_diff(n) <= most)
         .filter_map(|(c, k)| Some((edit_distance(name, c), c)).filter(|&(d, _)| d <= most && d < n.max(k)))
         .collect();
-    c.sort();
+    // A typo seldom changes the first letter: 'mn' is 'mm' before 'in'.
+    let first = |c: &str| c.chars().next() != name.chars().next();
+    c.sort_by_key(|&(d, c)| (d, first(c), c));
     c.into_iter().map(|(_, c)| c).collect()
 }
 
+/// The attribute ink reads that `key` is one typo from, when it is none of them: `materal` is `material`.
+pub(super) fn attr_typo(key: &str) -> Option<&'static str> {
+    const READ: &[&str] =
+        &["material", "material-note", "mass", "mass-params", "density", "tolerance", "spin-inertia", "color", "roughness", "metallic", "ratings", "no-rating", "spec", "derives"];
+    let n = key.chars().count();
+    (!READ.contains(&key)).then(|| READ.iter().copied().find(|r| r.len().abs_diff(n) <= 1 && edit_distance(key, r) == 1)).flatten()
+}
+
+pub(super) const BY_NAME: &str = "ink takes arguments by position, not by name (no :key or key=value)";
+
+/// How ink writes what a name `s` was meant to be: a keyword argument or a bracketed list.
+pub(super) fn misread_hint(s: &str) -> Option<&'static str> {
+    let keyword = s.strip_prefix(':').is_some_and(|k| k.starts_with(char::is_alphabetic))
+        || s.split_once('=').is_some_and(|(k, v)| k.starts_with(char::is_alphabetic) && !v.is_empty() && !k.ends_with(['<', '>', '!', '=']));
+    if keyword {
+        Some(BY_NAME)
+    } else if s.contains(['[', ']', '{', '}']) || (s.len() > 1 && s.ends_with(',')) {
+        Some("ink has no [ ] { } or commas: a list is (vec 1 2 3)")
+    } else {
+        None
+    }
+}
+
 pub(super) fn comment_hint(at: &Sexp) -> Option<String> {
-    let opens = |e: &Sexp| e.sym().is_some_and(|w| w.starts_with("//") || w.starts_with("/*"));
+    let opens = |e: &Sexp| e.sym().is_some_and(|w| w.starts_with("//") || w.starts_with("/*") || w.starts_with('#'));
     (opens(at) || at.list().is_some_and(|l| l.iter().any(opens))).then(|| "a comment runs from ';' to the line's end".to_string())
 }
+
+const DRIVE: &str = "a timing belt is one drive in its assembly, after the wheels it runs round: (drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (teeth 140) (tension 15lbf 0.95)); `ink spec --section Drives`";
+const CHAIN: &str = "a roller chain is one drive in its assembly, after the sprockets it runs round: (drive chain (chain ANSI-25) (sprocket motor-sprocket 16) (sprocket driven 32) (links 48) (tension 0N 0.98)); `ink spec --section Drives`";
+const CABLE: &str = "a cable or tendon is one drive in its assembly, after the wheels it runs round, in any planes: (drive tendon (cable 0.6 wire-rope-7x19) (anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8) (anchor link tip) (tension 20N 0.97)); `ink spec --section Drives`";
+
+const PATTERNS: &str =
+    "copies of a shape: (pattern-linear f n dx dy dz), (pattern-polar f n) about z; (for i (range n) ...) repeats forms; (bolt-pattern ...) places fasteners in an assembly";
 
 pub(super) const CAD_WORDS: &[(&str, &[&str], &str)] = &[
     ("list", &["vec"], "a list is (vec a b ...)"),
@@ -271,7 +410,25 @@ pub(super) const CAD_WORDS: &[(&str, &[&str], &str)] = &[
     ("intersection", &["max"], "an intersection is the max of its shapes: (max a b ...)"),
     ("or", &["max"], "a condition is 1 or 0: (max a b) is a or b, (min a b) a and b"),
     ("and", &["min"], "a condition is 1 or 0: (min a b) is a and b, (max a b) a or b"),
-    ("array", &["pattern-linear", "pattern-polar", "repeat-linear", "repeat-x"], ""),
+    ("array", &["pattern-linear", "pattern-polar", "repeat-linear", "repeat-x"], PATTERNS),
+    ("pattern", &["pattern-linear", "pattern-polar", "repeat-linear", "repeat-polar"], PATTERNS),
+    ("repeat", &["pattern-linear", "pattern-polar", "repeat-linear", "repeat-polar"], PATTERNS),
+    ("grid", &["pattern-linear", "repeat-x", "repeat-y"], "a grid is a pattern of a pattern: (pattern-linear (pattern-linear f nx dx 0 0) ny 0 dy 0)"),
+    ("belt", &["timing-belt", "belt-along"], DRIVE),
+    ("timing-belt-drive", &["timing-belt"], DRIVE),
+    ("belt-loop", &["timing-belt", "belt-loop-path"], DRIVE),
+    ("pulley-belt", &["timing-belt"], DRIVE),
+    ("chain", &["roller-chain-around", "roller-chain-path"], CHAIN),
+    ("roller-chain", &["roller-chain-around", "roller-chain-path"], CHAIN),
+    ("sprocket", &["roller-sprocket-2d"], CHAIN),
+    ("chain-loop", &["roller-chain-around"], CHAIN),
+    ("cable", &["cable-along", "cable-run"], CABLE),
+    ("tendon", &["cable-along", "cable-run"], CABLE),
+    ("wire-rope", &["wire-rope-7x19", "cable-along"], CABLE),
+    ("rope", &["wire-rope-7x19", "braided-rope", "rope-span"], CABLE),
+    ("sheave", &["cable-wheel", "cable-along"], CABLE),
+    ("capstan", &["cable-wheel", "cable-along"], CABLE),
+    ("bolt-circle", &["pattern-polar", "repeat-polar"], "holes on a circle: (pattern-polar (move hole r 0 0) n); fasteners in an assembly: (bolt-pattern ...)"),
     ("hollow", &["shell"], ""),
     ("thicken", &["shell", "offset-shape"], ""),
     ("offset", &["offset-shape"], "a shape grown by d is (offset-shape f d), shrunk for d < 0"),
@@ -321,4 +478,19 @@ pub(super) fn unknown_function_hint(name: &str, names: &[String], std_imported: 
         hint += " (std's: add (import \"std\"))";
     }
     Some(hint + " `ink std --section NAME` shows one.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_not_near_any_lists_a_dozen_not_thousands() {
+        let many: Vec<String> = (0..2492).map(|i| format!("p{i}")).collect();
+        let said = choices("depth", "Its params", many.iter().map(String::as_str));
+        assert_eq!(said, "Its params: p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, ... (2492 in all)");
+        assert_eq!(choices("depth", "Its params", ["w", "h"].into_iter()), "Its params: w, h");
+        assert_eq!(choices("widht", "Its params", ["width", "h"].into_iter()), "did you mean 'width'?");
+        assert_eq!(closest("mn", ["in", "mm"].into_iter()).unwrap(), "did you mean 'mm'?", "a typo keeps its first letter");
+    }
 }

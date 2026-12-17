@@ -1,44 +1,18 @@
 use super::*;
 use ink_core::interval::{self, I};
 
+mod cache;
+mod z_slab;
+
+use cache::{Snap, cached_stl_mesh, record_slab_grid};
+
 const SIGNED: &str = "the distance to the mesh's triangles, negative inside the solid they enclose (a point is inside when a line from it \
     to far away crosses the mesh an odd number of times: whichever way its facets face; where it crosses itself, overlaps cancel): the solid's \
     signed distance unless triangles overlap in one plane (as where touching bodies share a face: parity cancels them, the distance still counts \
     them); sampled in floating point, with no error bound: measured_error is the deviation measured";
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Snap {
-    origin: V3,
-    h: f64,
-    dims: [usize; 3],
-    values: Vec<f32>,
-    band: Option<(f64, Option<f64>)>,
-    measured: Option<(f64, usize)>,
-    note: Option<String>,
-    cut: Option<(V3, V3)>,
-    open: bool,
-}
-
-static KEPT: std::sync::Mutex<(usize, Vec<(u128, std::sync::Arc<Snap>)>)> = std::sync::Mutex::new((0, Vec::new()));
-const KEPT_BYTES: usize = 1 << 29;
-
-impl Snap {
-    fn kept(key: u128) -> Option<Snap> {
-        KEPT.lock().unwrap().1.iter().find(|k| k.0 == key).map(|k| (*k.1).clone())
-    }
-
-    fn keep(key: u128, s: &Snap) {
-        let mut kept = KEPT.lock().unwrap();
-        let bytes = 4 * s.values.len();
-        if kept.0 + bytes <= KEPT_BYTES && !kept.1.iter().any(|k| k.0 == key) {
-            kept.0 += bytes;
-            kept.1.push((key, std::sync::Arc::new(s.clone())));
-        }
-    }
-}
-
 struct LoadBounds {
-    tape: std::sync::Arc<Tape>,
+    tape: Arc<Tape>,
     found: Option<(V3, V3, f64)>,
 }
 
@@ -53,9 +27,6 @@ impl Doc {
     pub fn named_parts(&self, body: &str, shape: NodeId) -> Vec<u32> {
         use crate::graph::Node;
         let g = &self.g;
-        let ids: HashMap<&str, u32> = g.tag_names.iter().enumerate().map(|(t, n)| (n.as_str(), t as u32)).collect();
-        let own = ids.get(body).copied();
-        let bodies: HashSet<u32> = self.bodies.iter().filter_map(|b| ids.get(b.name.as_str()).copied()).collect();
         let mut named = Vec::new();
         let mut seen = HashSet::new();
         let mut stack = vec![shape];
@@ -65,10 +36,10 @@ impl Doc {
             }
             let node = &g.nodes[n as usize];
             if let Node::Tag(t, _) = *node
-                && Some(t) != own
+                && g.tag_names[t as usize] != body
             {
                 named.push(t);
-                if bodies.contains(&t) {
+                if self.body(&g.tag_names[t as usize]).is_some() {
                     continue;
                 }
             }
@@ -82,7 +53,18 @@ impl Doc {
 
     fn bounded_at_load(&mut self, e: &Sexp, name: &str, f: NodeId, ctx: &Ctx) -> R<LoadBounds> {
         use ink_kernel::stop::Limit;
-        let field = std::sync::Arc::new(Tape::new(&self.g, f));
+        let field = Arc::new(Tape::new(&self.g, f));
+        // Catalog parts often ask for the same profile hundreds of times. Use
+        // the complete region key, including parameter spans and the window.
+        let key = crate::cache::region_key(crate::code(), "load bounds", &[&field], ctx, self.domain(), |fp| {
+            let (strict, owned) = self.g.rules();
+            fp.word(f as u64).word(strict as u64).word(owned as u64);
+        })
+        .0;
+        if let Some(&(reach, found)) = key.as_ref().and_then(|k| self.load_boxes.get(k)) {
+            let c = self.clip(f, reach.lo, reach.hi);
+            return Ok(LoadBounds { tape: Arc::new(Tape::new(&self.g, c)), found });
+        }
         let reach = crate::reach::reach_with_limit(&field, self.domain(), ctx, Limit::NEVER);
         if !reach.whole {
             return Err(self.err_hint(
@@ -92,8 +74,11 @@ impl Doc {
             ));
         }
         let c = self.clip(f, reach.lo, reach.hi);
-        let tape = std::sync::Arc::new(Tape::new(&self.g, c));
+        let tape = Arc::new(Tape::new(&self.g, c));
         let found = crate::query::bounds_with_limit(&tape, ctx, reach.lo, reach.hi, Limit::NEVER).expect("unlimited bounds");
+        if let Some(key) = key {
+            self.load_boxes.insert(key, (reach, found));
+        }
         Ok(LoadBounds { tape, found })
     }
 
@@ -112,6 +97,17 @@ impl Doc {
             }
         }
         crate::cache::key(crate::code(), fp.value())
+    }
+
+    fn grid_layout(&self, e: &Sexp, lo: V3, hi: V3, h: f64, shift: f64) -> R<(f64, V3, [usize; 3], usize)> {
+        let pad = 3.0 * h;
+        let origin: V3 = std::array::from_fn(|a| lo[a] - pad - shift);
+        let dims: [usize; 3] = std::array::from_fn(|a| (((hi[a] + pad - origin[a]) / h).ceil() as usize + 1).max(2));
+        let total = dims[0] * dims[1] * dims[2];
+        if total > 64_000_000 {
+            return Err(self.err(e, format!("grid of {dims:?} points is too large. Increase (res ...)")));
+        }
+        Ok((pad, origin, dims, total))
     }
 
     fn sampled_grid(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
@@ -135,7 +131,7 @@ impl Doc {
         let step = |ext: f64| res.unwrap_or(ext / 128.0).max(ext * 1e-4);
         let at_form = format!("{}:{}", self.file, e.line);
         let mut inner: Vec<String> = Vec::new();
-        let mut from: Vec<std::sync::Arc<crate::grid::Source>> = Vec::new();
+        let mut from: Vec<Arc<crate::grid::Source>> = Vec::new();
         let (field, stl, what) = if name == "import-stl" {
             let SK::Str(rel) = &src.k else { return Err(self.err(src, "import-stl path must be a string")) };
             let path = self.dir().join(rel);
@@ -189,7 +185,10 @@ impl Doc {
                 component: None,
                 undecided: crate::inexact::undecided_from(&from),
             };
-            let data = std::sync::Arc::new(crate::grid::GridData::new(c.origin, c.h, c.dims, c.values).with_source(source));
+            let data = Arc::new(crate::grid::GridData::new(c.origin, c.h, c.dims, c.values).with_source(source));
+            if let Some((z0, z1)) = c.slab_z {
+                record_slab_grid(&data, z0, z1, c.h);
+            }
             if let Some(s) = data.source().filter(|_| !from.is_empty()) {
                 d.found_from.push((s.clone(), from.clone()));
             }
@@ -224,35 +223,61 @@ impl Doc {
             Ok(())
         };
         enum Src {
-            Field(std::sync::Arc<Tape>),
-            Mesh(crate::grid::MeshDistance),
-            Surface(crate::grid::MeshDistance, std::sync::Arc<Tape>),
+            Field(Arc<Tape>),
+            Mesh(Arc<crate::grid::MeshDistance>),
+            Surface(crate::grid::MeshDistance, Arc<Tape>),
         }
         let (source, lo, hi) = if let Some(f) = field {
             let LoadBounds { tape, found } = self.bounded_at_load(e, name, f, &ctx)?;
             let (lo, hi, _) = found.ok_or_else(|| self.err(e, format!("{name} of an empty field")))?;
             sized(self, lo, hi)?;
             if name == "grid-bake" {
-                (Src::Field(std::sync::Arc::new(Tape::new(&self.g, f))), lo, hi)
+                (Src::Field(Arc::new(Tape::new(&self.g, f))), lo, hi)
             } else {
-                let ext = crate::query::max_extent(lo, hi);
-                let hm = 0.5 * step(ext);
+                // Fast exact 2D-contour + closed-form z-extrusion path for z-slab redistance
+                // (e.g. std's opening-2d and its shifted second redistance).
+                if let Some(slab) = z_slab::detect(&self.g, f, &ctx) {
+                    let h = step(crate::query::max_extent(lo, hi));
+                    let (_, origin, dims, _) = self.grid_layout(e, lo, hi, h, 0.0)?;
+                    let tape_2d = Tape::new(&self.g, slab.field_2d);
+                    if let Some(values) = z_slab::redistance(&tape_2d, &ctx, lo, hi, origin, h, dims, &slab) {
+                        if ink_kernel::stop::reached() {
+                            return Err(self.stopped(e));
+                        }
+                        let snap = Snap {
+                            origin,
+                            h,
+                            dims,
+                            values,
+                            band: None,
+                            measured: None,
+                            note: Some(
+                                "the distance to a mesh of the field's surface (meshed at half the grid spacing), whose distance from that surface is not bounded: no error bound"
+                                    .into(),
+                            ),
+                            cut: None,
+                            open: false,
+                            slab_z: Some((slab.z0, slab.z1)),
+                        };
+                        crate::cache::computed();
+                        crate::cache::store("grids", key, &snap);
+                        Snap::keep(key, &snap);
+                        return Ok(finish(self, snap));
+                    }
+                    if ink_kernel::stop::reached() {
+                        return Err(self.stopped(e));
+                    }
+                }
+                let hm = 0.5 * step(crate::query::max_extent(lo, hi));
                 let m = crate::mesh::mesh_in_time(&tape, &ctx, lo, hi, hm).ok_or_else(|| self.stopped(e))?;
                 if m.tris.is_empty() {
                     return Err(self.err(e, "redistance: the field has no surface"));
                 }
-                let tris: Vec<[V3; 3]> = m.tris.iter().map(|t| t.map(|i| m.verts[i as usize])).collect();
-                (Src::Surface(crate::grid::MeshDistance::in_time(&tris).ok_or_else(|| self.stopped(e))?, tape), lo, hi)
+                let md = crate::grid::MeshDistance::from_indexed_unsigned_in_time(m.verts, &m.tris).ok_or_else(|| self.stopped(e))?;
+                (Src::Surface(md, tape), lo, hi)
             }
         } else {
-            let tris = crate::grid::read_stl(&stl).map_err(|m| self.err(src, m))?;
-            if tris.is_empty() {
-                return Err(self.err(src, "STL has no triangles"));
-            }
-            let md = crate::grid::MeshDistance::in_time(&tris).ok_or_else(|| self.stopped(e))?;
-            if md.triangles() == 0 {
-                return Err(self.err(src, format!("STL has no triangles of nonzero area ({} degenerate facet{})", tris.len(), if tris.len() == 1 { "" } else { "s" })));
-            }
+            let md = cached_stl_mesh(&stl).ok_or_else(|| self.stopped(e))?.map_err(|m| self.err(src, m))?;
             let (mut lo, mut hi) = md.bounds();
             if let Some((rlo, rhi)) = region {
                 lo = std::array::from_fn(|k| lo[k].max(rlo[k]));
@@ -264,76 +289,87 @@ impl Doc {
             sized(self, lo, hi)?;
             (Src::Mesh(md), lo, hi)
         };
-        let ext = crate::query::max_extent(lo, hi);
-        let h = step(ext);
-        let pad = 3.0 * h;
+        let h = step(crate::query::max_extent(lo, hi));
         // Offset mesh grids by an irrational-looking fraction of a step so lines miss edges and vertices at round coordinates.
         let shift = if matches!(source, Src::Mesh(_)) { 0.381_966_011_250_105_1 * h } else { 0.0 };
-        let origin: V3 = std::array::from_fn(|a| lo[a] - pad - shift);
-        let dims: [usize; 3] = std::array::from_fn(|a| (((hi[a] + pad - origin[a]) / h).ceil() as usize + 1).max(2));
-        let total = dims[0] * dims[1] * dims[2];
-        if total > 64_000_000 {
-            return Err(self.err(e, format!("grid of {dims:?} points is too large. Increase (res ...)")));
-        }
+        let (pad, origin, dims, total) = self.grid_layout(e, lo, hi, h, shift)?;
         let point = |n: usize| -> V3 {
             let [i, j, k] = crate::grid::ijk(n, dims);
             [origin[0] + h * i as f64, origin[1] + h * j as f64, origin[2] + h * k as f64]
         };
-        let pts: Vec<V3> = (0..total).map(point).collect();
         let mut unclear = 0;
-        let in_time = |each: &(dyn Fn(usize, &[V3]) -> Vec<f64> + Sync)| -> Option<Vec<f64>> {
-            let runs: Vec<Option<Vec<f64>>> = pts.par_chunks(4096).enumerate().map(|(k, c)| (!ink_kernel::stop::reached()).then(|| each(4096 * k, c))).collect();
-            runs.into_iter().collect::<Option<Vec<_>>>().map(|r| r.concat())
-        };
         let samples: Vec<f64> = match &source {
-            Src::Field(t) => in_time(&|_, c| {
-                let mut out = Vec::with_capacity(c.len());
-                crate::eval::eval_points(t, &ctx, c, &mut out);
-                out
-            }),
+            Src::Field(t) => {
+                let runs: Vec<Option<Vec<f64>>> = (0..total.div_ceil(4096))
+                    .into_par_iter()
+                    .map(|chunk| {
+                        if ink_kernel::stop::reached() {
+                            return None;
+                        }
+                        let start = chunk * 4096;
+                        let end = (start + 4096).min(total);
+                        let pts: Vec<V3> = (start..end).map(point).collect();
+                        let mut out = Vec::with_capacity(end - start);
+                        crate::eval::eval_points(t, &ctx, &pts, &mut out);
+                        Some(out)
+                    })
+                    .collect();
+                runs.into_iter().collect::<Option<Vec<_>>>().map(|r| r.concat())
+            }
             Src::Mesh(md) => {
                 let (v, u) = md.sample(origin, h, dims);
                 unclear = u;
                 Some(v)
             }
-            Src::Surface(md, t) => ink_kernel::octree::grid_inside(t, &ctx, origin, h, dims).and_then(|(inside, _)| {
-                in_time(&|at, c| {
-                    let mut last: Option<(V3, f64)> = None;
-                    c.iter()
-                        .zip(&inside[at..])
-                        .map(|(p, i)| {
-                            let reach = last.map_or(f64::INFINITY, |(q, d)| (d + ink_core::v3::norm(ink_core::v3::sub(*p, q))) * (1.0 + 1e-6) + 1e-9);
-                            let d = md.distance_within(*p, reach).abs();
-                            last = Some((*p, d));
-                            if *i { -d } else { d }
-                        })
-                        .collect()
-                })
-            }),
+            Src::Surface(md, t) => ink_kernel::octree::grid_inside(t, &ctx, origin, h, dims).and_then(|(inside, _)| md.sample_signed_by(origin, h, dims, &inside)),
         }
         .filter(|_| !ink_kernel::stop::reached())
         .ok_or_else(|| self.stopped(e))?;
         // Grids keep f32s: a finite sample past their range would become infinite.
-        if let Some(v) = samples.iter().find(|v| v.is_finite() && !(**v as f32).is_finite()) {
+        if samples.par_iter().any(|&v| v.is_finite() && !(v as f32).is_finite()) {
+            let v = samples.iter().find(|v| v.is_finite() && !(**v as f32).is_finite()).unwrap();
             return Err(self.err_hint(e, format!("{name}: a sample is {v:e}, past the range of the grid's numbers (about 3.4e38)"), Some("scale the field down".into())));
         }
-        let values: Vec<f32> = samples.into_iter().map(|v| v as f32).collect();
+        let values: Vec<f32> = samples.par_iter().map(|&v| v as f32).collect();
         let scale = (0..3).map(|a| origin[a].abs().max((origin[a] + h * (dims[a] - 1) as f64).abs())).fold(0.0, f64::max);
         let geometry_round = 1e-9 * (1.0 + scale);
         let cells: [usize; 3] = std::array::from_fn(|a| dims[a] - 1);
         let at = |i: usize, j: usize, k: usize| values[crate::grid::index([i, j, k], dims)] as f64;
-        let near: Vec<([usize; 3], V3, f64)> = (0..cells[0] * cells[1] * cells[2])
-            .into_par_iter()
-            .filter_map(|n| {
-                let [i, j, k] = crate::grid::ijk(n, cells);
-                let c: Vec<f64> = (0..8).map(|m| at(i + (m & 1), j + ((m >> 1) & 1), k + (m >> 2))).collect();
-                let reach = c.iter().fold(f64::INFINITY, |m, v| m.min(v.abs()));
-                (reach < 1.8 * h)
-                    .then(|| ([i, j, k], [origin[0] + h * (i as f64 + 0.5), origin[1] + h * (j as f64 + 0.5), origin[2] + h * (k as f64 + 0.5)], c.iter().sum::<f64>() / 8.0))
-            })
-            .collect();
-        let stride = near.len().div_ceil(250_000).max(1);
-        let probes: Vec<([usize; 3], V3, f64)> = near.into_iter().step_by(stride).collect();
+        let probes: Vec<([usize; 3], V3, f64)> = if matches!(&source, Src::Field(_) | Src::Mesh(_)) {
+            let (nx, layer, thresh) = (dims[0], dims[0] * dims[1], 1.8 * h);
+            let by_k: Vec<Vec<([usize; 3], V3, f64)>> = (0..cells[2])
+                .into_par_iter()
+                .map(|k| {
+                    let mut out = Vec::new();
+                    let (k0, k1, pz) = (k * layer, (k + 1) * layer, origin[2] + h * (k as f64 + 0.5));
+                    for j in 0..cells[1] {
+                        let (r00, r10, r01, r11, py) = (k0 + j * nx, k0 + (j + 1) * nx, k1 + j * nx, k1 + (j + 1) * nx, origin[1] + h * (j as f64 + 0.5));
+                        for i in 0..cells[0] {
+                            let c = [
+                                values[r00 + i] as f64,
+                                values[r00 + i + 1] as f64,
+                                values[r10 + i] as f64,
+                                values[r10 + i + 1] as f64,
+                                values[r01 + i] as f64,
+                                values[r01 + i + 1] as f64,
+                                values[r11 + i] as f64,
+                                values[r11 + i + 1] as f64,
+                            ];
+                            if c.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min) < thresh {
+                                let mean = c.iter().sum::<f64>() * 0.125;
+                                out.push(([i, j, k], [origin[0] + h * (i as f64 + 0.5), py, pz], mean));
+                            }
+                        }
+                    }
+                    out
+                })
+                .collect();
+            let near_len: usize = by_k.iter().map(Vec::len).sum();
+            let stride = near_len.div_ceil(250_000).max(1);
+            by_k.into_iter().flatten().step_by(stride).collect()
+        } else {
+            Vec::new()
+        };
         let deviation = |truth: &(dyn Fn([usize; 3], V3) -> Option<f64> + Sync)| -> Option<(f64, usize)> {
             let (m, k) = probes
                 .par_iter()
@@ -343,8 +379,7 @@ impl Doc {
             (k > 0).then_some((m, k))
         };
         let interpolant = |p: V3| -> f64 {
-            let mut idx = [0usize; 3];
-            let mut t = [0.0; 3];
+            let (mut idx, mut t) = ([0usize; 3], [0.0; 3]);
             for a in 0..3 {
                 let u = ((p[a] - origin[a]) / h).clamp(0.0, (dims[a] - 1) as f64);
                 idx[a] = (u.floor() as usize).min(dims[a] - 2);
@@ -386,7 +421,7 @@ impl Doc {
                     let (rlo, rhi) = region.unwrap();
                     (std::array::from_fn(|k| rlo[k].max(lo[k] - 0.5 * pad)), std::array::from_fn(|k| rhi[k].min(hi[k] + 0.5 * pad)))
                 });
-                let measured = deviation(&|_, p| Some(md.signed(p))).map(|(m, k)| {
+                let measured = md.probe_max_deviation(&probes).map(|(m, k)| {
                     let (s, j) = on_mesh(md);
                     (m.max(s), k + j)
                 });
@@ -398,15 +433,16 @@ impl Doc {
                 let g = crate::eval::eval_interval_grad(t, &ctx, gb);
                 let l = interval::lipschitz(&g);
                 let band = l.is_finite().then(|| {
-                    let round = pts
-                        .par_iter()
-                        .zip(&values)
-                        .map(|(p, v)| {
+                    let round = (0..total)
+                        .into_par_iter()
+                        .map(|n| {
                             if ink_kernel::stop::reached() {
                                 return 0.0;
                             }
+                            let p = point(n);
+                            let v = values[n] as f64;
                             let r = crate::eval::eval_interval(t, &ctx, p.map(I::point), None);
-                            (*v as f64 - r.lo).abs().max((r.hi - *v as f64).abs())
+                            (v - r.lo).abs().max((r.hi - v).abs())
                         })
                         .reduce(|| 0.0, f64::max);
                     let place = interval::mul_up(l, geometry_round);
@@ -429,7 +465,7 @@ impl Doc {
             return Err(self.stopped(e));
         }
         let open = matches!(&source, Src::Mesh(md) if md.odd_edges() > 0);
-        let snap = Snap { origin, h, dims, values, band, measured, note, cut, open };
+        let snap = Snap { origin, h, dims, values, band, measured, note, cut, open, slab_z: None };
         crate::cache::computed();
         crate::cache::store("grids", key, &snap);
         Snap::keep(key, &snap);
@@ -535,5 +571,45 @@ impl Doc {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_slab_redistance_matches_exact_box_and_opening() {
+        let src = r#"
+            (import "std")
+            (def rect (polygon (vec (vec -10 -6) (vec 10 -6) (vec 10 6) (vec -10 6))))
+            (def slab (redistance (max rect (- (abs z) 4)) (res 0.5)))
+            (def opened (opening-2d rect 2.0 0.25))
+            (body b1 (shape slab))
+            (body b2 (shape (extrude-z opened 0 2)))
+        "#;
+        static CORE: crate::Registry = crate::Registry::new(&[]);
+        let doc = Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.load_ctx();
+        let b1 = doc.bodies.iter().find(|b| b.name == "b1").unwrap().shape;
+        let t1 = Tape::new(&doc.g, b1);
+        for (p, want, tol) in [
+            ([0.0, 0.0, 0.0], -4.0, 0.25),
+            ([0.0, 0.0, 2.0], -2.0, 0.02),
+            ([8.0, 0.0, 0.0], -2.0, 0.02),
+            ([11.0, 0.0, 0.0], 1.0, 0.02),
+            ([0.0, 0.0, 5.0], 1.0, 0.02),
+            ([11.0, 7.0, 5.0], 3.0f64.sqrt(), 0.03),
+        ] {
+            let got = crate::eval::eval_point(&t1, &ctx, p);
+            assert!((got - want).abs() < tol, "slab at {p:?}: got {got}, want {want}");
+        }
+        let b2 = doc.bodies.iter().find(|b| b.name == "b2").unwrap().shape;
+        let t2 = Tape::new(&doc.g, b2);
+        // Rounded rect with r=2: corner at (10, 6) has fillet center (8, 4) of radius 2 -> corner diag distance from (10,6) is 2*(sqrt(2)-1) ~ 0.828
+        let corner_d = crate::eval::eval_point(&t2, &ctx, [10.0, 6.0, 1.0]);
+        assert!((corner_d - (2.0 * (2.0f64.sqrt() - 1.0))).abs() < 0.15, "opened corner at (10,6,1): got {corner_d}");
+        assert!(crate::eval::eval_point(&t2, &ctx, [9.9, 0.0, 1.0]) < 0.0);
+        assert!(crate::eval::eval_point(&t2, &ctx, [10.1, 0.0, 1.0]) > 0.0);
     }
 }

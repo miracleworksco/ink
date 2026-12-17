@@ -22,12 +22,14 @@ pub(super) struct Rigid {
 
 /// Loads driving a free rigid motion have no static solution and are refused; balanced loads leave it
 /// held at rest by a term in it alone (the stiffness does not see a rigid motion).
-pub(super) fn rigid(model: &Model, sys: &mut System, f: &[f64], parent: &mut [u32]) -> Result<(Rigid, Vec<String>), SolveError> {
+pub(super) fn rigid(model: &Model, sys: &mut System, f: &[f64], parent: &mut [u32], hold_motions: bool) -> Result<(Rigid, Vec<String>), SolveError> {
     anchored(model, sys)?;
     let pieces = rigid_pieces(model, parent);
     let support_terms = sys.lowrank.len();
     let (holds, warnings, rotations) = mechanisms(model, &pieces, sys, &model.holds.clamps, f, &[])?;
-    sys.hold(&holds);
+    if hold_motions {
+        sys.hold(&holds);
+    }
     Ok((Rigid { pieces, holds, rotations, support_terms }, warnings))
 }
 

@@ -62,9 +62,12 @@ impl Names {
 
 impl Tape {
     pub fn fingerprint(&self, fp: &mut Fingerprint, names: &Names) {
-        // Every field destructured: one added must be hashed too. `jumps`, `joins`,
-        // `promises`, `axes`, `levels`, `apart` and `remainders` derive from `ssa`;
-        // `pmask`, `pread` and `plist` enter as what they decide.
+        // Every field destructured: one added must be hashed too. `joins`,
+        // `promises`, `axes`, `levels`, `work`, `spatial_minmax` and `abs` are
+        // private/internal and derive from `ssa`; `seams` is an evaluation cache
+        // omitted from the fingerprint; `jumps`, `apart`, and `remainders` are
+        // public so they are hashed explicitly; `pmask`, `pread`, and `plist`
+        // enter as what they decide.
         let Tape {
             ssa,
             code,
@@ -77,17 +80,28 @@ impl Tape {
             plist: _,
             slopes,
             forms,
-            jumps: _,
+            jumps,
+            abs: _,
             joins: _,
             promises: _,
             axes: _,
             levels: _,
+            meets: _,
             seams: _,
-            apart: _,
-            remainders: _,
+            apart,
+            remainders,
+            unit_remainders: _,
+            opposites: _,
+            rotations: _,
             work: _,
             spatial_minmax: _,
+            outputs,
         } = self;
+        // A tape of one adds nothing: its keys stay as they were.
+        if !outputs.is_empty() {
+            fp.word(14).word(outputs.len() as u64);
+            outputs.iter().for_each(|&o| _ = fp.word(o as u64));
+        }
         for list in [ssa, code] {
             fp.word(list.len() as u64);
             for &Ins { op, out, a, b, c } in list {
@@ -129,6 +143,12 @@ impl Tape {
         slopes.iter().for_each(|s| _ = fp.word(*s as u64));
         fp.word(forms.len() as u64);
         forms.iter().for_each(|f| f.fingerprint(fp, names));
+        fp.word(jumps.len() as u64);
+        jumps.iter().for_each(|&j| _ = fp.word(j as u64));
+        fp.word(apart.len() as u64);
+        apart.iter().for_each(|&(a, b, s)| _ = fp.word(a as u64).word(b as u64).word(u64::from(s)));
+        fp.word(remainders.len() as u64);
+        remainders.iter().for_each(|&(a, b)| _ = fp.word(a as u64).word(b as u64));
     }
 
     pub fn op_words(op: Op) -> (u64, u64) {
@@ -163,7 +183,7 @@ impl Tape {
     pub fn content(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
-        let Tape { ssa, grids, opaque, fixed, pmask, pread, plist, slopes, forms, .. } = self;
+        let Tape { ssa, grids, opaque, fixed, pmask, pread, plist, slopes, forms, outputs, .. } = self;
         h.write_usize(ssa.len());
         for &Ins { op, out: _, a, b, c } in ssa {
             let (k, v) = Tape::op_words(op);
@@ -171,14 +191,15 @@ impl Tape {
         }
         grids.iter().for_each(|g| h.write_usize(std::sync::Arc::as_ptr(g) as usize));
         forms.iter().for_each(|f| h.write_usize(std::sync::Arc::as_ptr(f) as usize));
-        (opaque, fixed, pmask, pread, plist, slopes).hash(&mut h);
+        (opaque, fixed, pmask, pread, plist, slopes, outputs).hash(&mut h);
         h.finish()
     }
 
     pub fn same(&self, other: &Tape) -> bool {
         // Every field destructured: one added must be compared too. `code`, `nslots`,
-        // `jumps`, `apart`, `remainders` and what is derived when first read follow from
-        // `ssa`.
+        // `jumps`, `apart`, `remainders`, `abs`, `work`, `spatial_minmax` and the lazy
+        // structural tables (`joins`, `promises`, `axes`, `levels`) follow from `ssa`;
+        // `seams` is an evaluation cache omitted from equality.
         let Tape {
             ssa,
             code: _,
@@ -192,15 +213,21 @@ impl Tape {
             slopes,
             forms,
             jumps: _,
+            abs: _,
             joins: _,
             promises: _,
             axes: _,
             levels: _,
+            meets: _,
             seams: _,
             apart: _,
             remainders: _,
+            unit_remainders: _,
+            opposites: _,
+            rotations: _,
             work: _,
             spatial_minmax: _,
+            outputs,
         } = self;
         let ins = |i: &Ins| (Tape::op_words(i.op), i.out, i.a, i.b, i.c);
         fn arcs<T>(a: &[std::sync::Arc<T>], b: &[std::sync::Arc<T>]) -> bool {
@@ -210,6 +237,6 @@ impl Tape {
             && ssa.iter().zip(&other.ssa).all(|(x, y)| ins(x) == ins(y))
             && arcs(grids, &other.grids)
             && arcs(forms, &other.forms)
-            && (opaque, fixed, pmask, pread, plist, slopes) == (&other.opaque, &other.fixed, &other.pmask, &other.pread, &other.plist, &other.slopes)
+            && (opaque, fixed, pmask, pread, plist, slopes, outputs) == (&other.opaque, &other.fixed, &other.pmask, &other.pread, &other.plist, &other.slopes, &other.outputs)
     }
 }

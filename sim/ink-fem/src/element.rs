@@ -137,16 +137,21 @@ const MU: [f64; 3] = [2.0, 0.0, 2.0 / 3.0];
 
 pub(crate) fn combine(basis: &[Vec<f64>], m: &[f64; 27], scale: f64) -> Vec<f64> {
     let mut out = vec![0.0; basis[0].len()];
+    combine_into(basis, m, scale, &mut out, 0..basis[0].len());
+    out
+}
+
+/// `combine`'s entries in `range`, added to `out`'s.
+fn combine_into(basis: &[Vec<f64>], m: &[f64; 27], scale: f64, out: &mut [f64], range: std::ops::Range<usize>) {
     for (k, c) in basis.iter().enumerate() {
         if m[k] == 0.0 {
             continue;
         }
         let w = m[k] * scale;
-        for (o, x) in out.iter_mut().zip(c) {
+        for (o, x) in out[range.clone()].iter_mut().zip(&c[range.clone()]) {
             *o += w * x;
         }
     }
-    out
 }
 
 /// Wilson's incompatible modes with Taylor's correction (each mode's mean over the material removed, so
@@ -193,7 +198,27 @@ impl ElementBasis {
         self.extended_d(&d_matrix(nu), self.combined(Physics::Elastic { nu }, m), m)
     }
 
-    fn extended_d(&self, d: &[[f64; 6]; 6], mut kk: Vec<f64>, m: &[f64; 27]) -> Option<(Vec<f64>, Vec<f64>)> {
+    /// `extended`'s rows of the incompatible modes (24..33), to the bit, the rest 0: all a strain or
+    /// traction reads, at a third of the work.
+    fn extended_modes(&self, nu: f64, m: &[f64; 27]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let (lam, mu) = lame(nu);
+        let rows = 24 * 33..33 * 33;
+        let mut kk = vec![0.0; 33 * 33];
+        combine_into(&self.parts[0], m, lam, &mut kk, rows.clone());
+        let mut part = vec![0.0; 33 * 33];
+        combine_into(&self.parts[1], m, mu, &mut part, rows.clone());
+        for e in rows {
+            kk[e] += part[e];
+        }
+        self.corrected(&d_matrix(nu), kk, m, false)
+    }
+
+    fn extended_d(&self, d: &[[f64; 6]; 6], kk: Vec<f64>, m: &[f64; 27]) -> Option<(Vec<f64>, Vec<f64>)> {
+        self.corrected(d, kk, m, true)
+    }
+
+    /// Taylor's correction of `kk`'s modes' rows, and their columns too where `mirror`.
+    fn corrected(&self, d: &[[f64; 6]; 6], mut kk: Vec<f64>, m: &[f64; 27], mirror: bool) -> Option<(Vec<f64>, Vec<f64>)> {
         let gb = self.g.as_ref()?;
         let gm = combine(gb, m, 1.0);
         let vol = gm[198];
@@ -205,7 +230,7 @@ impl ElementBasis {
                 for j in 0..33 {
                     let c: f64 = (0..6).map(|r| dg[r] * g(r, j)).sum::<f64>() / vol;
                     kk[i * 33 + j] -= c;
-                    if j < 24 {
+                    if mirror && j < 24 {
                         kk[j * 33 + i] -= c;
                     }
                 }
@@ -219,7 +244,7 @@ impl ElementBasis {
         if m[0] < 8.0 * MIN_FRACTION {
             return Some(xis.iter().map(|&xi| b_matrix(xi).map(|row| row.iter().zip(ue).map(|(b, u)| b * u).sum::<f64>() * 2.0 / h)).collect());
         }
-        Self::strains_ext(self.extended(nu, m)?, ue, xis, h)
+        Self::strains_ext(self.extended_modes(nu, m)?, ue, xis, h)
     }
 
     fn strains_ext((kk, gm): (Vec<f64>, Vec<f64>), ue: &[f64; 24], xis: &[V3], h: f64) -> Option<Vec<[f64; 6]>> {
@@ -317,7 +342,7 @@ pub(crate) fn traction<'a>(basis: &'a ElementBasis, p: Physics, m: &[f64; 27], c
         Physics::Elastic { nu } => {
             let (strain, d) = match lam {
                 Some(l) => (ElementBasis::strain_operator(laminate_extended(l, &m.map(|v| v / coef)).expect("an elastic basis"), modes), l.effective6()),
-                None => (ElementBasis::strain_operator(basis.extended(nu, m).expect("an elastic basis"), modes), d_matrix(nu).map(|r| r.map(|v| v * coef))),
+                None => (ElementBasis::strain_operator(basis.extended_modes(nu, m).expect("an elastic basis"), modes), d_matrix(nu).map(|r| r.map(|v| v * coef))),
             };
             Box::new(move |xi: V3, n: V3| {
                 let b = strain(xi);
@@ -420,18 +445,6 @@ pub(crate) fn full_moments() -> [f64; 27] {
     std::array::from_fn(|k| MU[k % 3] * MU[(k / 3) % 3] * MU[k / 9])
 }
 
-pub(crate) fn moved_moments(m: &[f64; 27], d: V3) -> [f64; 27] {
-    // (x + d)^a = sum over i of C(a, i) d^(a - i) x^i
-    let term = |a: usize, i: usize, d: f64| [[1.0, 0.0, 0.0], [d, 1.0, 0.0], [d * d, 2.0 * d, 1.0]][a][i];
-    std::array::from_fn(|k| {
-        let (a, b, c) = (k % 3, k / 3 % 3, k / 9);
-        (0..=a)
-            .flat_map(|i| (0..=b).flat_map(move |j| (0..=c).map(move |l| (i, j, l))))
-            .map(|(i, j, l)| term(a, i, d[0]) * term(b, j, d[1]) * term(c, l, d[2]) * m[i + 3 * j + 9 * l])
-            .sum()
-    })
-}
-
 pub(crate) fn sample_xi(k: usize) -> Vec<V3> {
     let t = |j: usize| -1.0 + (2 * j + 1) as f64 / k as f64;
     let mut out = Vec::with_capacity(k * k * k);
@@ -468,13 +481,72 @@ pub(crate) fn small_turn(ue: &[f64; 24], h: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn a_materials_moments_move_with_its_coordinates() {
-        let side = |lo: f64, hi: f64, a: usize| (hi.powi(a as i32 + 1) - lo.powi(a as i32 + 1)) / (a as f64 + 1.0);
-        let moved = super::moved_moments(&super::full_moments(), [4.0, 0.0, -2.0]);
-        for k in 0..27 {
-            let want = side(3.0, 5.0, k % 3) * side(-1.0, 1.0, k / 3 % 3) * side(-3.0, -1.0, k / 9);
-            assert!((moved[k] - want).abs() < 1e-12 * want.abs().max(1.0), "moment {k}: {} for {want}", moved[k]);
+    fn the_modes_rows_alone_are_the_full_matrixs_to_the_bit() {
+        let basis = element_basis(Physics::Elastic { nu: 0.3 });
+        // A full cell, and cut cells' moments: the full cell's scaled down and skewed by a pseudo-random field.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let full = full_moments();
+        // A cell cut obliquely, x + 0.5 y - 0.3 z < c: its moments (first ones too) by midpoint quadrature.
+        let cut = |c: f64| -> [f64; 27] {
+            let n = 24;
+            let t = |j: usize| -1.0 + (2 * j + 1) as f64 / n as f64;
+            let mut m = [0.0; 27];
+            for (i, j, l) in (0..n * n * n).map(|q| (q % n, (q / n) % n, q / (n * n))) {
+                let p = [t(i), t(j), t(l)];
+                if p[0] + 0.5 * p[1] - 0.3 * p[2] < c {
+                    for k in 0..27 {
+                        m[k] += p[0].powi((k % 3) as i32) * p[1].powi(((k / 3) % 3) as i32) * p[2].powi((k / 9) as i32) * 8.0 / (n * n * n) as f64;
+                    }
+                }
+            }
+            m
+        };
+        let oblique = [cut(-0.9), cut(0.2)];
+        assert!(oblique[0][1].abs() > 1e-3 && oblique[0][0] < 1.0);
+        for case in 0..10 {
+            let m: [f64; 27] = std::array::from_fn(|k| match case {
+                0 => full[k],
+                8 | 9 => oblique[case - 8][k],
+                _ => full[k] * (0.05 + next()) * if k % 5 == 3 { 0.0 } else { 1.0 },
+            });
+            for nu in [0.0, 0.33, 0.45] {
+                let (all, g_all) = basis.extended(nu, &m).unwrap();
+                let (rows, g_rows) = basis.extended_modes(nu, &m).unwrap();
+                assert_eq!(g_all, g_rows);
+                for e in 24 * 33..33 * 33 {
+                    assert_eq!(all[e].to_bits(), rows[e].to_bits(), "case {case}, nu {nu}, entry {e}");
+                }
+                let ue: [f64; 24] = std::array::from_fn(|_| next() - 0.5);
+                let xis = [[0.0; 3], [0.3, -0.7, 1.0], [-1.0, 1.0, 0.5]];
+                let a = ElementBasis::strains_ext((all, g_all), &ue, &xis, 0.4).unwrap();
+                let b = basis.strains(nu, &m, &ue, &xis, 0.4).unwrap();
+                assert_eq!(a.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
+                // Tractions read the strain operator: the same from either.
+                let (all, rows) =
+                    (ElementBasis::strain_operator(basis.extended(nu, &m).unwrap(), true), ElementBasis::strain_operator(basis.extended_modes(nu, &m).unwrap(), true));
+                for xi in xis {
+                    assert_eq!(all(xi).as_flattened().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), rows(xi).as_flattened().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                }
+                let n = [0.6, -0.48, 0.64];
+                let ms = m.map(|v| v * 1000.0);
+                let t = traction(basis, Physics::Elastic { nu }, &ms, 1000.0, 0.4, None);
+                let (via, direct) = (t([0.2, -0.5, 0.9], n), ElementBasis::strain_operator(basis.extended(nu, &ms).unwrap(), ms[0] >= MIN_FRACTION * 8.0 * 1000.0));
+                let d = d_matrix(nu);
+                let b = direct([0.2, -0.5, 0.9]);
+                for c in 0..24 {
+                    let s: [f64; 6] = std::array::from_fn(|r| 2.0 / 0.4 * (0..6).map(|k| d[r][k] * 1000.0 * b[k][c]).sum::<f64>());
+                    assert_eq!(via[c].to_bits(), (s[0] * n[0] + s[3] * n[1] + s[5] * n[2]).to_bits(), "case {case}, column {c}");
+                }
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 //! constant matrices weighted by the moments of (coef * inside) xi^a eta^b zeta^c.
 
 mod buckle;
+mod cached;
 mod cells;
 mod creases;
 mod eigen;
@@ -14,6 +15,7 @@ mod memory;
 mod multigrid;
 mod numerics;
 mod occupancy;
+mod packed;
 mod report;
 mod slivers;
 mod solution;
@@ -21,21 +23,26 @@ mod solve;
 mod surface;
 mod system;
 mod transient;
+mod uncounted;
 
 use ink_core::{V3, eval, graph, interval, tape, v3};
 use ink_kernel::{cache, mesh, octree, query};
 
+pub use crate::cached::{set_up_cached, solve_cached_at, solve_cached_checked, solved_report};
 pub use crate::cells::{VOID_SHARE, variation_resolved};
 pub use crate::creases::{Corners, surface_radius};
 use crate::eval::{Ctx, eval_interval};
 use crate::occupancy::tangent_offsets;
 pub use crate::report::{
-    Actor, Buckle, Footprint, HeldIssue, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, cells_of, glued_warning, interface_shared_what, interface_stepped_what,
-    material_left_warning, material_left_what, spread_of, thin_left_warning,
+    Actor, Buckle, Footprint, HeldIssue, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, cells_of, interface_shared_what, interface_stepped_what, material_left_warning,
+    material_left_what, parting_cell, sig_down, spread_of, thin_left_warning,
 };
-pub use crate::solution::{Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, RESOLVED_RADIUS_CELLS, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, von_mises};
+pub use crate::solution::{
+    Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, RESOLVED_RADIUS_CELLS, RHS_SOURCE_MULTI, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, merge_rhs_source,
+    von_mises, von_mises_bounds,
+};
 pub use crate::solve::{Assembly, SolveError, buckled_warning, crease_margin, set_up, solve, solve_checked, solve_redesigned};
-use crate::surface::{Facet, facet_samples, region_share};
+use crate::surface::{Facet, region_share};
 use crate::tape::Tape;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -145,15 +152,20 @@ impl RegionSel {
                 self.holds_on_surface(ctx, &pts, h).into_iter().zip(pts).map(|(b, p)| (f64::from(b), p)).collect()
             }
             RegionSel::Field(t) => {
+                const W: [[f64; 3]; 4] =
+                    [[4.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 4.0 / 6.0], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]];
                 let tie = 1e-9 * h;
-                let flat = facet_samples(facets);
                 facets
                     .par_iter()
                     .enumerate()
                     .map(|(i, f)| {
                         // Corners moved by the affine fit through the three outer samples (inverse barycentric
                         // weights 2 I - J / 3); the centre sample's misfit is the slack.
-                        let off: [f64; 4] = std::array::from_fn(|k| v3::dot(v3::sub(samples[4 * i + k], flat[4 * i + k]), f.normal));
+                        let off: [f64; 4] = std::array::from_fn(|k| {
+                            let w = W[k];
+                            let flat: V3 = std::array::from_fn(|a| w[0] * f.corners[0][a] + w[1] * f.corners[1][a] + w[2] * f.corners[2][a]);
+                            v3::dot(v3::sub(samples[4 * i + k], flat), f.normal)
+                        });
                         let mean = (off[0] + off[1] + off[2]) / 3.0;
                         let corner: [V3; 3] = std::array::from_fn(|k| v3::add(f.corners[k], v3::scale(f.normal, 2.0 * off[k] - mean)));
                         let slack = (off[3] - mean).abs() + tie;
@@ -475,127 +487,6 @@ impl SetupRef<'_> {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Cached {
-    tol: f64,
-    solution: Solution,
-}
-
-/// None on a looser tol or out-of-range ordinals: a clean cache miss.
-fn cached_solution(cached: Cached, setup: &Setup, key: u128) -> Option<Solution> {
-    let Cached { tol, mut solution } = cached;
-    if tol > setup.tol || !solution.report.valid_for(setup) || solution.report.reactions.len() != setup.fixes.len() {
-        return None;
-    }
-    (solution.report.cached, solution.key) = (true, Some(key));
-    solution.report.name_from(setup);
-    Some(solution)
-}
-
-fn cached_landing(mut landing: Landing, setup: &Setup) -> Option<Landing> {
-    if !landing.report.valid_for(setup) || !landing.report.reactions.is_empty() {
-        return None;
-    }
-    landing.report.cached = true;
-    landing.report.name_from(setup);
-    Some(landing)
-}
-
-/// Solve, cached on disk by `Setup::key`. A failed solve is not stored (a looser tol might reach it);
-/// its setup is stored as `set_up_cached` would, failed or not, where none is yet.
-pub fn solve_cached_checked<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Solution, SolveError> {
-    solve_cached_at(s, ctx).map(|(sol, _)| sol)
-}
-
-/// `solve_cached_checked` with the tolerance the solve was made to: the setup's, or a tighter stored
-/// solve's that served it.
-pub fn solve_cached_at<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<(Solution, f64), SolveError> {
-    let s = s.into();
-    let setup = s.setup;
-    let key = s.key(ctx);
-    let at = key.as_ref().map_or(ctx, |(_, at)| at);
-    if let Some((k, _)) = key
-        && let Some(cached) = cache::load::<Cached>("studies", k)
-    {
-        let tol = cached.tol;
-        if let Some(mut sol) = cached_solution(cached, setup, k) {
-            // Its report pruned from the cache apart from it, or unreadable, or another solve's: store it
-            // again (reading it keeps it fresh).
-            if sol.report.settled() && cache::load::<SolvedReport>(REPORTS, k).is_none_or(|r| r.tol != tol) {
-                cache::store(REPORTS, k, &SolvedReport { tol, report: sol.report.clone() });
-            }
-            // Corners are not stored: attach them as the solve did.
-            crate::solve::own_corners(&mut sol, setup, at);
-            cache::served();
-            return Ok((sol, tol));
-        }
-    }
-    let mut sol = match set_up_key(s, ctx).filter(|&(k, _)| cache::enabled() && cache::load::<serde::de::IgnoredAny>("setups", k).is_none()) {
-        Some((k, _)) => crate::solve::solve_keeping(s, at, &mut |landing| cache::store_if_absent("setups", k, &landing))?,
-        None => solve_checked(s, at)?,
-    };
-    sol.key = key.as_ref().map(|(k, _)| *k);
-    cache::computed();
-    if let Some((k, _)) = key
-        && sol.report.failure.is_none()
-    {
-        cache::store("studies", k, &Cached { tol: setup.tol, solution: sol.clone() });
-        if sol.report.settled() {
-            cache::store(REPORTS, k, &SolvedReport { tol: setup.tol, report: sol.report.clone() });
-        }
-    }
-    Ok((sol, setup.tol))
-}
-
-/// Each stored solve's report (its reactions with it) apart from its fields, by the same key: a
-/// whole solve can be hundreds of MB to read back, its report a few KB.
-const REPORTS: &str = "solved-reports";
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SolvedReport {
-    tol: f64,
-    report: Report,
-}
-
-/// The report of a settled solve stored for this setup at exactly its tolerance, without reading the
-/// solve: the answer to "is this solved, and what holds it?" in the time a setup is read back. Only
-/// the same tolerance: it sets how pressure is integrated, so a tighter solve's reactions balance
-/// loads other than the ones this setup lands.
-pub fn solved_report<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Option<Report> {
-    let s = s.into();
-    let (k, _) = s.key(ctx)?;
-    let SolvedReport { tol, mut report } = cache::load(REPORTS, k)?;
-    if tol != s.setup.tol || !report.settled() || !report.valid_for(s.setup) || report.reactions.len() != s.setup.fixes.len() {
-        return None;
-    }
-    report.cached = true;
-    report.name_from(s.setup);
-    Some(report)
-}
-
-/// `set_up`, cached on disk apart from solves; its key holds tol, to which pressure is integrated.
-pub fn set_up_cached<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Landing, SolveError> {
-    let s = s.into();
-    let key = set_up_key(s, ctx);
-    if let Some((k, _)) = key
-        && let Some(landing) = cache::load::<Landing>("setups", k)
-        && let Some(landing) = cached_landing(landing, s.setup)
-    {
-        cache::served();
-        return Ok(landing);
-    }
-    let landing = set_up(s, key.as_ref().map_or(ctx, |(_, at)| at))?;
-    cache::computed();
-    if let Some((k, _)) = key {
-        cache::store("setups", k, &landing);
-    }
-    Ok(landing)
-}
-
-fn set_up_key(s: SetupRef<'_>, ctx: &Ctx) -> Option<(u128, Ctx)> {
-    s.key_as(ctx, &format!("set up to {:?}", s.setup.tol), &[], s.setup.both_ways)
-}
-
 /// `run` on each job, at most `n` at a time; results in job order.
 pub fn at_once<J: Sync, T: Send>(n: usize, jobs: &[J], run: impl Fn(&J) -> T + Sync) -> Vec<T> {
     jobs.chunks(n.max(1)).flat_map(|some| some.par_iter().map(&run).collect::<Vec<T>>()).collect()
@@ -608,193 +499,7 @@ pub fn solves_at_once(need: f64) -> usize {
 }
 
 #[cfg(test)]
-mod cache_validation_tests {
-    use super::*;
-    use crate::report::{HeldIssue, Subject};
-
-    fn tiny_setup(load_name: &str, fix_name: &str) -> (Setup, Ctx) {
-        use ink_core::graph::{Graph, NodeId, UnOp, Var};
-        let mut g = Graph::new();
-        let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
-        let less = |g: &mut Graph, a: NodeId, k: f64| {
-            let a = g.un(UnOp::Abs, a);
-            let k = g.constant(k);
-            g.sub(a, k)
-        };
-        let (bx, by, bz) = (less(&mut g, x, 2.0), less(&mut g, y, 1.0), less(&mut g, z, 1.0));
-        let m = g.max(bx, by);
-        let shape = g.max(m, bz);
-        let one = g.constant(1.0);
-        let left = g.add(x, one);
-        let right = g.sub(one, x);
-        let e = g.constant(1000.0);
-        let t = |n: NodeId| Arc::new(Tape::new(&g, n));
-        let setup = Setup {
-            physics: Physics::Elastic { nu: 0.0 },
-            shape: t(shape),
-            coef: t(e),
-            coef_const: Some(1000.0),
-            nu: None,
-            strength: None,
-            body: None,
-            fixes: vec![Fix {
-                boundary: Boundary::Unspecified,
-                name: fix_name.into(),
-                region: RegionSel::Field(t(left)),
-                dofs: [true; 3],
-                value: [Held::Number(0.0), Held::Number(0.0), Held::Number(0.0)],
-                film: None,
-                normal: false,
-                free: vec![],
-                rigid: false,
-            }],
-            loads: vec![Load { name: load_name.into(), region: RegionSel::Field(t(right)), total: [0.0, 0.0, -1.0], total_t: None, pressure: None, torque: None }],
-            lo: [-2.0, -1.0, -1.0],
-            hi: [2.0, 1.0, 1.0],
-            h: 1.0,
-            pressure_grid: 1.0,
-            tol: 1e-8,
-            support_margin: 1.0,
-            modes: 0,
-            density: None,
-            transient: None,
-            split_as: None,
-            both_ways: false,
-        };
-        (setup, Ctx::new(0.0, vec![]))
-    }
-
-    #[test]
-    fn malformed_cached_ordinals_miss_cleanly() {
-        let (orig, ctx) = tiny_setup("old_load", "old_fix");
-        let (renamed, _) = tiny_setup("new_load", "new_fix");
-        let sol = solve_checked(&orig, &ctx).unwrap();
-        let landing = set_up(&orig, &ctx).unwrap();
-
-        let cached: Cached = serde_json::from_slice(&serde_json::to_vec(&Cached { tol: orig.tol, solution: sol.clone() }).unwrap()).unwrap();
-        let served = cached_solution(cached, &renamed, 42).expect("valid cached solution hits");
-        assert!(served.report.cached);
-        assert_eq!(served.report.applied[0].0, "new_load");
-        assert_eq!(served.report.reactions[0].0, "new_fix");
-
-        let back_landing: Landing = serde_json::from_slice(&serde_json::to_vec(&landing).unwrap()).unwrap();
-        let served_landing = cached_landing(back_landing, &renamed).expect("valid cached landing hits");
-        assert!(served_landing.report.cached);
-        assert_eq!(served_landing.report.applied[0].0, "new_load");
-
-        let mut bad_sol = sol;
-        bad_sol.report.incomplete.push(Incomplete::Held(HeldIssue::AbsorbedSlivers { fix: 9, volume: 0.1, cells: 1, at: [0.0; 3] }));
-        let bad_cached: Cached = serde_json::from_slice(&serde_json::to_vec(&Cached { tol: orig.tol, solution: bad_sol }).unwrap()).unwrap();
-        assert!(cached_solution(bad_cached, &renamed, 42).is_none());
-
-        let mut bad_landing = landing;
-        bad_landing.report.surface_measures.push(SurfaceMeasure { name: "x".into(), kind: "load".into(), subject: Some(Subject::Load(9)), ..Default::default() });
-        let bad_landing: Landing = serde_json::from_slice(&serde_json::to_vec(&bad_landing).unwrap()).unwrap();
-        assert!(cached_landing(bad_landing, &renamed).is_none());
-    }
-
-    fn as_set_up(mut l: Landing) -> String {
-        (l.report.cached, l.report.setup_ms) = (false, 0.0);
-        serde_json::to_string(&l).unwrap()
-    }
-
-    #[test]
-    fn a_solve_keeps_its_setup_as_set_up_gives_it() {
-        let (mut setup, ctx) = tiny_setup("load", "wall");
-        let RegionSel::Field(held) = &setup.fixes[0].region else { unreachable!() };
-        setup.loads[0].region = RegionSel::Field(held.clone());
-        let mut kept = None;
-        crate::solve::solve_keeping((&setup).into(), &ctx, &mut |l| kept = Some(l)).unwrap();
-        let cold = set_up(&setup, &ctx).unwrap();
-        assert!(!cold.report.warnings.is_empty());
-        assert_eq!(as_set_up(kept.expect("a solve keeps its setup")), as_set_up(cold));
-    }
-
-    #[test]
-    fn a_cached_solve_leaves_its_setup() {
-        for off in [false, true] {
-            let dir = std::env::temp_dir().join(format!("ink-fem-setup-{}-{off}", std::process::id()));
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "cache_validation_tests::setup_served_after_solve", "--ignored"]).env("XDG_CACHE_HOME", &dir);
-            if off {
-                child.env("INK_NO_CACHE", "1");
-            } else {
-                child.env_remove("INK_NO_CACHE");
-            }
-            let out = child.output().unwrap();
-            let said = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(dir.join("ink/setups").exists(), !off);
-            _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    #[test]
-    #[ignore = "run by a_cached_solve_leaves_its_setup, in a cache of its own"]
-    fn setup_served_after_solve() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let (setup, ctx) = tiny_setup("load", "wall");
-        let cold = set_up(&setup, &ctx).unwrap();
-        solve_cached_checked(&setup, &ctx).unwrap();
-        let (hits, misses) = (cache::HITS.load(Relaxed), cache::MISSES.load(Relaxed));
-        let after = set_up_cached(&setup, &ctx).unwrap();
-        let kept = std::env::var_os("INK_NO_CACHE").is_none();
-        assert_eq!(after.report.cached, kept);
-        assert_eq!((cache::HITS.load(Relaxed) - hits, cache::MISSES.load(Relaxed) - misses), if kept { (1, 0) } else { (0, 1) });
-        assert_eq!(as_set_up(after), as_set_up(cold));
-        let solved = solve_cached_checked(&setup, &ctx).unwrap();
-        let report = solved_report(&setup, &ctx);
-        assert_eq!(report.is_some(), kept);
-        if let Some(r) = report {
-            assert!(r.cached && !r.reactions.is_empty());
-            assert_eq!((r.reactions, r.reaction_moments, r.fix_footprints), (solved.report.reactions, solved.report.reaction_moments, solved.report.fix_footprints));
-        }
-        // A solve whose report the cache pruned leaves one again when it is served.
-        if kept {
-            let dir = std::path::PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap()).join("ink").join(REPORTS);
-            std::fs::remove_dir_all(&dir).unwrap();
-            assert!(solved_report(&setup, &ctx).is_none());
-            assert!(solve_cached_checked(&setup, &ctx).unwrap().report.cached);
-            assert!(solved_report(&setup, &ctx).is_some());
-            // Valid JSON of another shape is rebuilt when the solve is served, not left to block the fast path.
-            let (k, _) = SetupRef::from(&setup).key(&ctx).unwrap();
-            cache::store(REPORTS, k, &serde_json::json!({"tol": "wrong"}));
-            assert!(solved_report(&setup, &ctx).is_none());
-            assert!(solve_cached_checked(&setup, &ctx).unwrap().report.cached);
-            assert!(solved_report(&setup, &ctx).is_some());
-        }
-        // Only the stored solve's own tolerance: another integrates pressure otherwise.
-        let mut setup = setup;
-        for scale in [0.1, 100.0] {
-            setup.tol *= scale;
-            assert!(solved_report(&setup, &ctx).is_none(), "another tol (x{scale}) is not served the stored solve's reactions");
-        }
-    }
-
-    #[test]
-    fn local_refinement_intersects_cells_and_preserves_comparison_depth() {
-        let (setup, ctx) = tiny_setup("load", "wall");
-        let mut g = ink_core::graph::Graph::new();
-        let x = g.var(ink_core::graph::Var::X);
-        let x0 = g.constant(0.3);
-        let width = g.constant(0.02);
-        let dx = g.sub(x, x0);
-        let d = g.un(ink_core::graph::UnOp::Abs, dx);
-        let slab = g.sub(d, width);
-        let region = Arc::new(Tape::new(&g, slab));
-        let mut setup = setup.with_refinements(vec![Refinement { region: region.clone(), res: 0.4 }, Refinement { region, res: 0.01 }]);
-        let sol = solve_checked(&setup, &ctx).unwrap();
-        assert!(sol.report.converged, "{:?}", sol.report.failure);
-        assert_eq!(sol.cell_size_at([0.3, 0.1, 0.1]), Some(0.125));
-        assert_eq!(sol.cell_size_at([1.75, 0.1, 0.1]), Some(1.0));
-        setup.refinements.pop();
-        assert_eq!(solve_checked(&setup, &ctx).unwrap().cell_size_at([0.3, 0.1, 0.1]), Some(0.25));
-        setup.h = 2.0;
-        setup.split_as = Some(1.0);
-        let landing = set_up(&setup, &ctx).unwrap();
-        assert_eq!(landing.report.refine_depth, 2);
-    }
-}
+mod cache_validation_tests;
 
 // `code()`, the cache-key identity of this crate's code (build.rs); last, so it hashes the rest.
 include!(concat!(env!("OUT_DIR"), "/code.rs"));

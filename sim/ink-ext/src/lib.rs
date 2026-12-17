@@ -1,6 +1,7 @@
 pub use ink::*;
 mod solvers;
 pub use ink_dynamics as dynamics;
+pub use ink_flow as flow;
 pub use ink_sim as sim;
 pub use ink_topology as topology;
 pub use solvers::solvers;

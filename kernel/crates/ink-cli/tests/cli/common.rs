@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,17 +20,6 @@ pub fn stop_at(s: f64) -> (String, std::time::SystemTime) {
 }
 
 pub const PAST_CPU_S: f64 = 1.0;
-
-pub fn once_the_work_runs<T>(first: f64, mut run: impl FnMut(f64) -> (bool, T)) -> (f64, T) {
-    let mut s = first;
-    loop {
-        let (premise, out) = run(s);
-        if premise || s >= 120.0 {
-            return (s, out);
-        }
-        s *= 2.0;
-    }
-}
 
 fn answered(what: &str, r: Run) -> Value {
     let d = r.json();
@@ -55,6 +45,165 @@ pub fn fixture(name: &str) -> String {
 
 pub fn no_cache() -> bool {
     std::env::var_os("INK_NO_CACHE").is_some()
+}
+
+struct Declared {
+    status: BTreeMap<String, String>,
+    warnings: Vec<String>,
+    error: Option<String>,
+    optional: Vec<String>,
+}
+
+fn declarations(path: &Path, text: &str, rule: ModelRule) -> Declared {
+    let mut d = Declared { status: BTreeMap::new(), warnings: vec![], error: None, optional: vec![] };
+    for l in text.lines() {
+        if let Some(s) = l.strip_prefix("; expect-status: ") {
+            let (name, st) = s.trim().split_once(' ').unwrap_or_else(|| panic!("{path:?}: expect-status needs NAME STATUS: {l}"));
+            d.status.insert(name.to_string(), st.trim().to_string());
+        } else if let Some(w) = l.strip_prefix("; expect-warning: ") {
+            if !w.trim().is_empty() {
+                d.warnings.push(w.trim().to_string());
+            }
+        } else if rule == ModelRule::Kernel {
+            continue;
+        } else if let Some(e) = l.strip_prefix("; expect-error: ") {
+            d.error = Some(e.trim().to_string());
+        } else if let Some(p) = l.strip_prefix("; optional-input: ") {
+            d.optional.push(path.parent().unwrap().join(p.trim()).to_string_lossy().into_owned());
+        }
+    }
+    d
+}
+
+fn message(d: &Value) -> String {
+    match &d["error"] {
+        Value::Object(e) => e.get("message").map_or_else(|| Value::Object(e.clone()).to_string(), |m| m.as_str().unwrap_or("").to_string()),
+        Value::String(s) => s.clone(),
+        e => format!("no error given, and not ok: {e}"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ModelRule {
+    Kernel,
+    Simulation,
+}
+
+pub fn model_problems(path: &Path, rule: ModelRule, claims: bool) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let run = |cmd| Ink::new([cmd, path.to_str().unwrap()]).run().json();
+    check_model_answers(path, &text, rule, claims, &run("check"), || run("require"))
+}
+
+pub fn check_model_answers(path: &Path, text: &str, rule: ModelRule, claims: bool, check: &Value, require: impl FnOnce() -> Value) -> Option<Vec<String>> {
+    let dec = declarations(path, text, rule);
+    if check["ok"].as_bool() != Some(true) {
+        let m = message(check);
+        let absent = m.strip_prefix("cannot read ").and_then(|r| r.split_once(": No such file")).map(|(f, _)| f.to_string());
+        if absent.is_some_and(|f| dec.optional.iter().any(|o| Path::new(o) == Path::new(&f) || o.ends_with(&f))) || not_built(&m) {
+            return None;
+        }
+        if dec.error.as_ref().is_some_and(|e| m.starts_with(e.as_str())) {
+            return Some(vec![]);
+        }
+        return Some(vec![format!("check failed: {m}")]);
+    }
+    if let Some(e) = &dec.error {
+        return Some(vec![format!("expected error not given: {e}")]);
+    }
+    let root = format!("{ROOT}/");
+    let matches = |warning: &str, expected: &str| match rule {
+        ModelRule::Kernel => warning.contains(expected),
+        ModelRule::Simulation => warning.strip_prefix(&root).unwrap_or(warning).starts_with(expected),
+    };
+    let warnings: Vec<_> = check["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut out: Vec<String> = warnings.iter().filter(|w| !dec.warnings.iter().any(|e| matches(w, e))).map(|w| format!("warning: {w}")).collect();
+    out.extend(dec.warnings.iter().filter(|e| !warnings.iter().any(|w| matches(w, e))).map(|e| format!("expected warning not given: {e}")));
+    if !claims {
+        return Some(out);
+    }
+    let listed: Vec<&str> = check["requirements"].as_array().map_or(vec![], |a| a.iter().filter(|c| c["own"].as_bool() == Some(true)).filter_map(|c| c["name"].as_str()).collect());
+    let rows = if listed.is_empty() {
+        vec![]
+    } else {
+        let a = require();
+        if a["ok"].as_bool() != Some(true) {
+            out.push(format!("require failed: {}", message(&a)));
+            return Some(out);
+        }
+        let rows = a["requirements"].as_array().cloned().unwrap_or_default();
+        let mut counts = BTreeMap::<String, u64>::new();
+        for r in &rows {
+            *counts.entry(r["verdict"].as_str().unwrap_or("no answer").to_string()).or_default() += 1;
+        }
+        let given: BTreeMap<String, u64> =
+            a["counts"].as_object().map_or_else(BTreeMap::new, |c| c.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).filter(|(_, v)| *v > 0).collect());
+        if given != counts {
+            out.push(format!("counts {given:?} disagree with the claims {counts:?}"));
+        }
+        rows
+    };
+    let mut got = BTreeMap::<&str, usize>::new();
+    for r in &rows {
+        *got.entry(r["name"].as_str().unwrap_or("?")).or_default() += 1;
+    }
+    out.extend(listed.iter().filter(|n| !got.contains_key(*n)).map(|n| format!("{n}: missing from require")));
+    out.extend(got.iter().filter(|(_, c)| **c > 1).map(|(n, c)| format!("{n}: reported {c} times")));
+    out.extend(got.keys().filter(|n| !listed.contains(n)).map(|n| format!("{n}: not a claim check lists")));
+    for r in &rows {
+        let (name, st) = (r["name"].as_str().unwrap_or("?"), verdict(r));
+        let holds = r["status"].as_str() == Some("holds") || (rule == ModelRule::Simulation && r.get("status").is_none() && r["verdict"].as_str() == Some("yes"));
+        match dec.status.get(name) {
+            None if !holds => out.push(format!("{name}: {st}")),
+            Some(want) if *want != st => out.push(format!("{name}: {st}, expected {want}")),
+            _ => {}
+        }
+    }
+    out.extend(dec.status.iter().filter(|(n, _)| !got.contains_key(n.as_str())).map(|(n, st)| format!("{n}: expected {st}, but no such claim")));
+    Some(out)
+}
+
+pub fn check_models(mut files: Vec<String>, share: usize, write_times: bool, skip_reason: &str, problems: impl Fn(&Path) -> Option<Vec<String>> + Sync) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SECONDS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/model-seconds.json");
+    let before: BTreeMap<String, f64> = std::fs::read(SECONDS).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    files.sort_by(|a, b| before.get(b).unwrap_or(&f64::MAX).total_cmp(before.get(a).unwrap_or(&f64::MAX)));
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(vec![]);
+    let skipped = Mutex::new(vec![]);
+    let seconds = Mutex::new(before);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get() / share).max(1);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let rel = f.strip_prefix(&format!("{ROOT}/")).unwrap_or(f).to_string();
+                    let start = write_times.then(std::time::Instant::now);
+                    let p = problems(Path::new(f));
+                    if let Some(t0) = start {
+                        seconds.lock().unwrap().insert(f.clone(), t0.elapsed().as_secs_f64());
+                    }
+                    match p {
+                        None => skipped.lock().unwrap().push(rel),
+                        Some(p) if !p.is_empty() => failed.lock().unwrap().push(format!("{rel}:\n    {}", p.join("\n    "))),
+                        Some(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    if write_times {
+        let seconds = seconds.into_inner().unwrap();
+        _ = std::fs::write(SECONDS, serde_json::to_vec(&seconds).unwrap());
+    }
+    let skipped = skipped.into_inner().unwrap();
+    if !skipped.is_empty() {
+        eprintln!("skipped ({skip_reason}): {}", skipped.join(" "));
+    }
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "{} of {} models fail the model rule:\n{}", failed.len(), files.len(), failed.join("\n"));
 }
 
 pub fn not_built(text: &str) -> bool {
@@ -83,7 +232,8 @@ impl Ink {
     pub fn new<S: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = S>) -> Ink {
         let mut cmd = Command::new(INK);
         let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
-        cmd.args(&args).current_dir(ROOT).env("RAYON_NUM_THREADS", THREADS);
+        // No plugin from ~/.ink/plugins changes what a test sees; tests/cli/plugins.rs loads its own.
+        cmd.args(&args).current_dir(ROOT).env("RAYON_NUM_THREADS", THREADS).env("INK_NO_PLUGINS", "1");
         Ink { cmd, args }
     }
     pub fn cwd(mut self, dir: impl AsRef<Path>) -> Ink {
@@ -132,16 +282,18 @@ impl Ink {
             let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
             Some((f[0] == "Z", (f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0))
         };
-        if let Ok(d) = stop.duration_since(std::time::SystemTime::now()) {
-            std::thread::sleep(d);
-        }
-        let (_, before) = stat().expect("the call's process");
+        // Count from the last sample before the deadline. A child that finishes
+        // early still needs reaping immediately, even with a far-off deadline.
+        let mut before = 0.0;
         let after = loop {
-            match stat() {
-                Some((true, cpu)) => break cpu,
-                Some(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                None => panic!("the call's process was reaped unread"),
+            let (done, cpu) = stat().expect("the call's process");
+            if std::time::SystemTime::now() < stop {
+                before = cpu;
             }
+            if done {
+                break cpu;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         };
         let code = child.wait().unwrap().code();
         let r = Run { stdout: out.join().unwrap(), stderr: err.join().unwrap(), code };
@@ -206,6 +358,10 @@ pub fn records(t: &Value) -> Vec<Value> {
 pub fn pretty(v: &Value) -> String {
     let s = serde_json::to_string_pretty(v).unwrap();
     if s.len() > 4000 { format!("{}...", &s[..s.floor_char_boundary(4000)]) } else { s }
+}
+
+pub fn num_or_nan(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(f64::NAN)
 }
 
 pub fn verdict(row: &Value) -> String {

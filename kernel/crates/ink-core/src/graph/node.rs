@@ -113,8 +113,8 @@ pub enum Node {
     /// Value 0.
     Frame([NodeId; 3]),
     /// `Deriv(a, f, axis)`: `a`, which is f's derivative along x, y or z; ranges also
-    /// hold it within f's gradient bounds. Along t (axis 3) it only marks a as read
-    /// from f's derivative, which the formula drops where f jumps.
+    /// hold it within f's gradient bounds. Along t (axis 3) or a param (axis 4) it only
+    /// marks a as read from f's derivative, which the formula drops where f jumps.
     Deriv(NodeId, NodeId, u8),
     /// A constants-and-params value read as a real number, bounded outward, not
     /// taken in floats: 1e16 + (x - y) + 0.5 along x = y is not its float.
@@ -137,6 +137,25 @@ impl Node {
             Node::Read(_, _, a, at) => ([a, at, 0], 2),
             Node::Deriv(a, f, _) => ([a, f, 0], 2),
             Node::Grid(_, _, c) | Node::Frame(c) => (c, 3),
+        }
+    }
+
+    /// The same node over `f` of each child, in `children`' order.
+    pub(crate) fn map(self, mut f: impl FnMut(NodeId) -> NodeId) -> Node {
+        match self {
+            Node::Const(_) | Node::Var(_) => self,
+            Node::Un(op, a) => Node::Un(op, f(a)),
+            Node::Bin(op, a, b) => Node::Bin(op, f(a), f(b)),
+            Node::Select(c, a, b) => Node::Select(f(c), f(a), f(b)),
+            Node::Tag(t, a) => Node::Tag(t, f(a)),
+            Node::Grid(g, m, at) => Node::Grid(g, m, at.map(&mut f)),
+            Node::Read(g, p, a, at) => Node::Read(g, p, f(a), f(at)),
+            Node::Lipschitz(a, k, fr) => Node::Lipschitz(f(a), f(k), f(fr)),
+            Node::Frame(at) => Node::Frame(at.map(&mut f)),
+            Node::Deriv(a, fd, k) => Node::Deriv(f(a), f(fd), k),
+            Node::Real(a) => Node::Real(f(a)),
+            Node::Within(l, h, v, id) => Node::Within(f(l), f(h), f(v), id),
+            Node::CornerReach(ci, r, g, at) => Node::CornerReach(ci, f(r), f(g), f(at)),
         }
     }
 }

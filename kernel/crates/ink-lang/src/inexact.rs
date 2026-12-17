@@ -120,6 +120,10 @@ impl Doc {
     }
 
     pub(super) fn exact_at_load(&self, e: &Sexp, f: NodeId) -> R<()> {
+        // A constant reads no solve, sampled data or typical strength.
+        if self.g.constant_value(f).is_some() {
+            return Ok(());
+        }
         let x = self.inexact(&[f], &[]);
         if !x.any() {
             return Ok(());

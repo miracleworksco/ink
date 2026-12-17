@@ -36,15 +36,21 @@ pub fn build_kinematic(reload: &Reload, target: &str, gravity: [f64; 3], t: f64,
 }
 
 pub(super) fn build_as(reload: &Reload, target: &str, gravity: [f64; 3], t: f64, reactions: &[String], claimed: bool, kinematic: bool, held: &[(String, Vec<String>)]) -> R<Model> {
+    let mut v = prepared(reload, target, t, held)?;
+    let span = v.doc.t_span;
+    let mut model = if kinematic { Model::compile_partial(&mut v, target, gravity, reactions, claimed)? } else { Model::compile(&mut v, target, gravity, reactions, claimed)? };
+    model.span = span;
+    model.twin = Some((reload.clone(), target.to_string(), Arc::default()));
+    Ok(model)
+}
+
+pub(super) fn prepared(reload: &Reload, target: &str, t: f64, held: &[(String, Vec<String>)]) -> R<ModelView> {
     let doc = reload.with_coordinates(target)?;
     let span = doc.t_span;
     let mut v = view_at(doc, reload, target, t)?;
     supports_near(&mut v, target, held)?;
     estimates_apply(&mut v, target, span)?;
-    let mut model = if kinematic { Model::compile_partial(&mut v, target, gravity, reactions, claimed)? } else { Model::compile(&mut v, target, gravity, reactions, claimed)? };
-    model.span = span;
-    model.twin = Some((reload.clone(), target.to_string(), Arc::default()));
-    Ok(model)
+    Ok(v)
 }
 
 fn view_at(doc: Doc, reload: &Reload, target: &str, t: f64) -> R<ModelView> {

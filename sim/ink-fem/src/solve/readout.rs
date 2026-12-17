@@ -1,6 +1,6 @@
 //! What is read off the solution: surface stress points, reactions, cell fields, supports, buckling, held values.
 
-use crate::buckle::buckle;
+use crate::buckle::{BucklePrestress, buckle_with_prestress};
 use crate::cells::{SimCell, place};
 use crate::element::{b_matrix, d_matrix, laminate_mean, shape_dn};
 use crate::multigrid::Multigrid;
@@ -14,7 +14,7 @@ use ink_core::{V3, eval, v3};
 use rayon::prelude::*;
 
 use super::assemble::{Mesh, Model};
-use super::freeing::Freed;
+use super::freeing::{Freed, release_terms};
 use super::holds::Surfaces;
 use super::loads::{Loads, add_axis_moment};
 use super::rigid::{Rigid, mechanisms};
@@ -38,29 +38,92 @@ pub(super) fn surface_reads(model: &Model, sys: &System, surf: &mut Surfaces) ->
     let mut pts: Vec<((u32, V3), (u32, V3), V3, Held)> = {
         let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
         let finest_level = sys.cells.iter().map(|c| c.level).max().unwrap_or(0);
-        let held_at = |at: V3| {
-            holds.field.iter().filter(|&&fi| !distributing[fi]).find_map(|&fi| {
+        let active_field_fixes: Vec<(usize, &crate::tape::Tape, u8)> = holds
+            .field
+            .iter()
+            .copied()
+            .filter(|&fi| !distributing[fi] && s.fixes[fi].free.is_empty())
+            .filter_map(|fi| {
                 let fx = &s.fixes[fi];
                 let RegionSel::Field(rt) = &fx.region else { return None };
-                (eval::eval_point(rt, ctx, at) <= 0.0).then(|| (((0..3).fold(0u8, |m, d| if fx.dofs[d] { m | 1 << d } else { m }), st.values_at(fx, &[at])[0]), (fi, at)))
+                let mask = (0..3).fold(0u8, |m, d| if fx.dofs[d] { m | 1 << d } else { m });
+                Some((fi, rt.as_ref(), mask))
             })
-        };
+            .collect();
+        let all_mask: u8 = if st.ndof == 3 { 0b111 } else { 0b1 };
         facets
-            .par_iter()
-            .filter_map(|fc| {
-                // A cell under half full reads from the one under it, unless that one is all held (its field
-                // is the held value) and its own holds free material.
+            .par_chunks(256)
+            .flat_map_iter(|chunk| {
+                let mut found: Vec<((u32, V3), (u32, V3), V3, V3)> = Vec::with_capacity(chunk.len());
                 let free = |ci: usize| !mesh.held_geometry[ci].as_deref().is_some_and(|g| g.0[0] == 0.0);
-                let read = |takes: &dyn Fn(usize) -> bool| surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest_level, fc.at, fc.normal, takes);
-                let (under, own) = (read(&|ci| sys.cells[ci].frac >= 0.5), read(&|_| true));
-                let stress = match (under, own) {
-                    (Some(u), Some(o)) if u.0 != o.0 && !free(u.0) && free(o.0) => Some(o),
-                    (u, _) => u,
-                }?;
-                // A value, not a gradient, is read in the cell the point lies in: carried from the cell under
-                // it, that cell's slope misread a curving field (0.7 K high on a heated bar's end).
-                let own = own.unwrap_or(stress);
-                Some(((stress.0 as u32, stress.1), (own.0 as u32, own.1), fc.normal, held_at(fc.at)))
+                for fc in chunk {
+                    // A cell under half full reads from the one under it, unless that one is all held (its field
+                    // is the held value) and its own holds free material.
+                    let read = |takes: &dyn Fn(usize) -> bool| surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest_level, fc.at, fc.normal, takes);
+                    let (under, own) = (read(&|ci| sys.cells[ci].frac >= 0.5), read(&|_| true));
+                    let Some(stress) = (match (under, own) {
+                        (Some(u), Some(o)) if u.0 != o.0 && !free(u.0) && free(o.0) => Some(o),
+                        (u, _) => u,
+                    }) else {
+                        continue;
+                    };
+                    // A value, not a gradient, is read in the cell the point lies in: carried from the cell under
+                    // it, that cell's slope misread a curving field (0.7 K high on a heated bar's end).
+                    let own = own.unwrap_or(stress);
+                    found.push(((stress.0 as u32, stress.1), (own.0 as u32, own.1), fc.normal, fc.at));
+                }
+                let mut held: Vec<Held> = vec![None; found.len()];
+                if !found.is_empty() && !active_field_fixes.is_empty() {
+                    let mut remaining: Vec<usize> = (0..found.len()).collect();
+                    let mut pts_buf: Vec<V3> = Vec::with_capacity(found.len());
+                    let mut vals_buf: Vec<f64> = Vec::with_capacity(found.len());
+                    for &(fi, rt, mask) in &active_field_fixes {
+                        if remaining.is_empty() {
+                            break;
+                        }
+                        pts_buf.clear();
+                        pts_buf.extend(remaining.iter().map(|&idx| found[idx].3));
+                        eval::eval_points(rt, ctx, &pts_buf, &mut vals_buf);
+                        let mut hit_idx = Vec::new();
+                        let mut hit_pts = Vec::new();
+                        let mut next_rem = Vec::new();
+                        for (&idx, &v) in remaining.iter().zip(&vals_buf) {
+                            if v <= 0.0 {
+                                hit_idx.push(idx);
+                                hit_pts.push(found[idx].3);
+                            } else {
+                                next_rem.push(idx);
+                            }
+                        }
+                        if !hit_idx.is_empty() {
+                            let fx = &s.fixes[fi];
+                            let vals = st.values_at(fx, &hit_pts);
+                            for (&idx, val) in hit_idx.iter().zip(vals) {
+                                match &mut held[idx] {
+                                    Some(((m, v), _)) => {
+                                        for d in 0..st.ndof {
+                                            if (mask >> d & 1 == 1) && (*m >> d & 1 == 0) {
+                                                v[d] = val[d];
+                                            }
+                                        }
+                                        *m |= mask;
+                                        if *m != all_mask {
+                                            next_rem.push(idx);
+                                        }
+                                    }
+                                    None => {
+                                        held[idx] = Some(((mask, val), (fi, found[idx].3)));
+                                        if mask != all_mask {
+                                            next_rem.push(idx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        remaining = next_rem;
+                    }
+                }
+                found.into_iter().zip(held).map(|((stress, own, normal, _), h)| (stress, own, normal, h))
             })
             .collect()
     };
@@ -96,29 +159,37 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
     let Model { st, holds, lent, mesh, .. } = *model;
     let Study { s, ndof, ne, ref grid, ref distributing, .. } = *st;
     let clamps = &holds.clamps;
-    let Mesh { ref final_of, ref final_pos, ref clamp_cells, .. } = *mesh;
+    let cross = &holds.cross;
+    let Mesh { ref final_of, ref final_pos, ref clamp_cells, ref cross_cells, .. } = *mesh;
     let Loads { ref held_load, ref held_moment, .. } = *loads;
     let mut reactions: Vec<(String, [f64; 3])> = s.fixes.iter().zip(held_load).map(|(f, w)| (f.name.clone(), w.map(|v| -v))).collect();
     let mut reaction_moments: Vec<[f64; 3]> = held_moment.iter().map(|m| m.map(|v| -v)).collect();
-    let mut free_motions = Vec::new();
-    let mut free_motion_fixes = Vec::new();
     let mut amplitudes: Vec<Option<Vec<f64>>> = vec![None; s.fixes.len()];
     for fr in freed.iter() {
         let k = fr.b.len();
         let btu: Vec<f64> = fr.b.iter().zip(&fr.moved).map(|(b, m)| dot(b, u) - m).collect();
         let q: Vec<f64> = (0..k).map(|i| (0..k).map(|j| fr.cpinv[i * k + j] * btu[j]).sum()).collect();
-        let fx = &s.fixes[fr.fix];
-        free_motions.push((fx.name.clone(), fx.free.iter().map(|m| m.describe()).zip(q.iter().copied()).collect::<Vec<_>>()));
-        free_motion_fixes.push(fr.fix);
-        amplitudes[fr.fix] = Some(q);
+        for &(fi, off, len) in &fr.fixes {
+            amplitudes[fi] = Some(q[off..off + len].to_vec());
+        }
+    }
+    let mut free_motions = Vec::new();
+    let mut free_motion_fixes = Vec::new();
+    for (fi, q) in amplitudes.iter().enumerate() {
+        if let Some(q) = q {
+            let fx = &s.fixes[fi];
+            free_motions.push((fx.name.clone(), fx.free.iter().map(|m| m.describe()).zip(q.iter().copied()).collect::<Vec<_>>()));
+            free_motion_fixes.push(fi);
+        }
     }
     for fr in freed.iter() {
+        let fi = fr.fixes[0].0;
         for (g, v) in fr.mean.iter().flat_map(|m| &m.held) {
             let c = v - dot(g, u);
             for (j, g) in g.iter().enumerate() {
                 let force = c * g;
-                reactions[fr.fix].1[j % ndof] += force;
-                add_axis_moment(ndof, &mut reaction_moments[fr.fix], final_pos[j / ndof], j % ndof, force);
+                reactions[fi].1[j % ndof] += force;
+                add_axis_moment(ndof, &mut reaction_moments[fi], final_pos[j / ndof], j % ndof, force);
             }
         }
     }
@@ -149,6 +220,25 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
                 add_axis_moment(ndof, &mut reaction_moments[by], pos, j % ndof, -force);
             }
         }
+    }
+    for &(cell, k) in cross_cells {
+        let mult = sys.cells[cell].mult;
+        let cr = &cross[k];
+        let nodes = sys.cells[cell].nodes;
+        let mut add_push = |target: usize, other: usize, transpose: bool| {
+            let Some(q) = &amplitudes[other] else { return };
+            let fx = &s.fixes[other];
+            let w: Vec<f64> = (0..ne).map(|i| fx.free.iter().zip(q).map(|(mo, q)| q * mo.at(final_pos[nodes[i / ndof] as usize])[i % ndof]).sum()).collect();
+            for j in 0..ne {
+                let p: f64 = if transpose { (0..ne).map(|i| cr.kww[i * ne + j] * w[i]).sum() } else { (0..ne).map(|i| cr.kww[j * ne + i] * w[i]).sum() };
+                let force = mult * p;
+                let pos = final_pos[nodes[j / ndof] as usize];
+                reactions[target].1[j % ndof] += force;
+                add_axis_moment(ndof, &mut reaction_moments[target], pos, j % ndof, force);
+            }
+        };
+        add_push(cr.fix_a, cr.fix_b, false);
+        add_push(cr.fix_b, cr.fix_a, true);
     }
     for l in lent.iter() {
         let nodes = sys.cells[final_of[l.to] as usize].nodes;
@@ -323,7 +413,10 @@ pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -
             if on.area <= 0.0 {
                 return held.footprint((s.lo, s.hi));
             }
-            on.volume = held.volume;
+            // A film's clamps weigh by the area they cool (`Clamp::vol`), which is no volume held.
+            if fx.film.is_none() {
+                on.volume = held.volume;
+            }
             on.footprint((s.lo, s.hi))
         })
         .collect()
@@ -351,7 +444,6 @@ pub(super) struct Buckled {
 }
 
 // Linear buckling of a static elastic solve; its stress must be a converged solution's.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn buckling(
     model: &Model,
     sys: &mut System,
@@ -377,13 +469,13 @@ pub(super) fn buckling(
     let mut parity_sectors = 0;
     let solved = res.is_finite() && res <= s.tol && u.iter().all(|v| v.is_finite());
     if s.modes == 0 && s.transient.is_none() && s.physics.ndof() == 3 && !redesigned && solved {
-        let (mut b, shapes) = buckle(sys, &mg, u, cell_field, held_geometry, h, final_pos, rotations.iter().map(|&i| &holds[i]));
+        let pre = rayon::scope(|_| BucklePrestress::build(sys, u, cell_field, held_geometry, h));
+        let (mut b, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotations.iter().map(|&i| &holds[i]));
         *mode_shapes = shapes;
         parity_sectors = 1;
         // Loads reversed: this solution negated (not for a mirror-cut part, whose sectors each take their own).
         if s.both_ways && cuts.is_empty() {
-            let (back, stress): (Vec<f64>, Vec<[f64; 6]>) = (u.iter().map(|v| -v).collect(), cell_field.iter().map(|f| f.map(|v| -v)).collect());
-            buckle_reversed = Some(buckle(sys, &mg, &back, &stress, held_geometry, h, final_pos, rotations.iter().map(|&i| &holds[i])).0);
+            buckle_reversed = Some(buckle_with_prestress(sys, &mg, &pre, -1.0, final_pos, rotations.iter().map(|&i| &holds[i])).0);
         }
         if !cuts.is_empty() {
             modeled_buckle = Some(b.clone());
@@ -411,7 +503,7 @@ pub(super) fn buckling(
                         continue;
                     }
                     for &(cell, k) in clamp_cells.iter().filter(|(_, k)| clamps[*k].fix == fi) {
-                        let ke = &mut sys.k_cut[sys.cells[cell].cut as usize];
+                        let ke = sys.k_cut_mut(sys.cells[cell].cut);
                         for i in 0..8 {
                             for j in 0..8 {
                                 for d in 0..3 {
@@ -424,6 +516,7 @@ pub(super) fn buckling(
                     }
                     reversed[fi] = flip;
                 }
+                sys.rebuild_fast_op();
                 let mut odd_axes = 0;
                 for &fi in cuts.iter() {
                     if reversed[fi]
@@ -435,16 +528,36 @@ pub(super) fn buckling(
                 // A shared even motion has zero amplitude in an odd sector: omit its low-rank release there.
                 sys.lowrank = freed
                     .iter()
-                    .flat_map(|fr| match (&fr.mean, shared_free[fr.fix] & odd_axes == 0) {
-                        (_, true) => releases[fr.terms.clone()].to_vec(),
-                        (Some(mean), false) => mean.all.clone(),
-                        (None, false) => Vec::new(),
+                    .flat_map(|fr| {
+                        if let Some(mean) = &fr.mean {
+                            let fi = fr.fixes[0].0;
+                            if shared_free[fi] & odd_axes == 0 { releases[fr.terms.clone()].to_vec() } else { mean.all.clone() }
+                        } else {
+                            let active: Vec<usize> = fr.fixes.iter().filter(|&&(fi, _, _)| shared_free[fi] & odd_axes == 0).flat_map(|&(_, off, len)| off..off + len).collect();
+                            if active.len() == fr.b.len() {
+                                releases[fr.terms.clone()].to_vec()
+                            } else if active.is_empty() {
+                                Vec::new()
+                            } else {
+                                let k = fr.b.len();
+                                let ka = active.len();
+                                let mut ca = vec![0.0; ka * ka];
+                                for (i, &ri) in active.iter().enumerate() {
+                                    for (j, &cj) in active.iter().enumerate() {
+                                        ca[i * ka + j] = fr.c[ri * k + cj];
+                                    }
+                                }
+                                let mut sub_terms = Vec::new();
+                                release_terms(&ca, ka, &active, &fr.b, sys.ndofs, &mut sub_terms);
+                                sys.folded(sub_terms)
+                            }
+                        }
                     })
                     .collect();
                 let (rigid, _, rotates) = mechanisms(model, pieces, sys, clamps, &zero, &reversed)?;
                 sys.hold(&rigid);
                 let mg = Multigrid::build(sys, final_idx);
-                let (next, shapes) = buckle(sys, &mg, u, cell_field, held_geometry, h, final_pos, rotates.iter().map(|&i| &rigid[i]));
+                let (next, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotates.iter().map(|&i| &rigid[i]));
                 parity_sectors += 1;
                 if next.failure.is_some() {
                     b = next;

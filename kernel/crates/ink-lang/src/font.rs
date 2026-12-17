@@ -1,11 +1,15 @@
 mod bidi;
+mod bound;
+mod ext_pict;
 mod face;
+mod outline;
 mod region;
 mod shape;
 
-use crate::v2::{P, add, cross, dot, mul, norm, sub};
+use crate::v2::{P, mul, norm, sub};
 use crate::*;
-use face::{Face, Pen};
+use face::Face;
+use outline::{Glyph, Outline, arc, area, edge_box, edges, fit, inside, interior, starts, widen};
 
 pub(crate) const VENDORED: &[(&str, &str, &[u8])] = &[
     ("sans", "Lexend", include_bytes!("../../../std/fonts/Lexend-wght.ttf")),
@@ -16,268 +20,19 @@ pub(crate) const VENDORED: &[(&str, &str, &[u8])] = &[
 
 const TOL: f64 = 4e-4;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Fonts {
-    files: HashMap<String, Rc<[u8]>>,
+    pub(crate) files: HashMap<String, Arc<[u8]>>,
     glyphs: HashMap<String, NodeId>,
-    outlines: HashMap<String, Rc<Glyph>>,
+    outlines: HashMap<String, Arc<Glyph>>,
+    /// Each glyph's metrics (`metrics_json`), by its glyph's id.
+    metrics: HashMap<String, Result<serde_json::Map<String, serde_json::Value>, String>>,
     shapers: HashMap<String, harfrust::Font>,
 }
 
 struct Spec {
     key: String,
     axes: Vec<(String, f64)>,
-}
-
-#[derive(Default)]
-struct Outline {
-    contours: Vec<Vec<Vec<P>>>,
-    at: P,
-}
-
-impl Pen for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.contours.push(Vec::new());
-        self.at = [x as f64, y as f64];
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.seg(&[[x as f64, y as f64]]);
-    }
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.seg(&[[x1 as f64, y1 as f64], [x as f64, y as f64]]);
-    }
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.seg(&[[x1 as f64, y1 as f64], [x2 as f64, y2 as f64], [x as f64, y as f64]]);
-    }
-    fn close(&mut self) {
-        let start = self.contours.last().and_then(|c| c.first()).map(|s| s[0]);
-        if let Some(s) = start
-            && s != self.at
-        {
-            self.seg(&[s]);
-        }
-    }
-}
-
-impl Outline {
-    fn seg(&mut self, pts: &[P]) {
-        let mut c = vec![self.at];
-        c.extend_from_slice(pts);
-        self.at = *pts.last().expect("a point");
-        if let Some(k) = self.contours.last_mut() {
-            k.push(c);
-        }
-    }
-}
-
-fn lerp(a: P, b: P, t: f64) -> P {
-    add(a, mul(sub(b, a), t))
-}
-
-fn bez(c: &[P], t: f64) -> P {
-    let mut v = c.to_vec();
-    while v.len() > 1 {
-        v = v.windows(2).map(|w| lerp(w[0], w[1], t)).collect();
-    }
-    v[0]
-}
-
-fn halve(c: &[P]) -> (Vec<P>, Vec<P>) {
-    let (mut l, mut r) = (vec![c[0]], vec![*c.last().expect("a point")]);
-    let mut v = c.to_vec();
-    while v.len() > 1 {
-        v = v.windows(2).map(|w| lerp(w[0], w[1], 0.5)).collect();
-        l.push(v[0]);
-        r.push(*v.last().expect("a point"));
-    }
-    r.reverse();
-    (l, r)
-}
-
-fn edge_distance(p: P, a: P, b: P, bu: f64) -> f64 {
-    let c = sub(b, a);
-    let l = norm(c);
-    if bu.abs() < 1e-12 || l == 0.0 {
-        let t = if l == 0.0 { 0.0 } else { (dot(sub(p, a), c) / (l * l)).clamp(0.0, 1.0) };
-        return norm(sub(p, add(a, mul(c, t))));
-    }
-    let (centre, r, th) = arc(a, b, bu);
-    let (u, v) = (sub(a, centre), sub(p, centre));
-    if swept(u, v, th) { (norm(v) - r).abs() } else { norm(sub(p, a)).min(norm(sub(p, b))) }
-}
-
-fn arc(a: P, b: P, bu: f64) -> (P, f64, f64) {
-    let c = sub(b, a);
-    let l = norm(c);
-    let th = 4.0 * bu.atan();
-    let n = [-c[1] / l, c[0] / l];
-    let centre = add(mul(add(a, b), 0.5), mul(n, l / (2.0 * (th / 2.0).tan())));
-    (centre, norm(sub(a, centre)), th)
-}
-
-fn swept(u: P, v: P, th: f64) -> bool {
-    let mut phi = cross(u, v).atan2(dot(u, v));
-    if th > 0.0 && phi < 0.0 {
-        phi += std::f64::consts::TAU;
-    } else if th < 0.0 && phi > 0.0 {
-        phi -= std::f64::consts::TAU;
-    }
-    phi.abs() <= th.abs()
-}
-
-fn edge_mid(a: P, b: P, bu: f64) -> P {
-    let c = sub(b, a);
-    let m = mul(add(a, b), 0.5);
-    // The sagitta: tan(sweep / 4) of half the chord, right of it.
-    add(m, mul([c[1], -c[0]], bu / 2.0))
-}
-
-fn fit(c: &[P], tol: f64, depth: u32, out: &mut Vec<[f64; 3]>) {
-    let (p0, p1) = (c[0], *c.last().expect("a point"));
-    let chord = sub(p1, p0);
-    let l = norm(chord);
-    let off = |q: P| if l == 0.0 { norm(sub(q, p0)) } else { cross(chord, sub(q, p0)).abs() / l };
-    if c.iter().all(|&q| off(q) <= tol / 4.0) && c.iter().all(|&q| l == 0.0 || (-tol..=l * l + tol).contains(&dot(sub(q, p0), chord))) {
-        if l > 0.0 {
-            out.push([p0[0], p0[1], 0.0]);
-        }
-        return;
-    }
-    let split = |out: &mut Vec<[f64; 3]>| {
-        let (a, b) = halve(c);
-        fit(&a, tol, depth + 1, out);
-        fit(&b, tol, depth + 1, out);
-    };
-    let t0 = c.iter().skip(1).map(|&q| sub(q, p0)).find(|d| norm(*d) > 1e-12 * (1.0 + l));
-    let t1 = c.iter().rev().skip(1).map(|&q| sub(p1, q)).find(|d| norm(*d) > 1e-12 * (1.0 + l));
-    let (Some(t0), Some(t1)) = (t0, t1) else {
-        if l > 0.0 {
-            out.push([p0[0], p0[1], 0.0]);
-        }
-        return;
-    };
-    let (t0, t1) = (mul(t0, 1.0 / norm(t0)), mul(t1, 1.0 / norm(t1)));
-    // Equal-reach biarc: |q1 - q2| = 2d, q1 = p0 + d t0, q2 = p1 - d t1.
-    let t = add(t0, t1);
-    let den = 2.0 * (1.0 - dot(t0, t1));
-    let vt = dot(chord, t);
-    let d = if den.abs() > 1e-12 {
-        (-vt + (vt * vt + den * dot(chord, chord)).sqrt()) / den
-    } else if dot(chord, t1).abs() > 1e-12 {
-        dot(chord, chord) / (4.0 * dot(chord, t1))
-    } else {
-        f64::NAN
-    };
-    if !(d.is_finite() && d > 0.0) || depth > 18 {
-        if depth > 18 {
-            out.push([p0[0], p0[1], 0.0]);
-            return;
-        }
-        return split(out);
-    }
-    let pm = mul(add(add(p0, mul(t0, d)), sub(p1, mul(t1, d))), 0.5);
-    let (c0, c1) = (sub(pm, p0), sub(p1, pm));
-    let (b0, b1) = ((cross(t0, c0).atan2(dot(t0, c0)) / 2.0).tan(), (cross(c1, t1).atan2(dot(c1, t1)) / 2.0).tan());
-    let near_arcs = |q: P| edge_distance(q, p0, pm, b0).min(edge_distance(q, pm, p1, b1));
-    let poly: Vec<P> = (0..=64).map(|k| bez(c, k as f64 / 64.0)).collect();
-    let near_curve = |q: P| poly.windows(2).map(|w| edge_distance(q, w[0], w[1], 0.0)).fold(f64::MAX, f64::min);
-    let ok = (1..16).all(|k| near_arcs(bez(c, k as f64 / 16.0)) <= tol)
-        && [pm, edge_mid(p0, pm, b0), edge_mid(pm, p1, b1)].into_iter().all(|q| near_curve(q) <= tol)
-        && b0.abs() < 1.0
-        && b1.abs() < 1.0;
-    if !ok {
-        return split(out);
-    }
-    out.push([p0[0], p0[1], b0]);
-    out.push([pm[0], pm[1], b1]);
-}
-
-fn area(lp: &[[f64; 3]]) -> f64 {
-    let mut s = 0.0;
-    for (i, p) in lp.iter().enumerate() {
-        let q = lp[(i + 1) % lp.len()];
-        s += cross([p[0], p[1]], [q[0], q[1]]) / 2.0;
-        if p[2] != 0.0 {
-            let th = 4.0 * p[2].atan();
-            let l = norm(sub([q[0], q[1]], [p[0], p[1]]));
-            let r = l / (2.0 * (th / 2.0).sin()).abs();
-            s += th.signum() * r * r / 2.0 * (th.abs() - th.abs().sin());
-        }
-    }
-    s
-}
-
-fn inside(p: P, lp: &[[f64; 3]]) -> bool {
-    let mut odd = false;
-    for (i, a) in lp.iter().enumerate() {
-        let b = lp[(i + 1) % lp.len()];
-        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
-            odd = !odd;
-        }
-    }
-    odd
-}
-
-fn interior(lp: &[[f64; 3]]) -> P {
-    let (lo, hi) = lp.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
-    let y = (lo + hi) / 2.0;
-    let mut xs: Vec<f64> = Vec::new();
-    for (i, a) in lp.iter().enumerate() {
-        let b = lp[(i + 1) % lp.len()];
-        if (a[1] > y) != (b[1] > y) {
-            xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
-        }
-    }
-    xs.sort_by(f64::total_cmp);
-    let best = xs.chunks(2).filter(|c| c.len() == 2).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])));
-    best.map_or([lp[0][0], lp[0][1]], |c| [(c[0] + c[1]) / 2.0, y])
-}
-
-fn edge_box(a: P, b: P, bu: f64) -> (P, P) {
-    let (mut lo, mut hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
-    let c = sub(b, a);
-    let l = norm(c);
-    if bu.abs() < 1e-12 || l == 0.0 {
-        return (lo, hi);
-    }
-    let (centre, r, th) = arc(a, b, bu);
-    let u = sub(a, centre);
-    for (k, d) in [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]].into_iter().enumerate() {
-        if swept(u, d, th) {
-            let e = add(centre, mul(d, r));
-            if k < 2 {
-                hi[k] = hi[k].max(e[k]);
-            } else {
-                lo[k - 2] = lo[k - 2].min(e[k - 2]);
-            }
-        }
-    }
-    (lo, hi)
-}
-
-fn edges(lp: &[[f64; 3]]) -> Vec<region::Edge> {
-    (0..lp.len())
-        .map(|i| {
-            let q = lp[(i + 1) % lp.len()];
-            region::Edge { a: [lp[i][0], lp[i][1]], b: [q[0], q[1]], bu: lp[i][2] }
-        })
-        .collect()
-}
-
-fn starts(l: &[region::Edge]) -> Vec<[f64; 3]> {
-    l.iter().map(|e| [e.a[0], e.a[1], e.bu]).collect()
-}
-
-fn widen(lo: &mut P, hi: &mut P, a: P, b: P) {
-    for k in 0..2 {
-        lo[k] = lo[k].min(a[k]);
-        hi[k] = hi[k].max(b[k]);
-    }
-}
-
-struct Glyph {
-    loops: Vec<Vec<[f64; 3]>>,
-    advance: f64,
 }
 
 impl Spec {
@@ -292,6 +47,94 @@ impl Spec {
         let axes: Vec<String> = self.axes.iter().map(|(k, v)| format!("{k}={v}")).collect();
         format!("{}|{}", self.key, axes.join(","))
     }
+}
+
+/// Font `s` set at its axes, for shaping: a vendored font's bytes are compiled in, another's are `bytes()`.
+fn new_shaper(s: &Spec, bytes: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<harfrust::Font, String> {
+    let font = match VENDORED.iter().find(|v| v.0 == s.key) {
+        Some((_, _, b)) => harfrust::Font::new(*b, 0),
+        None => harfrust::Font::new(bytes()?, 0),
+    };
+    let font = font.ok_or_else(|| format!("{} is not a font ink reads", s.key))?;
+    for (k, _) in &s.axes {
+        tag(k).filter(|t| font.axes().get_by_tag(*t).is_some()).ok_or_else(|| format!("font {} has no axis '{k}'", s.key))?;
+    }
+    Ok(font.instance_builder().variations(s.axes.iter().map(|(k, v)| (k.as_str(), *v as f32))).build())
+}
+
+type Metrics = Result<serde_json::Map<String, serde_json::Value>, String>;
+
+/// A vendored font's glyph a load asked for: the next load of its file makes it ahead (`profile::prefetch`).
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GlyphAsk {
+    font: String,
+    axes: Vec<(String, f64)>,
+    glyph: u16,
+}
+
+impl GlyphAsk {
+    fn spec(&self) -> Spec {
+        Spec { key: self.font.clone(), axes: self.axes.clone() }
+    }
+
+    /// The glyph's id, as `Fonts` keys it.
+    pub(crate) fn id(&self) -> String {
+        format!("{}|{}", self.spec().id(), self.glyph)
+    }
+}
+
+static VENDORED_BYTES: std::sync::LazyLock<Vec<(&'static str, Arc<[u8]>)>> = std::sync::LazyLock::new(|| VENDORED.iter().map(|v| (v.0, Arc::from(v.2))).collect());
+
+/// The vendored fonts' glyph outlines and metrics made in this process, by glyph id: each a
+/// function of its font (compiled in), the font's axes and the glyph alone, made by a load
+/// or ahead of one (`glyph_ahead`). Emptied past `MADE_MOST`.
+#[derive(Default)]
+struct Made {
+    outlines: HashMap<String, Arc<Glyph>>,
+    metrics: HashMap<String, Metrics>,
+    shapers: HashMap<String, harfrust::Font>,
+    specs: HashMap<String, serde_json::Value>,
+}
+
+static MADE: std::sync::LazyLock<std::sync::Mutex<Made>> = std::sync::LazyLock::new(Default::default);
+const MADE_MOST: usize = 1 << 16;
+
+fn made() -> std::sync::MutexGuard<'static, Made> {
+    let mut m = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if m.outlines.len() + m.metrics.len() >= MADE_MOST {
+        *m = Made::default();
+    }
+    m
+}
+
+fn vendored(key: &str) -> bool {
+    VENDORED.iter().any(|v| v.0 == key)
+}
+
+fn vendored_shaper(s: &Spec) -> Result<harfrust::Font, String> {
+    let sid = s.id();
+    if let Some(f) = made().shapers.get(&sid) {
+        return Ok(f.clone());
+    }
+    let font = new_shaper(s, || Err(String::new()))?;
+    made().shapers.entry(sid).or_insert_with(|| font.clone());
+    Ok(font)
+}
+
+/// The glyph `a` asks outlined and measured, ahead of the load that will ask it.
+pub(crate) fn glyph_ahead(a: &GlyphAsk) {
+    let (s, id) = (a.spec(), a.id());
+    if !vendored(&s.key) || made().metrics.contains_key(&id) {
+        return;
+    }
+    let Some((_, _, bytes)) = VENDORED.iter().find(|v| v.0 == s.key) else { return };
+    let Ok(font) = vendored_shaper(&s) else { return };
+    let Ok(face) = Face::new(bytes, &font) else { return };
+    let g = Arc::new(Doc::outline(&face, a.glyph));
+    let m = Doc::measure(&g);
+    let mut all = made();
+    all.outlines.entry(id.clone()).or_insert(g);
+    all.metrics.entry(id).or_insert(m);
 }
 
 fn tag(s: &str) -> Option<harfrust::Tag> {
@@ -314,27 +157,20 @@ fn char_name(code: u32) -> String {
 }
 
 impl Doc {
-    fn font_bytes(&self, key: &str) -> Result<Rc<[u8]>, String> {
-        if let Some((_, _, b)) = VENDORED.iter().find(|v| v.0 == key) {
-            return Ok(Rc::from(*b));
+    fn font_bytes(&self, key: &str) -> Result<Arc<[u8]>, String> {
+        if let Some((_, b)) = VENDORED_BYTES.iter().find(|v| v.0 == key) {
+            return Ok(b.clone());
         }
         self.fonts.files.get(key).cloned().ok_or_else(|| format!("no font '{key}' was read: make one with (font NAME)"))
     }
 
     fn shaper(&mut self, s: &Spec) -> Result<harfrust::Font, String> {
-        if let Some(f) = self.fonts.shapers.get(&s.id()) {
+        let sid = s.id();
+        if let Some(f) = self.fonts.shapers.get(&sid) {
             return Ok(f.clone());
         }
-        let font = match VENDORED.iter().find(|v| v.0 == s.key) {
-            Some((_, _, b)) => harfrust::Font::new(*b, 0),
-            None => harfrust::Font::new(self.font_bytes(&s.key)?.to_vec(), 0),
-        };
-        let font = font.ok_or_else(|| format!("{} is not a font ink reads", s.key))?;
-        for (k, _) in &s.axes {
-            tag(k).filter(|t| font.axes().get_by_tag(*t).is_some()).ok_or_else(|| format!("font {} has no axis '{k}'", s.key))?;
-        }
-        let font = font.instance_builder().variations(s.axes.iter().map(|(k, v)| (k.as_str(), *v as f32))).build();
-        self.fonts.shapers.insert(s.id(), font.clone());
+        let font = if vendored(&s.key) { vendored_shaper(s)? } else { new_shaper(s, || Ok(self.font_bytes(&s.key)?.to_vec()))? };
+        self.fonts.shapers.insert(sid, font.clone());
         Ok(font)
     }
 
@@ -354,18 +190,25 @@ impl Doc {
 
     fn pair_kern(&mut self, s: &Spec, a: char, b: char) -> Result<f64, String> {
         let font = self.shaper(s)?;
+        // Kerning is between two drawn characters: a control of direction or
+        // a character X9 removes (ZWJ, ZWNJ, ...) draws nothing to kern,
+        // though it may change the form of the letter beside it. A format
+        // character that draws (U+0600, say) kerns.
+        if !shape::draws(a) || !shape::draws(b) {
+            return Ok(0.0);
+        }
         let pair = format!("{a}{b}");
-        let Ok(dir) = shape::direction(&pair)? else { return Ok(0.0) };
-        let (placed, _, n) = shape::shape_in(&font, &s.key, &pair, dir)?;
+        let Some(dir) = shape::direction(&pair)? else { return Ok(0.0) };
+        let (placed, _, n) = shape::shape_in(&font, &s.key, &pair, dir, None)?;
         if n != 2 {
             return Ok(0.0);
         }
         let units = if dir == harfrust::Direction::RightToLeft {
-            let (_, alone, _) = shape::shape_in(&font, &s.key, &b.to_string(), dir)?;
+            let (_, alone, _) = shape::shape_in(&font, &s.key, &b.to_string(), dir, None)?;
             let x = |c: usize| placed.iter().find(|g| g.cluster == c).map_or(0.0, |g| g.x);
             x(1) - x(0) - alone
         } else {
-            let (_, alone, _) = shape::shape_in(&font, &s.key, &a.to_string(), dir)?;
+            let (_, alone, _) = shape::shape_in(&font, &s.key, &a.to_string(), dir, None)?;
             placed.iter().filter(|g| g.cluster == 0).map(|g| g.adv).sum::<f64>() - alone
         };
         Ok(units / font.units_per_em() as f64)
@@ -415,7 +258,7 @@ impl Doc {
         }
         let usage = match name {
             "glyph-run" => {
-                "usage: (glyph-run FONT TEXT): TEXT shaped in FONT, (font NAME)'s: its lines (split at \"\\n\"), each its glyphs, each (vec outline metrics), placed, in ems"
+                "usage: (glyph-run FONT TEXT): TEXT shaped in FONT, (font NAME)'s: its lines (split at Unicode paragraph breaks), each its glyphs, each (vec outline metrics), placed, in ems"
             }
             "glyph-reach" => "usage: (glyph-reach FONT CHARS): bounds on any line of the characters CHARS set in FONT, in ems",
             "glyph-2d" => "usage: (glyph-2d FONT CODE): character CODE's outline in FONT, (font NAME)'s, in ems, its pen at the origin on the baseline",
@@ -473,7 +316,7 @@ impl Doc {
                 if harfrust::Font::new(bytes.clone(), 0).is_none_or(|font| Face::new(&bytes, &font).is_err()) {
                     return Err(self.err(n, format!("{} is not a font ink reads", shown(&path))));
                 }
-                self.fonts.files.insert(key.clone(), Rc::from(bytes));
+                self.fonts.files.insert(key.clone(), Arc::from(bytes));
             }
             key
         } else {
@@ -485,6 +328,22 @@ impl Doc {
             let Some(t) = t.sym().map(String::from) else { return Err(self.err_hint(a, "an axis is (AXIS v), (wght 700)", Some(usage))) };
             let v = self.const_num(v, env)?;
             set.push((t, v));
+        }
+        let is_vendored = vendored(&key);
+        let spec_cache_key = is_vendored.then(|| {
+            let mut k = key.clone();
+            for (t, v) in &set {
+                k.push('|');
+                k.push_str(t);
+                k.push('=');
+                k.push_str(&v.to_bits().to_string());
+            }
+            k
+        });
+        if let Some(ref ck) = spec_cache_key
+            && let Some(cached) = made().specs.get(ck)
+        {
+            return Ok(Value::Data(Data::new(cached.clone())));
         }
         let s = Spec { key: key.clone(), axes: Vec::new() };
         let mut out = self
@@ -536,6 +395,9 @@ impl Doc {
             let h = self.with_face(&s, |face| Ok(Self::outline(face, face.glyph_index('H').ok_or("no H")?).loops.iter().flatten().fold(0.0f64, |m, p| m.max(p[1])))).unwrap_or(0.7);
             out["cap-height"] = serde_json::json!(h);
         }
+        if let Some(ck) = spec_cache_key {
+            made().specs.entry(ck).or_insert_with(|| out.clone());
+        }
         Ok(Value::Data(Data::new(out)))
     }
 
@@ -573,21 +435,62 @@ impl Doc {
         Ok(Value::Field(f, None))
     }
 
-    fn glyph_outline(&mut self, s: &Spec, glyph: u16) -> Result<Rc<Glyph>, String> {
+    fn glyph_outline(&mut self, s: &Spec, glyph: u16) -> Result<Arc<Glyph>, String> {
         let id = format!("{}|{glyph}", s.id());
         if let Some(g) = self.fonts.outlines.get(&id) {
             return Ok(g.clone());
         }
-        let g = Rc::new(self.with_face(s, |face| Ok(Self::outline(face, glyph)))?);
+        self.asked_glyph(s, glyph);
+        let shared = vendored(&s.key).then(|| made().outlines.get(&id).cloned()).flatten();
+        let g = match shared {
+            Some(g) => g,
+            None => {
+                let g = Arc::new(self.with_face(s, |face| Ok(Self::outline(face, glyph)))?);
+                if vendored(&s.key) {
+                    made().outlines.entry(id.clone()).or_insert_with(|| g.clone());
+                }
+                g
+            }
+        };
         self.fonts.outlines.insert(id, g.clone());
         Ok(g)
     }
 
+    /// A vendored font's glyph asked by this load: its file's next load makes it ahead (`glyph_ahead`).
+    fn asked_glyph(&self, s: &Spec, glyph: u16) {
+        if let Some(o) = &self.source
+            && vendored(&s.key)
+        {
+            o.polygons.glyphs.lock().unwrap_or_else(|e| e.into_inner()).push(GlyphAsk { font: s.key.clone(), axes: s.axes.clone(), glyph });
+        }
+    }
+
     fn metrics_json(&mut self, s: &Spec, glyph: u16) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-        let g = self.glyph_outline(s, glyph)?;
+        let id = format!("{}|{glyph}", s.id());
+        if let Some(m) = self.fonts.metrics.get(&id) {
+            return m.clone();
+        }
+        self.asked_glyph(s, glyph);
+        let shared = vendored(&s.key).then(|| made().metrics.get(&id).cloned()).flatten();
+        let m = match shared {
+            Some(m) => m,
+            None => {
+                let m = self.glyph_outline(s, glyph).and_then(|g| Self::measure(&g));
+                if vendored(&s.key) {
+                    made().metrics.entry(id.clone()).or_insert_with(|| m.clone());
+                }
+                m
+            }
+        };
+        self.fonts.metrics.insert(id, m.clone());
+        m
+    }
+
+    /// A glyph's metrics but its kerning (`metrics_json`): its advance, whether it draws, its box and a point in each hole.
+    fn measure(g: &Glyph) -> Result<serde_json::Map<String, serde_json::Value>, String> {
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for l in &g.loops {
-            let (a, b) = crate::profile::polygon_box(l)?;
+            let (a, b) = crate::profile::polygon_box_cached(l)?;
             widen(&mut lo, &mut hi, a, b);
         }
         let holes: Vec<serde_json::Value> = g.loops.iter().filter(|l| area(l) < 0.0).map(|l| serde_json::json!(interior(l))).collect();
@@ -606,11 +509,70 @@ impl Doc {
         Ok(Value::Data(Data::new(serde_json::Value::Object(m))))
     }
 
+    /// The outlines and metrics of `glyphs` this load has not made, each made on a thread of its
+    /// own where no load or `glyph_ahead` has: each what `glyph_outline` and `metrics_json` make
+    /// of it, a function of the font and the glyph alone.
+    fn outline_ahead(&mut self, s: &Spec, glyphs: &[u16]) {
+        use rayon::prelude::*;
+        let sid = s.id();
+        let key = |g: u16| format!("{sid}|{g}");
+        let mut todo: Vec<u16> = glyphs.iter().copied().filter(|&g| !self.fonts.outlines.contains_key(&key(g))).collect();
+        todo.sort_unstable();
+        todo.dedup();
+        if todo.is_empty() {
+            return;
+        }
+        todo.iter().for_each(|&g| self.asked_glyph(s, g));
+        if vendored(&s.key) {
+            let all = made();
+            todo.retain(|&g| match (all.outlines.get(&key(g)), all.metrics.get(&key(g))) {
+                (Some(o), m) => {
+                    self.fonts.outlines.insert(key(g), o.clone());
+                    if let Some(m) = m {
+                        self.fonts.metrics.entry(key(g)).or_insert_with(|| m.clone());
+                    }
+                    false
+                }
+                _ => true,
+            });
+        }
+        if todo.len() < 2 {
+            return;
+        }
+        let (Ok(font), Ok(bytes)) = (self.shaper(s), self.font_bytes(&s.key)) else { return };
+        if Face::new(&bytes, &font).is_err() {
+            return;
+        }
+        let made_here: Vec<(u16, Arc<Glyph>, Metrics)> = todo
+            .par_iter()
+            .map_init(
+                || Face::new(&bytes, &font).expect("read above"),
+                |face, &g| {
+                    let o = Arc::new(Self::outline(face, g));
+                    let m = Self::measure(&o);
+                    (g, o, m)
+                },
+            )
+            .collect();
+        let mut all = vendored(&s.key).then(made);
+        for (g, o, m) in made_here {
+            if let Some(all) = all.as_mut() {
+                all.outlines.entry(key(g)).or_insert_with(|| o.clone());
+                all.metrics.entry(key(g)).or_insert_with(|| m.clone());
+            }
+            self.fonts.outlines.insert(key(g), o);
+            self.fonts.metrics.entry(key(g)).or_insert(m);
+        }
+    }
+
     fn glyph_run(&mut self, s: &Spec, t: &str) -> Result<Value, String> {
         let mut lines = Vec::new();
-        for line in t.split('\n') {
+        // UAX #9 P1. CRLF is one break. Keep empty and trailing lines
+        // so each paragraph advances the baseline exactly once.
+        for line in t.split("\r\n").flat_map(|part| part.split(bidi::paragraph_break)) {
             let font = self.shaper(s)?;
             let (placed, adv, clusters) = shape::shape(&font, &s.key, line)?;
+            self.outline_ahead(s, &placed.iter().map(|p| p.id).collect::<Vec<_>>());
             let upem = font.units_per_em() as f64;
             let mut glyphs = Vec::new();
             for p in placed {
@@ -620,12 +582,12 @@ impl Doc {
                 m.insert("x".into(), serde_json::json!(p.x / upem));
                 m.insert("y".into(), serde_json::json!(p.y / upem));
                 m.insert("cluster".into(), serde_json::json!(p.cluster));
-                glyphs.push(Value::Vec(Rc::new(vec![outline, Value::Data(Data::new(serde_json::Value::Object(m)))])));
+                glyphs.push(Value::Vec(Arc::new(vec![outline, Value::Data(Data::new(serde_json::Value::Object(m)))])));
             }
             let (a, c) = (self.g.constant(adv / upem), self.g.constant(clusters as f64));
-            lines.push(Value::Vec(Rc::new(vec![Value::Vec(Rc::new(glyphs)), Value::Field(a, None), Value::Field(c, None)])));
+            lines.push(Value::Vec(Arc::new(vec![Value::Vec(Arc::new(glyphs)), Value::Field(a, None), Value::Field(c, None)])));
         }
-        Ok(Value::Vec(Rc::new(lines)))
+        Ok(Value::Vec(Arc::new(lines)))
     }
 
     fn glyph_reach(&mut self, s: &Spec, chars: &str) -> Result<Value, String> {
@@ -634,13 +596,13 @@ impl Doc {
             let (mut lo, mut hi) = (f64::MAX, 0.0f64);
             let (mut b0, mut b1) = ([f64::MAX; 2], [f64::MIN; 2]);
             for g in 0..face.number_of_glyphs() {
-                let [a_lo, a_hi] = shape::rounded(face.advance(g));
+                let [a_lo, a_hi] = bound::rounded(face.advance(g));
                 (lo, hi) = (lo.min(a_lo / upem), hi.max(a_hi / upem));
                 if let Some(x) = Self::drawn_box(face, g) {
                     widen(&mut b0, &mut b1, [x[0], x[1]], [x[2], x[3]]);
                 }
             }
-            Ok((shape::bound(face, &s.key, chars)?, upem, (lo, hi), (b0, b1)))
+            Ok((bound::bound(face, &s.key, chars)?, upem, (lo, hi), (b0, b1)))
         })?;
         let bx = if b0[0] == f64::MAX {
             serde_json::json!([0, 0, 0, 0])

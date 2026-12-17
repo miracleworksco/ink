@@ -24,7 +24,7 @@ impl Frame {
     pub(super) fn new(v: &mut ModelView, claim: &Claim, world: [u32; 3], k: u32, span: (f64, f64), accuracy: f64, charge: f64) -> Option<Frame> {
         let (a, b) = match *claim {
             Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) | Claim::Touches(a, b) | Claim::Subset(a, b) | Claim::Overlaps(a, b) => (a, b),
-            Claim::Empty(f) | Claim::Range(f) => (f, f),
+            Claim::Empty(f) | Claim::Range(f, _) => (f, f),
             _ => return None,
         };
         let t = v.doc.g.var(Var::Param(k));

@@ -1,0 +1,1053 @@
+use super::judging::{Judged, Judgement, Sent, beside, judge};
+use super::run::over_motion;
+use super::*;
+use crate::Claim;
+use crate::claims::ClaimOptions;
+use crate::motion;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[test]
+fn a_search_that_panics_is_sent_back() {
+    let (tx, rx) = std::sync::mpsc::channel::<Sent>();
+    beside(7, || panic!("a search's bug"), &tx);
+    let (k, found, ..) = rx.recv_timeout(Duration::from_secs(60)).expect("sent back");
+    assert!(k == 7 && found.is_err());
+}
+
+fn planned(src: &str, motion: Option<(f64, f64)>) -> (ModelView, Result<Plan, InkError>) {
+    static CORE: crate::Registry = crate::Registry::new(&[]);
+    let doc = crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
+    let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
+    let mut v = ModelView::new(doc, ctx);
+    if motion.is_some() {
+        v.set_motion(motion).unwrap();
+    }
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let plan = plan(&mut v, items, target.as_ref(), None, None);
+    (v, plan)
+}
+
+fn moving_cubes(at: f64) -> (ModelView, Result<Plan, InkError>) {
+    let src = format!(
+        "(import \"std\")\n(t-span 0 1s)\n(body cube (shape (box 2 2 2)))\n\
+         (assembly root (instance a cube (at (move {at} 0 0))) (instance b cube (at (move (+ {at} (* 1mm/s t)) 0 0))))"
+    );
+    planned(&src, Some((0.0, 1.0)))
+}
+
+fn check_moving(v: &mut ModelView, plan: &Plan) -> Check {
+    let (a, b) = placed_fields(v, &plan.items, (0, 1));
+    let proven = plan.proven_box(v, 0, None);
+    let opts = ClaimOptions { accuracy: Some(plan.tols[0]), beside: true, ..Default::default() };
+    match over_motion(v, (a, b), plan.zones[0], proven, opts).unwrap().wait(v).unwrap() {
+        Answer::Moving { check } => check,
+        _ => unreachable!("a moving pair's answer"),
+    }
+}
+
+#[test]
+fn a_round_clash_in_a_shared_frame_is_checked_in_world_coordinates() {
+    let src = r#"(import "std")
+        (param r 0.065)
+        (body pin (shape (cylinder-z r 0.4)))
+        (body block (shape (box 1 1 1)))
+        (assembly pair (instance a pin) (instance b block))
+        (assembly root (instance p pair (at (move 50 0 0))))"#;
+    let (mut v, plan) = planned(src, None);
+    let plan = plan.unwrap();
+    assert!(plan.asks[0].2.is_some());
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    let Answer::Still { check, .. } = &pairs[0].answer else { panic!("still pair") };
+    assert_eq!(check.status, Status::Fails, "{check:?}");
+    let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
+    let ink_kernel::query::Verdict::Disproven { witness: [x, y, z], .. } = p.verdict else { panic!("{p:?}") };
+    let r = check.accuracy.unwrap();
+    assert!((x - 50.0).hypot(y) + r < 0.065 && z.abs() + r < 0.2, "{check:?}");
+
+    // At the small end of the allowance the pin cannot hold this ball.
+    let k = v.doc.param_index("r").unwrap();
+    v.doc.allowances.push((k, 0.016));
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let banded = super::plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    let pairs = banded.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].status(), Status::Unknown);
+}
+
+#[test]
+fn a_moving_pair_boxed_over_the_motion_is_judged_on_its_region() {
+    let (mut v, plan) = moving_cubes(0.0);
+    let plan = plan.unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(check_moving(&mut v, &plan).status, Status::Fails);
+    let Some((key, Judgement::Region(r))) = plan.judge_ahead(&mut v, 0, None) else { panic!("judged on its region") };
+    assert_eq!((r.lo, r.hi), plan.regions[0]);
+    v.found_ahead(key, r);
+    assert_eq!(check_moving(&mut v, &plan).status, Status::Fails);
+    let (key, _) = plan.judge_ahead(&mut v, 0, None).expect("judged ahead");
+    v.found_ahead(key, crate::Reach { lo: [-1e12; 3], hi: [1e12; 3], whole: true, stopped: false });
+    let c = check_moving(&mut v, &plan);
+    assert!(c.status == Status::Unknown && matches!(&c.evidence, claims::Evidence::Outside(why) if why.contains("outside ink's range")), "{:?}", c.evidence);
+}
+
+#[test]
+fn a_moving_pair_judged_otherwise_searches_the_views_reach() {
+    let (mut v, plan) = moving_cubes(0.0);
+    let mut plan = plan.unwrap();
+    let f = placed_intersection(&mut v, &plan.items, (0, 1));
+    let at = crate::validity::scope(&v);
+    let reach = v.at_point(at.clone(), |v| v.reach(f));
+    for (region, boxed) in [(([6e7; 3], [6e7 + 2.0; 3]), true), (plan.regions[0], false)] {
+        (plan.regions[0], plan.boxed[0]) = (region, boxed);
+        let Some((_, Judgement::Search(search))) = plan.judge_ahead(&mut v, 0, None) else { panic!("searched") };
+        assert_eq!(search.run(), reach);
+    }
+}
+
+#[test]
+fn a_moving_part_60_km_away_is_outside_the_range() {
+    let (_, plan) = moving_cubes(6e7);
+    let e = plan.err().expect("refused");
+    assert!(e.message.contains("outside ink's range"), "{}", e.message);
+}
+
+#[test]
+fn a_judgement_that_panics_is_sent_back_and_one_stopped_is_not_begun() {
+    let (tx, rx) = std::sync::mpsc::channel::<Judged>();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    judge(3, || panic!("a judgement's bug"), &tx, &stop);
+    let (q, r, _) = rx.recv_timeout(Duration::from_secs(60)).expect("sent back");
+    assert!(q == 3 && r.is_err());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    judge(4, || panic!("begun"), &tx, &stop);
+    let (q, r, _) = rx.recv_timeout(Duration::from_secs(60)).expect("sent back");
+    assert!(q == 4 && matches!(r, Ok(None)));
+}
+
+#[test]
+fn a_pointwise_view_is_planned_over_its_ranges() {
+    let src = "(import \"std\")\n(def u (ranged 0 10))\n(body cube (shape (box 2 2 2)))\n\
+               (assembly root (instance a cube) (instance b cube (at (move (- 10 u) 0 0))))";
+    let (mut v, plan) = planned(src, None);
+    let plan = plan.unwrap();
+    assert_eq!((plan.apart, plan.candidates.len()), (0, 1));
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert!(pairs[0].overlaps());
+}
+
+const WORLD_WAIT: &str = "(import \"std\")\n(t-span 0 1s)\n\
+        (def blur (/ 1 (+ 0.5 (- (sin (* 6 (/ t 1s))) (sin (+ (* 6 (/ t 1s)) 1e-6))))))\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- 10 x)))\n\
+        (assembly root (instance a b) (instance w wall (at (move blur 0 0))))";
+
+#[test]
+fn stopping_a_deferred_search_keeps_decided_pairs() {
+    // The deadline is process-wide. Run alone with both serial and parallel searches.
+    const CHILD: &str = "INK_TEST_STOP_UPGRADE";
+    if std::env::var_os(CHILD).is_none() {
+        for threads in ["1", "4"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("RAYON_NUM_THREADS", threads)
+                .env("INK_NO_CACHE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{threads} workers: {stdout}{}", String::from_utf8_lossy(&result.stderr));
+        }
+        return;
+    }
+
+    let src = WORLD_WAIT.replace("(instance a b)", "(instance a b) (instance clash b)");
+    let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    assert!(!plan.planning_incomplete);
+    assert_eq!((plan.apart, plan.candidates.len()), (0, 3));
+    let guaranteed = |p: &Pair| match &p.answer {
+        Answer::Still { check, .. } | Answer::Moving { check } => check.accuracy.is_some(),
+        _ => false,
+    };
+    let mut decided = HashMap::new();
+    let mut entered = false;
+    let pairs = plan
+        .run_with(&mut v, None, &|_| None, false, |rows| {
+            assert!(rows.iter().all(Option::is_some), "every pair has an initial answer");
+            entered = true;
+            for p in rows.iter().flatten().filter(|p| p.status() != Status::Unknown) {
+                decided.insert(p.items.clone(), (p.status(), guaranteed(p)));
+            }
+            ink_kernel::stop::now();
+        })
+        .unwrap();
+    assert!(entered && ink_kernel::stop::reached(), "no stop at a deferred search");
+    assert_eq!(decided.len(), 3, "all three initial answers must be decided");
+    assert!(decided.values().any(|&(s, exact)| s == Status::Fails && exact));
+    assert_eq!(pairs.len(), 3);
+    for p in pairs {
+        assert!(!matches!(p.answer, Answer::NotBegun | Answer::Unsolved(_)), "{:?} never began", p.items);
+        if let Some((was, exact)) = decided.remove(&p.items) {
+            assert_ne!(p.status(), Status::Unknown, "{:?}", p.items);
+            if was == Status::Fails {
+                assert_eq!(p.status(), Status::Fails, "{:?}", p.items);
+                assert!(!exact || guaranteed(&p), "downgraded failure: {:?}", p.items);
+            }
+        }
+    }
+    assert!(decided.is_empty());
+}
+
+#[test]
+fn world_frame_ranged_upgrade_reuses_proven_box_for_unbounded_partner() {
+    let disjoint = "(import \"std\")\n(t-span 0 1s)\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 10 (* 1 (/ t 1s))) x)))\n\
+        (assembly root (instance a b (at (move (* 2mm/s t) 0 0))) (instance w wall))";
+    let (mut v, plan) = planned(disjoint, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    assert_eq!(plan.unbounded_items, vec!["root/w"]);
+    assert!(plan.boxed[0]);
+    assert_eq!(plan.proven_box(&mut v, 0, None).expect("proven box").region, plan.regions[0]);
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+    assert_eq!(check.status, Status::Holds);
+    assert!(check.motion.as_ref().is_some_and(|m| m.ranged), "settled by t ranged");
+    assert!(check.accuracy.is_some());
+
+    let (mut vw, planw) = planned(WORLD_WAIT, Some((0.0, 1.0)));
+    let planw = planw.unwrap();
+    assert_eq!(planw.unbounded_items, vec!["root/w"]);
+    assert!(planw.boxed[0]);
+    let (aw, bw) = placed_fields(&mut vw, &planw.items, (0, 1));
+    let pbw = planw.proven_box(&mut vw, 0, None).expect("proven box");
+    let optsw = ClaimOptions { accuracy: Some(planw.tols[0]), beside: true, ..Default::default() };
+    let _ = over_motion(&mut vw, (aw, bw), None, Some(pbw), optsw).unwrap().wait(&mut vw).unwrap();
+    let up = vw.upgrades.pop().expect("deferred upgrade");
+    match (up.start)(&mut vw).unwrap() {
+        motion::Later::Wait(search, then) => {
+            assert_eq!(search.region(), planw.regions[0], "world upgrade must reuse plan's proven box, not [-500, 500]^3");
+            let found = search.run();
+            let upgraded = then(&mut vw, found).unwrap().expect("upgraded check");
+            assert_eq!(upgraded.status, Status::Holds);
+            assert!(upgraded.motion.as_ref().is_some_and(|m| m.ranged));
+        }
+        motion::Later::Now(_) => panic!("expected parallel world-frame upgrade search"),
+    }
+
+    let zoned = "(import \"std\")\n(t-span 0 1s)\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 0.5 (* 0.2 (/ t 1s))) x)))\n\
+        (assembly root (instance a b) (instance w wall)\n\
+          (contact a w (box 4 4 4)))";
+    let (mut vz, planz) = planned(zoned, Some((0.0, 1.0)));
+    let pairs_z = planz.unwrap().run(&mut vz, None, &|_| None).unwrap();
+    let Answer::Moving { check: cz } = &pairs_z[0].answer else { panic!("moving") };
+    assert_eq!(cz.status, Status::Holds);
+    assert!(cz.motion.as_ref().is_some_and(|m| m.ranged), "zoned pair settled by t ranged");
+
+    let overlapping = "(import \"std\")\n(t-span 0 1s)\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 1.5 (* 0 (/ t 1s))) x)))\n\
+        (assembly root (instance a b (at (move (* 2mm/s t) 0 0))) (instance w wall))";
+    let (mut vo, plano) = planned(overlapping, Some((0.0, 1.0)));
+    let pairs_o = plano.unwrap().run(&mut vo, None, &|_| None).unwrap();
+    assert_eq!(pairs_o[0].status(), Status::Fails);
+}
+
+#[test]
+fn proven_box_is_ignored_when_field_span_or_frame_does_not_match() {
+    let tiny_away = ([50.0; 3], [52.0; 3]);
+
+    let world_src = "(import \"std\")\n(t-span 0 1s)\n\
+        (def blur (/ 1 (+ 0.5 (- (sin (* 6 (/ t 1s))) (sin (+ (* 6 (/ t 1s)) 1e-6))))))\n\
+        (body cube (shape (box 2 2 2)))\n\
+        (assembly root (instance a cube) (instance w cube (at (move (+ (- 5 (* 5 (/ t 1s))) (- blur 2)) 0 0))))";
+    let (mut vw, planw) = planned(world_src, Some((0.0, 1.0)));
+    let planw = planw.unwrap();
+    let (aw, bw) = placed_fields(&mut vw, &planw.items, (0, 1));
+    let fw = vw.doc.g.max(aw, bw);
+    let opts = ClaimOptions { accuracy: Some(planw.tols[0]), beside: true, ..Default::default() };
+
+    let bad_span = motion::ProvenBox { field: fw, span: (0.0, 0.5), region: tiny_away };
+    match motion::ranged(&mut vw, &Claim::Disjoint(aw, bw), None, (0.0, 1.0), opts, Some(bad_span)).unwrap() {
+        motion::Ranged::Wait(search, ..) => {
+            assert_ne!(search.region(), tiny_away, "uncertified span must not use proven box");
+            assert!(search.run().disproven(), "collision must still be found");
+        }
+        _ => panic!("expected world-frame ranged search"),
+    }
+
+    let bad_field = motion::ProvenBox { field: aw, span: (0.0, 1.0), region: tiny_away };
+    match motion::ranged(&mut vw, &Claim::Disjoint(aw, bw), None, (0.0, 1.0), opts, Some(bad_field)).unwrap() {
+        motion::Ranged::Wait(search, ..) => {
+            assert_ne!(search.region(), tiny_away, "wrong field must not use proven box");
+            assert!(search.run().disproven(), "collision must still be found");
+        }
+        _ => panic!("expected world-frame ranged search"),
+    }
+
+    let rigid_src = "(import \"std\")\n(t-span 0 1s)\n\
+        (body cube (shape (box 2 2 2)))\n\
+        (assembly root (instance a cube) (instance b cube (at (move (- 10 (* 10 (/ t 1s))) 0 0))))";
+    let (mut vr, planr) = planned(rigid_src, Some((0.0, 1.0)));
+    let mut planr = planr.unwrap();
+    let (ar, br) = placed_fields(&mut vr, &planr.items, (0, 1));
+    let fr = vr.doc.g.max(ar, br);
+    let world_far = motion::ProvenBox { field: fr, span: (0.0, 1.0), region: tiny_away };
+    match motion::ranged(&mut vr, &Claim::Disjoint(ar, br), None, (0.0, 1.0), opts, Some(world_far)).unwrap() {
+        motion::Ranged::Wait(search, ..) => {
+            assert_ne!(search.region(), tiny_away, "world box must never be used in a moving frame");
+            assert!(search.run().disproven(), "collision in moving frame must still be found");
+        }
+        _ => panic!("expected moving-frame ranged search"),
+    }
+
+    let orig_region = planr.regions[0];
+    planr.boxed[0] = false;
+    assert!(planr.proven_box(&mut vr, 0, None).is_none());
+    planr.boxed[0] = true;
+    planr.regions[0] = ([6e7; 3], [6e7 + 2.0; 3]);
+    assert!(planr.proven_box(&mut vr, 0, None).is_none());
+    planr.regions[0] = orig_region;
+    assert!(planr.proven_box(&mut vr, 0, None).is_some());
+}
+
+#[test]
+fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
+    let param_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 7.5 (* 4000 (* (- u 0.03125) (- u 0.03125)))) x)))\n\
+        (assembly root (instance a b (at (move (+ p (* 0.2 u)) 0 0))) (instance w wall))";
+    let (mut vp, planp) = planned(param_src, Some((0.0, 1.0)));
+    let planp = planp.unwrap();
+    assert_eq!(planp.candidates.len(), 1);
+    assert!(planp.proven_box(&mut vp, 0, None).is_some());
+    vp.set_param_spans(&[(0, (0.0, 8.0))]).unwrap();
+    assert!(planp.proven_box(&mut vp, 0, None).is_none(), "widened param scope must invalidate planned box");
+    let pairs_p = planp.run(&mut vp, None, &|_| None).unwrap();
+    let Answer::Moving { check: cp } = &pairs_p[0].answer else { panic!("moving") };
+    assert_eq!(cp.status, Status::Fails, "collision under widened param range must not be hidden");
+    assert!(cp.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
+
+    let motion_src = "(import \"std\")\n(t-span 0 1s)\n(def u (/ t 1s))\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 6.5 (* 4000 (* (- u 0.78125) (- u 0.78125)))) x)))\n\
+        (assembly root (instance a b (at (move (* 8 u) 0 0))) (instance w wall))";
+    let (mut vm, planm) = planned(motion_src, Some((0.0, 0.5)));
+    let planm = planm.unwrap();
+    assert_eq!(planm.candidates.len(), 1);
+    assert_eq!(planm.proven_box(&mut vm, 0, None).expect("proven box at planned span").span, (0.0, 0.5));
+    vm.set_motion(Some((0.0, 1.0))).unwrap();
+    assert!(planm.proven_box(&mut vm, 0, None).is_none(), "widened motion span must invalidate planned box");
+    let pairs_m = planm.run(&mut vm, None, &|_| None).unwrap();
+    let Answer::Moving { check: cm } = &pairs_m[0].answer else { panic!("moving") };
+    assert_eq!(cm.status, Status::Fails, "collision under widened motion span must not be hidden");
+    assert!(cm.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
+
+    let (mut vpt, planpt) = planned(param_src, Some((0.0, 1.0)));
+    let planpt = planpt.unwrap();
+    vpt.ctx.params[0] = 8.0;
+    assert!(planpt.proven_box(&mut vpt, 0, None).is_none(), "mutated pointwise param must invalidate planned box");
+
+    let (mut vsw, plansw) = planned(param_src, Some((0.0, 1.0)));
+    let plansw = plansw.unwrap();
+    vsw.set_param_spans(&[(0, (0.0, 0.0))]).unwrap();
+    assert!(plansw.proven_box(&mut vsw, 0, None).is_none(), "pointwise-to-singleton-span mode switch must invalidate planned box");
+
+    let ranged_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
+        (body b (shape (box 2 2 2)))\n\
+        (body wall (shape (- (+ 7.5 (* 4000 (* (- u 0.03125) (- u 0.03125)))) x)))\n\
+        (assembly root (instance a b (at (move (+ p (* 0.2 u)) 0 0))) (instance w wall))";
+    static CORE_R: crate::Registry = crate::Registry::new(&[]);
+    let doc_r = crate::Doc::load_str_in(&CORE_R, ranged_src, "r", std::path::Path::new("."), &[]).unwrap();
+    let (ctx_r, _) = doc_r.ctx_at(&[], 0.0).unwrap();
+    let mut vr = ModelView::new(doc_r, ctx_r);
+    vr.set_motion(Some((0.0, 1.0))).unwrap();
+    vr.set_param_spans(&[(0, (0.0, 0.0))]).unwrap();
+    let (items_r, target_r) = (vr.doc.items("root").unwrap(), vr.doc.target("root"));
+    let planr = plan(&mut vr, items_r, target_r.as_ref(), None, None).unwrap();
+    assert!(planr.proven_box(&mut vr, 0, None).is_some());
+    vr.set_param_spans(&[]).unwrap();
+    assert!(planr.proven_box(&mut vr, 0, None).is_none(), "singleton-span-to-pointwise mode switch must invalidate planned box");
+
+    let (mut vn, plann) = planned(motion_src, Some((0.0, 1.0)));
+    let plann = plann.unwrap();
+    vn.set_motion(Some((0.1, 0.4))).unwrap();
+    assert_eq!(plann.proven_box(&mut vn, 0, None).expect("narrowed span still covered").span, (0.0, 1.0));
+
+    let (mut vs, plans) = planned(motion_src, None);
+    let plans = plans.unwrap();
+    vs.set_motion(Some((0.0, 1.0))).unwrap();
+    assert!(plans.proven_box(&mut vs, 0, None).is_none(), "static plan must not certify a later motion span");
+}
+
+#[test]
+fn rigid_pairs_are_proved_in_their_carrier_over_axes_and_ranged_joints() {
+    for (carrier, span) in [
+        ("(def a (/ t 1s)) (assembly root (instance p payload (axes (origin 0 0 a) (x 1 0 0) (z 0 a 1))))", Some((0.0, 1.0))),
+        ("(assembly root (instance p payload (at (mirror-x) (move 50 0 0)) (turn z (* 80deg/s t))))", Some((0.0, 1.0))),
+        ("(assembly root (instance p payload (at (mirror-y)) (turn z (* 1deg (ranged -60 60)))))", None),
+        (
+            "(assembly car (instance sw payload (at (move 0 0 10)) (turn z (* 1deg (ranged -60 60)))))
+          (assembly root (instance p car (at) (slide x (ranged -150 150))))",
+            None,
+        ),
+    ] {
+        let src = format!(
+            r#"(import "std")
+            (body block (shape (box 12 12 2)))
+            (assembly payload (instance a block) (instance b block (at (move 0 0 2))))
+            {carrier}"#
+        );
+        let (mut v, plan) = planned(&src, span);
+        let plan = plan.unwrap();
+        assert_eq!(plan.candidates.len(), 1);
+        assert!(plan.asks.first().is_some_and(|(_, _, fr)| fr.is_some()), "{carrier}");
+        let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
+        let Answer::Still { check, .. } = &pairs[0].answer else { panic!("{carrier}") };
+        assert_eq!(check.status, Status::Holds);
+        assert!(check.accuracy.is_some());
+    }
+}
+
+#[test]
+fn reflected_carrier_returns_a_world_witness_outside_both_contact_zones() {
+    // The first zone covers the overlap at both endpoints, but withdraws
+    // midway. The other rides on b, leaving a strip exposed between them.
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (body block (shape (box 4 4 4)))
+        (assembly payload (instance a block (at (move 10 0 0))) (instance b block (at (move 11 0 0)))
+                          (contact a b (move (box 4 6 6) (- (abs (- (* 4 (/ t 1s)) 2)) 2) 0 0))
+                          (contact b a (move (box 2 6 6) 1 0 0)))
+        (assembly root (instance p payload (at (mirror-x) (move 50 0 0)) (turn z (* 80deg/s t))))"#;
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    let world = plan.world_question(&mut v, 0).node;
+    let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].zones, [0, 1]);
+    let Answer::Moving { check } = &pairs[0].answer else { panic!("the first contact zone moves") };
+    assert_eq!(check.status, Status::Fails);
+    assert!(check.accuracy.is_some());
+    let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
+    let ink_kernel::query::Verdict::Disproven { witness, .. } = p.verdict else { panic!("{check:?}") };
+    let t = check.motion.as_ref().unwrap().motion.t.unwrap();
+    assert!(0.0 < t && t < 1.0);
+    let ctx = Ctx { t, ..v.ctx.clone() };
+    assert!(ink_core::eval::eval_point(&ink_core::tape::Tape::new(&v.doc.g, world), &ctx, witness) < 0.0);
+}
+
+#[test]
+fn a_carrier_cannot_hide_motion_inside_it() {
+    // All are clear (or covered) at both ends. Only the interior fails.
+    for (shape, placement, contact) in [
+        ("(box 2 2 2)", "(at) (slide x d)", ""),
+        ("(move (box 2 2 2) d 0 0)", "", ""),
+        ("(box (- 10 (* 2 (abs d))) 2 2)", "(at (move 4 0 0))", ""),
+        ("(box 2 2 2)", "", "(contact a b (move (box 4 4 4) (- 4 (abs d)) 0 0))"),
+    ] {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def d (- (* 8 (/ t 1s)) 4))
+            (body block (shape (box 2 2 2)))
+            (body other (shape {shape}))
+            (assembly payload (instance a block) (instance b other {placement}) {contact})
+            (assembly root (instance p payload (at) (slide y (* 10mm/s t))))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
+        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        assert!(pairs[0].overlaps(), "{src}");
+    }
+}
+
+#[test]
+fn matching_instance_names_do_not_cancel_relative_travel() {
+    let src = r#"(import "std")
+        (body block (shape (box 2 2 2)))
+        (assembly half (instance part block))
+        (def dx (ranged -4 4))
+        (assembly payload (instance left half (at) (slide x dx))
+                          (instance right half (at) (slide x (neg dx))))
+        (assembly root (instance p payload (at) (slide y (ranged -150 150))))"#;
+    let (mut v, plan) = planned(src, None);
+    let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+    assert!(pairs[0].overlaps());
+}
+
+#[test]
+fn a_ranged_carrier_preserves_the_contact_exception_and_the_overlap_outside_it() {
+    for (zone, want) in [(4, Status::Holds), (1, Status::Fails)] {
+        let src = format!(
+            r#"(import "std")
+            (body block (shape (box 2 2 2)))
+            (assembly payload (instance a block) (instance b block) (contact a b (box {zone} 4 4)))
+            (assembly root (instance p payload (at) (slide x (ranged -150 150))))"#
+        );
+        let (mut v, plan) = planned(&src, None);
+        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        assert_eq!(pairs[0].zones, [0]);
+        assert_eq!(pairs[0].status(), want);
+    }
+}
+
+#[test]
+fn a_single_moment_keeps_the_allowance_and_the_curve_enclosure() {
+    let src = r#"(import "std")
+        (param shift 0)
+        (def drive (/ (* 7 (/ t 1s)) 6))
+        (body cube (shape (box 1 1 1)))
+        (assembly root (instance a cube) (instance b cube (at (move (+ shift drive) 0 0))))"#;
+    let (mut stepped, _) = planned(src, None);
+    let k = stepped.doc.param_index("shift").unwrap();
+    stepped.doc.allowances.push((k, 0.4));
+    let items = stepped.doc.items("root").unwrap();
+    let field = stepped.doc.placed_field(&items[1]);
+    for (t, want) in [(0.0, Some(Status::Fails)), (1.0, Some(Status::Unknown)), (3.0, None), (0.0, Some(Status::Fails))] {
+        stepped.set_moment(t).unwrap();
+        let mut v = ModelView::new(stepped.doc.clone(), stepped.ctx.clone());
+        let f = motion::at_moment(&mut v, field);
+        assert!(!v.doc.g.depends_on_t(f));
+        assert_eq!(v.doc.params_read(&[f]), [k]);
+        let point = |n| ink_core::eval::eval_point(&ink_core::tape::Tape::new(&v.doc.g, n), &v.ctx, [0.0; 3]);
+        assert_eq!(point(f).to_bits(), point(field).to_bits());
+        if t == 1.0 {
+            use ink_core::{eval::eval_interval, interval::I, tape::Tape};
+            let at = [I::point(0.0); 3];
+            let value = |n| eval_interval(&Tape::new(&v.doc.g, n), &v.ctx, at, None);
+            let original = value(field);
+            assert!(original.lo < original.hi);
+            assert_eq!(value(f), original);
+        }
+        for view in [&mut v, &mut stepped] {
+            let plan = plan(view, items.clone(), None, None, None).unwrap();
+            let pairs = plan.run(view, None, &|_| None).unwrap();
+            assert_eq!(pairs.first().map(Pair::status), want, "t = {t}");
+        }
+    }
+    let again = motion::at_moment(&mut stepped, field);
+    assert!(!stepped.doc.g.depends_on_t(again));
+    let nodes = stepped.doc.g.nodes.len();
+    for i in 1..=100 {
+        stepped.set_moment(i as f64 / 100.0).unwrap();
+        assert_eq!(motion::at_moment(&mut stepped, field), field);
+    }
+    assert_eq!(stepped.doc.g.nodes.len(), nodes);
+    stepped.set_moment(0.0).unwrap();
+    stepped.set_motion(Some((0.0, 3.0))).unwrap();
+    assert_eq!(motion::at_moment(&mut stepped, field), field);
+}
+
+#[test]
+fn independent_allowances_give_the_same_boxes_and_answers_together_and_alone() {
+    let src = r#"(import "std")
+        (param r 0.065) (param s 0.25)
+        (body pin (shape (cylinder-z r 0.4)))
+        (body post (shape (cylinder-z s 0.4)))
+        (body block (shape (box 1 1 1)))
+        (assembly root (instance a pin) (instance b block) (instance c post (at (move 0.25 0.25 0))))"#;
+    let (mut v, _) = planned(src, None);
+    for (name, width) in [("r", 0.016), ("s", 0.005)] {
+        v.doc.allowances.push((v.doc.param_index(name).unwrap(), width));
+    }
+    let items = v.doc.items("root").unwrap();
+    let boxes = motion::item_boxes(&mut v, &items);
+    for (item, b) in items.iter().zip(boxes) {
+        assert_eq!(motion::item_boxes(&mut v, std::slice::from_ref(item)), [b]);
+    }
+    let run = |v: &mut ModelView, items| plan(v, items, None, None, None).unwrap().run(v, None, &|_| None).unwrap();
+    let pairs = run(&mut v, items.clone());
+    // The two pins have intersecting boxes but are clear even at maximum
+    // size. Only the post still penetrates the block at minimum size.
+    assert_eq!(pairs.len(), 3);
+    for (i, j, status) in [(0, 1, Status::Unknown), (0, 2, Status::Holds), (1, 2, Status::Fails)] {
+        let single = run(&mut v, vec![items[i].clone(), items[j].clone()]);
+        assert_eq!(single[0].status(), status);
+        assert_eq!(pairs.iter().find(|p| p.items == single[0].items).map(Pair::status), Some(status));
+    }
+}
+
+#[test]
+fn an_allowance_can_bring_two_apart_boxes_together() {
+    let src = r#"(import "std")
+        (param shift 2)
+        (body cube (shape (box 1 1 1)))
+        (assembly root (instance a cube) (instance b cube (at (move shift 0 0))))"#;
+    let (mut v, nominal) = planned(src, None);
+    assert_eq!(nominal.unwrap().boxed_apart, 1);
+    let k = v.doc.param_index("shift").unwrap();
+    v.doc.allowances.push((k, 2.0));
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    assert_eq!(plan.boxed_apart, 0);
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].status(), Status::Unknown);
+}
+
+#[test]
+fn an_allowance_still_applies_to_a_deferred_search_on_a_carrier() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (def speed (diff (floor (/ t 1s)) t))
+        (param r 0.2)
+        (body pin (shape (cylinder-z r 0.4)))
+        (body block (shape (box 1 1 1)))
+        (assembly pair (instance a pin) (instance b block))
+        (assembly root (instance p pair (at (move (* 1mm/s t) 0 0))))"#;
+    let (mut v, _) = planned(src, Some((0.0, 1.0)));
+    let k = v.doc.param_index("r").unwrap();
+    v.doc.allowances.push((k, 0.16));
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    assert!(plan.riding[0]);
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].status(), Status::Unknown);
+}
+
+#[test]
+fn a_turning_follower_in_a_sliding_carriage_checks_the_entire_arc() {
+    // A small boss can foul the follower between square and either stop.
+    // The sleeve and follower move together along x, independently of angle.
+    let joint = "(at) (turn z (* 1deg (ranged -60 60)))";
+    for (sleeve, arm, sign) in [("", joint, -1.0), (joint, "", 1.0)] {
+        for (radius, want) in [(106.2, Status::Holds), (105.8, Status::Fails)] {
+            let src = format!(
+                r#"(import "std")
+            (def theta (deg->rad 17))
+            (body sleeve (shape (min (subtract (cylinder-z 110 6) (cylinder-z 103.2 8))
+                                    (rod-z 3 -3 3 (* {radius} (sin theta)) (* {radius} (cos theta))))))
+            (body pin (shape (cylinder-z 3 8)))
+            (assembly arm (instance pin pin (at (move 0 100 0))))
+            (assembly car (instance sleeve sleeve {sleeve}) (instance arm arm {arm}))
+            (assembly root (instance car car (at (move 25 0 0)) (slide x (ranged -150 150))))"#
+            );
+            let (mut v, plan) = planned(&src, None);
+            let plan = plan.unwrap();
+            let world = plan.world_question(&mut v, 0).node;
+            let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+            let Answer::Still { check, .. } = &pairs[0].answer else { panic!("ranged pair") };
+            assert_eq!(check.status, want, "{check:?}");
+            assert_eq!(check.accuracy, Some(0.05));
+            assert_eq!(check.ranged, [(0, (-60.0, 60.0)), (1, (-150.0, 150.0))]);
+            if want == Status::Fails {
+                let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
+                let ink_kernel::query::Verdict::Disproven { witness, ref params, .. } = p.verdict else { panic!("{p:?}") };
+                assert_eq!(params.len(), 2);
+                let mut at = v.ctx.clone();
+                for &(k, x) in params {
+                    at.params[k as usize] = x;
+                }
+                assert!(at.in_scope() && (16.0..18.0).contains(&(sign * at.params[0])), "{params:?}");
+                assert!(ink_core::eval::eval_point(&ink_core::tape::Tape::new(&v.doc.g, world), &at, witness) < 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_turn_cannot_round_a_folded_fraction_out_of_a_clash() {
+    // The static expression rounds to 8. The world placement recovers
+    // 16/3 beside the turn, so the pin is inside the disk.
+    for (inside, outside) in [("", "(instance disk disk)"), ("(instance disk disk)", "")] {
+        let src = format!(
+            r#"(import "std")
+            (def dx (* 16 (- 3002399751580331 (/ 9007199254740992 3))))
+            (body disk (shape (cylinder-z 6 4)))
+            (body pin (shape (cylinder-z 1 2)))
+            (assembly arm {inside} (instance pin pin (at (move dx 0 0))))
+            (assembly root {outside} (instance arm arm (at) (turn z (* 1deg (ranged -60 60)))))"#
+        );
+        let (mut v, plan) = planned(&src, None);
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        assert!(pairs[0].overlaps(), "{src}");
+    }
+}
+
+#[test]
+fn a_roller_pair_crosses_the_path_seam_and_a_phase_error_hits_between_endpoints() {
+    // Two 2 mm rollers in 3.5 mm seats. At half a tooth of slip the
+    // roller centre is on a tooth, even though both endpoint poses fit.
+    let run = |slip: usize, plate: f64| {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def route (roller-chain-path 10 12 12 60))
+            (def shift (- (* 120 (/ t 1s)) 30))
+            (def turn (+ (roller-chain-phase-a 10 12 12 60 shift) (* {slip} (sin (* pi (/ t 1s))))))
+            (def rho (len2 x y))
+            (def a (- (mod (+ (atan2 x y) (/ pi 12)) (/ pi 6)) (/ pi 12)))
+            (def gap (- (len2 (* rho (sin a)) (- (* rho (cos a)) (roller-chain-r 10 12))) 3.5))
+            (body wheel (shape (subtract (cylinder-z 20 4) gap)))
+            (body link (shape (min (cylinder-z 2 8) (move (cylinder-z 2 8) 10 0 0)
+                                    (move (box 10 4 1) 5 0 {plate}))))
+            (assembly root
+                (instance gear wheel (at (rot-z turn)))
+                (instance rollers link (path-link-at route shift 10)))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0., 1.)));
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+        check.clone()
+    };
+    let clear = run(0, 3.);
+    assert!(clear.holds_guaranteed() && clear.held == Some(claims::Held::Outright) && clear.motion.as_ref().unwrap().ranged, "{clear:?}");
+    for collision in [run(15, 3.), run(0, 1.8)] {
+        assert_eq!(collision.status, Status::Fails, "{collision:?}");
+    }
+}
+
+#[test]
+fn a_roller_pair_can_share_only_the_declared_pin() {
+    let run = |radius: usize| {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def route (roller-chain-path 10 12 12 60))
+            (def shift (* 120 (/ t 1s)))
+            (body link (shape (min (cylinder-z 2 4) (move (cylinder-z 2 4) 10 0 0))))
+            (assembly root
+                (instance a link (path-link-at route shift 10))
+                (instance b link (path-link-at route (+ shift 10) 10))
+                (contact a b (move (cylinder-z {radius} 6) 10 0 0)))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0., 1.)));
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+        check.clone()
+    };
+    let clear = run(3);
+    assert!(clear.held == Some(claims::Held::Outright) && clear.motion.as_ref().unwrap().ranged, "{clear:?}");
+    let collision = run(1);
+    assert_eq!(collision.status, Status::Fails, "{collision:?}");
+}
+
+#[test]
+fn a_belt_contact_band_allows_the_mesh_but_not_the_flange() {
+    let run = |travel: i32| {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (/ t 1s))
+            (def pitch-r (sync-pitch-r 2 24))
+            (def route (vec (vec 0 0 pitch-r 1) (vec 30 0 pitch-r 1)))
+            (body belt (shape (sync-belt-around gt2-2mm route 54 6 (* 48 u))))
+            (body wheel (shape (min (cylinder-z 7.4 7) (move (cylinder-z 10 1) 0 0 4))))
+            (assembly root
+                (instance belt belt (at (move 0 0 (* {travel} (sin (* pi u))))))
+                (instance wheel wheel (at (rot-x 180)) (turn z (* -360 u)))
+                (contact wheel belt (extrude-z (ring-2d 6.5 8) -3.5 3.5)))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0., 1.)));
+        check_moving(&mut v, &plan.unwrap())
+    };
+    let clear = run(0);
+    assert!(clear.holds_guaranteed() && clear.motion.as_ref().unwrap().ranged && clear.note.is_some_and(|s| s.contains("contact band")), "{clear:?}");
+    // The flipped flange is at world z = -4, the belt runs to z = -3.
+    assert_eq!(run(-2).status, Status::Fails);
+}
+
+/// A belt round two 24-tooth wheels 30 mm apart, the second one the model's: its
+/// shape, how it is placed and turned, the contact declared, and how far the belt
+/// rides up its axis.
+fn belted(wheel: &str, placed: &str, contact: &str, lift: f64) -> String {
+    format!(
+        r#"(import "std")
+        (t-span 0 1s)
+        (def u (/ t 1s))
+        (def spin (* -360 u))
+        (def pitch-r (sync-pitch-r 2 24))
+        (def route (vec (vec 0 0 pitch-r 1) (vec 30 0 pitch-r 1)))
+        (body belt (shape (sync-belt-around gt2-2mm route 54 6 (* 48 u))))
+        (fn rim (tip) (polygon (map (lambda (i) (let ((a (* i (/ pi 24))) (r (if (> (mod i 2) 0.5) 6.9 (if (> i 0.5) 7.3 tip)))) (vec (* r (cos a)) (* r (sin a))))) (range 48))))
+        (fn band (inner outer half) (extrude-z (ring-2d inner outer) (neg half) half))
+        (body wheel (shape {wheel}))
+        (assembly root
+            (instance belt belt (at (move 0 0 (* {lift} (sin (* pi u))))))
+            (instance wheel wheel {placed})
+            {contact})"#
+    )
+}
+
+/// A traced wheel: 24 teeth cut from an outline, and a flange above the belt.
+const TRACED: &str = "(min (extrude-z (rim 7.3) -3.5 3.5) (move (cylinder-z 10 1) 0 0 4))";
+const BY_JOINT: &str = "(at (move 30 0 0)) (turn z spin)";
+const IN_SHAPE: &str = "(at (move 30 0 0))";
+const BELT_BAND: &str = "(contact belt wheel (move (band 6.5 7.8 3.5) 30 0 0))";
+
+fn belt_pair(src: &str) -> (ModelView, Plan) {
+    let (v, plan) = planned(src, Some((0., 1.)));
+    (v, plan.unwrap())
+}
+
+fn in_shape(wheel: &str) -> String {
+    format!("(rotate-z {wheel} spin)")
+}
+
+/// The OSH Cut stage's stall, its idler turned by a joint: a wheel that
+/// reads a toleranced number (a polygon's allowance) and turns by a joint was boxed
+/// by a search of every tooth over the whole span, 20 s and more, and left unbounded.
+#[test]
+fn a_toleranced_wheel_is_boxed_by_its_placement_however_its_turn_is_written() {
+    let plans = [belted(TRACED, BY_JOINT, BELT_BAND, 0.), belted(&in_shape(TRACED), IN_SHAPE, BELT_BAND, 0.)].map(|src| belt_pair(&src));
+    for (v, plan) in &plans {
+        assert!(!v.doc.allowances.is_empty(), "the outline carries an allowance");
+        assert!(plan.unbounded_items.is_empty() && !plan.planning_incomplete, "{:?}", plan.unbounded_items);
+        // One pair, its region within the turning flange's box (10 mm, turned: its diagonal), no search's window.
+        let (lo, hi) = plan.regions[0];
+        assert!(plan.candidates == [(0, 1)] && lo[0] > 30. - 14.2 && hi[0] < 30. + 14.2 && lo[1] > -14.2 && hi[1] < 14.2, "{lo:?} {hi:?}");
+    }
+    // One writing of the turn: a still shape, carried.
+    let [(a, p), (b, q)] = &plans;
+    assert!(!a.doc.g.depends_on_t(p.items[1].shape) && !b.doc.g.depends_on_t(q.items[1].shape));
+    assert_eq!(p.regions, q.regions);
+    assert_eq!((p.items[1].links.len(), q.items[1].links.len()), (1, 2));
+}
+
+/// The contact band's proof reads a wheel turned in its shape as one turned by a
+/// joint, a band declared from the belt's side as one declared from the wheel's,
+/// and a traced outline's teeth as a turned profile's.
+#[test]
+fn a_belt_contact_band_is_proved_for_either_writing_of_the_turn_and_the_band() {
+    let wheel_band = "(contact wheel belt (band 6.5 7.8 3.5))";
+    for (wheel, placed, contact) in
+        [(TRACED.to_string(), BY_JOINT, wheel_band), (TRACED.to_string(), BY_JOINT, BELT_BAND), (in_shape(TRACED), IN_SHAPE, BELT_BAND), (in_shape(TRACED), IN_SHAPE, wheel_band)]
+    {
+        let (mut v, plan) = belt_pair(&belted(&wheel, placed, contact, 0.));
+        let clear = check_moving(&mut v, &plan);
+        assert!(clear.holds_guaranteed() && clear.held == Some(claims::Held::Outright) && clear.note.is_some_and(|s| s.contains("contact band")), "{placed} {contact}: {clear:?}");
+    }
+}
+
+/// What the band's proof must never carry over: each change makes material meet
+/// outside the band, and each is found, in either writing of the turn.
+#[test]
+fn a_belt_contact_band_proof_gives_way_to_every_real_clash() {
+    for (wheel, placed) in [(TRACED.to_string(), BY_JOINT), (in_shape(TRACED), IN_SHAPE)] {
+        let fails = |what: &str, wheel: &str, contact: &str, lift: f64| {
+            let (mut v, plan) = belt_pair(&belted(wheel, placed, contact, lift));
+            let c = check_moving(&mut v, &plan);
+            assert_eq!(c.status, Status::Fails, "{what} ({placed}): {c:?}");
+        };
+        // The contact removed: the teeth mesh, and nothing allows it.
+        fails("no contact declared", &wheel, "", 0.);
+        // The band's mask altered: it stops short of the belt's teeth, or of its edges.
+        fails("a band that stops above the tooth tips", &wheel, "(contact belt wheel (move (band 7.0 7.8 3.5) 30 0 0))", 0.);
+        fails("a band narrower than the belt", &wheel, "(contact belt wheel (move (band 6.5 7.8 2) 30 0 0))", 0.);
+        // A band about another axis covers no ring of this wheel.
+        fails("a band off the wheel's axis", &wheel, "(contact belt wheel (move (band 6.5 7.8 3.5) 31 0 0))", 0.);
+        // The stroke changed: the belt rides up into the flange.
+        fails("a belt lifted into the flange", &wheel, BELT_BAND, 2.);
+        // One tooth shifted out past the band, through the belt's back.
+        let shifted = wheel.replace("(rim 7.3)", "(rim 8.6)");
+        assert_ne!(shifted, wheel);
+        fails("a tooth past the band", &shifted, BELT_BAND, 0.);
+        // A clash introduced: a second flange inside the belt's width.
+        let clash = wheel.replace("(move (cylinder-z 10 1) 0 0 4)", "(move (cylinder-z 10 1) 0 0 4) (move (cylinder-z 10 1) 0 0 2)");
+        assert_ne!(clash, wheel);
+        fails("a flange in the belt's width", &clash, BELT_BAND, 0.);
+    }
+}
+
+/// A wheel fixed beside a run whose far wheel travels (a gantry's front idler, its belt running to the carriage):
+/// the route's tangents read the travel, loosely over the whole span and closely over a piece of it. The band's
+/// proof is made piece by piece, outright, and still gives way to a clash at any moment.
+#[test]
+fn a_belt_contact_band_is_proved_in_pieces_where_the_route_changes_with_the_drive() {
+    let routed = |wheel: &str, lift: &str| {
+        format!(
+            r#"(import "std")
+        (t-span 0 1s)
+        (def u (/ t 1s))
+        (def r (sync-pitch-r 2 24))
+        (def far (+ 60 (* 80 u)))
+        (def circles (vec (vec 0 0 r 1 1) (vec 0 far r 1 1)))
+        (body belt (shape (belt-route gt2-2mm (vec -90 (neg r)) circles (vec -90 (+ far r)) 6 0)))
+        (fn rim (tip) (polygon (map (lambda (i) (let ((a (* i (/ pi 24))) (r (if (> (mod i 2) 0.5) 6.9 (if (> i 0.5) 7.3 tip)))) (vec (* r (cos a)) (* r (sin a))))) (range 48))))
+        (fn band (inner outer half) (extrude-z (ring-2d inner outer) (neg half) half))
+        (body wheel (shape {wheel}))
+        (assembly root
+            (instance belt belt (at (move 0 0 {lift})))
+            (instance wheel wheel (at) (turn z (* -360 u)))
+            (contact wheel belt (band 6.5 7.8 3.5)))"#
+        )
+    };
+    let (mut v, plan) = belt_pair(&routed(TRACED, "0"));
+    let clear = check_moving(&mut v, &plan);
+    assert!(clear.holds_guaranteed() && clear.held == Some(claims::Held::Outright) && clear.note.is_some_and(|s| s.contains("contact band")), "{clear:?}");
+    // A flange inside the belt's width, and a belt that rides up into the flange late in the span.
+    let clash = TRACED.replace("(move (cylinder-z 10 1) 0 0 4)", "(move (cylinder-z 10 1) 0 0 4) (move (cylinder-z 10 1) 0 0 2)");
+    for (what, wheel, lift) in [("a flange in the belt's width", clash.as_str(), "0"), ("a belt lifted late", TRACED, "(* 2 (clamp (* 10 (- u 0.9)) 0 1))")] {
+        let (mut v, plan) = belt_pair(&routed(wheel, lift));
+        let c = check_moving(&mut v, &plan);
+        assert_eq!(c.status, Status::Fails, "{what}: {c:?}");
+    }
+}
+
+/// A wheel that travels with its carriage, the belt's route running to it from a head that travels too (a
+/// CoreXY's Y-carriage idler): over any piece of the span the wheel's centre is a range as wide as the carriage
+/// travels in it, and read apart from the route no halving of the span closed the 0.1 mm the proof has. Read in
+/// the frame that rides the centre the route stands still but for the head's run, and the band is proved
+/// outright over the whole span. Every clash is still found: one that lasts, one late, one from a wheel that
+/// lags its carriage.
+#[test]
+fn a_belt_contact_band_is_proved_on_a_wheel_that_travels_with_its_carriage() {
+    let carried = |wheel: &str, at: &str, lift: &str| {
+        format!(
+            r#"(import "std")
+        (t-span 0 2s)
+        (fn ramp (a) (clamp (- (/ t 1s) a) 0 1))
+        (def r (sync-pitch-r 2 24))
+        (def X (+ -70 (* 40 (- (ramp 0) (* 0.5 (ramp 1))))))
+        (def Y (+ 20 (* 80 (ramp 1))))
+        (def circles (vec (vec 0 Y r 1 1) (vec 0 200 r 1 1)))
+        (body belt (shape (belt-route gt2-2mm (vec X (- Y r)) circles (vec -90 (+ 200 r)) 6 0)))
+        (fn rim (tip) (polygon (map (lambda (i) (let ((a (* i (/ pi 24))) (r (if (> (mod i 2) 0.5) 6.9 (if (> i 0.5) 7.3 tip)))) (vec (* r (cos a)) (* r (sin a))))) (range 48))))
+        (fn band (inner outer half) (extrude-z (ring-2d inner outer) (neg half) half))
+        (body wheel (shape {wheel}))
+        (assembly root
+            (instance belt belt (at (move 0 0 {lift})))
+            (instance wheel wheel (at (move {at} 0)) (turn z (* -7.5 X)))
+            (contact wheel belt (band 6.5 7.8 3.5)))"#
+        )
+    };
+    let ask = |wheel: &str, at: &str, lift: &str| {
+        let (mut v, plan) = planned(&carried(wheel, at, lift), Some((0., 2.)));
+        check_moving(&mut v, &plan.unwrap())
+    };
+    let clear = ask(TRACED, "0 Y", "0");
+    assert!(clear.holds_guaranteed() && clear.held == Some(claims::Held::Outright) && clear.note.is_some_and(|s| s.contains("contact band")), "{clear:?}");
+    let clash = TRACED.replace("(move (cylinder-z 10 1) 0 0 4)", "(move (cylinder-z 10 1) 0 0 4) (move (cylinder-z 10 1) 0 0 2)");
+    for (what, wheel, at, lift) in [
+        ("a flange in the belt's width", clash.as_str(), "0 Y", "0"),
+        ("a belt lifted into the flange late", TRACED, "0 Y", "(* 2 (clamp (* 10 (- (/ t 1s) 1.9)) 0 1))"),
+        ("a wheel set into the belt's run", TRACED, "0 (- Y 0.5)", "0"),
+        ("a wheel set into the belt's rising run", TRACED, "0.5 Y", "0"),
+        ("a wheel that lags its carriage", TRACED, "0 (- Y (* 0.01 (- Y 20)))", "0"),
+        ("a wheel that steps into the run late", TRACED, "0 (- Y (* 0.5 (clamp (* 10 (- (/ t 1s) 1.9)) 0 1)))", "0"),
+        ("a wheel that stays behind", TRACED, "0 20", "0"),
+    ] {
+        let c = ask(wheel, at, lift);
+        assert_eq!(c.status, Status::Fails, "{what}: {c:?}");
+    }
+    // Set off the run by less than the band holds, the wheel is clear still: the proof is of the band, no closer.
+    let off = ask(TRACED, "0 (+ Y 0.3)", "0");
+    assert!(off.holds_guaranteed(), "{off:?}");
+}
+
+/// A band that turns with the wheel may be any shape; one declared in another
+/// frame stands for the wheel's only where every turn about the axis leaves it
+/// as it is. A band of one sector, fixed beside a turning wheel, is asked as it is.
+#[test]
+fn a_band_that_is_no_ring_is_not_read_as_one_from_another_frame() {
+    let sector = "(contact belt wheel (move (max (band 6.5 7.8 3.5) (neg y)) 30 0 0))";
+    let (mut v, plan) = belt_pair(&belted(TRACED, BY_JOINT, sector, 0.));
+    let c = check_moving(&mut v, &plan);
+    assert!(c.status != Status::Holds || !c.note.is_some_and(|s| s.contains("contact band")), "{c:?}");
+    assert_eq!(c.status, Status::Fails, "the belt meets the wheel below y = 0 too: {c:?}");
+}
+
+/// Reading a turn or a move out of a shape's coordinates sums numbers as real
+/// numbers, never as floats round them (two false clears found in review,
+/// 2026-12-14): a z read as z + ((1e16 z - z / 2) - 1e16 z) is half z, a ball
+/// stretched to twice its height, where floats make it z; a band read at
+/// ((x + 1e18) + 10) - 1e18 sits 10 mm off the wheel, where floats put it on it.
+#[test]
+fn a_turn_or_a_move_read_from_coordinates_is_not_rounded_into_one() {
+    let stretched = r#"(import "std")
+        (t-span 0 1s)
+        (def a (/ t 1s))
+        (body wheel (shape (warp (sphere 1) (+ (* (cos a) x) (* (sin a) y)) (- (* (cos a) y) (* (sin a) x)) (+ z (- (- (* 1e16 z) (* 0.5 z)) (* 1e16 z))))))
+        (body ball (shape (sphere 0.2)))
+        (assembly root (instance w wheel) (instance b ball (at (move 0 0 1.5))))"#;
+    let (mut v, plan) = belt_pair(stretched);
+    assert!(v.doc.g.depends_on_t(plan.items[0].shape), "no rotation: the shape is asked as it is written");
+    assert_eq!(plan.candidates, [(0, 1)], "the ball is inside the stretched shape's reach");
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+    assert_ne!(check.status, Status::Holds, "{check:?}");
+
+    let off_axis = r#"(import "std")
+        (t-span 0 1s)
+        (def a (/ t 1s))
+        (body belt (shape (sphere (+ 0.5 (* 0.1 a)))))
+        (body wheel (shape (cylinder-z 1 2)))
+        (assembly root (instance b belt) (instance w wheel (at) (turn z (* a 90)))
+            (contact b w (warp (sphere 2) (- (+ (+ x 1e18) 10) 1e18) y z)))"#;
+    let (mut v, plan) = belt_pair(off_axis);
+    let c = check_moving(&mut v, &plan);
+    // Its bounds through 1e18 are 128 mm wide: no proof either way, and no yes.
+    assert_ne!(c.status, Status::Holds, "the band is 10 mm from where they meet: {c:?}");
+}
+
+/// Two comoving parts carried by one or two drives — where the first drive is placed by its mount
+/// frame with a non-binary translation and the second is placed on the first's output via
+/// `(frame-of ...) mount` — are recognized as riding one rigid carrier and proved outright in one
+/// static pass, while a real overlap or tiny relative drift still fails or leaves riding.
+#[test]
+fn comoving_pair_across_two_mounted_drives_is_proved_once_in_carrier() {
+    let head = |case_shift: f64, cam_drift: &str| {
+        format!(
+            r#"(import "std")
+            (t-span 0 4s)
+            (def p (* 45deg (sin (* 90deg/s t))))
+            (def q (* 30deg (sin (* 180deg/s t))))
+            (body case-b (shape (move (box 20 12 16) 0 0 -8)) (frame mount (at (rot-x 180) (move 0 0 0))))
+            (body shaft-b (shape (move (cylinder-z 3 10) 0 0 5)) (frame output (at (move 0 0 10))))
+            (assembly (drive (a 0))
+              (instance case case-b)
+              (instance output shaft-b (at (move 10.05 0 6.95)) (turn z a))
+              (frame mount (frame-of case mount))
+              (frame output (frame-of output output)))
+            (body yoke (shape (subtract (min (move (box 60 30 4) 0 0 2) (move (box 5 30 40) 27.5 0 20))
+                                        (move (box 10 8 10) 27.5 0 25)))
+              (frame seat (at (rot-y -90) (move {} 0 25))))
+            (body cradle (shape (move (box 20 20 4) 0 0 2)) (frame cam-seat (at (move 0 0 4))))
+            (body camera (shape (move (box 12 12 8) 0 0 4)))
+            (assembly root
+              (instance ps (drive p) (at (move -10.05 0 40)) mount)
+              (instance yoke yoke (frame-of ps output))
+              (instance ts (drive q) (frame-of yoke seat) mount)
+              (instance cradle cradle (frame-of ts output))
+              (instance camera camera (frame-of cradle cam-seat) {cam_drift}))"#,
+            30.0 + case_shift
+        )
+    };
+
+    // Nominal flush head: both yoke×ts/case (1 drive) and cradle×camera (2 drives) ride and hold outright.
+    let (mut v, plan) = planned(&head(0.0, ""), Some((0.0, 4.0)));
+    let plan = plan.unwrap();
+    let idx = |a: &str, b: &str| {
+        plan.candidates.iter().position(|&(i, j)| (plan.items[i].label == a && plan.items[j].label == b) || (plan.items[i].label == b && plan.items[j].label == a)).unwrap()
+    };
+    let yc = idx("root/yoke", "root/ts/case");
+    let cc = idx("root/cradle", "root/camera");
+    assert!(plan.riding[yc], "yoke and ts/case must ride the pan carrier");
+    assert!(plan.riding[cc], "cradle and camera must ride the pan+tilt carrier");
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    for (name, k) in [("yoke×ts/case", yc), ("cradle×camera", cc)] {
+        let Answer::Still { check, .. } = &pairs[k].answer else { panic!("{name} must be proved once as a riding pair") };
+        assert!(check.holds_guaranteed(), "{name} must hold outright: {check:?}");
+    }
+
+    // Direct motion claim (bypasses interfere's riding path) must also cancel t via exact_moving_frame.
+    let (mut claim_v, _) = planned(&format!("{}\n(require clear (disjoint (shape-of root/yoke) (shape-of root/ts/case)))", head(0.0, "")), Some((0.0, 4.0)));
+    let claim = claim_v.doc.asserts.iter().find(|a| a.name == "clear").unwrap().claim.clone();
+    let res = crate::claims::decide(&mut claim_v, claim, Default::default()).unwrap();
+    assert!(res.holds_guaranteed(), "direct disjoint claim across mounted drives must hold outright: {res:?}");
+
+    // Adversarial control 1: real 0.5 mm penetration between yoke and ts/case must FAIL.
+    let (mut v_hit, plan_hit) = planned(&head(-0.5, ""), Some((0.0, 4.0)));
+    let plan_hit = plan_hit.unwrap();
+    let yc_hit = plan_hit.candidates.iter().position(|&(i, j)| plan_hit.items[i].label == "root/yoke" && plan_hit.items[j].label == "root/ts/case").unwrap();
+    let pairs_hit = plan_hit.run(&mut v_hit, None, &|_| None).unwrap();
+    assert_eq!(pairs_hit[yc_hit].status(), Status::Fails, "penetrating yoke×ts/case must fail");
+
+    // Adversarial control 2: relative motion between cradle and camera must NOT ride, and a clash mid-motion must FAIL.
+    let (mut v_drift, plan_drift) = planned(&head(0.0, "(slide z (* -1 (sin (* 180deg/s t))))"), Some((0.0, 4.0)));
+    let plan_drift = plan_drift.unwrap();
+    let cc_drift = plan_drift.candidates.iter().position(|&(i, j)| plan_drift.items[i].label == "root/cradle" && plan_drift.items[j].label == "root/camera").unwrap();
+    assert!(!plan_drift.riding[cc_drift], "camera moving relative to cradle must NOT be treated as riding");
+    let pairs_drift = plan_drift.run(&mut v_drift, None, &|_| None).unwrap();
+    assert_eq!(pairs_drift[cc_drift].status(), Status::Fails, "drifting camera clashing into cradle must fail");
+}

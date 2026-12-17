@@ -43,6 +43,10 @@ fn every_command_has_help_and_its_examples_run() {
                     if w.first() != Some(&"ink") || w.get(1) != Some(&name.as_str()) {
                         return Some(format!("ink help {name}'s example is not `ink {name} ...`: {example}"));
                     }
+                    if name == "flow" && !has_vulkan_driver() {
+                        eprintln!("skipped ink help flow example `{example}` (no Vulkan ICD on this host)");
+                        return None;
+                    }
                     let r = Ink::new(&w[1..]).cwd(ROOT).run();
                     match serde_json::from_str::<Value>(&r.stdout) {
                         Ok(d) if d["ok"] == true => None,

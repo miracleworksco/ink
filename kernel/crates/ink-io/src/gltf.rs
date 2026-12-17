@@ -11,6 +11,8 @@ pub struct GlbMesh<'a> {
     // Three per triangle, in corner order; empty: from the faces.
     pub normals: &'a [[f32; 3]],
     pub looks: &'a [[f32; 3]],
+    // Each triangle's corners' places in `colors` and `looks` (seen::Viewed::paint); empty: its vertices'.
+    pub paint: &'a [[u32; 3]],
 }
 
 pub enum Shape {
@@ -110,7 +112,9 @@ fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
+// A vertex is written once for each paint and each smooth run of normals its corners have, all at its one
+// position: the mesh is closed where a reader joins equal positions. With each one's place in the paint.
+fn shade(m: &Mesh, normals: &[[f32; 3]], paint: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
     let face_n: Vec<[f64; 3]> = m.tris.iter().map(|t| ink_core::v3::normal(t.map(|i| m.verts[i as usize]))).collect();
     let corner_n = |f: usize, c: usize| match normals.get(3 * f + c) {
         Some(n) => n.map(|x| x as f64),
@@ -141,36 +145,39 @@ fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u
     let (mut pos, mut nrm, mut src) = (Vec::new(), Vec::new(), Vec::new());
     let mut corner = vec![0u32; 3 * m.tris.len()];
     for v in 0..m.verts.len() {
-        let mut groups: Vec<([f64; 3], u32)> = Vec::new();
+        let mut groups: Vec<([f64; 3], u32, u32)> = Vec::new();
         for &f in &around[start[v] as usize..start[v + 1] as usize] {
             let t = m.tris[f as usize];
             let c = t.iter().position(|&i| i as usize == v).unwrap();
+            let at = paint.get(f as usize).map_or(v as u32, |p| p[c]);
             let n = corner_n(f as usize, c);
             let nu = unit(n);
             let crease = if normals.is_empty() { CREASE_COS } else { GIVEN_COS };
-            let g = match groups.iter().position(|(s, _)| dot(unit(*s), nu) >= crease) {
+            let g = match groups.iter().position(|(s, p, _)| *p == at && dot(unit(*s), nu) >= crease) {
                 Some(g) => g,
                 None => {
-                    groups.push(([0.0; 3], pos.len() as u32 + groups.len() as u32));
+                    groups.push(([0.0; 3], at, pos.len() as u32 + groups.len() as u32));
                     groups.len() - 1
                 }
             };
             groups[g].0 = std::array::from_fn(|k| groups[g].0[k] + n[k]);
-            corner[3 * f as usize + c] = groups[g].1;
+            corner[3 * f as usize + c] = groups[g].2;
         }
-        for (s, _) in &groups {
+        for (s, at, _) in &groups {
             pos.push(m.verts[v].map(|c| c as f32));
             nrm.push(unit(*s).map(|c| c as f32));
-            src.push(v as u32);
+            src.push(*at);
         }
     }
     (pos, nrm, corner, src)
 }
 
-fn rotation(r: &[[f64; 3]; 3]) -> ([f64; 4], f64) {
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    let sx = if det < 0.0 { -1.0 } else { 1.0 };
-    let m = [[r[0][0] * sx, r[0][1], r[0][2]], [r[1][0] * sx, r[1][1], r[1][2]], [r[2][0] * sx, r[2][1], r[2][2]]];
+fn rotation(mut m: [[f64; 3]; 3], mirrored: bool) -> [f64; 4] {
+    if mirrored {
+        for row in &mut m {
+            row[0] = -row[0];
+        }
+    }
     let tr = m[0][0] + m[1][1] + m[2][2];
     let q = if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
@@ -186,7 +193,7 @@ fn rotation(r: &[[f64; 3]; 3]) -> ([f64; 4], f64) {
         [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
     };
     let l = q.iter().map(|c| c * c).sum::<f64>().sqrt();
-    (q.map(|c| c / l), sx)
+    q.map(|c| c / l)
 }
 
 fn matrix(p: &Place) -> String {
@@ -199,8 +206,36 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
     let mut bin = Bin::default();
     let mut materials: Vec<String> = Vec::new();
     let mut gmeshes: Vec<String> = Vec::new();
-    for m in &scene.meshes {
-        let (pos, nrm, idx, src) = shade(m.mesh, m.normals);
+    // R(t) = (R(t) F) F. Bake F into the shaded vertices so viewers need
+    // no negative scale. Only bodies used both ways need a second mesh.
+    let mirrored = |n: &GlbNode| !scene.times.is_empty() && n.motion.as_ref().and_then(|p| p.first()).is_some_and(|&(r, t)| ink_kernel::rigid::Rigid { r, t }.det() < 0.0);
+    let mut uses = vec![[false; 2]; scene.meshes.len()];
+    for n in &scene.nodes {
+        match &n.shape {
+            Shape::Mesh(i) => uses[*i][mirrored(n) as usize] = true,
+            Shape::Flipbook(frames) => frames.iter().for_each(|&i| uses[i][0] = true),
+            Shape::Empty => {}
+        }
+    }
+    let mut variants: Vec<_> = uses.iter().enumerate().map(|(i, &usage)| (i, usage == [false, true])).collect();
+    let mut reflected: Vec<_> = (0..uses.len()).collect();
+    for (i, &usage) in uses.iter().enumerate() {
+        if usage == [true, true] {
+            reflected[i] = variants.len();
+            variants.push((i, true));
+        }
+    }
+    for (i, flip) in variants {
+        let m = &scene.meshes[i];
+        let (mut pos, mut nrm, mut idx, src) = shade(m.mesh, m.normals, m.paint);
+        if flip {
+            for v in pos.iter_mut().chain(&mut nrm) {
+                v[0] = -v[0];
+            }
+            for tri in idx.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
         if pos.is_empty() {
             gmeshes.push(format!("{{\"name\":{},\"primitives\":[]}}", json_str(m.name)));
             continue;
@@ -268,6 +303,7 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
         samplers.len() - 1
     };
     for n in &scene.nodes {
+        let flip = mirrored(n);
         let k = nodes.len();
         roots.push(k);
         nodes.push(String::new());
@@ -279,22 +315,20 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
             (Some(places), Some(input)) => {
                 let (mut tr, mut rot) = (Vec::new(), Vec::new());
                 let mut prev = [0.0, 0.0, 0.0, 1.0];
-                let mut sx = 1.0;
                 for (r, t) in places {
-                    let (mut q, s) = rotation(r);
+                    let mut q = rotation(*r, flip);
                     // Take the shorter way round from the last sample.
                     if q.iter().zip(&prev).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
                         q = q.map(|c| -c);
                     }
                     prev = q;
-                    sx = s;
                     tr.extend(t.map(|c| c as f32));
                     rot.extend(q.map(|c| c as f32));
                 }
                 let q0 = &rot[0..4];
                 fields.push(format!("\"translation\":[{},{},{}]", tr[0], tr[1], tr[2]));
                 fields.push(format!("\"rotation\":[{},{},{},{}]", q0[0], q0[1], q0[2], q0[3]));
-                if sx < 0.0 {
+                if flip && !matches!(n.shape, Shape::Mesh(_)) {
                     fields.push("\"scale\":[-1,1,1]".into());
                 }
                 let moves = |v: &[f32], w: usize| v.chunks(w).any(|c| c != &v[..w]);
@@ -314,7 +348,10 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
             }
         }
         match &n.shape {
-            Shape::Mesh(m) => fields.push(format!("\"mesh\":{m}")),
+            Shape::Mesh(m) => {
+                let index = if flip { reflected[*m] } else { *m };
+                fields.push(format!("\"mesh\":{index}"));
+            }
             Shape::Flipbook(frames) => {
                 let ft = &scene.flip_times;
                 let mut kids = Vec::new();
@@ -380,4 +417,42 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
     out.extend(b"BIN\0");
     out.extend(bin.data);
     out
+}
+
+/// Regular GLB intervals. Preview needs only their spacing to recognize
+/// the same short events, without materializing a full frame grid.
+pub fn motion_intervals(seconds: f64) -> usize {
+    ((30. * seconds).ceil() as usize).clamp(60, 1200)
+}
+
+/// Local chords shared by preview and export. A single error probe can
+/// land on an eased curve's chord even when the rest of it bows far away.
+pub fn event_keys((origin, end): (f64, f64), step: f64, knots: &[f64]) -> Vec<f64> {
+    let tick = |t: f64| (t - origin) as f32;
+    let mut extra = vec![origin, end];
+    extra.extend_from_slice(knots);
+    let mut a = origin;
+    for b in knots.iter().copied().chain([end]) {
+        // Sixteen chords keep a unit smoothstep within 3/(4*16^2).
+        if b - a <= step * 2. && tick(a).next_up() < tick(b) {
+            extra.extend((1..16).map(|k| a + (b - a) * k as f64 / 16.));
+        }
+        a = b;
+    }
+    extra
+}
+
+/// glTF requires strictly increasing f32 inputs. Keep the authored pose
+/// when a regular frame rounds onto an event.
+pub fn motion_times(mut frames: Vec<f64>, knots: &[f64]) -> Vec<f64> {
+    if frames.len() < 2 {
+        return frames;
+    }
+    let origin = frames[0];
+    let tick = |t: f64| (t - origin) as f32;
+    let mut extra = event_keys((origin, *frames.last().unwrap()), frames[1] - origin, knots);
+    extra.append(&mut frames);
+    extra.sort_by(|&a, &b| tick(a).total_cmp(&tick(b)));
+    extra.dedup_by(|a, b| tick(*a) == tick(*b));
+    extra
 }

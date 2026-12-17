@@ -4,9 +4,10 @@ use crate::element::{element_basis, full_moments, laminate_matrix, shape_n, unco
 use crate::system::{DofMatrix, System};
 use crate::{Physics, RegionSel};
 use ink_core::V3;
+use ink_core::interval::add_dir;
 use rayon::prelude::*;
 
-use super::classify::key;
+use super::SolveError;
 use super::held::{HeldCells, Lent};
 use super::holds::Holds;
 use super::settle::Cells;
@@ -25,6 +26,7 @@ pub(super) struct Mesh {
     pub(super) cell_at: Vec<u32>,
     pub(super) hang: Vec<(u32, Vec<(u32, f64)>)>,
     pub(super) clamp_cells: Vec<(usize, usize)>,
+    pub(super) cross_cells: Vec<(usize, usize)>,
     pub(super) held_geometry: Vec<Option<Box<HeldGeometry>>>,
     /// Nodes inside held material, read as the held value, not the free field's extension past the
     /// region's edge (a region held at 100 C read 101.4 C there).
@@ -52,10 +54,16 @@ impl Model<'_> {
     }
 }
 
-pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut HeldCells, keep: &[bool]) -> (System, Vec<f64>, Mesh) {
+pub(super) fn assemble(
+    st: &Study,
+    settled: &Cells,
+    holds: &Holds,
+    held: &mut HeldCells,
+    keep: &[bool],
+    build_stiffness: bool,
+) -> Result<(System, Vec<f64>, Vec<f64>, Mesh), SolveError> {
     let Study { s, ctx, ndof, ne, h, lo, total_cells, ref grid, ref distributing, .. } = *st;
     let Cells { ref classified, depth, ref cell_nodes, ref node_idx, ref hang, .. } = *settled;
-    let gained = &settled.slivers.gained;
     let clamps = &holds.clamps;
     let HeldCells { ref mut lent, ref mut free_matrix, ref mut free_material, .. } = *held;
     let mut held_geometry: Vec<Option<Box<HeldGeometry>>> = Vec::new();
@@ -71,7 +79,7 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
     mats.dedup();
     let fm = full_moments();
     let half = |level: u8| 0.5 * h / (1u64 << level) as f64;
-    let k_ref: Vec<Vec<f64>> = mats.iter().map(|&(nu, level)| basis.matrix(with_nu(nu), &fm, half(level))).collect();
+    let k_ref: Vec<Vec<f64>> = if build_stiffness { mats.iter().map(|&(nu, level)| basis.matrix(with_nu(nu), &fm, half(level))).collect() } else { Vec::new() };
     let mat_of = |nu: f64, level: u8| mats.binary_search_by(|m| by(m, &(nu, level))).ok();
     let mut clamp_of: Vec<Vec<usize>> = vec![Vec::new(); classified.len()];
     for (k, cl) in clamps.iter().enumerate() {
@@ -80,9 +88,10 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
     let mut remap = vec![u32::MAX; node_idx.len()];
     let mut final_idx: Vec<[i64; 3]> = Vec::new();
     let mut cells = Vec::new();
-    let mut k_cut = Vec::new();
+    let mut cut_jobs: Vec<(usize, Option<Vec<f64>>)> = Vec::new();
     let mut cell_at = vec![u32::MAX; total_cells as usize];
     let mut f = Vec::new();
+    let mut f_abs = Vec::new();
     let mut clamp_cells: Vec<(usize, usize)> = Vec::new();
     let (mut n_full, mut n_cut, mut volume) = (0, 0, 0.0);
     let mut final_of = vec![u32::MAX; classified.len()];
@@ -98,60 +107,20 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
                 remap[old] = final_idx.len() as u32;
                 final_idx.push(node_idx[old]);
                 f.extend(std::iter::repeat_n(0.0, ndof));
+                f_abs.extend(std::iter::repeat_n(0.0, ndof));
             }
             nodes[k] = remap[old];
         }
         let size = place(grid, c).1;
-        let gain = gained.get(&key(c));
-        let explicit = c.moments.is_some() || c.lam.is_some() || !clamp_of[ci].is_empty() || free_matrix.contains_key(&ci) || gain.is_some();
+        let explicit = c.moments.is_some() || c.lam.is_some() || !clamp_of[ci].is_empty() || free_matrix.contains_key(&ci);
         let cut = if !explicit {
             n_full += 1;
             u32::MAX
         } else {
-            let mut ke = match &c.moments {
-                _ if c.lam.is_some() => {
-                    let lam = c.lam.as_deref().expect("a laminate");
-                    let m = c.moments.map_or_else(full_moments, |m| m.map(|v| v / c.coef));
-                    let mut ke = laminate_matrix(lam, s.physics, &m, half(c.level));
-                    if c.moments.is_some() {
-                        n_cut += 1;
-                        for (a, b) in ke.iter_mut().zip(laminate_matrix(lam, s.physics, &fm, half(c.level))) {
-                            *a += ALPHA * b;
-                        }
-                    } else {
-                        n_full += 1;
-                    }
-                    ke
-                }
-                Some(m) => {
-                    n_cut += 1;
-                    let m: [f64; 27] = std::array::from_fn(|k| m[k] + gain.map_or(0.0, |g| g.0[k]));
-                    let mut ke = if c.frac < MIN_FRACTION && ndof == 3 {
-                        uncondensed(&basis.extended(c.nu, &m).expect("an elastic basis").0, half(c.level))
-                    } else {
-                        basis.matrix(with_nu(c.nu), &m, half(c.level))
-                    };
-                    let full = match mat_of(c.nu, c.level) {
-                        Some(k) => std::borrow::Cow::Borrowed(&k_ref[k]),
-                        None => std::borrow::Cow::Owned(basis.matrix(with_nu(c.nu), &fm, half(c.level))),
-                    };
-                    let void = void_stiffness(c.frac) * c.coef;
-                    for (a, b) in ke.iter_mut().zip(full.iter()) {
-                        *a += void * b;
-                    }
-                    ke
-                }
-                None => {
-                    n_full += 1;
-                    match gain {
-                        // One element of cell and slivers, inner modes condensed over both, not the sum of two.
-                        Some((m, _)) => basis.matrix(with_nu(c.nu), &std::array::from_fn(|k| fm[k] * c.coef + m[k]), half(c.level)),
-                        None => k_ref[mat_of(c.nu, c.level).expect("a full cell's nu")].iter().map(|v| v * c.coef).collect(),
-                    }
-                }
-            };
-            if let Some(kf) = free_matrix.remove(&ci) {
-                ke = kf;
+            if c.moments.is_some() {
+                n_cut += 1;
+            } else {
+                n_full += 1;
             }
             for &k in &clamp_of[ci] {
                 let cl = &clamps[k];
@@ -159,15 +128,17 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
                 if distributing[cl.fix] {
                     continue;
                 }
-                ke.iter_mut().zip(&cl.t.kh).for_each(|(k, v)| *k += v);
-                for (i, g) in cl.t.gu.iter().enumerate() {
-                    f[nodes[i / ndof] as usize * ndof + i % ndof] += g;
+                for (i, (&g, &ga)) in cl.t.gu.iter().zip(&cl.t.gu_abs).enumerate() {
+                    let dof = nodes[i / ndof] as usize * ndof + i % ndof;
+                    f[dof] += g;
+                    f_abs[dof] = add_dir(f_abs[dof], ga, true);
                 }
             }
-            k_cut.push(ke);
-            (k_cut.len() - 1) as u32
+            let cut_idx = cut_jobs.len() as u32;
+            cut_jobs.push((ci, free_matrix.remove(&ci)));
+            cut_idx
         };
-        volume += (c.frac + gain.map_or(0.0, |g| g.1)) * size * size * size;
+        volume += c.frac * size * size * size;
         if cell_at[st.lin(c.idx)] == u32::MAX {
             cell_at[st.lin(c.idx)] = cells.len() as u32;
         }
@@ -176,11 +147,7 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
         let mat = mat_of(c.nu, c.level).unwrap_or(0);
         // Slivers included as in the stiffness: buckling's geometric stiffness is built from these
         // (without them a column's factor read high by the slivers' share).
-        let material: Option<Box<[f64; 27]>> = match (c.moments, gain) {
-            (Some(m), g) => Some(Box::new(std::array::from_fn(|k| (m[k] + g.map_or(0.0, |g| g.0[k])) / c.coef))),
-            (None, Some(g)) => Some(Box::new(std::array::from_fn(|k| fm[k] + g.0[k] / c.coef))),
-            (None, None) => None,
-        };
+        let material: Option<Box<[f64; 27]>> = c.moments.map(|m| Box::new(m.map(|v| v / c.coef)));
         cells.push(SimCell {
             idx: c.idx,
             nodes,
@@ -198,28 +165,103 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
             lam: c.lam.clone(),
         });
     }
+    super::halt()?;
+    let stride = ne * ne;
+    let k_cut: Vec<f64> = if build_stiffness {
+        let mut flat = vec![0.0; cut_jobs.len() * stride];
+        flat.par_chunks_mut(stride).zip(cut_jobs.into_par_iter()).for_each(|(dst, (ci, free_mat))| {
+            let c = &classified[ci];
+            let mut ke = if let Some(kf) = free_mat {
+                kf
+            } else {
+                match &c.moments {
+                    _ if c.lam.is_some() => {
+                        let lam = c.lam.as_deref().expect("a laminate");
+                        let m = c.moments.map_or_else(full_moments, |m| m.map(|v| v / c.coef));
+                        let mut ke = laminate_matrix(lam, s.physics, &m, half(c.level));
+                        if c.moments.is_some() {
+                            for (a, b) in ke.iter_mut().zip(laminate_matrix(lam, s.physics, &fm, half(c.level))) {
+                                *a += ALPHA * b;
+                            }
+                        }
+                        ke
+                    }
+                    Some(m) => {
+                        let mut ke = if c.frac < MIN_FRACTION && ndof == 3 {
+                            uncondensed(&basis.extended(c.nu, m).expect("an elastic basis").0, half(c.level))
+                        } else {
+                            basis.matrix(with_nu(c.nu), m, half(c.level))
+                        };
+                        let full = match mat_of(c.nu, c.level) {
+                            Some(k) => std::borrow::Cow::Borrowed(&k_ref[k]),
+                            None => std::borrow::Cow::Owned(basis.matrix(with_nu(c.nu), &fm, half(c.level))),
+                        };
+                        let void = void_stiffness(c.frac) * c.coef;
+                        for (a, b) in ke.iter_mut().zip(full.iter()) {
+                            *a += void * b;
+                        }
+                        ke
+                    }
+                    None => k_ref[mat_of(c.nu, c.level).expect("a full cell's nu")].iter().map(|v| v * c.coef).collect(),
+                }
+            };
+            for &k in &clamp_of[ci] {
+                let cl = &clamps[k];
+                if distributing[cl.fix] {
+                    continue;
+                }
+                ke.iter_mut().zip(&cl.t.kh).for_each(|(k, v)| *k += v);
+            }
+            dst.copy_from_slice(&ke);
+        });
+        flat
+    } else {
+        Vec::new()
+    };
     let nn = final_idx.len();
-    let hang: Vec<(u32, Vec<(u32, f64)>)> =
+    let mut hang: Vec<(u32, Vec<(u32, f64)>)> =
         hang.iter().filter(|h| remap[h.0 as usize] != u32::MAX).map(|(n, m)| (remap[*n as usize], m.iter().map(|&(m, w)| (remap[m as usize], w)).collect())).collect();
-    let mut sys = System::new(ndof, cells, k_ref, k_cut, nn, &hang, 1 << depth);
+    hang.sort_unstable_by_key(|h| h.0);
+    // Cells the grid's colours do not hold apart: a grid cell (whose nodes the colours take for its own)
+    // hanging at all, or a cell hanging on a node past its grid cell (a taken sliver's corner on its
+    // taker's, and what hangs on that).
+    let side = 1i64 << depth;
+    let past = |c: &SimCell, m: u32| c.level == 0 || (0..3).any(|a| !(c.idx[a] * side..=c.idx[a] * side + side).contains(&final_idx[m as usize][a]));
+    let hung = |n: u32| hang.binary_search_by_key(&n, |h| h.0).ok().map(|i| &hang[i].1);
+    let loose: Vec<u32> =
+        (0..cells.len() as u32).filter(|&i| cells[i as usize].nodes.iter().any(|&n| hung(n).is_some_and(|m| m.iter().any(|&(m, _)| past(&cells[i as usize], m))))).collect();
+    super::halt()?;
+    let mut sys = System::new(ndof, cells, k_ref, k_cut, nn, &hang, &loose, 1 << depth, build_stiffness);
     lent.retain(|l| final_of[l.from] != u32::MAX && final_of[l.to] != u32::MAX);
     let lent = &*lent;
-    sys.across = across_of(st, settled, lent, &final_of, &remap, nn, &sys);
+    if build_stiffness {
+        sys.across = across_of(st, settled, lent, &final_of, &remap, nn, &sys);
+    }
     // Held-value work at unit scale: a redesign refuses moved fixes, so it is never rescaled.
     for l in lent {
         for col in 0..ne {
             let to = masters(&sys, sys.cells[final_of[l.to] as usize].nodes[col / ndof]);
             for a in 0..ndof {
                 for &(q, wq) in &to {
-                    f[q as usize * ndof + col % ndof] -= l.w * l.pf[a * ne + col] * l.t.v[a] * wq;
+                    let dof = q as usize * ndof + col % ndof;
+                    let term = l.w * l.pf[a * ne + col] * l.t.v[a] * wq;
+                    f[dof] -= term;
+                    let t_abs = ink_core::interval::mul_dir(
+                        ink_core::interval::mul_dir(ink_core::interval::mul_dir(l.w.abs(), l.pf[a * ne + col].abs(), true), l.t.v[a].abs(), true),
+                        wq.abs(),
+                        true,
+                    );
+                    let ta = if term.is_nan() || t_abs.is_nan() { f64::INFINITY } else { t_abs.max(term.abs()) };
+                    f_abs[dof] = add_dir(f_abs[dof], ta, true);
                 }
             }
         }
     }
+    super::halt()?;
     let step = h / (1i64 << depth) as f64;
     let lattice_pos = |i: [i64; 3]| -> V3 { std::array::from_fn(|a| lo[a] + step * i[a] as f64) };
     let final_pos: Vec<V3> = final_idx.par_iter().map(|&g| lattice_pos(g)).collect();
-    let held_nodes: Vec<(u32, usize, [f64; 3])> = {
+    let held_nodes: Vec<(u32, usize, [f64; 3])> = if build_stiffness {
         let mut on: Vec<(u32, usize)> = clamp_cells
             .iter()
             .filter(|&&(_, k)| clamps[k].hn.iter().flatten().any(|v| *v > 0.0))
@@ -241,9 +283,12 @@ pub(super) fn assemble(st: &Study, settled: &Cells, holds: &Holds, held: &mut He
         }
         out.sort_unstable_by_key(|x| x.0);
         out
+    } else {
+        Vec::new()
     };
-    let mesh = Mesh { final_idx, final_pos, nn, final_of, classified_of, remap, cell_at, hang, clamp_cells, held_geometry, held_nodes, n_full, n_cut, volume };
-    (sys, f, mesh)
+    let cross_cells: Vec<(usize, usize)> = holds.cross.iter().enumerate().filter(|(_, cr)| final_of[cr.cell] != u32::MAX).map(|(k, cr)| (final_of[cr.cell] as usize, k)).collect();
+    let mesh = Mesh { final_idx, final_pos, nn, final_of, classified_of, remap, cell_at, hang, clamp_cells, cross_cells, held_geometry, held_nodes, n_full, n_cut, volume };
+    Ok((sys, f, f_abs, mesh))
 }
 
 fn lent_scale(final_of: &[u32], sys: &System, l: &Lent) -> f64 {
@@ -265,25 +310,73 @@ fn across_of(st: &Study, cells: &Cells, lent: &[Lent], final_of: &[u32], remap: 
     }
     let Study { ndof, ne, .. } = *st;
     let cell_nodes = &cells.cell_nodes;
-    let mut entries = std::collections::HashMap::new();
-    for l in lent {
-        let lists: Vec<Vec<(u32, f64)>> = cell_nodes[l.from].iter().chain(&cell_nodes[l.to]).map(|&n| masters(sys, remap[n as usize])).collect();
-        let scale = lent_scale(final_of, sys, l);
-        for col in 0..ne {
-            let (to, d) = (&lists[8 + col / ndof], (col % ndof) as u32);
-            for a in (0..ndof).filter(|&a| l.pf[a * ne + col] != 0.0) {
-                for i in 0..8 {
-                    let v = -scale * l.w * shape_n(i, l.t.xi) * l.pf[a * ne + col];
-                    for &(p, wp) in &lists[i] {
-                        for &(q, wq) in to {
-                            let (r, c) = (p * ndof as u32 + a as u32, q * ndof as u32 + d);
-                            *entries.entry((r, c)).or_insert(0.0) += v * wp * wq;
-                            *entries.entry((c, r)).or_insert(0.0) += v * wp * wq;
+    let mut order: Vec<usize> = (0..lent.len()).collect();
+    order.sort_unstable_by_key(|&i| (lent[i].from, lent[i].to, i));
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let key = (lent[order[start]].from, lent[order[start]].to);
+        let mut end = start + 1;
+        while end < order.len() && (lent[order[end]].from, lent[order[end]].to) == key {
+            end += 1;
+        }
+        groups.push((start, end));
+        start = end;
+    }
+    let triplets: Vec<(u32, u32, u32, f64)> = groups
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(gid, &(a, b))| {
+            let first = &lent[order[a]];
+            let scale = lent_scale(final_of, sys, first);
+            let mut blk = [0.0; 576];
+            for &idx in &order[a..b] {
+                let l = &lent[idx];
+                let sw = -scale * l.w;
+                let ns: [f64; 8] = std::array::from_fn(|i| sw * shape_n(i, l.t.xi));
+                for col in 0..ne {
+                    for ax in 0..ndof {
+                        let pf = l.pf[ax * ne + col];
+                        if pf == 0.0 {
+                            continue;
+                        }
+                        for i in 0..8 {
+                            blk[(i * ndof + ax) * ne + col] += ns[i] * pf;
                         }
                     }
                 }
             }
-        }
-    }
-    Some(DofMatrix::from_entries(nn * ndof, &entries))
+            let from_nodes = cell_nodes[first.from];
+            let to_nodes = cell_nodes[first.to];
+            let mut out = Vec::new();
+            let mut s_p = [(0u32, 1.0)];
+            let mut s_q = [(0u32, 1.0)];
+            let g = gid as u32;
+            for i in 0..8 {
+                let mp = sys.node_masters(remap[from_nodes[i] as usize], &mut s_p);
+                for ax in 0..ndof {
+                    let row = i * ndof + ax;
+                    for col in 0..ne {
+                        let v = blk[row * ne + col];
+                        if v == 0.0 {
+                            continue;
+                        }
+                        let mq = sys.node_masters(remap[to_nodes[col / ndof] as usize], &mut s_q);
+                        let d = (col % ndof) as u32;
+                        for &(p, wp) in mp {
+                            let r = p * ndof as u32 + ax as u32;
+                            for &(q, wq) in mq {
+                                let c = q * ndof as u32 + d;
+                                let val = v * wp * wq;
+                                out.push((r, c, g, val));
+                                out.push((c, r, g, val));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    Some(DofMatrix::from_triplets(nn * ndof, triplets))
 }

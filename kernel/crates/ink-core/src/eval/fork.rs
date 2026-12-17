@@ -6,7 +6,11 @@ use crate::tape::{Op, Tape};
 pub(super) trait Fork {
     type Out: Copy;
     type Args;
-    fn step(&mut self, i: usize, choices: Option<&mut [u8]>) -> I;
+    type Keep;
+    fn step(&mut self, i: usize, choices: Option<&mut [u8]>, skip: Option<(&[u8], &[bool])>) -> I;
+    fn step_range(&mut self, from: usize, to: usize, mut choices: Option<&mut [u8]>, skip: Option<(&[u8], &[bool])>) {
+        (from..to).for_each(|k| _ = self.step(k, choices.as_deref_mut(), skip));
+    }
     fn code(&self) -> &[crate::tape::Ins];
     fn value(&self, k: u32) -> I;
     fn args(&self, i: usize) -> Self::Args;
@@ -15,6 +19,8 @@ pub(super) trait Fork {
     fn side(&mut self, i: usize, args: &Self::Args, k: usize, side: I);
     fn out(&self, i: usize) -> Self::Out;
     fn put(&mut self, i: usize, o: Self::Out);
+    fn save_window(&mut self, tape: &Tape, from: usize, to: usize) -> Self::Keep;
+    fn restore_window(&mut self, keep: Self::Keep);
     fn join(&mut self, i: usize, a: Self::Out, b: Self::Out);
     fn select_sides(&mut self, _i: usize, _args: &Self::Args) -> Option<[I; 2]> {
         None
@@ -27,14 +33,46 @@ pub(super) trait Fork {
     fn every_value(&self) -> bool {
         false
     }
+    fn slot_count(&self, tape: &Tape) -> usize {
+        if self.every_value() { tape.ssa.len() } else { tape.nslots }
+    }
     fn many(&self) -> bool {
         false
     }
 }
 
+/// Visits the first instruction in `from..=to` that writes each distinct slot.
+pub(super) fn unique_window_ins(code: &[crate::tape::Ins], slot_count: usize, from: usize, to: usize, mut f: impl FnMut(usize)) {
+    SLOT_SEEN.with_borrow_mut(|(seen, epoch)| {
+        if seen.len() < slot_count {
+            seen.resize(slot_count, 0);
+        }
+        *epoch = epoch.wrapping_add(1);
+        if *epoch == 0 {
+            seen.fill(0);
+            *epoch = 1;
+        }
+        let g = *epoch;
+        for k in from..=to {
+            let s = code[k].out as usize;
+            if s >= seen.len() {
+                seen.resize(s + 1, 0);
+            }
+            if seen[s] != g {
+                seen[s] = g;
+                f(k);
+            }
+        }
+    });
+}
+
 /// A jump straddled once is a choice between two continuous sides, as a min is:
 /// bounded once per side up to where they rejoin without loss (Tape::rejoin).
-pub(super) fn forked<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool]) {
+pub(super) fn forked<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, choices: Option<&mut [u8]>, live: &[bool]) {
+    forked_skip(tape, run, from, to, choices, live, None);
+}
+
+pub(super) fn forked_skip<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool], skip: Option<(&[u8], &[bool])>) {
     let mut i = from;
     let first = tape.jumps.partition_point(|&j| (j as usize) < from);
     for &j in &tape.jumps[first..] {
@@ -43,26 +81,40 @@ pub(super) fn forked<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, 
             break;
         }
         if j >= i {
-            (i..j).for_each(|k| _ = run.step(k, choices.as_deref_mut()));
-            i = fork(tape, run, j, to, choices.as_deref_mut(), live);
+            if i < j {
+                run.step_range(i, j, choices.as_deref_mut(), skip);
+            }
+            i = fork_skip(tape, run, j, to, choices.as_deref_mut(), live, skip);
         }
     }
-    (i..to).for_each(|k| _ = run.step(k, choices.as_deref_mut()));
+    if i < to {
+        run.step_range(i, to, choices, skip);
+    }
+}
+
+pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, choices: Option<&mut [u8]>, live: &[bool]) -> usize {
+    fork_skip(tape, run, i, to, choices, live, None)
 }
 
 /// Out of line, as jumps are rare: the loop over the rest stays tight.
 #[inline(never)]
-pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool]) -> usize {
+fn fork_skip<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool], skip: Option<(&[u8], &[bool])>) -> usize {
+    if let Some((picks, live_exec)) = skip
+        && (!live_exec[i] || tape.pick(picks, i).is_some())
+    {
+        run.step(i, choices, skip);
+        return i + 1;
+    }
     // Before the output's slot (which may be an argument's) is written.
     let args = run.args(i);
     let (y, x) = F::bounds(&args);
-    let v = run.step(i, choices.as_deref_mut());
+    let v = run.step(i, choices.as_deref_mut(), skip);
     if live.get(i) == Some(&false) || run.ride(i, &args) {
         return i + 1;
     }
     // Nested past FORK_DEPTH, forks would double the work at every level: bounded
     // across instead, a wider bound.
-    if FORK_DEPTH_NOW.with(|d| d.get()) >= FORK_DEPTH {
+    if fork_depth() >= FORK_DEPTH {
         THROTTLED.with(|c| c.set(c.get() + 1));
         return i + 1;
     }
@@ -70,39 +122,21 @@ pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut c
     FORKED.with(|c| c.set(c.get() + 1));
     FORK_DEPTH_NOW.with(|d| d.set(d.get() + 1));
     // What the window's slots held before it, which the first side may overwrite.
-    let keep: Vec<(usize, F::Out)> = SLOT_SEEN.with_borrow_mut(|(seen, epoch)| {
-        let need = if run.every_value() { tape.ssa.len() } else { tape.nslots };
-        if seen.len() < need {
-            seen.resize(need, 0);
-        }
-        *epoch = epoch.wrapping_add(1);
-        if *epoch == 0 {
-            seen.fill(0);
-            *epoch = 1;
-        }
-        let g = *epoch;
-        let code = run.code();
-        let mut out = Vec::new();
-        for k in i + 1..=r {
-            let s = code[k].out as usize;
-            if s >= seen.len() {
-                seen.resize(s + 1, 0);
-            }
-            if seen[s] != g {
-                seen[s] = g;
-                out.push((k, run.out(k)));
-            }
-        }
-        out
-    });
+    let keep = run.save_window(tape, i + 1, r);
     run.side(i, &args, 0, sides[0]);
-    forked(tape, run, i + 1, r + 1, choices.as_deref_mut(), live);
+    forked_skip(tape, run, i + 1, r + 1, choices.as_deref_mut(), live, skip);
     let first = run.out(r);
     let window: Vec<F::Out> = if run.every_value() { (i..r).map(|k| run.out(k)).collect() } else { Vec::new() };
-    let picked = choices.as_deref().map(|ch| ch[i + 1..=r].to_vec());
-    keep.iter().for_each(|&(k, o)| run.put(k, o));
+    let picked_base = choices.as_deref().map(|ch| {
+        PICKED_SCRATCH.with_borrow_mut(|buf| {
+            let base = buf.len();
+            buf.extend_from_slice(&ch[i + 1..=r]);
+            base
+        })
+    });
+    run.restore_window(keep);
     run.side(i, &args, 1, sides[1]);
-    forked(tape, run, i + 1, r + 1, choices.as_deref_mut(), live);
+    forked_skip(tape, run, i + 1, r + 1, choices.as_deref_mut(), live, skip);
     for (k, a) in (i..r).zip(window) {
         let b = run.out(k);
         run.join(k, a, b);
@@ -110,8 +144,11 @@ pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut c
     FORK_DEPTH_NOW.with(|d| d.set(d.get() - 1));
     let second = run.out(r);
     run.join(r, first, second);
-    if let (Some(ch), Some(p)) = (choices, picked) {
-        ch[i + 1..=r].iter_mut().zip(p).for_each(|(c, p)| *c = if *c == p { p } else { crate::tape::BOTH });
+    if let (Some(ch), Some(base)) = (choices, picked_base) {
+        PICKED_SCRATCH.with_borrow_mut(|buf| {
+            ch[i + 1..=r].iter_mut().zip(&buf[base..]).for_each(|(c, &p)| *c = if *c == p { p } else { crate::tape::BOTH });
+            buf.truncate(base);
+        });
     }
     r + 1
 }
@@ -121,12 +158,18 @@ thread_local! {
     static THROTTLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FORK_DEPTH_NOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SLOT_SEEN: std::cell::RefCell<(Vec<u32>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    static PICKED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FORK_LIVE_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<usize>, Vec<bool>, Vec<u8>, Vec<bool>)> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Not tuned: 1, 2, 4 and no limit answer the catalog's 10,621 claims alike,
 /// within noise. The worst case, a mecanum wheel's paint, takes 89, 108, 150 and
 /// 234 s at 0, 2, 4 and 6 deep; with no limit, hours.
 const FORK_DEPTH: u32 = 2;
+
+pub(super) fn fork_depth() -> u32 {
+    FORK_DEPTH_NOW.get()
+}
 
 pub fn forked_count() -> u64 {
     FORKED.with(|c| c.get())
@@ -170,40 +213,63 @@ pub(super) fn forked_live<F: Fork>(tape: &Tape, run: &mut F, mut choices: Option
     use crate::tape::BOTH;
     let n = run.code().len();
     if tape.jumps.is_empty() {
-        (0..n).for_each(|k| _ = run.step(k, choices.as_deref_mut()));
+        (0..n).for_each(|k| _ = run.step(k, choices.as_deref_mut(), None));
         return;
     }
     if tape.forked_steps() <= 2 * n as u64 {
         forked(tape, run, 0, n, choices, &[]);
         return;
     }
-    let (mut picks, mut straddled, mut next) = (vec![BOTH; n], Vec::new(), 0);
+    let (mut picks, mut straddled, mut live, mut safe_picks, mut live_exec) = FORK_LIVE_SCRATCH.with(std::cell::Cell::take);
+    picks.clear();
+    picks.resize(n, BOTH);
+    straddled.clear();
+    let mut next = 0;
     for i in 0..n {
         let ins = run.code()[i];
         let v = |k: u32| run.value(k);
-        match ins.op {
-            Op::Bin(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)) => picks[i] = interval::bin(op, v(ins.a), v(ins.b)).1,
-            Op::Select => picks[i] = interval::select(v(ins.a), v(ins.b), v(ins.c)).1,
-            _ => {}
+        if !fixed(tape, run.ctx(), i) {
+            match ins.op {
+                Op::Bin(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)) => picks[i] = interval::bin(op, v(ins.a), v(ins.b)).1,
+                Op::Select => picks[i] = interval::select(v(ins.a), v(ins.b), v(ins.c)).1,
+                _ => {}
+            }
         }
         if tape.jumps.get(next) == Some(&(i as u32)) {
             next += 1;
             let args = run.args(i);
             let (y, x) = F::bounds(&args);
-            let v = run.step(i, choices.as_deref_mut());
+            let v = run.step(i, choices.as_deref_mut(), None);
             if sides_of(tape, run, i, n, &args, y, x, v).is_some() {
                 straddled.push(i);
             }
         } else {
-            run.step(i, choices.as_deref_mut());
+            run.step(i, choices.as_deref_mut(), None);
         }
     }
-    if straddled.is_empty() {
-        return;
+    if !straddled.is_empty() {
+        tape.live_into(&picks, &mut live);
+        if straddled.iter().any(|&j| live[j]) {
+            if !run.every_value() {
+                safe_picks.clear();
+                safe_picks.extend_from_slice(&picks);
+                for &j in &straddled {
+                    if live[j] {
+                        let r = tape.rejoin(j);
+                        if r > j && r < n {
+                            safe_picks[j..=r].fill(BOTH);
+                        }
+                    }
+                }
+                tape.live_into(&safe_picks, &mut live_exec);
+                forked_skip(tape, run, 0, n, choices, &live, Some((&safe_picks, &live_exec)));
+            } else {
+                forked_skip(tape, run, 0, n, choices, &live, None);
+            }
+        }
     }
-    let live = tape.live(&picks);
-    if straddled.iter().any(|&j| live[j]) {
-        forked(tape, run, 0, n, choices, &live);
+    if picks.capacity() <= 65536 && straddled.capacity() <= 4096 && live.capacity() <= 65536 && safe_picks.capacity() <= 65536 && live_exec.capacity() <= 65536 {
+        FORK_LIVE_SCRATCH.with(|c| c.set((picks, straddled, live, safe_picks, live_exec)));
     }
 }
 

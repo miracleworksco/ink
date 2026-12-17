@@ -1,0 +1,21 @@
+[package]
+name = "ink-flow"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+# Its build script declares its package to the distribution (ink-ext/build.rs).
+links = "ink-flow"
+description = "ink's flow package: the flow form, solved by ink-lbm, and conjugate heat on its flow"
+
+[dependencies]
+ink-core = { path = "../../kernel/crates/ink-core" }
+ink-kernel = { path = "../../kernel/crates/ink-kernel" }
+ink-lang = { path = "../../kernel/crates/ink-lang" }
+ink-lbm = { path = "../ink-lbm" }
+rayon = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[lints]
+workspace = true

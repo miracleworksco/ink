@@ -102,9 +102,7 @@ impl Outcome for MeterReading {
 static METERS: Registry = Registry::new(&[&Meter]);
 
 fn view(src: &str) -> ModelView {
-    let d = Doc::load_str_in(&METERS, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    ModelView::new(d, ctx)
+    crate::default_view(Doc::load_str_in(&METERS, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}")))
 }
 
 fn answers(src: &str) -> Vec<(Status, String)> {

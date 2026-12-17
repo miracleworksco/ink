@@ -1,6 +1,52 @@
 use super::*;
 
+mod builtins;
+mod forms;
+
+// A belt's stations share its route, and repeated placements share link frames.
+// Only these two std functions of plain constants qualify. Their checks are
+// recorded once per set of nodes (Doc::state). Node ids distinguish numbers
+// with the same float and different exact bounds. Depth preserves call limits.
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct PathCall {
+    name: &'static str,
+    args: Vec<u64>,
+    rules: (bool, u32),
+    depth: usize,
+}
+
 impl Doc {
+    fn path_call(&self, name: &str, args: &[Value]) -> Option<PathCall> {
+        let name = ["belt-loop-path", "path-link-at"].into_iter().find(|&n| n == name)?;
+        // A package can intercept a call made by std.
+        if self.registry.packages.iter().flat_map(|p| p.values()).any(|n| self.files[0].bindings.contains_key(*n)) || !self.undefined_at_load.borrow().is_empty() {
+            return None;
+        }
+        // Bound both individual keys and the number kept. A vector length
+        // carries the high bit so it can never alias a node id.
+        fn append(g: &Graph, words: &mut Vec<u64>, v: &Value) -> Option<()> {
+            if words.len() >= 256 {
+                return None;
+            }
+            match v {
+                Value::Field(n, None) if g.as_const(*n).is_some() => words.push(u64::from(*n)),
+                Value::Vec(a) => {
+                    words.push(1 << 63 | a.len() as u64);
+                    for x in a.iter() {
+                        append(g, words, x)?;
+                    }
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let mut words = Vec::new();
+        for v in args {
+            append(&self.g, &mut words, v)?;
+        }
+        Some(PathCall { name, args: words, rules: self.g.rules(), depth: self.depth })
+    }
+
     pub fn ctx(&self, overrides: &[(String, Given)], t: f64) -> Result<Ctx, String> {
         let (ctx, failed) = self.ctx_at(overrides, t)?;
         match failed.first() {
@@ -13,7 +59,7 @@ impl Doc {
     }
 
     pub fn scalar(&self, n: NodeId, ctx: &Ctx) -> f64 {
-        eval_point(&Tape::new(&self.g, n), ctx, [0.0; 3])
+        self.g.constant_value(n).unwrap_or_else(|| eval_point(&Tape::new(&self.g, n), ctx, [0.0; 3]))
     }
 
     pub fn reduce(&mut self, op: BinOp, ids: &[NodeId]) -> NodeId {
@@ -31,7 +77,16 @@ impl Doc {
     }
 
     pub(super) fn arg_names(&self, ps: &Sexp, what: &str) -> R<(Vec<String>, bool)> {
-        let pl = ps.list().ok_or_else(|| self.err(ps, format!("{what} arguments must be a list of names")))?;
+        let pl = ps.list().ok_or_else(|| {
+            self.err_hint(
+                ps,
+                format!("{what} arguments must be a list of names"),
+                Some(match ps.sym().and_then(misread_hint) {
+                    Some(_) => "write them in parentheses: (fn f (x y) body), not [x y]".to_string(),
+                    None => format!("write them in parentheses, even one: ({ps})"),
+                }),
+            )
+        })?;
         let rest = pl.last().and_then(|p| p.sym()) == Some("...");
         let names = if rest { &pl[..pl.len() - 1] } else { pl };
         if rest && names.is_empty() {
@@ -74,7 +129,7 @@ impl Doc {
         let whole = match &e.k {
             SK::Sym(_) => true,
             SK::List(l) => match l.first() {
-                Some(h) if h.sym().is_some_and(|h| SPECIAL.contains(&h)) => true,
+                Some(h) if h.sym().is_some_and(is_special) => true,
                 Some(h) => matches!(self.eval(h, &mut Vec::new()), Ok(Value::Fn(_))),
                 None => false,
             },
@@ -102,7 +157,7 @@ impl Doc {
     pub(super) fn corner(&mut self, e: &Sexp) -> R<[NodeId; 3]> {
         let mut out = [0; 3];
         for (i, (f, at)) in self.point(e)?.into_iter().enumerate() {
-            if self.g.depends_on(f, |v| matches!(v, Var::X | Var::Y | Var::Z | Var::T)) {
+            if self.g.depends_on_spatial_or_t(f) {
                 return Err(self.err(&at, "a corner is a number (constants and params), not a field of x y z or t"));
             }
             out[i] = f;
@@ -126,69 +181,76 @@ impl Doc {
         if let Some((_, v)) = env.iter().rev().find(|(k, _)| k == s) {
             return Ok(v.clone());
         }
-        self.shadows(s, at)?;
-        if let Some(e) = self.later(s, at) {
-            return Err(e);
-        }
-        if let Some(i) = self.param_index(s) {
-            return Ok(Value::Field(self.g.var(Var::Param(i as u32)), self.param_said.get(&i).cloned()));
-        }
-        if let Some(v) = self.def(s) {
-            return Ok(v.clone());
-        }
-        if s == "t" {
-            let said = units::Said::worked(units::unit("s").expect("the second is a unit"), None, None, &self.file, at.line);
-            return Ok(Value::Field(self.g.var(Var::T), Some(Rc::new(said))));
-        }
-        let v = match s {
-            "x" => self.g.var(Var::X),
-            "y" => self.g.var(Var::Y),
-            "z" => self.g.var(Var::Z),
+        // Built-in constants cannot be redefined (`check_new_value_name`), so check them
+        // directly after local `env` without touching `shadows`, `later`, or scope maps.
+        match s {
+            "x" => return Ok(Value::Field(self.g.var(Var::X), None)),
+            "y" => return Ok(Value::Field(self.g.var(Var::Y), None)),
+            "z" => return Ok(Value::Field(self.g.var(Var::Z), None)),
+            "t" => {
+                let said = units::Said::worked(units::unit("s").expect("the second is a unit"), None, None, &self.file, at.line);
+                return Ok(Value::Field(self.g.var(Var::T), Some(Arc::new(said))));
+            }
             "pi" => {
                 // pi lies between its float and the next.
                 let band = ink_core::interval::I::new(std::f64::consts::PI.next_down(), std::f64::consts::PI.next_up());
                 let pi = self.g.constant(std::f64::consts::PI);
-                self.g.real_constant(pi, ink_core::exact::Exact { ratio: None, band })
+                return Ok(Value::Field(self.g.real_constant(pi, ink_core::exact::Exact { ratio: None, band }), None));
             }
-            "inf" => self.g.constant(f64::INFINITY),
-            _ => {
-                if let Some(f) = self.function(s) {
+            "inf" => return Ok(Value::Field(self.g.constant(f64::INFINITY), None)),
+            "true" => return Ok(Value::Field(self.g.constant(1.0), None)),
+            "false" => return Ok(Value::Field(self.g.constant(0.0), None)),
+            _ => {}
+        }
+        self.shadows(s, at)?;
+        if let Some(e) = self.later(s, at) {
+            return Err(e);
+        }
+        if let Some(binding) = self.scoped(s) {
+            match &binding.value {
+                BoundName::Param(i) => {
+                    let i = *i;
+                    return Ok(Value::Field(self.g.var(Var::Param(i as u32)), self.param_said.get(&i).cloned()));
+                }
+                BoundName::Def(i) | BoundName::Text { def: i, .. } => {
+                    return Ok(self.defs[*i].1.clone());
+                }
+                BoundName::Function(f) => {
                     return Ok(Value::Fn(Callable::User(s.to_string(), f.clone())));
                 }
-                if let Some(hint) = self.hidden_hint(s) {
-                    return Err(self.err_hint(at, format!("unknown name '{s}'"), Some(hint)));
-                }
-                let o = self.resolve(s).map_err(|m| self.err(at, m))?;
-                if let Some(kind) = self.body(&o).map(|_| "body").or(self.assembly(&o).map(|_| "assembly")) {
-                    return Err(self.err_hint(
-                        at,
-                        format!("'{s}' is {} {kind}, not a value", if kind == "body" { "a" } else { "an" }),
-                        Some(format!("its field is (shape-of {s})")),
-                    ));
-                }
-                if builtin(s).is_some() || COMPARISONS.contains(&s) || FORM_FUNCTIONS.contains(&s) {
-                    return Ok(Value::Fn(Callable::Builtin(s.to_string())));
-                }
-                if SPECIAL.contains(&s) {
-                    return Err(self.err_hint(
-                        at,
-                        format!("'{s}' is a form, not a function: it cannot be passed as a value"),
-                        Some(format!("wrap it in a function of its arguments, e.g. (lambda (a b) ({s} a b))")),
-                    ));
-                }
-                let mut names: Vec<String> = self.written_params().map(|(_, p)| p.name.clone()).collect();
-                names.extend(self.defs.iter().map(|d| d.0.clone()));
-                names.extend(self.fns.keys().cloned());
-                names.extend(env.iter().map(|(k, _)| k.clone()));
-                names.extend(CONSTANTS.iter().map(|c| c.to_string()));
-                let instance = self.building.as_ref().is_some_and(|b| b.asm.instances.iter().any(|i| i.name == s) || b.later.iter().any(|l| l == s));
-                let undeclared = !s.contains('.') && !instance && !self.files[self.scope.file as usize].declared.contains(s);
-                let word = CAD_WORDS.iter().any(|w| w.0 == s).then(|| self.unknown_function_hint(s)).flatten();
-                let hint = word.or_else(|| closest(s, names.iter().map(|n| n.as_str()))).or_else(|| undeclared.then(|| format!("declare it: (param {s} VALUE) or (def {s} EXPR)")));
-                return Err(self.err_hint(at, format!("unknown name '{s}'"), hint));
             }
-        };
-        Ok(Value::Field(v, None))
+        }
+        if let Some(hint) = self.hidden_hint(s) {
+            return Err(self.err_hint(at, format!("unknown name '{s}'"), Some(hint)));
+        }
+        let o = self.resolve(s).map_err(|m| self.err(at, m))?;
+        if let Some(kind) = self.body(&o).map(|_| "body").or(self.assembly(&o).map(|_| "assembly")) {
+            return Err(self.err_hint(at, format!("'{s}' is {} {kind}, not a value", if kind == "body" { "a" } else { "an" }), Some(format!("its field is (shape-of {s})"))));
+        }
+        if builtin(s).is_some() || is_comparison(s) || FORM_FUNCTIONS.contains(&s) {
+            return Ok(Value::Fn(Callable::Builtin(s.to_string())));
+        }
+        if is_special(s) {
+            return Err(self.err_hint(
+                at,
+                format!("'{s}' is a form, not a function: it cannot be passed as a value"),
+                Some(format!("wrap it in a function of its arguments, e.g. (lambda (a b) ({s} a b))")),
+            ));
+        }
+        let mut names: Vec<String> = self.written_params().map(|(_, p)| p.name.clone()).collect();
+        names.extend(self.defs.iter().map(|d| d.0.clone()));
+        names.extend(self.fns.keys().cloned());
+        names.extend(env.iter().map(|(k, _)| k.clone()));
+        names.extend(CONSTANTS.iter().map(|c| c.to_string()));
+        let instance = self.building.as_ref().is_some_and(|b| b.asm.instances.iter().any(|i| i.name == s) || b.later.iter().any(|l| l == s));
+        self.asked_ahead(s);
+        let undeclared = !s.contains('.') && !instance && !self.files[self.scope.file as usize].declared.contains(s);
+        if let Some(h) = misread_hint(s) {
+            return Err(self.err_hint(at, format!("unknown name '{s}'"), Some(h.into())));
+        }
+        let word = CAD_WORDS.iter().any(|w| w.0 == s).then(|| self.unknown_function_hint(s)).flatten();
+        let hint = word.or_else(|| closest(s, names.iter().map(|n| n.as_str()))).or_else(|| undeclared.then(|| format!("declare it: (param {s} VALUE) or (def {s} EXPR)")));
+        Err(self.err_hint(at, format!("unknown name '{s}'"), hint))
     }
 
     pub(super) fn callable(&mut self, e: &Sexp, env: &mut Env) -> R<Callable> {
@@ -200,7 +262,7 @@ impl Doc {
 
     pub(super) fn list(&mut self, e: &Sexp, env: &mut Env) -> R<Vec<Value>> {
         match self.eval(e, env)? {
-            Value::Vec(v) => Ok(Rc::unwrap_or_clone(v)),
+            Value::Vec(v) => Ok(Arc::unwrap_or_clone(v)),
             other => Err(self.err(e, format!("expected a list (vec), got a {}", other.kind()))),
         }
     }
@@ -240,26 +302,59 @@ impl Doc {
         }
     }
 
+    /// A record's value as JSON: constants, strings, vecs of them and records; a record is fixed when written.
+    fn record_json(&self, e: &Sexp, v: &Value) -> R<serde_json::Value> {
+        Ok(match v {
+            Value::Field(f, _) => {
+                let n = self.g.as_const(*f).ok_or_else(|| self.err(e, "a record's numbers are constants: this one reads a param, t or x y z"))?;
+                serde_json::Number::from_f64(n).map(serde_json::Value::Number).ok_or_else(|| self.err(e, format!("a record's number must be finite, not {n}")))?
+            }
+            Value::Str(s) => serde_json::Value::String(s.clone()),
+            Value::Vec(xs) => serde_json::Value::Array(xs.iter().map(|x| self.record_json(e, x)).collect::<R<_>>()?),
+            Value::Data(d) => d.value().clone(),
+            other => return Err(self.err(e, format!("a record holds numbers, strings, vecs and records, not a {}", other.kind()))),
+        })
+    }
+
     fn reads_moving_input(&self, roots: &[NodeId], env: &Env) -> bool {
         let n = self.inputs.last().map_or(0, |&n| n.min(env.len()));
         let mut inputs = Vec::new();
         env[..n].iter().for_each(|(_, v)| v.fields_into(&mut inputs, false));
-        inputs.retain(|&i| self.g.as_const(i).is_none());
+        inputs.retain(|&i| self.g.as_const(i).is_none() && self.g.depends_on_spatial(i));
         if inputs.is_empty() {
             return false;
         }
         let read = self.g.reachable(roots);
-        inputs.iter().any(|&i| read.binary_search(&i).is_ok() && self.g.depends_on(i, |v| matches!(v, Var::X | Var::Y | Var::Z)))
+        inputs.iter().any(|&i| read.binary_search(&i).is_ok())
     }
 
     pub(super) fn call(&mut self, f: &Callable, args: Vec<Value>, at: &Sexp) -> R<Value> {
-        let (label, params, rest, body, file, mut env) = match f {
-            Callable::Builtin(name) if FORM_FUNCTIONS.contains(&name.as_str()) => return self.call_form(name, args, at),
-            Callable::Builtin(name) => return self.apply_builtin(name, args, at),
-            Callable::User(name, d) => (name.clone(), d.params.clone(), d.rest, &d.body, (d.file.clone(), d.scope), Vec::new()),
-            Callable::Closure(c) => ("lambda".to_string(), c.params.clone(), c.rest, &c.body, (c.file.clone(), c.scope), c.env.clone()),
-        };
-        let mut args = args;
+        match f {
+            Callable::Builtin(name) if FORM_FUNCTIONS.contains(&name.as_str()) => self.call_form(name, args, at),
+            Callable::Builtin(name) => self.apply_builtin(name, args, at),
+            Callable::User(name, d) => self.call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), args, at),
+            Callable::Closure(c) => {
+                let mut env = Vec::with_capacity(c.env.len() + c.params.len());
+                env.extend_from_slice(&c.env);
+                self.call_body("lambda", &c.params, c.rest, &c.body, c.file.clone(), c.scope, c.assembly.clone(), env, args, at)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_body(
+        &mut self,
+        label: &str,
+        params: &[String],
+        rest: bool,
+        body: &Sexp,
+        file: Arc<str>,
+        scope: Scope,
+        assembly: Option<Arc<str>>,
+        mut env: Env,
+        mut args: Vec<Value>,
+        at: &Sexp,
+    ) -> R<Value> {
         if rest && args.len() + 1 >= params.len() {
             let more = args.split_off(params.len() - 1);
             args.push(Value::list(more));
@@ -268,21 +363,17 @@ impl Doc {
             let (n, ps) = if rest { (format!("{} or more", params.len() - 1), format!("{} ...", params.join(" "))) } else { (params.len().to_string(), params.join(" ")) };
             return Err(self.err(at, format!("'{label}' takes {n} argument(s) ({ps}), got {}", args.len())));
         }
-        env.extend(params.into_iter().zip(args));
+        for (p, a) in params.iter().zip(args) {
+            env.push((p.clone(), a));
+        }
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.err(at, format!("call depth exceeded {MAX_CALL_DEPTH} in '{label}' (recursion is not allowed)")));
         }
         self.depth += 1;
         self.inputs.push(env.len());
-        self.calls.push((label, self.file.clone(), at.line));
-        let saved = (std::mem::replace(&mut self.file, file.0), std::mem::replace(&mut self.scope, file.1));
-        let local = std::mem::replace(
-            &mut self.local_assembly,
-            match f {
-                Callable::Closure(c) => c.assembly.clone(),
-                _ => None,
-            },
-        );
+        self.calls.push((label.to_string(), self.file.clone(), at.line));
+        let saved = (std::mem::replace(&mut self.file, file), std::mem::replace(&mut self.scope, scope));
+        let local = std::mem::replace(&mut self.local_assembly, assembly);
         let r = self.eval(body, &mut env);
         self.local_assembly = local;
         (self.file, self.scope) = saved;
@@ -293,196 +384,6 @@ impl Doc {
             e.called_from.push((label, self.file.to_string(), at.line, at.col));
             e
         })
-    }
-
-    fn call_form(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
-        let sx = |k| Sexp { k, line: at.line, col: at.col };
-        let mut items = vec![sx(SK::BuiltIn(name.to_string()))];
-        let mut env: Env = Vec::with_capacity(args.len());
-        for (i, v) in args.into_iter().enumerate() {
-            let a = format!("arg-{}", i + 1);
-            items.push(sx(SK::Sym(a.clone())));
-            env.push((a, v));
-        }
-        self.inputs.push(env.len());
-        let r = self.eval(&sx(SK::List(items.into())), &mut env);
-        self.inputs.pop();
-        r
-    }
-
-    pub(super) fn apply_builtin(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
-        if let Some(n) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()) } else { None }) {
-            let takes = match builtin(name) {
-                Some(Builtin::Un(_)) => Some(1),
-                Some(Builtin::Bin(_)) => Some(2),
-                Some(Builtin::Select) => Some(3),
-                Some(Builtin::Minus) if !(1..=2).contains(&args.len()) => Some(2),
-                _ if COMPARISONS.contains(&name) => Some(2),
-                _ => None,
-            };
-            if let Some(k) = takes.filter(|&k| k != args.len()) {
-                return Err(self.err(at, format!("'{name}' takes {k} argument(s), got {}", args.len())));
-            }
-            if let Some(m) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()).filter(|&m| m != n) } else { None }) {
-                return Err(self.err(at, format!("'{name}' on vecs of lengths {n} and {m}")));
-            }
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let row = args
-                    .iter()
-                    .map(|v| match v {
-                        Value::Vec(v) => v[i].clone(),
-                        other => other.clone(),
-                    })
-                    .collect();
-                out.push(self.apply_builtin(name, row, at)?);
-            }
-            return Ok(Value::list(out));
-        }
-        if let ("==", [Value::Str(a), Value::Str(b)]) = (name, args.as_slice()) {
-            return Ok(Value::Field(self.g.constant(if a == b { 1.0 } else { 0.0 }), None));
-        }
-        if let (Some(Builtin::Select), [Value::Field(c, _), Value::Frame(a), Value::Frame(b)]) = (builtin(name), args.as_slice()) {
-            let mut pick = |p: NodeId, q: NodeId| self.g.select(*c, p, q);
-            let r = std::array::from_fn(|i| std::array::from_fn(|k| pick(a.r[i][k], b.r[i][k])));
-            return Ok(Value::Frame(Xf { r, t: std::array::from_fn(|i| pick(a.t[i], b.t[i])) }));
-        }
-        if matches!(builtin(name), Some(Builtin::Variadic(BinOp::Max))) && args.iter().any(|v| matches!(v, Value::Print(p) if p.bridge.is_none())) {
-            let mut print: Option<PrintRegion> = None;
-            let mut clips = Vec::new();
-            for v in &args {
-                match v {
-                    Value::Print(p) if p.bridge.is_none() && print.is_none() => print = Some(p.clone()),
-                    Value::Field(f, _) => clips.push(*f),
-                    other => {
-                        return Err(self.err(at, format!("'{name}' expects numbers or vecs, got a {}", other.kind())));
-                    }
-                }
-            }
-            if let Some(mut p) = print {
-                for r in clips {
-                    p = p.clipped(&mut self.g, r);
-                }
-                return Ok(Value::Print(p));
-            }
-        }
-        let mut fs = Vec::with_capacity(args.len());
-        for v in &args {
-            match v {
-                Value::Field(f, _) => fs.push(*f),
-                other => {
-                    let frames = if name == "select" { ", or a number and two frames" } else { "" };
-                    let got = match other {
-                        Value::Str(s) => format!("the string \"{s}\""),
-                        o => format!("a {}", o.kind()),
-                    };
-                    return Err(self.err(at, format!("'{name}' expects numbers or vecs{frames}, got {got}")));
-                }
-            }
-        }
-        let arity = |n: usize, d: &Doc| {
-            if fs.len() != n { Err(d.err(at, format!("'{name}' takes {n} argument(s), got {}", fs.len()))) } else { Ok(()) }
-        };
-        if COMPARISONS.contains(&name) {
-            arity(2, self)?;
-            let (one, zero) = (self.g.constant(1.0), self.g.constant(0.0));
-            let (a, b) = (fs[0], fs[1]);
-            let (ab, ba) = (self.g.sub(a, b), self.g.sub(b, a));
-            let id = match name {
-                "<" => self.g.select(ab, one, zero),
-                ">=" => self.g.select(ab, zero, one),
-                ">" => self.g.select(ba, one, zero),
-                "<=" => self.g.select(ba, zero, one),
-                _ => {
-                    let ne = self.g.select(ba, zero, one);
-                    self.g.select(ab, zero, ne)
-                }
-            };
-            return Ok(Value::Field(id, None));
-        }
-        let id = match builtin(name).expect("builtin") {
-            Builtin::Un(op) => {
-                arity(1, self)?;
-                // An angle said with its unit is in degrees; sin, cos and tan take radians.
-                let angle = matches!(&args[0], Value::Field(_, Some(s)) if s.dims().is_some_and(|d| d.0 == [0, 0, 0, 0, 1]));
-                match op {
-                    UnOp::Deg if angle => fs[0],
-                    UnOp::Sin | UnOp::Cos | UnOp::Tan if angle => {
-                        let radians = self.radians(fs[0]);
-                        let radians = radians.unwrap_or_else(|| self.g.un(UnOp::Rad, fs[0]));
-                        self.g.un(op, radians)
-                    }
-                    _ => self.g.un(op, fs[0]),
-                }
-            }
-            Builtin::Bin(op) => {
-                arity(2, self)?;
-                self.g.bin(op, fs[0], fs[1])
-            }
-            Builtin::Variadic(op) => {
-                if fs.is_empty() {
-                    return Err(self.err(at, format!("'{name}' needs at least one argument")));
-                }
-                self.reduce(op, &fs)
-            }
-            Builtin::Minus => match fs.as_slice() {
-                [] => return Err(self.err(at, "'-' needs at least one argument")),
-                [a] => self.g.neg(*a),
-                [a, rest @ ..] => rest.iter().fold(*a, |acc, b| self.g.sub(acc, *b)),
-            },
-            Builtin::Select => {
-                arity(3, self)?;
-                self.g.select(fs[0], fs[1], fs[2])
-            }
-        };
-        let (said, times) = self.said_of(name, &args, at)?;
-        let id = self.scaled(id, times);
-        Ok(Value::Field(id, said))
-    }
-
-    fn radians(&mut self, f: NodeId) -> Option<NodeId> {
-        use crate::graph::Node;
-        match self.g.nodes[f as usize] {
-            Node::Bin(BinOp::Mul, a, b) => {
-                let (k, y) = match (self.g.as_const(a), self.g.as_const(b)) {
-                    (Some(_), None) => (a, b),
-                    (None, Some(_)) => (b, a),
-                    _ => return None,
-                };
-                Some(match self.radians(y) {
-                    Some(inner) => self.g.mul(k, inner),
-                    None => {
-                        let kv = self.g.as_const(k).expect("a constant");
-                        let pi = ink_core::interval::I::new(std::f64::consts::PI.next_down(), std::f64::consts::PI.next_up());
-                        let kr = self.g.real_value(k).map_or(ink_core::interval::I::point(kv), |e| e.band);
-                        let band = ink_core::interval::bin(BinOp::Mul, kr, ink_core::interval::bin(BinOp::Div, pi, ink_core::interval::I::point(180.0)).0).0;
-                        let turned = self.g.constant(kv * (std::f64::consts::PI / 180.0));
-                        let turned = self.g.real_constant(turned, ink_core::exact::Exact { ratio: None, band });
-                        self.g.mul(turned, y)
-                    }
-                })
-            }
-            Node::Bin(BinOp::Div, a, b) => {
-                let over = self.radians(a)?;
-                Some(self.g.bin(BinOp::Div, over, b))
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn scaled(&mut self, id: NodeId, times: f64) -> NodeId {
-        if (times - 1.0).abs() <= 1e-12 {
-            return id;
-        }
-        let over = (1.0 / times).round();
-        let whole = over >= 10.0 && (over * times - 1.0).abs() < 1e-12 && (over.log10() - over.log10().round()).abs() < 1e-9;
-        if whole {
-            let by = self.g.constant(over);
-            self.g.bin(BinOp::Div, id, by)
-        } else {
-            let by = self.g.constant(times);
-            self.g.mul(id, by)
-        }
     }
 
     pub(super) fn eval(&mut self, e: &Sexp, env: &mut Env) -> R<Value> {
@@ -498,9 +399,9 @@ impl Doc {
                 };
                 let said = unit.as_ref().map(|w| match w {
                     sexp::Written::Here(unit, written) => {
-                        Rc::new(units::Said { explicit_when: None, unit, written: *written, file: std::sync::Arc::from(&*self.file), line: e.line, powers: None })
+                        Arc::new(units::Said { explicit_when: None, unit, written: *written, file: Arc::from(&*self.file), line: e.line, powers: None })
                     }
-                    sexp::Written::From(s) => Rc::new((**s).clone()),
+                    sexp::Written::From(s) => Arc::new((**s).clone()),
                 });
                 return Ok(Value::Field(f, said));
             }
@@ -542,17 +443,14 @@ impl Doc {
                 env.truncate(mark);
                 return r;
             }
-            "vec" => {
-                let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-                return Ok(Value::list(vals));
-            }
+            "vec" => return Ok(Value::list(args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?)),
             "unit" => {
                 let [v] = args else { return Err(self.err(e, "usage: (unit vec): the unit vector along a vec of fields")) };
                 let Value::Vec(items) = self.eval(v, env)? else { return Err(self.err(v, "unit expects a vec")) };
                 let fs = items.iter().map(|i| if let Value::Field(f, _) = i { Some(*f) } else { None }).collect::<Option<Vec<_>>>();
                 let fs = fs.filter(|f| !f.is_empty()).ok_or_else(|| self.err(v, "unit expects a vec of fields (numbers)"))?;
                 let hint = "(unit v) is v / |v|, which needs v nonzero (a path's tangent is zero between two equal points, and a sweep's first normal where `up` lies along its first segment); where it reads a param or t, keep it nonzero over their ranges";
-                let u = self.unit(&fs, e, &format!("the vector of {e}"), hint, false)?;
+                let (u, _) = self.unit(&fs, e, &format!("the vector of {e}"), hint, false)?;
                 return Ok(Value::list(u.into_iter().map(|f| Value::Field(f, None)).collect()));
             }
             "lambda" | "map" | "reduce" | "fold" | "flatten" | "apply" | "range" | "len" | "concat" | "char-codes" | "slice" | "if" | "read-json" | "get" | "diff" => {
@@ -569,43 +467,23 @@ impl Doc {
                     .ok_or_else(|| self.err(e, format!("index {i} out of range for vec of length {}", items.len())));
             }
             "data" => {
+                // (data KEY VALUE ...), bare-name keys: a record of the values, as a relation's data clause.
+                let keyed = !args.is_empty() && args.len() % 2 == 0 && args.iter().step_by(2).all(|k| matches!(k.k, SK::Sym(_)));
                 let v = match args {
+                    _ if keyed => {
+                        let mut m = serde_json::Map::new();
+                        for kv in args.chunks(2) {
+                            let v = self.eval(&kv[1], env)?;
+                            m.insert(kv[0].sym().unwrap().to_string(), self.record_json(&kv[1], &v)?);
+                        }
+                        serde_json::Value::Object(m)
+                    }
                     [single] => single.to_json(),
                     _ => serde_json::Value::Array(args.iter().map(|a| a.to_json()).collect()),
                 };
                 return Ok(Value::Data(Data::new(v)));
             }
-            "warp" => {
-                if args.len() != 4 && args.len() != 5 {
-                    return Err(self.err(e, "usage: (warp expr fx fy fz [ft])"));
-                }
-                let v = self.eval(&args[0], env)?;
-                let mut map = Vec::new();
-                for (var, a) in [Var::X, Var::Y, Var::Z, Var::T].into_iter().zip(&args[1..]) {
-                    map.push((var, self.field(a, env)?));
-                }
-                // A warp gives where points are read from; its inverse is unsound under rounding (singular, yet a nonzero rounded determinant).
-                if has_point(&v) {
-                    return Err(self.err_hint(
-                        e,
-                        "a warp moves a shape, not a point (probe): it says where the shape is read from, and a point would need its inverse",
-                        Some("put a point at a frame, which moves it forward: (place (probe x y z) (at (move dx dy dz) (rot-z deg)))".into()),
-                    ));
-                }
-                if args.len() == 5 && !self.ext.is_empty() {
-                    estimate::retime(self, e, &v, &mut map)?;
-                }
-                let warped = self.warp_value(&v, &map);
-                if let (Value::Field(f, _), Value::Field(w, _)) = (&v, &warped)
-                    && f != w
-                {
-                    self.warped.push((*f, *w));
-                    if let [(_, fx), (_, fy), (_, fz)] = map[..] {
-                        self.warps.entry(*w).or_insert((*f, [fx, fy, fz]));
-                    }
-                }
-                return Ok(warped);
-            }
+            "warp" => return self.eval_warp(e, args, env),
             "probe" => {
                 let [px, py, pz] = args else {
                     return Err(self.err_hint(e, "wrong arguments", Some("usage: (probe x y z): a point, for claims that it is in a shape or not".into())));
@@ -613,38 +491,17 @@ impl Doc {
                 let mut at = [0; 3];
                 for (k, a) in [px, py, pz].into_iter().enumerate() {
                     let f = self.field(a, env)?;
-                    if self.g.depends_on(f, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
+                    if self.g.depends_on_spatial(f) {
                         return Err(self.err(a, "a point's coordinates are numbers (constants and params), not fields of x y z"));
                     }
                     at[k] = f;
                 }
                 return Ok(Value::Point(at));
             }
-            "tag" => {
-                let usage = "usage: (tag name field [opaque]) names a construction for provenance (faces); the name is a symbol, a string, \
-                             or an expression giving a string; opaque: points under it report this name only, not the names inside";
-                let (n, f, opaque) = match args {
-                    [n, f] => (n, f, false),
-                    [n, f, o] if o.sym() == Some("opaque") => (n, f, true),
-                    _ => return Err(self.err_hint(e, "bad tag", Some(usage.into()))),
-                };
-                let name = match &n.k {
-                    SK::Sym(s) | SK::Str(s) => s.clone(),
-                    SK::List(_) => match self.eval(n, env)? {
-                        Value::Str(s) => s,
-                        other => return Err(self.err_hint(n, format!("a tag name must be a string, not a {}", other.kind()), Some(usage.into()))),
-                    },
-                    _ => return Err(self.err_hint(n, "tag name must be a name or string", Some(usage.into()))),
-                };
-                let v = self.eval(f, env)?;
-                let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
-                let f = self.as_field(v, f)?;
-                return Ok(Value::Field(if opaque { self.g.tag_opaque(&name, f) } else { self.g.tag(&name, f) }, said));
-            }
+            "tag" => return self.eval_tag(e, args, env),
             "real" => {
                 let [a] = args else { return Err(self.err(e, "usage: (real value) uses the value in real arithmetic")) };
-                let v = self.eval(a, env)?;
-                let Value::Field(n, unit) = v else { return Err(self.err(a, "real expects a scalar field")) };
+                let Value::Field(n, unit) = self.eval(a, env)? else { return Err(self.err(a, "real expects a scalar field")) };
                 return Ok(Value::Field(self.g.real(n), unit));
             }
             "lipschitz" => {
@@ -665,110 +522,15 @@ impl Doc {
                 };
                 return Ok(Value::Field(self.g.corner_reach(a, b, r, guard), None));
             }
-            "attr-of" => {
-                let usage = "usage: (attr-of PATH NAME): the attribute NAME of the body placed at PATH (or the body PATH), as the body writes it: a record, string or number";
-                let [p, k] = args else { return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))) };
-                let k = self.name_of(k)?;
-                let (path, items) = self.scoped_items(&self.name_of(p)?).map_err(|m| self.err(p, m))?;
-                let [it] = items.as_slice() else {
-                    return Err(self.err_hint(p, format!("'{path}' places {} bodies; (attr-of PATH NAME) reads one", items.len()), Some(usage.into())));
-                };
-                let body = it.instance.as_ref().map_or(path.clone(), |(b, _)| b.clone());
-                let attrs = self.placed_attrs(it);
-                return match attrs.iter().find(|(n, _)| *n == k) {
-                    Some((_, v)) => Ok(v.clone()),
-                    None => {
-                        let names: Vec<&str> = attrs.iter().map(|(n, _)| n.as_str()).collect();
-                        Err(self.err_hint(p, format!("body '{body}' (at '{path}') has no attribute '{k}'"), Some(format!("its attributes: {}", names.join(", ")))))
-                    }
-                };
-            }
-            "attr" => {
-                let usage = "(attr NAME) is an attribute of the body being integrated (its own, else its material's), placed with it: it is read in the fields of an \
-                             integral or mean claim over a body, an assembly or an instance path, e.g. (mean root z (weight (attr density)) < 80)";
-                let [k] = args else { return Err(self.err_hint(e, "usage: (attr NAME)", Some(usage.into()))) };
-                let k = self.name_of(k)?;
-                let Some((label, attrs)) = self.integrand_of.clone() else { return Err(self.err_hint(e, "(attr NAME) outside an integrand", Some(usage.into()))) };
-                let attrs = match attrs {
-                    Ok(attrs) => attrs,
-                    Err(why) => return Err(self.err_hint(e, format!("the target {label} {why}"), Some(usage.into()))),
-                };
-                return match materials::required(&mut self.g, &label, &attrs, &k) {
-                    Ok(f) => {
-                        self.want(&[f]);
-                        Ok(Value::Field(f, None))
-                    }
-                    Err(m) => Err(self.err_hint(e, m.message, m.hint)),
-                };
-            }
+            "attr-of" => return self.eval_attr_of(e, args),
+            "attr" => return self.eval_attr(e, args),
             "grid-bake" | "import-stl" | "redistance" | "bounds" | "profile-reach" => return self.eval_services(name, e, args, env),
-            "print-overhang" if self.scope == Scope::STD => {
-                let [f, bed_arg, angle, h] = args else { return Err(self.err(e, "usage: (print-overhang FIELD BED ANGLE HEIGHT)")) };
-                let (shape, bed, angle, height) = (self.field(f, env)?, self.field(bed_arg, env)?, self.field(angle, env)?, self.field(h, env)?);
-                if self.g.depends_on(bed, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
-                    return Err(self.err(bed_arg, "bed height must not depend on position (x, y, z)"));
-                }
-                let slope = print_slope(&mut self.g, angle);
-                return Ok(Value::Print(PrintRegion { shape, region: None, exclude: None, bed, slope, height, bridge: None }));
-            }
-            "print-bridge" if self.scope == Scope::STD => {
-                let usage = "usage: (print-bridge FIELD BED ANGLE HEIGHT LIMIT STEP DIRS SURE), DIRS a vec of (vec dx dy)";
-                let [f, bed_arg, angle, height, span, step, dirs, sure] = args else { return Err(self.err(e, usage)) };
-                let (shape, bed, angle, height) = (self.field(f, env)?, self.field(bed_arg, env)?, self.field(angle, env)?, self.field(height, env)?);
-                if self.g.depends_on(bed, |v| matches!(v, Var::X | Var::Y | Var::Z)) {
-                    return Err(self.err(bed_arg, "bed height must not depend on position (x, y, z)"));
-                }
-                let (span, step) = (self.field(span, env)?, self.field(step, env)?);
-                let sure_n = self.field(sure, env)?;
-                let fail_on_unbridged = self.g.as_const(sure_n).ok_or_else(|| self.err(sure, usage))? > 0.0;
-                let Value::Vec(list) = self.eval(dirs, env)? else { return Err(self.err(dirs, usage)) };
-                let mut along = Vec::new();
-                for d in list.iter() {
-                    let Value::Vec(xy) = d else { return Err(self.err(dirs, usage)) };
-                    let [x, y] = &xy[..] else { return Err(self.err(dirs, usage)) };
-                    along.push([self.as_field(x.clone(), dirs)?, self.as_field(y.clone(), dirs)?]);
-                }
-                let slope = print_slope(&mut self.g, angle);
-                return Ok(Value::Print(PrintRegion {
-                    shape,
-                    region: None,
-                    exclude: None,
-                    bed,
-                    slope,
-                    height,
-                    bridge: Some(BridgeRegion { dirs: along, span, step, fail_on_unbridged }),
-                }));
-            }
+            "print-overhang" if self.scope == Scope::STD => return self.eval_print_overhang(e, args, env),
+            "print-bridge" if self.scope == Scope::STD => return self.eval_print_bridge(e, args, env),
             "material" | "by-body" => return self.eval_materials(name, e, args, env),
             "check" => return self.eval_check(e, args, env),
             "offset-shape" => return self.eval_offset(e, args, env),
-            "ranged" => {
-                let usage = "usage: (ranged lo hi [at]): a new variable, which every claim reading it ranges over [lo, hi] (a range of the question: \
-                             how far a tool is withdrawn, how far a view looks), and no run pins (--nominal, --param); at (lo if not given) where nothing ranges (eval, mesh, view)";
-                if !(2..=3).contains(&args.len()) {
-                    return Err(self.err_hint(e, "bad ranged", Some(usage.into())));
-                }
-                let ends = args.iter().map(|x| self.eval(x, env)).collect::<R<Vec<_>>>()?;
-                let said = self.one_said("ranged", &ends, e)?;
-                let end = |i: usize| -> R<f64> {
-                    let f = self.as_field(ends[i].clone(), &args[i])?;
-                    self.g.as_const(f).filter(|v| v.is_finite()).ok_or_else(|| self.err_hint(&args[i], "a range's ends are constant finite numbers", Some(usage.into())))
-                };
-                let (lo, hi) = (end(0)?, end(1)?);
-                let at = if args.len() == 3 { end(2)? } else { lo };
-                if !(lo <= at && at <= hi) {
-                    return Err(self.err_hint(e, format!("(ranged {lo} {hi} {at}) needs lo <= at <= hi"), Some(usage.into())));
-                }
-                let base = &self.form_name;
-                let name = (0..).map(|i| format!("{base} {i}")).find(|n| !self.ranged.iter().any(|r| self.params[r.0].name == *n)).unwrap();
-                let said = self.param_given(&name, at, said, e)?;
-                self.add_param(Param { name, default: at, tol: None });
-                self.ranged.push((self.params.len() - 1, (lo, hi)));
-                if let Some(s) = said.clone() {
-                    self.param_said.insert(self.params.len() - 1, s);
-                }
-                return Ok(Value::Field(self.g.var(Var::Param(self.params.len() as u32 - 1)), said));
-            }
+            "ranged" => return self.eval_ranged(e, args, env),
             "estimate-when" => return estimate::read(self, env, e, args),
             "error" => {
                 let usage = "usage: (error \"text\" [VALUE ...]): a load error saying text and the values after it (strings as written, numbers, records), where it is evaluated (a library refusing an input no part has)";
@@ -780,138 +542,40 @@ impl Doc {
                 }
                 return Err(self.err(e, m));
             }
-            "met-by" => {
-                let usage = "usage: (met-by PATH): the name of the frame the instance PATH was placed by (its CFRAME, met face to face with WHERE)";
-                let [p] = args else { return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))) };
-                let path = self.path_of(p)?;
-                self.items(&path).map_err(|m| self.err(p, m))?;
-                let (parent, name) = path.rsplit_once('/').ok_or_else(|| self.err_hint(p, format!("'{path}' is no instance path"), Some(usage.into())))?;
-                let parent = self.placement(parent).map(|(_, child)| child);
-                let met = parent.as_deref().and_then(|a| self.assembly(a)).and_then(|a| a.instances.iter().find(|i| i.name == name)).map(|i| i.met.clone());
-                return match met {
-                    Some(Some(n)) => Ok(Value::Str(n)),
-                    Some(None) => Err(self.err_hint(p, format!("'{path}' is placed by no frame of its own (no CFRAME)"), Some(usage.into()))),
-                    None => Err(self.err_hint(p, format!("'{path}' is no instance path"), Some(usage.into()))),
-                };
-            }
+            "met-by" => return self.eval_met_by(e, args),
             "relation" => return self.eval_relation(e, args, env),
             "polygon" => return self.eval_polygon(e, args, env),
             "font" | "glyph-2d" | "glyph-metrics" | "glyph-run" | "glyph-reach" => return self.eval_font(name, e, args, env),
             "revolve-z" => return self.eval_revolve(e, args, env),
             "study-field" => return self.eval_result(e, args, env),
-            "at" => return Ok(Value::Frame(self.eval_at(args, env)?)),
+            "at" => {
+                let (xf, on) = self.eval_at(args, env)?;
+                return Ok(Value::Frame(xf, on));
+            }
             "sin-cos-deg" => {
                 let [arg] = args else { return Err(self.err(e, "sin-cos-deg takes one angle in degrees")) };
                 let deg = self.field(arg, env)?;
+                // std's (rotate-z shape deg) given (rotate-z deg shape): its shape a number, its angle a shape.
+                if let Some((rot, file, line)) = self.calls.last().filter(|(c, ..)| matches!(c.as_str(), "rotate-x" | "rotate-y" | "rotate-z"))
+                    && self.g.depends_on_spatial(deg)
+                    && let Some((_, Value::Field(shape, _))) = env.first()
+                    && !self.g.depends_on_spatial(*shape)
+                {
+                    let hint = format!("'{rot}' takes the shape first and the angle in degrees second: ({rot} shape deg), not ({rot} deg shape)");
+                    let msg = format!("{rot}'s angle in degrees depends on x, y or z, and its shape does not: did you pass a shape where degrees go?");
+                    return Err(InkError { file: file.to_string(), line: *line, col: 0, ..self.err_hint(arg, msg, Some(hint)) });
+                }
                 return Ok(Value::list(turn_sin_cos(&mut self.g, deg).map(|n| Value::Field(n, None)).to_vec()));
             }
-            "axes" => return Ok(Value::Frame(self.eval_axes(e, args, env)?)),
-            "frame-of" => {
-                let usage = "usage: (frame-of PATH [NAME]): the frame NAME declared by the body or assembly PATH ends at, placed; NAME omitted, PATH's placement";
-                let (p, n) = match args {
-                    [p] => (p, None),
-                    [p, n] => (p, Some(self.name_of(n)?)),
-                    _ => return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))),
-                };
-                let path = self.name_of(p)?;
-                return self.frame_of(&path, n.as_deref()).map(Value::Frame).map_err(|m| self.err(e, m));
-            }
+            "axes" => return Ok(Value::Frame(self.eval_axes(e, args, env)?, Arc::from([]))),
+            "frame-of" => return self.eval_frame_of(e, args, env),
             "place" => {
                 let [v, f] = args else { return Err(self.err_hint(e, "wrong arguments", Some("usage: (place SHAPE F): SHAPE, written in F's coordinates, put at F".into()))) };
                 let v = self.eval(v, env)?;
                 let f = self.frame_value(f, env, "place's second argument")?;
                 return Ok(self.to_world(&v, &f));
             }
-            "shape-of" => {
-                let usage = "usage: (shape-of name-or-path [construction | (except PATH ...)]): an instance's world field, that of a named construction inside it, or its parts but those under each PATH; a (for var list PATH ...) among them repeats its paths";
-                let except = match args {
-                    [_, n] => n.list().filter(|l| l.first().and_then(|w| w.sym()) == Some("except")).map(|l| l[1..].to_vec()),
-                    _ => None,
-                };
-                let except = match except {
-                    Some(left) => Some(self.expand_for_in(&left, env)?),
-                    None => None,
-                };
-                let (p, part) = match args {
-                    [p] => (p, None),
-                    [p, _] if except.is_some() => (p, None),
-                    [p, n] => (p, Some(self.name_of(n)?)),
-                    _ => return Err(self.err_hint(e, "wrong arguments", Some(usage.into()))),
-                };
-                let key = (self.scope, self.name_of(p)?);
-                if part.is_none()
-                    && except.is_none()
-                    && let Some(&f) = self.shape_of.get(&key)
-                {
-                    return Ok(Value::Field(f, None));
-                }
-                let (path, mut items) = self.scoped_items(&key.1).map_err(|m| self.err(p, m))?;
-                if let Some(left) = &except {
-                    if left.is_empty() {
-                        return Err(self.err_hint(e, "(except) names no path", Some(usage.into())));
-                    }
-                    let under = |label: &str, out: &str| label == out || label.strip_prefix(out).is_some_and(|r| r.starts_with('/'));
-                    let mut outs: Vec<String> = Vec::new();
-                    for x in left {
-                        let out = self.path_of(x)?;
-                        if let Some(o) = outs.iter().find(|o| under(&out, o) || under(o, &out)) {
-                            let what = if *o == out {
-                                "is named twice".to_string()
-                            } else if under(&out, o) {
-                                format!("is under '{o}', already left out")
-                            } else {
-                                format!("holds '{o}', named too")
-                            };
-                            return Err(self.err_hint(x, format!("(except ...): '{out}' {what}"), Some("name each part, or the assembly holding it, once".into())));
-                        }
-                        if !items.iter().any(|it| under(&it.label, &out)) {
-                            let hint = format!("a path from '{path}' down to a part it places, as {}", items.first().map_or("root/part", |it| it.label.as_str()));
-                            return Err(self.err_hint(x, format!("'{out}' names no part of '{path}'"), Some(hint)));
-                        }
-                        outs.push(out);
-                    }
-                    items.retain(|it| !outs.iter().any(|o| under(&it.label, o)));
-                    if items.is_empty() {
-                        return Err(self.err_hint(
-                            e,
-                            format!("(except ...) leaves no part of '{path}'"),
-                            Some("a claim against nothing holds whatever it asks: leave out less".into()),
-                        ));
-                    }
-                }
-                let mut shapes = Vec::new();
-                for it in &items {
-                    let Some(part) = &part else {
-                        shapes.push(self.placed_field(it));
-                        continue;
-                    };
-                    let Some((body, xf)) = it.instance.clone() else { return Err(self.err(p, format!("'{path}' is not a body or an instance"))) };
-                    let local = self.body(&body).unwrap().shape;
-                    let found = self.construction_names(part).iter().map(|n| self.named_in(local, n)).find(|f| !f.is_empty()).unwrap_or_default();
-                    if found.is_empty() {
-                        let names = self.named_in_all(local);
-                        return Err(self.err_hint(p, format!("body '{body}' has no piece built as (tag {part} ...)"), Some(format!("its pieces: {}", names.join(", ")))));
-                    }
-                    let f = self.reduce(BinOp::Min, &found);
-                    let f = match self.g.nodes[local as usize] {
-                        crate::graph::Node::Tag(t, _) => {
-                            let name = self.g.tag_names[t as usize].clone();
-                            self.g.tag(&name, f)
-                        }
-                        _ => f,
-                    };
-                    let map = self.inverse_map(&xf);
-                    let world = self.g.subst(f, &map);
-                    self.record_placed(world, f, &xf);
-                    self.placed_labels.entry(world).or_insert_with(|| it.label.clone());
-                    shapes.push(world);
-                }
-                let f = self.reduce(BinOp::Min, &shapes);
-                if part.is_none() && except.is_none() {
-                    self.shape_of.insert(key, f);
-                }
-                return Ok(Value::Field(f, None));
-            }
+            "shape-of" => return self.eval_shape_of(e, args, env),
             _ => {}
         }
         if let Some((_, Value::Fn(f))) = env.iter().rev().find(|(k, _)| k == name) {
@@ -919,9 +583,13 @@ impl Doc {
             let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
             return self.call(&f, vals, e);
         }
-        if !shadowed && (builtin(name).is_some() || COMPARISONS.contains(&name)) {
-            let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-            return self.apply_builtin(name, vals, e);
+        if !shadowed {
+            if let Some(b) = builtin(name) {
+                return self.eval_builtin_fast(name, b, args, e, env);
+            }
+            if is_comparison(name) {
+                return self.eval_cmp_fast(name, args, e, env);
+            }
         }
         if let Some((p, h)) = self.registry.value(name) {
             let mut r = Reader::in_env(self, env.clone());
@@ -932,18 +600,33 @@ impl Doc {
             err.hint = self.top_form_hint(e, "an expression").or(err.hint);
             return Err(err);
         }
-        let f = self.function(name).map(|f| Callable::User(name.to_string(), f.clone())).or_else(|| match self.def(name) {
-            Some(Value::Fn(f)) => Some(f.clone()),
-            _ => None,
-        });
-        if let Some(f) = f {
+        let with_shadow = |d: &Doc, mut err: InkError| {
+            if shadowed && err.called_from.is_empty() && (err.line, err.col) == (e.line, e.col) {
+                err.hint = Some(d.shadow_hint(name));
+            }
+            err
+        };
+        if let Some(d) = self.function(name).cloned() {
+            let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>().map_err(|err| by_position(err, &self.file, name, &d.params, d.rest, args))?;
+            let path = if d.scope == Scope::STD { self.path_call(name, &vals) } else { None };
+            if let Some(value) = path.as_ref().and_then(|k| self.path_calls.get(k)) {
+                return Ok(value.clone());
+            }
+            let value = self
+                .call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), vals, e)
+                .map_err(|err| with_shadow(self, err))?;
+            if let Some(key) = path
+                && self.path_calls.len() < 1024
+                && key.rules == self.g.rules()
+                && self.undefined_at_load.borrow().is_empty()
+            {
+                self.path_calls.insert(key, value.clone());
+            }
+            return Ok(value);
+        }
+        if let Some(Value::Fn(f)) = self.def(name).cloned() {
             let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-            return self.call(&f, vals, e).map_err(|mut err| {
-                if shadowed && err.called_from.is_empty() && (err.line, err.col) == (e.line, e.col) {
-                    err.hint = Some(self.shadow_hint(name));
-                }
-                err
-            });
+            return self.call(&f, vals, e).map_err(|err| with_shadow(self, err));
         }
         let shadow = shadowed.then(|| self.shadow_hint(name));
         if let Some(v) = self.def(name) {
@@ -961,6 +644,8 @@ impl Doc {
                 _ => "",
             };
             Some(format!("'{name}' is a top-level form, written only at a file's top level (`ink spec --section \"Top-level forms\"`){here}"))
+        } else if matches!(name, "turn" | "slide") {
+            Some(format!("'{name}' is an instance motion. Put a placement before it, e.g. (instance p part (at) ({name} z 10))"))
         } else if let Some(axis) = name.strip_prefix("rot-").filter(|a| ["x", "y", "z"].contains(a)) {
             Some(format!("'{name}' is a placement step, written inside (at ...); a shape turns by std's (rotate-{axis} f deg)"))
         } else if !self.std_imported && in_std(name) {
@@ -980,14 +665,13 @@ impl Doc {
     }
 }
 
-fn print_slope(g: &mut Graph, angle: NodeId) -> NodeId {
-    let one = g.constant(1.0);
-    let angle = g.real(angle);
-    let degrees = g.constant(45.0);
-    let offset = g.sub(angle, degrees);
-    let offset = g.un(UnOp::Abs, offset);
-    let other = g.neg(offset);
-    let radians = g.un(UnOp::Rad, angle);
-    let tangent = g.un(UnOp::Tan, radians);
-    g.select(other, tangent, one)
+/// An argument written by name, `(cylinder-z :r 2 3)` or `r=2`, is said once as `name`'s by position.
+fn by_position(mut err: InkError, file: &str, name: &str, params: &[String], rest: bool, args: &[Sexp]) -> InkError {
+    let here = err.called_from.is_empty() && err.file == file;
+    let named = args.iter().find(|a| here && (a.line, a.col) == (err.line, err.col) && a.sym().is_some_and(|s| misread_hint(s) == Some(BY_NAME)));
+    if let Some(s) = named.and_then(Sexp::sym) {
+        err.message = format!("'{name}' takes its arguments by position, not by name: '{s}'");
+        err.hint = Some(format!("write ({name} {}{}), a value in each place", params.join(" "), if rest { " ..." } else { "" }));
+    }
+    err
 }

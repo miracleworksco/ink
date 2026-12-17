@@ -3,6 +3,7 @@ use super::{Ctx, L, eval_grads, eval_grads_at};
 use crate::graph::{Graph, Var};
 use crate::tape::Tape;
 
+mod bounds;
 #[test]
 fn intermediate_gradients_share_one_pass_per_batch() {
     let mut graph = Graph::new();
@@ -209,8 +210,8 @@ fn values_alone_through_every_kind_of_instruction() {
     let (r, guard) = (g.constant(0.5), g.constant(-1.0));
     let corner = in_window(&mut g, -0.25, |g| g.corner_reach(a, y, r, guard));
     let promised = Tape::new(&g, field);
-    let ops = |t: &Tape, f: fn(&crate::tape::Op) -> bool| t.ssa.iter().any(|i| f(&i.op));
     use crate::tape::Op;
+    let ops = |t: &Tape, f: fn(&Op) -> bool| t.ssa.iter().any(|i| f(&i.op));
     assert!(promised.slopes.is_empty() && ops(&promised, |o| matches!(o, Op::Deriv(3))) && ops(&promised, |o| matches!(o, Op::Lipschitz)));
     assert!(ops(&promised, |o| matches!(o, Op::Within(_))) && ops(&promised, |o| matches!(o, Op::Bin(BinOp::Pow))));
     assert!(ops(&promised, |o| matches!(o, Op::Un(UnOp::Exp))) && ops(&promised, |o| matches!(o, Op::Un(UnOp::Ln))));
@@ -411,4 +412,84 @@ fn live_gradients_and_values_match_the_simplified_tape() {
     for k in 0..3 {
         assert!(encloses(gl_root.d[k], gs_root.d[k]), "aliased grad[{k}] should enclose square: {gl_root:?} vs {gs_root:?}");
     }
+}
+
+#[test]
+fn live_point_gradients_and_buffer_reuse_match_direct_eval() {
+    use super::{eval_grads_at, eval_grads_at_live_in, eval_interval, eval_interval_every_live_in, eval_interval_grad_live_in};
+    use crate::interval::I;
+
+    let mut next = random();
+    let mut gbuf = Vec::new();
+    let mut vbuf = Vec::new();
+    let mut pbuf = Vec::new();
+    let mut live = Vec::new();
+    let mut checked = 0usize;
+    for _ in 0..100 {
+        let (g, f) = random_field(&mut next);
+        let tape = Tape::new(&g, f);
+        let mut pick = |n: u64| (next() % n) as usize;
+        let ctx = Ctx::new(pick(5) as f64 * 0.25, vec![0.4, -1.3]);
+        for _ in 0..4 {
+            let b: [I; 3] = std::array::from_fn(|_| {
+                let a = (pick(21) as f64 - 10.0) * 0.25;
+                I::new(a, a + (pick(4) + 1) as f64 * 0.25)
+            });
+            let mut ch = vec![crate::tape::BOTH; tape.len()];
+            eval_interval(&tape, &ctx, b, Some(&mut ch));
+            let kept = tape.live_into(&ch, &mut live);
+            assert_eq!(live, tape.live(&ch));
+            let simple = tape.simplify(&ch);
+            assert_eq!(kept, simple.len());
+            if kept == tape.len() {
+                continue;
+            }
+            eval_interval_grad_live_in(&tape, &ctx, b, &ch, &live, &mut gbuf);
+            eval_interval_every_live_in(&tape, &ctx, b, &ch, &live, &mut vbuf);
+            assert_eq!(gbuf.len(), tape.len());
+            assert_eq!(vbuf.len(), tape.len());
+            for i in 0..tape.len() {
+                if live[i] {
+                    assert_eq!((vbuf[i].lo.to_bits(), vbuf[i].hi.to_bits()), (gbuf[i].v.lo.to_bits(), gbuf[i].v.hi.to_bits()));
+                }
+            }
+            // Pick up to 8 interior points strictly inside `b` and compare live point gradients
+            // against evaluating the unpruned tape at the same live roots.
+            let pts: Vec<[f64; 3]> = (0..8).map(|p| std::array::from_fn(|k| b[k].lo + (b[k].hi - b[k].lo) * (p as f64 + 0.5) / 8.0)).collect();
+            let root = tape.picked(&ch, tape.len() - 1);
+            let mut roots = vec![root];
+            if let Some(alt) = (0..tape.len()).rev().find(|&i| live[i] && tape.pick(&ch, i).is_none() && i != root) {
+                roots.push(alt);
+            }
+            roots.sort_unstable();
+            eval_grads_at_live_in(&tape, &ctx, &pts, &roots, Some((&ch, &live)), &mut pbuf);
+            let want = eval_grads_at(&tape, &ctx, &pts, &roots);
+            assert_eq!(pbuf.len(), roots.len() * pts.len());
+            for (r, row) in want.iter().enumerate() {
+                for (p, &w) in row.iter().enumerate() {
+                    let got = pbuf[r * pts.len() + p];
+                    for c in 0..4 {
+                        if w[c].is_nan() {
+                            assert!(got[c].is_nan(), "expected NaN at root {r} pt {p} comp {c}, got {got:?}");
+                        } else {
+                            assert_eq!(got[c].to_bits(), w[c].to_bits(), "mismatch at root {r} pt {p} comp {c}: got {got:?} want {w:?}");
+                        }
+                    }
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 30, "expected dead-branch cases, checked {checked}");
+
+    // Thread-local slot reuse in eval_interval_grad must never leak a previous call's Gram matrix.
+    let mut g2 = Graph::new();
+    let x2 = g2.var(Var::X);
+    let sq = g2.mul(x2, x2);
+    let _ = super::eval_interval_grad(&Tape::new(&g2, sq), &Ctx::new(0.0, vec![]), [I::new(-1.0, 1.0); 3]);
+    let mut g1 = Graph::new();
+    let x1 = g1.var(Var::X);
+    let res = super::eval_interval_grad(&Tape::new(&g1, x1), &Ctx::new(0.0, vec![]), [I::new(-1.0, 1.0); 3]);
+    assert!(res.s2.is_none());
+    assert_eq!(res.m, crate::interval::NO_GRAM);
 }

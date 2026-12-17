@@ -7,9 +7,13 @@ mod fingerprint;
 mod instruction;
 mod joins;
 mod kept;
+mod many;
 mod program;
 mod promise;
+mod recognize;
 mod region;
+mod rotations;
+mod rounding;
 mod simplify;
 
 #[cfg(test)]
@@ -20,4 +24,5 @@ pub use instruction::{Ins, Op, Pass};
 pub use program::Tape;
 pub use promise::Promise;
 pub use region::{PointValues, Sheet, SheetScratch, Sheets};
+pub(crate) use rotations::Rotation;
 pub use simplify::{BOTH, FIRST, OWN_TAPE_AT_MOST, SECOND};

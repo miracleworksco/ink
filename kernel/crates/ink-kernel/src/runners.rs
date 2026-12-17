@@ -81,9 +81,20 @@ thread_local! {
     static RUNNER: Cell<bool> = const { Cell::new(false) };
 }
 
+static RUNNERS: OnceLock<Runners> = OnceLock::new();
+
 fn runners() -> &'static Runners {
-    static R: OnceLock<Runners> = OnceLock::new();
-    R.get_or_init(|| Runners::new(rayon::current_num_threads()))
+    RUNNERS.get_or_init(|| Runners::new(rayon::current_num_threads()))
+}
+
+/// Whether a piece is queued or running: a search `spawn`ed and still in flight after the
+/// answer that started it (a process answering one call after another cannot start the next
+/// beside it: `ink mcp`'s worker).
+pub fn busy() -> bool {
+    RUNNERS.get().is_some_and(|r| {
+        let st = r.lock();
+        st.running > 0 || st.wanting > 0 || !st.queue.is_empty()
+    })
 }
 
 impl Runners {

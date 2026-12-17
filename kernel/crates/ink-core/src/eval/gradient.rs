@@ -1,19 +1,41 @@
-use super::context::{Ctx, fixed, fixed_value};
+use super::context::{Ctx, fixed, fixed_slot, fixed_value};
 use super::corner::corner_reach_interval;
-use super::fork::{Fork, Gap, PAIRED, forked, forked_live, same_branches};
-use super::promise::promise_valid_cached;
-use super::range::{interval_ins, remainder_within};
+use super::fork::{Gap, PAIRED, same_branches};
+use super::promise::{Checked, promise_valid_cached};
+use super::range::{remainder_within_slot, unit_remainder_within};
 use crate::graph::{BinOp, UnOp, Var};
 use crate::interval::{self, I};
-use crate::tape::{Op, Tape};
+use crate::tape::{FIRST, Ins, Op, SECOND, Tape};
+
+mod cache;
+mod grad;
+mod run;
+
+pub use cache::{CubeEvalCache, GradTimeCache};
+use run::{eval_every_run_in, grad_run_in};
 
 /// The gradient bound is a Lipschitz constant there: |f(p) - f(q)| <= L |p - q|.
 pub fn eval_interval_grad(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> interval::G {
-    grad_run(tape, &tape.code, tape.nslots, false, ctx, b, None)[tape.out_slot()]
+    thread_local! {
+        static GRAD_SLOTS: std::cell::Cell<Vec<interval::G>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut s = GRAD_SLOTS.with(std::cell::Cell::take);
+    grad_run_in(tape, &tape.code, tape.nslots, false, ctx, b, None, &mut s);
+    let out = s[tape.out_slot()];
+    if s.capacity() * size_of::<interval::G>() <= 4 << 20 {
+        GRAD_SLOTS.with(|scratch| scratch.set(s));
+    }
+    out
 }
 
 pub fn eval_interval_grad_every(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<interval::G> {
-    grad_run(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, None)
+    let mut s = Vec::new();
+    grad_run_in(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, None, &mut s);
+    s
+}
+
+pub fn eval_interval_grad_every_in(tape: &Tape, ctx: &Ctx, b: [I; 3], out: &mut Vec<interval::G>) {
+    grad_run_in(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, None, out);
 }
 
 /// Evaluates only instructions marked live under `choices`, substituting picked branches.
@@ -22,380 +44,302 @@ pub fn eval_interval_grad_every(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<interv
 /// operands (e.g. rewriting `x * min(x, 2)` into `square`), whereas live evaluation keeps
 /// distinct SSA slots and evaluates general `mul`.
 pub fn eval_interval_grad_live(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: &[u8], live: &[bool]) -> Vec<interval::G> {
-    grad_run(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, Some((choices, live)))
+    let mut s = Vec::new();
+    grad_run_in(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, Some((choices, live)), &mut s);
+    s
+}
+
+pub fn eval_interval_grad_live_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: &[u8], live: &[bool], out: &mut Vec<interval::G>) {
+    grad_run_in(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, Some((choices, live)), out);
 }
 
 /// Bit for bit the gradient run's values. A tape with a derivative, or a promise
 /// and a corner test (whose check can keep a corner bound a throttled fork then
 /// reads), runs the gradient run itself.
 pub fn eval_interval_every(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<I> {
-    eval_every_run(tape, ctx, b, None)
+    let mut s = Vec::new();
+    eval_every_run_in(tape, ctx, b, None, &mut s);
+    s
+}
+
+pub fn eval_interval_every_in(tape: &Tape, ctx: &Ctx, b: [I; 3], out: &mut Vec<I>) {
+    eval_every_run_in(tape, ctx, b, None, out);
 }
 
 /// Live-only counterpart of [`eval_interval_every`]: matches [`eval_interval_grad_live`]'s
 /// values bit for bit on live instructions and soundly encloses the simplified tape's
 /// values (subject to the same operand-aliasing caveat as [`eval_interval_grad_live`]).
 pub fn eval_interval_every_live(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: &[u8], live: &[bool]) -> Vec<I> {
-    eval_every_run(tape, ctx, b, Some((choices, live)))
+    let mut s = Vec::new();
+    eval_every_run_in(tape, ctx, b, Some((choices, live)), &mut s);
+    s
 }
 
-fn eval_every_run(tape: &Tape, ctx: &Ctx, b: [I; 3], picked: Option<(&[u8], &[bool])>) -> Vec<I> {
-    let promise_and_corner = || {
-        let has = |f: fn(&Op) -> bool| tape.ssa.iter().any(|ins| f(&ins.op));
-        has(|op| matches!(op, Op::CornerReach(..))) && has(|op| matches!(op, Op::Lipschitz))
-    };
-    if !tape.slopes.is_empty() || (!tape.forms.is_empty() && promise_and_corner()) {
-        return grad_run(tape, &tape.ssa, tape.ssa.len(), true, ctx, b, picked).into_iter().map(|g| g.v).collect();
-    }
-    let mut run = Values { tape, ctx, b, s: vec![I::point(0.0); tape.ssa.len()], choices: picked };
-    match picked {
-        Some((_, live)) => forked(tape, &mut run, 0, tape.ssa.len(), None, live),
-        None => forked_live(tape, &mut run, None),
-    }
-    run.s
+pub fn eval_interval_every_live_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: &[u8], live: &[bool], out: &mut Vec<I>) {
+    eval_every_run_in(tape, ctx, b, Some((choices, live)), out);
 }
 
-struct Values<'a> {
-    tape: &'a Tape,
-    ctx: &'a Ctx,
-    b: [I; 3],
-    s: Vec<I>,
-    choices: Option<(&'a [u8], &'a [bool])>,
+#[derive(Clone, Copy)]
+struct SavedG {
+    o: u32,
+    v: I,
+    d: [I; 3],
+    l: f64,
+    s2: Option<f64>,
 }
 
-impl Fork for Values<'_> {
-    type Out = I;
-    type Args = (I, I);
+#[derive(Default)]
+struct GradSave {
+    s: Vec<SavedG>,
+    m: Vec<(u32, [[I; 3]; 3])>,
+    g: Vec<(u32, [Option<Gap>; PAIRED])>,
+}
 
-    fn step(&mut self, i: usize, _: Option<&mut [u8]>) -> I {
-        if let Some((ch, live)) = self.choices {
-            if !live[i] {
-                return I::point(0.0);
-            }
-            if let Some(a) = self.tape.pick(ch, i) {
-                let v = self.s[a as usize];
-                self.s[self.tape.ssa[i].out as usize] = v;
-                return v;
-            }
-        }
-        let ins = &self.tape.ssa[i];
-        let v = interval_ins(self.tape, self.ctx, i, &self.tape.ssa, &self.s, self.b, None, None, false);
-        self.s[ins.out as usize] = v;
-        v
-    }
-    fn args(&self, i: usize) -> Self::Args {
-        let ins = &self.tape.ssa[i];
-        (self.s[ins.a as usize], self.s[ins.b as usize])
-    }
-    fn bounds(args: &Self::Args) -> (I, I) {
-        *args
-    }
-    fn ctx(&self) -> &Ctx {
-        self.ctx
-    }
-    /// The SSA form is this run's code: every value is kept.
-    #[allow(clippy::misnamed_getters)]
-    fn code(&self) -> &[crate::tape::Ins] {
-        &self.tape.ssa
-    }
-    fn value(&self, k: u32) -> I {
-        self.s[k as usize]
-    }
-    fn side(&mut self, i: usize, _: &Self::Args, _: usize, side: I) {
-        self.s[self.tape.ssa[i].out as usize] = side;
-    }
-    fn out(&self, i: usize) -> I {
-        self.s[self.tape.ssa[i].out as usize]
-    }
-    fn put(&mut self, i: usize, o: I) {
-        self.s[self.tape.ssa[i].out as usize] = o;
-    }
-    fn join(&mut self, i: usize, a: I, b: I) {
-        self.s[self.tape.ssa[i].out as usize] = interval::hull(a, b);
-    }
-    fn every_value(&self) -> bool {
-        true
-    }
-    fn many(&self) -> bool {
-        true
+impl GradSave {
+    fn clear(&mut self) {
+        self.s.clear();
+        self.m.clear();
+        self.g.clear();
     }
 }
 
-/// Where the field is continuous across a jump's seam, its slope on any segment
-/// is one side's or the other's, so the sides' joined bounds hold. Elsewhere its
-/// partials are unbounded, except along axes the jump's arguments do not move.
-fn grad_run(tape: &Tape, code: &[crate::tape::Ins], nslots: usize, every: bool, ctx: &Ctx, b: [I; 3], choices: Option<(&[u8], &[bool])>) -> Vec<interval::G> {
-    let mut run = Grad { tape, code, ctx, b, s: vec![interval::G::constant(0.0); nslots], every, g: Vec::new(), pairs: Vec::new(), promises_ok: None, choices };
-    match choices {
-        Some((_, live)) => forked(tape, &mut run, 0, code.len(), None, live),
-        None => forked_live(tape, &mut run, None),
-    }
-    run.s
-}
-
-struct GradPair {
+struct GradPair<'a> {
     i: usize,
     r: usize,
     second: bool,
     flat: [bool; 3],
     seam: Option<I>,
-    same: Option<std::sync::Arc<[bool]>>,
+    same: Option<super::seam::SameRef<'a>>,
 }
 
-struct Grad<'a> {
-    tape: &'a Tape,
-    code: &'a [crate::tape::Ins],
+struct Grad<'t, 'a> {
+    tape: &'t Tape,
+    code: &'t [Ins],
     ctx: &'a Ctx,
     b: [I; 3],
-    s: Vec<interval::G>,
-    every: bool,
-    g: Vec<[Option<Gap>; PAIRED]>,
-    pairs: Vec<GradPair>,
-    promises_ok: Option<bool>,
+    s: &'a mut [interval::G],
+    ssa_slots: bool,
+    keep_every: bool,
+    g: &'a mut Vec<[Option<Gap>; PAIRED]>,
+    pairs: &'a mut Vec<GradPair<'t>>,
+    save: &'a mut GradSave,
+    tmp: interval::G,
+    promises_ok: Checked,
     choices: Option<(&'a [u8], &'a [bool])>,
+    live_only: Option<&'a [bool]>,
 }
 
-impl Grad<'_> {
-    fn gap(&self, ins: &crate::tape::Ins, k: usize) -> Option<Gap> {
-        let (args, na) = ins.args();
-        let g = |s: u32| self.g[s as usize][k];
-        if args[..na].iter().all(|&s| g(s).is_none()) {
-            return None;
-        }
-        let zero = I::point(0.0);
-        let gap = |s: u32| g(s).unwrap_or(Gap::of(zero));
-        let v = |s: u32| self.s[s as usize].v;
-        let unknown = Gap::of(I::ENTIRE);
-        let x = Gap::exact(ins, g).unwrap_or(match ins.op {
-            Op::Bin(op @ (BinOp::Add | BinOp::Sub)) => Gap::sum(op, gap(ins.a), gap(ins.b)),
-            Op::Un(UnOp::Neg) => Gap::sum(BinOp::Sub, Gap::of(zero), gap(ins.a)),
-            Op::Bin(BinOp::Mul) if g(ins.b).is_none() && gap(ins.a).turns == 0 => Gap::of(interval::mul_o(gap(ins.a).v, v(ins.b))),
-            Op::Bin(BinOp::Mul) if g(ins.a).is_none() && gap(ins.b).turns == 0 => Gap::of(interval::mul_o(v(ins.a), gap(ins.b).v)),
-            Op::Bin(BinOp::Div) if g(ins.b).is_none() && gap(ins.a).turns == 0 => Gap::of(interval::bin(BinOp::Div, gap(ins.a).v, v(ins.b)).0),
-            // floor(u + n) = floor(u) + n for a whole n.
-            Op::Un(UnOp::Floor) => Grad::whole(gap(ins.a)).unwrap_or(unknown),
-            // A promise's constants bound slopes, not the value.
-            Op::Tag(_) | Op::Read | Op::Real | Op::Lipschitz if args[1..na].iter().all(|&s| g(s).is_none()) => gap(ins.a),
-            _ => unknown,
-        });
-        (x != Gap::of(zero)).then_some(x)
-    }
-
-    fn whole(x: Gap) -> Option<Gap> {
-        (x.turns == 0 && x.v.lo == x.v.hi && x.v.lo == x.v.lo.trunc()).then_some(x)
+impl<'t, 'a> Grad<'t, 'a> {
+    fn new(
+        tape: &'t Tape,
+        code: &'t [Ins],
+        ctx: &'a Ctx,
+        b: [I; 3],
+        s: &'a mut [interval::G],
+        g: &'a mut Vec<[Option<Gap>; PAIRED]>,
+        pairs: &'a mut Vec<GradPair<'t>>,
+        save: &'a mut GradSave,
+    ) -> Self {
+        let (ssa_slots, keep_every, choices, live_only) = (false, false, None, None);
+        let (tmp, promises_ok) = (interval::G::unbounded(I::point(0.0)), Checked::default());
+        Grad { tape, code, ctx, b, s, ssa_slots, keep_every, g, pairs, save, tmp, promises_ok, choices, live_only }
     }
 }
 
-impl Fork for Grad<'_> {
-    type Out = (interval::G, [Option<Gap>; PAIRED]);
-    type Args = (interval::G, interval::G);
+/// The argument a decided min, max or select passes on.
+#[inline(always)]
+fn picked(ins: &Ins, pick: u8) -> Option<usize> {
+    let a = match (ins.op, pick) {
+        (Op::Bin(BinOp::Min | BinOp::Max | BinOp::Emax), FIRST) => ins.a,
+        (Op::Bin(BinOp::Min | BinOp::Max | BinOp::Emax), SECOND) => ins.b,
+        (Op::Lipschitz, FIRST) => ins.a,
+        (Op::Select, FIRST) => ins.b,
+        (Op::Select, SECOND) => ins.c,
+        _ => return None,
+    };
+    Some(a as usize)
+}
 
-    fn step(&mut self, i: usize, _: Option<&mut [u8]>) -> I {
-        if let Some((ch, live)) = self.choices {
-            if !live[i] {
-                return I::point(0.0);
-            }
-            if let Some(a) = self.tape.pick(ch, i) {
-                let o = self.code[i].out as usize;
-                if !self.g.is_empty() {
-                    let mut d = self.g[o];
-                    for (k, p) in self.pairs.iter().enumerate().take(PAIRED) {
-                        if p.second {
-                            d[k] = self.g[a as usize][k];
-                        }
-                    }
-                    self.g[o] = d;
-                }
-                let x = self.s[a as usize];
-                self.s[o] = x;
-                return x.v;
-            }
-        }
-        let ins = &self.code[i];
-        let o = ins.out as usize;
-        let x = grad_ins(self.tape, self.ctx, i, self.code, &self.s, self.b, !self.every, &mut self.promises_ok);
-        // From its arguments' differences, before the output's slot (maybe one's) is
-        // written.
-        if !self.g.is_empty() {
-            let mut d = self.g[o];
-            for (k, p) in self.pairs.iter().enumerate().take(PAIRED) {
-                if p.second {
-                    d[k] = self.gap(ins, k);
-                }
-            }
-            self.g[o] = d;
-        }
-        self.s[o] = x;
-        x.v
-    }
-    fn args(&self, i: usize) -> Self::Args {
-        let ins = &self.code[i];
-        (self.s[ins.a as usize], self.s[ins.b as usize])
-    }
-    fn bounds(args: &Self::Args) -> (I, I) {
-        (args.0.v, args.1.v)
-    }
-    fn ctx(&self) -> &Ctx {
-        self.ctx
-    }
-    fn code(&self) -> &[crate::tape::Ins] {
-        self.code
-    }
-    fn value(&self, k: u32) -> I {
-        self.s[k as usize].v
-    }
-    fn side(&mut self, i: usize, (y, x): &Self::Args, k: usize, side: I) {
-        use interval::G;
-        let ins = &self.code[i];
-        let o = ins.out as usize;
-        let zero = I::point(0.0);
-        let (s, flat) = match ins.op {
-            Op::Un(UnOp::Floor) => (G { v: side, d: [zero; 3], l: 0.0, s2: None, m: interval::NO_GRAM }, y.d.map(|d| d == zero)),
-            Op::Bin(BinOp::Atan2) => {
-                let d = interval::d_atan2(y.v, x.v, y.d, x.d).unwrap_or([I::ENTIRE; 3]);
-                (G { d, ..G::unbounded(side) }, std::array::from_fn(|j| y.d[j] == zero && x.d[j] == zero))
-            }
-            _ => unreachable!("jump_sides takes floors and atan2"),
-        };
-        self.s[o] = s;
-        let outer = if k == 0 { self.pairs.len() } else { self.pairs.len() - 1 };
-        if !self.g.is_empty() {
-            for q in 0..outer.min(PAIRED) {
-                if self.pairs[q].second {
-                    let (ga, gb) = (self.g[ins.a as usize][q], self.g[ins.b as usize][q]);
-                    self.g[o][q] = match ins.op {
-                        Op::Un(UnOp::Floor) => ga.map(|x| Grad::whole(x).unwrap_or(Gap::of(I::ENTIRE))),
-                        _ => (ga.is_some() || gb.is_some()).then_some(Gap::of(I::ENTIRE)),
-                    };
-                }
-            }
-        }
-        if k == 0 {
-            let r = self.tape.rejoin(i);
-            let seam = match ins.op {
-                Op::Un(UnOp::Floor) => Some(I::new(side.lo + 1.0, side.hi + 1.0)),
-                _ => Some(I::point(0.0)),
-            };
-            self.pairs.push(GradPair { i, r, second: false, flat, seam, same: None });
+/// Slot `o` takes picked slot `a`: a select's branch whole; a min's or max's value,
+/// slopes and (finite where it was NaN) Lipschitz bound.
+#[inline(always)]
+fn put_picked(s: &mut [interval::G], select: bool, a: usize, o: usize) {
+    if !select {
+        let sa = &s[a];
+        let l = interval::lipschitz(sa);
+        let (v, d, l) = (sa.v, sa.d, if l.is_nan() { f64::INFINITY } else { l });
+        interval::g_set_plain(&mut s[o], v, d, l);
+    } else if a != o {
+        let (src, dst) = if a < o {
+            let (lo, hi) = s.split_at_mut(o);
+            (&lo[a], &mut hi[0])
         } else {
-            self.pairs[outer].second = true;
-            if outer < PAIRED {
-                if self.g.is_empty() {
-                    self.g = vec![[None; PAIRED]; self.s.len()];
-                }
-                self.g.iter_mut().for_each(|g| g[outer] = None);
-                self.g[o][outer] = Some(match ins.op {
-                    Op::Un(UnOp::Floor) if side.lo != side.hi => Gap::of(I::ENTIRE),
-                    Op::Un(UnOp::Floor) => Gap::of(I::point(1.0)),
-                    _ => Gap { v: zero, turns: 1 },
-                });
-            }
-        }
-    }
-    fn out(&self, i: usize) -> Self::Out {
-        let o = self.code[i].out as usize;
-        (self.s[o], self.g.get(o).copied().unwrap_or([None; PAIRED]))
-    }
-    fn put(&mut self, i: usize, (s, g): Self::Out) {
-        let o = self.code[i].out as usize;
-        self.s[o] = s;
-        if let Some(x) = self.g.get_mut(o) {
-            *x = g;
-        }
-    }
-    fn join(&mut self, i: usize, a: Self::Out, b: Self::Out) {
-        let o = self.code[i].out as usize;
-        let depth = self.pairs.len() - 1;
-        let same = (depth < PAIRED && b.1[depth].is_none()) || {
-            let (tape, ctx, p) = (self.tape, self.ctx, &mut self.pairs[depth]);
-            let (pi, r) = (p.i, p.r);
-            p.seam.is_some_and(|m| p.same.get_or_insert_with(|| super::seam::same_at(tape, ctx, pi, r, m))[i - pi])
+            let (lo, hi) = s.split_at_mut(a);
+            (&hi[0], &mut lo[o])
         };
-        let p = &self.pairs[depth];
-        self.s[o] = if same && a.0.same_bits(&b.0) {
-            // One bound from both sides, its sum of squares kept (the hull drops it).
-            a.0
-        } else if same {
-            a.0.hull(&b.0)
-        } else {
-            let d = std::array::from_fn(|k| if p.flat[k] { interval::hull(a.0.d[k], b.0.d[k]) } else { I::ENTIRE });
-            interval::G { d, ..interval::G::unbounded(interval::hull(a.0.v, b.0.v)) }
-        };
-        if let Some(g) = self.g.get_mut(o) {
-            *g = std::array::from_fn(|k| match (a.1[k], b.1[k]) {
-                _ if k >= depth => None,
-                (x, y) if x == y => x,
-                _ => Some(Gap::of(I::ENTIRE)),
-            });
-        }
-        if i == p.r {
-            self.pairs.pop();
-        }
-    }
-    fn every_value(&self) -> bool {
-        self.every
-    }
-    fn many(&self) -> bool {
-        true
+        interval::g_copy(src, dst);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn grad_ins(tape: &Tape, ctx: &Ctx, i: usize, code: &[crate::tape::Ins], s: &[interval::G], b: [I; 3], slots: bool, promises_ok: &mut Option<bool>) -> interval::G {
-    use interval::G;
+/// Instruction `i` into its slot, in place where every slot it reads lies below its
+/// own (no corner test or slot remainder reads above), else through `tmp`.
+#[inline(always)]
+fn grad_slot<const NO_PSPANS: bool>(tape: &Tape, ctx: &Ctx, i: usize, code: &[Ins], s: &mut [interval::G], b: [I; 3], promises_ok: &mut Checked, tmp: &mut interval::G) {
     let ins = &code[i];
-    if fixed(tape, ctx, i) {
-        return G::constant(fixed_value(ins, |k| s[k as usize].v.lo, ctx));
+    let o = ins.out as usize;
+    let (args, na) = ins.args();
+    if args[..na].iter().all(|&a| (a as usize) < o) && !matches!(ins.op, Op::CornerReach(..)) && !(matches!(ins.op, Op::Bin(BinOp::Sub)) && ins.c != 0) {
+        let (below, rest) = s.split_at_mut(o);
+        grad_ins_into_fast::<true, NO_PSPANS>(tape, ctx, i, code, below, b, true, promises_ok, &mut rest[0]);
+    } else {
+        grad_ins_into_fast::<true, NO_PSPANS>(tape, ctx, i, code, s, b, true, promises_ok, tmp);
+        interval::g_copy(tmp, &mut s[o]);
+    }
+}
+
+#[inline(always)]
+fn grad_ins_into<const OPPOSITES: bool>(
+    tape: &Tape,
+    ctx: &Ctx,
+    i: usize,
+    code: &[Ins],
+    s: &[interval::G],
+    b: [I; 3],
+    slots: bool,
+    promises_ok: &mut Checked,
+    out: &mut interval::G,
+) {
+    grad_ins_into_fast::<OPPOSITES, false>(tape, ctx, i, code, s, b, slots, promises_ok, out);
+}
+
+#[inline(always)]
+fn grad_ins_into_fast<const OPPOSITES: bool, const NO_PSPANS: bool>(
+    tape: &Tape,
+    ctx: &Ctx,
+    i: usize,
+    code: &[Ins],
+    s: &[interval::G],
+    b: [I; 3],
+    slots: bool,
+    promises_ok: &mut Checked,
+    out: &mut interval::G,
+) {
+    let ins = &code[i];
+    if let Op::Const(v) = ins.op {
+        interval::g_set_const_range(out, I::point(v));
+        return;
+    }
+    if (NO_PSPANS && tape.fixed[i]) || (!NO_PSPANS && fixed(tape, ctx, i)) {
+        interval::g_set_const_range(out, I::point(fixed_value(ins, |k| fixed_slot(s[k as usize].v), ctx)));
+        return;
     }
     match ins.op {
-        Op::Const(v) => G::constant(v),
-        Op::Var(Var::X) => G::coordinate(b[0], 0),
-        Op::Var(Var::Y) => G::coordinate(b[1], 1),
-        Op::Var(Var::Z) => G::coordinate(b[2], 2),
-        Op::Var(Var::T) => G { v: ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b)), d: [I::point(0.0); 3], l: 0.0, s2: None, m: interval::NO_GRAM },
-        Op::Var(Var::Param(p)) => G::constant_range(ctx.param(p)),
-        Op::Un(op) => interval::g_un(op, s[ins.a as usize]),
+        Op::Const(v) => interval::g_set_const_range(out, I::point(v)),
+        Op::Var(Var::X) => interval::g_set_plain(out, b[0], [I::point(1.0), I::point(0.0), I::point(0.0)], 1.0),
+        Op::Var(Var::Y) => interval::g_set_plain(out, b[1], [I::point(0.0), I::point(1.0), I::point(0.0)], 1.0),
+        Op::Var(Var::Z) => interval::g_set_plain(out, b[2], [I::point(0.0), I::point(0.0), I::point(1.0)], 1.0),
+        Op::Var(Var::T) => interval::g_set_plain(out, ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b)), [I::point(0.0); 3], 0.0),
+        Op::Var(Var::Param(p)) => interval::g_set_const_range(out, ctx.param(p)),
+        Op::Un(op) => interval::g_un_into(op, &s[ins.a as usize], out),
         // A value times itself is its square: a sum of products a a is a sum of squares,
         // whose root's slope is bounded (G::s2, G::m).
-        Op::Bin(BinOp::Mul) if ins.a == ins.b => interval::g_un(UnOp::Square, s[ins.a as usize]),
+        Op::Bin(BinOp::Mul) if ins.a == ins.b => interval::g_un_into(UnOp::Square, &s[ins.a as usize], out),
         Op::Bin(op) => {
-            let g = interval::g_bin(op, s[ins.a as usize], s[ins.b as usize]);
-            if slots && op == BinOp::Sub { G { v: remainder_within(tape, i, |k| s[k].v, g.v), ..g } } else { g }
+            interval::g_bin_into(op, &s[ins.a as usize], &s[ins.b as usize], out);
+            if OPPOSITES && !tape.opposites.is_empty() && matches!(op, BinOp::Min | BinOp::Max) {
+                let (av, bv) = (s[ins.a as usize].v, s[ins.b as usize].v);
+                let undecided = match op {
+                    BinOp::Min => !(av.hi < bv.lo || bv.hi < av.lo),
+                    BinOp::Max => !(av.lo > bv.hi || bv.lo > av.hi),
+                    _ => false,
+                };
+                if undecided && let Some(opp) = tape.opposite(i) {
+                    out.v = opp.tighten(ctx, av, bv, out.v);
+                }
+            }
+            if op == BinOp::Sub {
+                if slots {
+                    if ins.c != 0 {
+                        out.v = remainder_within_slot(s[ins.a as usize].v, s[(ins.c - 1) as usize].v, out.v);
+                    } else if !tape.unit_remainders.is_empty() {
+                        out.v = unit_remainder_within(tape, i, s[ins.a as usize].v, out.v);
+                    }
+                } else if tape.remainder(i).is_some() {
+                    let mul = &tape.ssa[ins.b as usize];
+                    if matches!(mul.op, Op::Bin(BinOp::Mul)) {
+                        let p_idx = if matches!(tape.ssa[mul.a as usize].op, Op::Un(UnOp::Floor)) { mul.b } else { mul.a };
+                        let (a, p) = (s[ins.a as usize].v, s[p_idx as usize].v);
+                        let (m, q) = (a.lo.abs().max(a.hi.abs()), p.lo.abs());
+                        if p.lo == p.hi && q != 0.0 && m + q < 1e300 && m / q < 1e300 {
+                            let e = (m + q) * 2f64.powi(-51) + f64::MIN_POSITIVE;
+                            out.v = interval::meet(out.v, I::new((p.lo.min(0.0) - e).next_down(), (p.lo.max(0.0) + e).next_up()));
+                        }
+                    }
+                } else if !tape.unit_remainders.is_empty() {
+                    out.v = unit_remainder_within(tape, i, s[ins.a as usize].v, out.v);
+                }
+            }
         }
-        Op::Select => interval::g_select(s[ins.a as usize], s[ins.b as usize], s[ins.c as usize], same_branches(tape, i)),
-        Op::Tag(_) | Op::Read | Op::Real => s[ins.a as usize],
-        Op::Within(_) => G::constant_range(I::new(s[ins.a as usize].v.lo, s[ins.b as usize].v.hi)),
+        Op::Select => interval::g_select_into(&s[ins.a as usize], &s[ins.b as usize], &s[ins.c as usize], same_branches(tape, i), out),
+        Op::Tag(_) | Op::Read | Op::Real => interval::g_copy(&s[ins.a as usize], out),
+        Op::Within(_) => interval::g_set_const_range(out, I::new(s[ins.a as usize].v.lo, s[ins.b as usize].v.hi)),
         // Trusted only where its field's, k's and frame's constants are real.
-        Op::Lipschitz if !promise_valid_cached(tape, ctx, i, b, promises_ok) => s[ins.a as usize],
-        Op::Lipschitz => interval::g_lipschitz(s[ins.a as usize], s[ins.b as usize], s[ins.c as usize]),
-        Op::Frame => interval::g_frame([s[ins.a as usize], s[ins.b as usize], s[ins.c as usize]]),
-        // Value bounds only: no derivative bounds yet.
-        Op::Grid(gi, m) => interval::g_grid(&tape.grids[gi as usize], m, [s[ins.a as usize], s[ins.b as usize], s[ins.c as usize]]),
+        Op::Lipschitz if !promise_valid_cached(tape, ctx, i, b, promises_ok) => interval::g_copy(&s[ins.a as usize], out),
+        Op::Lipschitz => interval::g_lipschitz_into(&s[ins.a as usize], &s[ins.b as usize], &s[ins.c as usize], out),
+        Op::Frame => interval::g_frame_into([&s[ins.a as usize], &s[ins.b as usize], &s[ins.c as usize]], out),
+        Op::Grid(gi, m) => interval::g_grid_into(&tape.grids[gi as usize], m, [&s[ins.a as usize], &s[ins.b as usize], &s[ins.c as usize]], out),
         Op::CornerReach(fa, fb) => {
             let f = &code[tape.ssa[i].b as usize];
             let q = [s[f.a as usize].v, s[f.b as usize].v, s[f.c as usize].v];
-            G::unbounded(corner_reach_interval(&tape.forms[fa as usize], &tape.forms[fb as usize], ctx, s[ins.a as usize].v, q, s[ins.c as usize].v))
+            let v = corner_reach_interval(&tape.forms[fa as usize], &tape.forms[fb as usize], ctx, s[ins.a as usize].v, q, s[ins.c as usize].v);
+            interval::g_set_plain(out, v, [I::ENTIRE; 3], f64::INFINITY);
         }
         Op::Deriv(k) => {
-            let a = s[ins.a as usize];
-            if k < 3 { G { v: interval::meet(a.v, s[ins.b as usize].d[k as usize]), ..a } } else { a }
+            interval::g_copy(&s[ins.a as usize], out);
+            if k < 3 {
+                out.v = interval::meet(out.v, s[ins.b as usize].d[k as usize]);
+            }
         }
     }
+}
+
+fn grad_ins(tape: &Tape, ctx: &Ctx, i: usize, code: &[Ins], s: &[interval::G], b: [I; 3], slots: bool, promises_ok: &mut Checked) -> interval::G {
+    let mut out = interval::G::constant(0.0);
+    grad_ins_into::<true>(tape, ctx, i, code, s, b, slots, promises_ok, &mut out);
+    out
+}
+
+thread_local! {
+    static SLOPE_SLOTS: std::cell::Cell<Vec<interval::G>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// d/dx sqrt(u1^2 + u2^2 + ...) <= sqrt(sum (du_i/dx)^2) (Cauchy-Schwarz): a
 /// distance's derivative stays in [-1, 1] where its formula is 0/0-like. These
 /// bound the real value, never the f64 one: at (2.7e-162, 0) the squares underflow
 /// and floats give 1.21. A tie's da/2 + db/2 rounds below 2^-1021: tie_slack.
-pub(super) struct Slopes(pub(super) Vec<interval::G>, Option<bool>);
+pub(super) struct Slopes(pub(super) Vec<interval::G>, Checked);
+
+impl Drop for Slopes {
+    fn drop(&mut self) {
+        if self.0.capacity() * size_of::<interval::G>() <= 4 << 20 {
+            let v = std::mem::take(&mut self.0);
+            let _ = SLOPE_SLOTS.try_with(|c| c.set(v));
+        }
+    }
+}
 
 impl Slopes {
     pub(super) fn of(tape: &Tape, n: usize) -> Option<Slopes> {
-        (!tape.slopes.is_empty()).then(|| Slopes(vec![interval::G::constant(0.0); n], None))
+        (!tape.slopes.is_empty()).then(|| {
+            let mut v = SLOPE_SLOTS.try_with(std::cell::Cell::take).unwrap_or_default();
+            if v.len() < n {
+                v.resize(n, interval::G::constant(0.0));
+            }
+            Slopes(v, Checked::default())
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn tighten(&mut self, tape: &Tape, ctx: &Ctx, i: usize, code: &[crate::tape::Ins], b: [I; 3], v: I, slots: bool) -> I {
+    pub(super) fn tighten(&mut self, tape: &Tape, ctx: &Ctx, i: usize, code: &[Ins], b: [I; 3], v: I, slots: bool) -> I {
         let ins = &code[i];
         let mut v = v;
         if let Op::Deriv(k) = ins.op

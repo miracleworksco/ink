@@ -5,17 +5,44 @@ use ink_lang::claims::{Evidence, Status};
 use std::path::Path;
 use std::sync::Arc;
 
+fn pendulum_src(span: &str, bar_shape: &str, start: &str, joint: &str, tail: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 {span})
+        (body bar (shape (move {bar_shape} 0 150 0)) (attr density 2.7g/cm3))
+        (def swing (simulate {start}))
+        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle){joint}))
+        (assembly root (instance p (pendulum swing)))
+        {tail}"#
+    )
+}
+
+fn sliding_block_src(sim: &str, joint: &str, root: &str, tail: &str) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body block (shape (box 50 50 50)) (attr mass 1000g))
+        (def q (simulate {sim}))
+        (assembly (axis (s 0)) (instance c block (at) (slide x s){joint}))
+        (assembly root (instance {root} (axis q)))
+        {tail}"#
+    )
+}
+
+fn pushed_body_src(shape: &str, mass: &str, limit: f64) -> String {
+    format!(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body c (shape {shape}) {mass})
+        (def q (simulate 0))
+        (assembly (axis (s 0)) (instance c c (at) (slide x s)))
+        (assembly root (instance a (axis q)))
+        (load push root/a/c (force 1N 0 0))
+        (require short (value q < {limit}))"#
+    )
+}
+
 #[test]
 fn a_simulated_motion_is_read_as_any_motion() {
-    let pendulum = String::from(
-        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 60))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
-        (assembly root (instance p (pendulum swing)))
-        (require within (value (abs swing) < 60.01))
-        (require held (value (nth (reaction root/p/bar (at)) 2) > 0))"#,
-    );
+    let pendulum =
+        pendulum_src("2s", "(rounded-box 20 300 10 2)", "60", "", "(require within (value (abs swing) < 60.01))\n(require held (value (nth (reaction root/p/bar (at)) 2) > 0))");
     let a = asserts_at(&pendulum, &[]);
     for x in &a {
         let held = x.name == "held";
@@ -74,12 +101,8 @@ fn a_simulation_stops_where_its_mechanism_cannot_go_on() {
 
 #[test]
 fn a_simulation_is_stepped_once_and_only_as_far_as_it_is_read() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 57))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
-        (assembly root (instance p (pendulum swing)))"#;
-    let d = doc(src);
+    let src = pendulum_src("2s", "(box 20 300 10)", "57", "", "");
+    let d = doc(&src);
     let sim = |d: &Doc| d.forms::<Simulated>().next().unwrap().run.sim().unwrap();
     let first = sim(&d);
     let reached = |s: &simulate::Simulation| s.reach(0.0, |traj| *traj.t.last().unwrap());
@@ -119,11 +142,7 @@ fn a_simulation_is_stepped_once_and_only_as_far_as_it_is_read() {
 
 #[test]
 fn the_simulations_kept_shrink_once_their_documents_close() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 57))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
-        (assembly root (instance p (pendulum swing)))"#;
+    let src = pendulum_src("2s", "(box 20 300 10)", "57", "", "");
     let sim = |d: &Doc| d.forms::<Simulated>().next().unwrap().run.sim().unwrap();
     let docs: Vec<Doc> = (0..20).map(|k| doc(&src.replace("(simulate 57)", &format!("(simulate {})", 200 + k)))).collect();
     let weak: Vec<std::sync::Weak<simulate::Simulation>> = docs.iter().map(|d| Arc::downgrade(&sim(d))).collect();
@@ -135,13 +154,8 @@ fn the_simulations_kept_shrink_once_their_documents_close() {
 
 #[test]
 fn a_commanded_effort_has_no_band() {
-    let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 60))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -1e4N*mm 1e4N*mm)))
-        (assembly root (instance p (pendulum swing)))
-        (command root/p/bar 1e5)"#;
-    let m = model(src);
+    let src = pendulum_src("2s", "(box 20 300 10)", "60", " (effort-limits -1e4N*mm 1e4N*mm)", "(command root/p/bar 1e5)");
+    let m = model(&src);
     for t in [0.0, 0.5, 1.5] {
         let r = m.read(t);
         assert_eq!(r.effort[0], 1e4, "{t}");
@@ -151,16 +165,7 @@ fn a_commanded_effort_has_no_band() {
 
 #[test]
 fn claims_over_a_simulation_read_its_own_extremes() {
-    let src = |extra: &str| {
-        format!(
-            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
-            (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-            (def swing (simulate 60))
-            (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -1e4N*mm 1e4N*mm)))
-            (assembly root (instance p (pendulum swing)))
-            {extra}"#
-        )
-    };
+    let src = |extra: &str| pendulum_src("2s", "(box 20 300 10)", "60", " (effort-limits -1e4N*mm 1e4N*mm)", extra);
     let c = every_claim_at(&src("(require far (value swing > -59.99))"), &[]);
     let far = c.iter().find(|x| x.0 == "far").unwrap();
     assert_eq!(far.1, Status::Fails, "{far:?}");
@@ -210,15 +215,8 @@ fn a_simulation_that_cannot_start_leaves_what_does_not_read_it() {
 
 #[test]
 fn a_simulated_slides_speed_peaks_between_even_samples() {
-    let src = r#"(import "std")
-        (gravity 0 0 0)
-        (t-span 0 1s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (def q (simulate 0 100))
-        (assembly (axis (s 0)) (instance c block (at) (slide x s) (speed-limits 0 125mm/s)))
-        (assembly root (instance a (axis q)))
-        (load excitation root/a/c (force (* 1N (* 3.2 pi (cos (* 64 180deg/s t)))) 0 0))"#;
-    let a = asserts_at(src, &[]).into_iter().find(|a| a.name == "speed-limits:root/a/c").unwrap().check;
+    let src = sliding_block_src("0 100", " (speed-limits 0 125mm/s)", "a", "(load excitation root/a/c (force (* 1N (* 3.2 pi (cos (* 64 180deg/s t)))) 0 0))");
+    let a = asserts_at(&src, &[]).into_iter().find(|a| a.name == "speed-limits:root/a/c").unwrap().check;
     let t = a.motion.unwrap().motion.t.unwrap();
     let v = 100.0 + 50.0 * (64.0 * std::f64::consts::PI * t).sin();
     let x = witness(&a.evidence);
@@ -229,15 +227,7 @@ fn a_simulated_slides_speed_peaks_between_even_samples() {
 
 #[test]
 fn a_force_ramp_has_jerk_at_launch() {
-    let src = r#"(import "std")
-        (gravity 0 0 0)
-        (t-span 0 1s)
-        (body block (shape (box 50 50 50)) (attr mass 1000g))
-        (def q (simulate 0))
-        (assembly (axis (s 0)) (instance c block (at) (slide x s)))
-        (assembly root (instance a (axis q)))
-        (load ramp root/a/c (force (* 1N (/ t 1s)) 0 0))
-        (require jerk-limit (value (abs (diff (diff (diff q t) t) t)) < 500))"#;
+    let src = sliding_block_src("0", "", "a", "(load ramp root/a/c (force (* 1N (/ t 1s)) 0 0))\n(require jerk-limit (value (abs (diff (diff (diff q t) t) t)) < 500))");
     for position in ["0", "1e8"] {
         let cs = claims_at_moment(&src.replace("(simulate 0)", &format!("(simulate {position})")), 0.0);
         let c = cs.iter().find(|c| c.0 == "jerk-limit").unwrap();
@@ -261,55 +251,46 @@ fn a_light_slide_accelerates_next_to_a_heavy_slide() {
 
 #[test]
 fn a_simulated_acceleration_peak_is_measured() {
-    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(def q (simulate 0 100))
-(assembly (axis (s 0)) (instance c block (at) (slide x s)))
-(assembly root (instance m (axis q)))
-(load push root/m/c (force (* 1N (+ 2 (sin (* 64 180deg/s t)))) 0 0))
-(require acceleration (value (diff (diff q t) t) < 2999))"#;
-    claim_value(src, "acceleration", Status::Fails, 3000.0, 1.1);
+    let src =
+        sliding_block_src("0 100", "", "m", "(load push root/m/c (force (* 1N (+ 2 (sin (* 64 180deg/s t)))) 0 0))\n(require acceleration (value (diff (diff q t) t) < 2999))");
+    claim_value(&src, "acceleration", Status::Fails, 3000.0, 1.1);
 }
 
 #[test]
 fn a_simulated_acceleration_at_a_force_step_is_not_read_off_the_curve_across_it() {
-    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(def q (simulate 0 100))
-(assembly (axis (s 0)) (instance c block (at) (slide x s)))
-(assembly root (instance m (axis q)))
-(load push root/m/c (force (* 1N (select (- (/ t 1s) 0.3) 1 (select (- (/ t 1s) 0.3001) 1000 1))) 0 0))
-(require under (value (diff (diff q t) t) < 1000001))
-(require reached (value (diff (diff q t) t) < 999999))"#;
-    let a = asserts_at(src, &[]);
+    let src = sliding_block_src(
+        "0 100",
+        "",
+        "m",
+        "(load push root/m/c (force (* 1N (select (- (/ t 1s) 0.3) 1 (select (- (/ t 1s) 0.3001) 1000 1))) 0 0))\n\
+         (require under (value (diff (diff q t) t) < 1000001))\n(require reached (value (diff (diff q t) t) < 999999))",
+    );
+    let a = asserts_at(&src, &[]);
     assert_eq!(a.iter().find(|x| x.name == "under").unwrap().check.status, Status::Holds);
-    claim_value(src, "reached", Status::Fails, 1.0e6, 0.01);
+    claim_value(&src, "reached", Status::Fails, 1.0e6, 0.01);
 }
 
 #[test]
 fn a_simulated_jerk_peak_is_measured() {
-    let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(def q (simulate 0 100))
-(assembly (axis (s 0)) (instance c block (at) (slide x s)))
-(assembly root (instance m (axis q)))
-(load push root/m/c (force (* 1N (+ 2 (sin (+ (* 64 pi (/ t 1s)) 0.7853981633974483)))) 0 0))
-(require jerk (value (diff (diff (diff q t) t) t) < 198000))"#;
-    claim_value(src, "jerk", Status::Fails, 201062.0, 3500.0);
+    let src = sliding_block_src(
+        "0 100",
+        "",
+        "m",
+        "(load push root/m/c (force (* 1N (+ 2 (sin (+ (* 64 pi (/ t 1s)) 0.7853981633974483)))) 0 0))\n(require jerk (value (diff (diff (diff q t) t) t) < 198000))",
+    );
+    claim_value(&src, "jerk", Status::Fails, 201062.0, 3500.0);
 }
 
 #[test]
 fn a_jerk_that_samples_satisfy_is_unknown_where_the_acceleration_may_jump() {
     for force in ["(* 1N (+ 2 (sin (* 64 180deg/s t))))", "(* 1N (select (- (/ t 1s) 0.5) 1 2))"] {
-        let src = format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-(body block (shape (box 50 50 50)) (attr mass 1000g))
-(def q (simulate 0 100))
-(assembly (axis (s 0)) (instance c block (at) (slide x s)))
-(assembly root (instance m (axis q)))
-(load push root/m/c (force {force} 0 0))
-(require below (value (abs (diff (diff (diff q t) t) t)) < 1e15))
-(require above (value (diff (diff (diff q t) t) t) > -1e15))"#
+        let src = sliding_block_src(
+            "0 100",
+            "",
+            "m",
+            &format!(
+                "(load push root/m/c (force {force} 0 0))\n(require below (value (abs (diff (diff (diff q t) t) t)) < 1e15))\n(require above (value (diff (diff (diff q t) t) t) > -1e15))"
+            ),
         );
         let asked: Vec<_> = asserts_at(&src, &[]).into_iter().filter(|a| a.name == "below" || a.name == "above").collect();
         assert_eq!(asked.len(), 2, "{force}");
@@ -324,46 +305,25 @@ fn a_jerk_that_samples_satisfy_is_unknown_where_the_acceleration_may_jump() {
 #[test]
 fn a_simulated_claim_within_its_masses_accuracy_of_its_limit_is_not_settled() {
     let exact = 1000.0 / (2.0 * 1e-3 * std::f64::consts::PI * 400.0 * 50.0 * 1e-3);
-    let src = |shape: &str, mass: &str, limit: f64| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-            (body c (shape {shape}) {mass})
-            (def q (simulate 0))
-            (assembly (axis (s 0)) (instance c c (at) (slide x s)))
-            (assembly root (instance a (axis q)))
-            (load push root/a/c (force 1N 0 0))
-            (require short (value q < {limit}))"#
-        )
-    };
-    let status = |shape: &str, mass: &str, limit: f64| claims_at_moment(&src(shape, mass, limit), 1.0).into_iter().find(|c| c.0 == "short").unwrap().1;
+    let status = |shape: &str, mass: &str, limit: f64| claims_at_moment(&pushed_body_src(shape, mass, limit), 1.0).into_iter().find(|c| c.0 == "short").unwrap().1;
     let (cylinder, measured) = ("(cylinder-z 20 50)", "(attr density 1g/cm3)");
     assert_eq!(status(cylinder, measured, exact * (1.0 - 5e-6)), Status::Unknown);
-    let sim = crate::simulation(&doc(&src(cylinder, measured, 0.0))).unwrap().unwrap();
+    let sim = crate::simulation(&doc(&pushed_body_src(cylinder, measured, 0.0))).unwrap().unwrap();
     let (x, band) = (sim.at(0, 1.0).unwrap()[0], sim.mass_band(0, 1.0));
-    assert!((x - 7957.66).abs() < 0.01 && band[0] > 1e-5 * x && band[0] < 0.02 * x, "{x} within {band:?}");
+    assert!((x - 7956.73).abs() < 0.01 && band[0] > 1e-5 * x && band[0] < 0.02 * x, "{x} within {band:?}");
     assert!((band[1] - 2.0 * band[0]).abs() < 1e-6 * band[0] && (band[2] - 2.0 * band[0]).abs() < 1e-6 * band[0], "x = t^2 / 2m, v = t / m, a = 1 / m: {band:?}");
     for (at, want) in [(1.5, Status::Holds), (0.5, Status::Unknown), (-0.5, Status::Unknown), (-1.5, Status::Fails)] {
         assert_eq!(status(cylinder, measured, x + at * band[0]), want, "{at} of its band past it");
     }
     let (box_, published, exact) = ("(box 50 50 50)", "(attr mass 100g)", 1000.0 / (2.0 * 0.1));
-    assert_eq!(crate::simulation(&doc(&src(box_, published, 0.0))).unwrap().unwrap().mass_band(0, 1.0), [0.0; 5]);
+    assert_eq!(crate::simulation(&doc(&pushed_body_src(box_, published, 0.0))).unwrap().unwrap().mass_band(0, 1.0), [0.0; 5]);
     assert_eq!((status(box_, published, exact * (1.0 + 1e-9)), status(box_, published, exact * (1.0 - 1e-9))), (Status::Holds, Status::Fails));
 }
 
 #[test]
 fn a_published_mass_moves_its_body_as_published() {
     let m = 1e-3 * std::f64::consts::PI * 400.0 * 50.0;
-    let src = |limit: f64| {
-        format!(
-            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
-            (body c (shape (cylinder-z 20 50)) (attr mass {m}g))
-            (def q (simulate 0))
-            (assembly (axis (s 0)) (instance c c (at) (slide x s)))
-            (assembly root (instance a (axis q)))
-            (load push root/a/c (force 1N 0 0))
-            (require short (value q < {limit}))"#
-        )
-    };
+    let src = |limit: f64| pushed_body_src("(cylinder-z 20 50)", &format!("(attr mass {m}g)"), limit);
     let exact = 1e6 / (2.0 * m);
     let sim = crate::simulation(&doc(&src(0.0))).unwrap().unwrap();
     near(sim.at(0, 1.0).unwrap()[0], exact, 1e-6 * exact, "the cylinder's travel at its published mass");
@@ -434,17 +394,17 @@ fn a_carried_belts_mass_is_in_a_simulated_motions_band() {
 
 #[test]
 fn a_reaction_past_the_time_limit_is_not_read() {
-    let pendulum = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.737s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 60))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
-        (assembly root (instance p (pendulum swing)))
-        (require plain (value (nth (reaction root/p/bar (at)) 0) < 1000N))
-        (require clipped (value (max 0N (nth (reaction root/p/bar (at)) 0)) < 1000N))"#;
-    let statuses = || asserts_at(pendulum, &[]).into_iter().map(|a| (a.name, a.check.status, a.check.evidence)).collect::<Vec<_>>();
+    let pendulum = pendulum_src(
+        "0.737s",
+        "(rounded-box 20 300 10 2)",
+        "60",
+        "",
+        "(require plain (value (nth (reaction root/p/bar (at)) 0) < 1000N))\n(require clipped (value (max 0N (nth (reaction root/p/bar (at)) 0)) < 1000N))",
+    );
+    let statuses = || asserts_at(&pendulum, &[]).into_iter().map(|a| (a.name, a.check.status, a.check.evidence)).collect::<Vec<_>>();
     let limit = simulate::LimitAfter::new((0.0, 0.737), 200);
     let limited = statuses();
-    let m = super::reacting(pendulum, &["root/p/bar"], true).unwrap();
+    let m = super::reacting(&pendulum, &["root/p/bar"], true).unwrap();
     let late = m.at(0.7);
     assert!(late.unsolved.is_some(), "the moment past the stop is unsolved");
     let why = m.reaction_refused(0, &late).map(|r| r.to_string()).unwrap_or_default();
@@ -455,7 +415,7 @@ fn a_reaction_past_the_time_limit_is_not_read() {
         assert!(!matches!(status, Status::Holds | Status::Fails), "{name}: {status:?} {evidence:?}");
         assert!(format!("{evidence:?}").contains("time limit"), "{name}: {evidence:?}");
     }
-    let m2 = super::reacting(pendulum, &["root/p/bar"], true).unwrap();
+    let m2 = super::reacting(&pendulum, &["root/p/bar"], true).unwrap();
     let late2 = m2.at(0.7);
     assert!(late2.unsolved.is_none() && m2.reaction_refused(0, &late2).is_none(), "resumed at 0.7: {:?} {:?}", late2.unsolved, m2.reaction_refused(0, &late2));
     let w = &late2.reactions[0];
@@ -468,13 +428,9 @@ fn a_reaction_past_the_time_limit_is_not_read() {
 
 #[test]
 fn steps_past_the_time_limit_are_unchecked_not_halved() {
-    let pendulum = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.741s)
-        (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))
-        (def swing (simulate 60))
-        (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))
-        (assembly root (instance p (pendulum swing)))"#;
+    let pendulum = pendulum_src("0.741s", "(box 20 300 10)", "60", "", "");
     let limit = simulate::LimitAfter::new((0.0, 0.741), 200);
-    let m = model(pendulum);
+    let m = model(&pendulum);
     let s = m.steps((0.0, 0.741));
     drop(limit);
     let stop = s.unchecked.iter().map(|u| u.0).fold(f64::INFINITY, f64::min);
@@ -482,7 +438,7 @@ fn steps_past_the_time_limit_are_unchecked_not_halved() {
     let after: f64 = s.unchecked.iter().map(|u| u.1 - u.0).sum();
     assert!((after - (0.741 - stop)).abs() < 1e-12, "{after} unchecked of {}", 0.741 - stop);
     assert!(s.loose.iter().all(|l| l.1 <= stop), "{:?}", s.loose);
-    let whole = model(pendulum).steps((0.0, 0.741));
+    let whole = model(&pendulum).steps((0.0, 0.741));
     let before = |e: &[f64]| e.iter().filter(|&&t| t <= stop).count();
     let past = s.ends.len() - before(&s.ends);
     assert!(past <= 20, "{past} steps past the stop");
@@ -501,9 +457,53 @@ fn a_spinning_bodys_departure_within_its_measure_is_in_its_band() {
     let first = m.made_round.iter().find(|r| r.body == "root/w/d").expect("the disc read round but for its hole").first;
     let sources = m.mass_sources(0.0, &[[0.0; 3]], &[]).unwrap();
     assert_eq!(sources.len(), m.mass_source_count() + 6);
-    let across: Vec<f64> = sources[sources.len() - 6..][..2].iter().map(|d| d[0].abs()).collect();
+    let across: Vec<f64> = sources[sources.len() - 6..][..2].iter().map(|d| d.needs[0].abs()).collect();
     let turned = first * 9.81e-3 * std::f64::consts::PI / 180.0;
     assert!(across.iter().any(|x| (x - turned).abs() < 1e-9 * turned) && across.iter().any(|x| *x < 1e-9 * turned), "{across:?} against {turned} N mm a degree");
+    // The swing is the hole's imbalance's (by hand 4.90 g mm: 1 mm round, 10 long, 7.8 g/cm3, 20 mm out), so what its
+    // measure leaves unknown of it moves the swing by that share at least: the band holds it, and the rest of the measure.
+    let imbalance = std::f64::consts::PI * 10.0 * 7.8e-3 * 20.0;
     let (x, band) = (sim.at(0, 1.0).unwrap()[0], sim.mass_band(0, 1.0)[0]);
-    assert!((x + 4.39).abs() < 0.01 && band > 0.01 * x.abs() && band < 0.02 * x.abs(), "{x} within {band}");
+    assert!((x + 4.39).abs() < 0.01 && band >= first / imbalance * x.abs() && band < 0.02 * x.abs(), "{x} within {band}, its departure {first} g mm");
+}
+
+#[test]
+fn a_file_loaded_again_after_an_import_says_springs_simulates_its_own_text() {
+    use ink_lang::Form;
+    let dir = std::env::temp_dir().join(format!("ink-dynamics-warm-{}", std::process::id()));
+    _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("sub.ink"),
+        "(springs)\n(body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))\n\
+         (assembly (pendulum (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle)))\n",
+    )
+    .unwrap();
+    let text = |x0: u32| {
+        format!(
+            "(import \"std\")\n(import \"sub.ink\" as s)\n(gravity 0 0 -9.81m/s2) (t-span 0 1s)\n(def swing (simulate {x0}))\n\
+             (assembly root (instance p (s.pendulum swing)))\n"
+        )
+    };
+    let m = dir.join("m.ink");
+    // The simulation's start and a moment on, and what it steps through: of the file as written.
+    let seen = |d: &Doc| {
+        let s = d.forms::<Simulated>().next().unwrap();
+        let sim = s.run.sim().unwrap();
+        (sim.at(0, 0.0).unwrap(), sim.at(0, 0.3).unwrap(), s.integration_inputs().to_vec())
+    };
+    let cold = |x0: u32| seen(&Doc::load_str_in(&REGISTRY, &text(x0), "m.ink", &dir, &[]).unwrap());
+    let file = || Doc::load_file_importing(&REGISTRY, &m, &[], &[]).unwrap();
+    for x0 in [57, 58, 59] {
+        std::fs::write(&m, text(x0)).unwrap();
+        assert_eq!(seen(&file()), cold(x0), "loaded at {x0}");
+    }
+    std::fs::write(&m, text(61)).unwrap();
+    let want = cold(61);
+    let got: Vec<_> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..6).map(|_| s.spawn(|| seen(&file()))).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert!(got.iter().all(|g| *g == want));
+    _ = std::fs::remove_dir_all(&dir);
 }

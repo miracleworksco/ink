@@ -31,7 +31,7 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     let Cells { ref classified, ref cell_nodes, ref node_idx, ref hang, .. } = *cells;
     let slivers_left = &cells.slivers.left;
     let Holds { ref clamps, ref film_points, .. } = *holds;
-    let HeldCells { ref free_material, shared_hold, .. } = *held;
+    let HeldCells { ref free_material, .. } = *held;
     let (thin_lip, absorbed_note) = (held.thin_lip.clone(), held.absorbed_note.clone());
     let classified_at = |idx: [i64; 3]| cells.classified_at(st, idx);
 
@@ -77,7 +77,8 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     let mut dropped_at = None;
     let multiple = if keep_free { parent.iter().enumerate().filter(|(i, p)| *i == **p as usize).nth(1).is_some() } else { anchored.iter().filter(|v| **v).nth(1).is_some() };
     let mut kept = std::collections::BTreeMap::<u32, KeptPiece>::new();
-    let mut incomplete: Vec<Incomplete> = shared_hold.map(|(fixes, at)| Incomplete::SharedHold { fixes, at }).into_iter().collect();
+    let mut kept_mat = std::collections::HashMap::<u32, std::collections::HashSet<u32>>::new();
+    let mut incomplete: Vec<Incomplete> = Vec::new();
     // A lip the cells cannot carry reads whatever acts on it wrong, so an acted lip leaves the study
     // incomplete (a bar read 0.00067 N mm for 0.0064 and its claim held); an idle one is only warned.
     let idle: Vec<Warning> = match thin_lip {
@@ -135,7 +136,7 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     }
     if let Some((at, what)) = missed_at {
         incomplete.push(Incomplete::Separation(format!(
-            "material the cells' samples missed lies between them near {at:?} mm, and {what}: a web, foil or ligament thinner than a quarter of a cell the mesh does not hold. Make it at least two cells thick, or refine (res r) to a quarter of its thickness"
+            "material the cells' samples missed lies between them near {at:?} mm, and {what}: a web, foil or ligament thinner than a quarter of a cell the mesh does not hold. Make it at least two cells thick, or refine (res r) to a quarter of its thickness. Where nothing that thin is meant, a cut ends flush with a face there (a hole's cutter as tall as its plate: the field is 0 all across its mouth, and no bound shows it air): run the cutter past the face"
         )));
     }
     if let Some((at, what)) = &cells.slivers.apart {
@@ -158,6 +159,9 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
                     piece.cells.push(c.idx);
                 }
                 piece.volume += c.frac * side.powi(3);
+                if !cells.material_comp.is_empty() {
+                    kept_mat.entry(r).or_default().insert(cells.material_comp[ci]);
+                }
                 if !anchored[r as usize] && s.transient.is_some() {
                     insulated.insert(r);
                 }
@@ -176,8 +180,9 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
             insulated_notes.push((piece.volume, at));
         }
         if incomplete.is_empty() {
-            for (_, other) in kept.range(..root) {
-                if !enclosed_apart(&s.shape, ctx, grid, piece, other) {
+            for (&other_root, other) in kept.range(..root) {
+                let same_material = !cells.material_comp.is_empty() && kept_mat.get(&root).zip(kept_mat.get(&other_root)).is_some_and(|(a, b)| a.iter().any(|x| b.contains(x)));
+                if !same_material && !enclosed_apart(&s.shape, ctx, grid, piece, other) {
                     incomplete.push(Incomplete::Separation(format!("the mesh separated material near {at:?} mm from material near {:?} mm, but the shape may join them through a web the cells missed. Refine (res r) across the possible connection", grid.pos(other.cells[0]))));
                     break;
                 }

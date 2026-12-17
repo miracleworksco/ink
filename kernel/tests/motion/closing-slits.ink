@@ -1,12 +1,11 @@
-; Three plates 0.06 thick, pitch 0.059 + 0.004 t apart, inside a solid:
-; at t = 0 they overlap and make one slab 0.178 thick (its middle 0.089
-; deep in the solid), from t = 0.25 three plates no deeper than 0.03. Each
-; moves 0.004 at most, but how deep their union is jumps where the gaps
-; close: a step proven at its middle with that travel taken out of the
-; tolerance (once: proven with one step) says nothing of t = 0. Proven
-; over every moment of a step at once, it is not proven: unknown, alone
-; (slits) and with a block of the same shape beside them against a ball
-; (slits-in-ball).
+; At t = 0 the plates span [-0.089,-0.029], [-0.03,0.03] and
+; [0.029,0.089] along x. Their union holds a radius 0.05 ball at
+; the origin even though min reads only -0.03 there. The field
+; measures depth in a single plate, not distance to the union's exterior.
+; Once the gaps open (t > 0.25), no plate is deeper than 0.03.
+; Checking only the midpoint and charging the 0.004 travel against
+; accuracy would miss the clash. The same ball fits inside the
+; sphere in slits-in-ball regardless of the extra block.
 (import "std")
 (t-span 0 1s)
 (def pitch (+ 0.059 (* 0.004 (/ t 1s))))
@@ -16,5 +15,5 @@
   (place (box 0.06 1 1) (at (move pitch 0 0)))))
 (require slits (disjoint plates (box 1 1 1)) (accuracy 0.05))
 (require slits-in-ball (disjoint (min plates (move (box 0.2 0.2 0.2) 0.4 0.4 0.4)) (sphere 0.5)) (accuracy 0.05))
-; expect-status: slits unknown
-; expect-status: slits-in-ball unknown
+; expect-status: slits fails
+; expect-status: slits-in-ball fails

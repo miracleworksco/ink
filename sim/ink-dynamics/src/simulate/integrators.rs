@@ -52,20 +52,20 @@ impl Simulation {
             p.traj.evaluations += 1;
             let at = if s == 6 { t1 } else { t + DP_C[s] * h };
             let guess = evals.last().map_or(&p.last.acc, |e| &e.acc).clone();
-            match forces(model, lay, at, &ys[..n], &ys[n..], &guess) {
-                Ok(ev) if let Some(r) = ev.inertia.iter().zip(&p.inertia).map(|(v, start)| v / start).find(|&r| r > FOLD) => return Attempt::Failed(at, ys, folded(at, r)),
+            match forces(model, lay, &p.grip, at, &ys[..n], &ys[n..], &guess) {
+                Ok(ev) if let Some(r) = ev.inertia.iter().zip(&p.inertia).map(|(v, start)| v / start).find(|&r| r > FOLD) => return Attempt::Failed(at, folded(at, r)),
                 Ok(ev) => {
-                    k.push(deriv(&ys, &ev.acc));
+                    k.push(deriv(&ys, &ev));
                     ys_all.push(ys);
                     evals.push(ev);
                 }
                 Err(f) => {
                     let why = said(model, at, &ys[n..], f);
-                    return Attempt::Failed(at, ys, why);
+                    return Attempt::Failed(at, why);
                 }
             }
         }
-        if let Some(r) = self.grown(p, &evals, h, across) {
+        if let Some(r) = self.folds(p, &evals, t).or_else(|| self.grown(p, &evals, h, across)) {
             return r;
         }
         let err = ((0..nn)
@@ -112,7 +112,7 @@ impl Simulation {
                     }
                     p.jac = Some(j);
                 }
-                Err((at, ys, why)) => return Attempt::Failed(at, ys, why),
+                Err(why) => return Attempt::Failed(t, why),
             }
         }
         let jac = p.jac.clone().expect("a Jacobian");
@@ -158,15 +158,15 @@ impl Simulation {
                 p.traj.evaluations += 1;
                 let at = t + C[s] * h;
                 let guess = stages[s].as_ref().map_or(&p.last.acc, |x| &x.acc).clone();
-                match forces(model, lay, at, &ys[..n], &ys[n..], &guess) {
-                    Ok(ev) if let Some(r) = ev.inertia.iter().zip(&p.inertia).map(|(v, start)| v / start).find(|&r| r > FOLD) => return Attempt::Failed(at, ys, folded(at, r)),
+                match forces(model, lay, &p.grip, at, &ys[..n], &ys[n..], &guess) {
+                    Ok(ev) if let Some(r) = ev.inertia.iter().zip(&p.inertia).map(|(v, start)| v / start).find(|&r| r > FOLD) => return Attempt::Failed(at, folded(at, r)),
                     Ok(ev) => {
-                        fz[s] = deriv(&ys, &ev.acc);
+                        fz[s] = deriv(&ys, &ev);
                         stages[s] = Some(ev);
                     }
                     Err(f) => {
                         let why = said(model, at, &ys[n..], f);
-                        return Attempt::Failed(at, ys, why);
+                        return Attempt::Failed(at, why);
                     }
                 }
             }
@@ -197,7 +197,7 @@ impl Simulation {
             return Attempt::Reject(h * 0.5);
         }
         let stages: Vec<Eval> = stages.into_iter().flatten().collect();
-        if let Some(r) = self.grown(p, &stages, h, across) {
+        if let Some(r) = self.folds(p, &stages, t).or_else(|| self.grown(p, &stages, h, across)) {
             return r;
         }
         p.faccon = faccon;
@@ -220,8 +220,8 @@ impl Simulation {
         if err >= 1.0 && (p.first || p.reject) && !across {
             let yp: Vec<f64> = (0..nn).map(|i| p.y[i] + est[i]).collect();
             p.traj.evaluations += 1;
-            if let Ok(ev) = forces(model, lay, t, &yp[..n], &yp[n..], &p.last.acc) {
-                let fp = deriv(&yp, &ev.acc);
+            if let Ok(ev) = forces(model, lay, &p.grip, t, &yp[..n], &yp[n..], &p.last.acc) {
+                let fp = deriv(&yp, &ev);
                 let cont: Vec<f64> = (0..nn).map(|i| fp[i] + f2[i]).collect();
                 err = rms(&e1.solve(&cont)).max(1e-10);
             }
@@ -234,11 +234,11 @@ impl Simulation {
         let y1: Vec<f64> = (0..nn).map(|i| p.y[i] + z[2][i]).collect();
         let guess = stages.last().map_or(&p.last.acc, |x| &x.acc).clone();
         p.traj.evaluations += 1;
-        let knot = match forces(model, lay, t1, &y1[..n], &y1[n..], &guess) {
+        let knot = match forces(model, lay, &p.grip, t1, &y1[..n], &y1[n..], &guess) {
             Ok(ev) => ev,
             Err(f) => {
                 let why = said(model, t1, &y1[n..], f);
-                return Attempt::Failed(t1, y1, why);
+                return Attempt::Failed(t1, why);
             }
         };
         if lay.ns == 0 || theta > THET {

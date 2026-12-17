@@ -1,13 +1,20 @@
-# ink's simulation packages
+# Ink simulation
 
-Packages built on the kernel ([../kernel/crates](../kernel/crates/)) the
-way a third party's would be, in a workspace of their own. The kernel names
-none of them; `ink-ext` puts them all in one `ink`.
+Solve for stress and deflection under load, or follow water through a manifold. Both solvers work directly from the design’s implicit geometry.
+
+<img src="../kernel/docs/media/bracket-stress.webp" alt="The bracket bends under the pin load and springs back as stress subsides beneath the gusset tip" width="49%"> <img src="../kernel/docs/media/manifold-flow.webp" alt="Moving traces follow the flow from a tapered inlet bore into four branches" width="49%">
+
+At 1,500 N the model predicts 0.27 mm of peak deflection. The animation magnifies the computed displacement 30×. Colour shows von Mises stress. In the cutaway, white traces follow the water through all four outlets. Colour shows speed in metres per second.
+
+## Packages
+
+Build this workspace for a single `ink` binary with the kernel and all simulation commands. The kernel can also be built independently.
 
 | Crate | What it adds | Reference |
 |---|---|---|
-| ink-sim, on ink-fem | `(study ...)`: strength, stiffness, vibration and heat by the finite cell method on the field, no mesh; `ink solve`; study claims | [SIM.md](docs/SIM.md) |
+| ink-sim, on ink-fem | `(study ...)`: strength, stiffness, buckling, vibration and heat by the finite cell method on the field, no mesh; `ink solve`; study claims | [SIM.md](docs/SIM.md) |
 | ink-topology | `(topology ...)`: a stiff layout within a volume budget; `ink topology` | [TOPOLOGY.md](docs/TOPOLOGY.md) |
+| ink-flow, on ink-lbm | `(flow ...)`: incompressible flow and conjugate heat by lattice Boltzmann on the GPU (or CPU via lavapipe); `ink flow` | [FLOW.md](docs/FLOW.md) |
 | ink-dynamics, with ink-carried | Gravity, actuator effort along a motion, reactions, modes, forward simulation; `ink effort` | [DYNAMICS.md](docs/DYNAMICS.md), [validation](docs/DYNAMICS-VALIDATION.md) |
 | ink-effort | Dynamics as a tool for `(require ...)`: each actuator's peak torque or force, and its torque and speed across sampled moments of the motion so speed-dependent ratings are checked along it | [its crate docs](ink-effort/src/lib.rs) |
 | ink-study | Studies as a tool for `(require ...)`: a part's peak stress and deflection under its loads, each with the band three grids give | [its crate docs](ink-study/src/lib.rs) |
@@ -59,6 +66,8 @@ displacement, reactions and buckling factor.
 - **Dynamics:** an arm's motor torque ([arm.ink](examples/arm.ink)), a
   servo arm's efforts ([servo-arm-effort.ink](examples/servo-arm-effort.ink)),
   a forward simulation ([simulated-arm.ink](examples/simulated-arm.ink)).
+- **Flow:** a bore's pressure drop ([pipe.ink](examples/pipe.ink)), a
+  three-branch water manifold ([manifold.ink](examples/manifold.ink)).
 - **Heat:** a heat sink under a fan, its film coefficient given
   ([heatsink.ink](examples/heatsink.ink)); heat over time
   ([transient.ink](examples/transient.ink)).
@@ -77,8 +86,10 @@ target/release/ink solve examples/shelf.ink --study books-5kg  # a lattice shelf
 
 <!-- not run: minutes -->
 ```sh
-./cpu-test.sh                  # every test
+./cpu-test.sh                  # every everyday CPU test
+./cpu-test.sh --contract       # every target compiled, and the fast tests that pin what the kernel's measures give
 ./cpu-test.sh --slow           # plus the tests too slow for every change
+./gpu-test.sh                  # full GPU flow test suite (ink-lbm, ink-flow, ink-ext flow)
 ```
 
 ## How far to trust it

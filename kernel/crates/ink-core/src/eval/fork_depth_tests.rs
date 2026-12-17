@@ -95,3 +95,24 @@ fn corner_reach_across_floor_seam_is_not_marked_alike_when_frame_jumps() {
     let grad = eval_interval_grad(&tape, &ctx, [I::new(-0.1, 0.1), I::point(0.25), I::point(0.0)]);
     assert!(!grad.d[0].is_finite(), "expected unbounded dx across floor seam, got {:?}", grad.d[0]);
 }
+
+#[test]
+fn crossing_jump_windows_keep_both_integer_choices() {
+    let mut g = Graph::new();
+    let (x, y) = (g.var(Var::X), g.var(Var::Y));
+    let a = g.un(UnOp::Floor, x);
+    let b = g.un(UnOp::Floor, y);
+    let half = g.constant(0.5);
+    let difference = g.sub(a, b);
+    let shifted = g.sub(difference, half);
+    let first = g.un(UnOp::Abs, shifted);
+    let shifted_b = g.sub(b, half);
+    let second = g.un(UnOp::Abs, shifted_b);
+    let out = g.add(first, second);
+    let tape = Tape::new(&g, out);
+    let ctx = Ctx::new(0.0, vec![]);
+    let domain = [I::new(0.5, 1.5); 3];
+    let bound = eval_interval(&tape, &ctx, domain, None);
+    // Both absolute values are at least half a unit from zero.
+    assert!(bound.lo > 0.99 && bound.lo <= 1.0 && bound.hi >= 2.0, "{bound:?}");
+}

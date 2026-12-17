@@ -1,5 +1,44 @@
 use super::*;
 
+mod paths;
+use paths::source_name;
+pub(crate) use paths::{ImportDirs, canonical, index_read, not_read, real_dir, sibling};
+pub use paths::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, shown, strip_verbatim_str};
+
+/// Each source parsed in this process, by its content key (`Doc::content_key`): what parsing
+/// its text makes, so a load that reads the same bytes again finds them parsed. Filled by loads
+/// and by `parse_ahead`; emptied past `PARSED_MOST`.
+static PARSED: std::sync::LazyLock<std::sync::Mutex<FastMap<u128, Arc<[Sexp]>>>> = std::sync::LazyLock::new(Default::default);
+const PARSED_MOST: usize = 1 << 13;
+
+fn parsed(content: u128) -> Option<Arc<[Sexp]>> {
+    PARSED.lock().unwrap_or_else(|e| e.into_inner()).get(&content).cloned()
+}
+
+pub(crate) fn parsed_cached(content: u128) -> Option<Arc<[Sexp]>> {
+    parsed(content)
+}
+
+fn keep_parsed(content: u128, forms: &Arc<[Sexp]>) {
+    let mut all = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() >= PARSED_MOST {
+        all.clear();
+    }
+    all.insert(content, forms.clone());
+}
+
+/// The source at `path` read and parsed ahead of a load that will (`profile::prefetch`):
+/// the load reads it again, and finds what its bytes parse to.
+pub(crate) fn parse_ahead(path: &Path) {
+    let Ok(src) = std::fs::read_to_string(path) else { return };
+    let content = Doc::content_key(src.as_bytes());
+    if parsed(content).is_none()
+        && let Ok(forms) = parse(&src)
+    {
+        keep_parsed(content, &forms.into());
+    }
+}
+
 fn top_names(forms: &[Sexp], registry: &Registry) -> HashSet<String> {
     const DEFINING: &[&str] = &["def", "fn", "param", "members", "body", "assembly", "require"];
     let mut all = HashSet::new();
@@ -17,218 +56,30 @@ fn top_names(forms: &[Sexp], registry: &Registry) -> HashSet<String> {
     all
 }
 
-thread_local! {
-    static GIVEN: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub fn import_dirs() -> Vec<std::path::PathBuf> {
-    let dirs = std::env::var_os("INK_PATH").unwrap_or_default();
-    let ink_path = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or(d));
-    GIVEN.with_borrow(|given| given.iter().cloned().chain(ink_path).collect())
-}
-
-struct ImportDirs(Vec<PathBuf>);
-
-impl ImportDirs {
-    fn set(dirs: &[PathBuf]) -> Self {
-        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
-        Self(GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs)))
-    }
-}
-
-impl Drop for ImportDirs {
-    fn drop(&mut self) {
-        GIVEN.with_borrow_mut(|g| *g = std::mem::take(&mut self.0));
-    }
-}
-
-pub(super) fn canonical(path: &Path) -> std::path::PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        let dir = path.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d });
-        dir.and_then(|d| d.canonicalize().ok()).zip(path.file_name()).map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n))
+/// Remember even invalid bytes. A repair may already be on disk by the
+/// time the viewer starts watching a failed file.
+fn read_text(path: &Path, reads: &mut Vec<(PathBuf, Option<u128>)>) -> std::io::Result<String> {
+    let bytes = std::fs::read(path).inspect_err(|_| reads.push((path.to_path_buf(), None)))?;
+    String::from_utf8(bytes).map_err(|e| {
+        reads.push((path.to_path_buf(), Some(Doc::content_key(e.as_bytes()))));
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error())
     })
 }
 
-pub fn import_path(base: &Path, p: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
-    let there = |f: &Path| f.exists() || !matches!(family::member_of(f), Ok(None));
-    let beside = base.join(p);
-    if there(&beside) || Path::new(p).is_absolute() {
-        return (beside, vec![]);
-    }
-    let mut tried = vec![beside.clone()];
-    for f in import_dirs().into_iter().map(|d| d.join(p)) {
-        if there(&f) {
-            return (f, tried);
-        }
-        tried.push(f);
-    }
-    tried.remove(0);
-    (beside, tried)
-}
-
-fn source_name(path: &Path) -> String {
-    for d in import_dirs() {
-        if let Ok(rel) = path.strip_prefix(&d)
-            && !rel.as_os_str().is_empty()
-        {
-            return format!("imp:{}", rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
-        }
-    }
-    format!("raw:{}", path.display())
-}
-
-pub fn shown(path: &Path) -> String {
-    // Canonicalize only the parent: a file symlink stays in its directory and a virtual family member (`POL-1997.ink`) resolves.
-    let real = path
-        .file_name()
-        .and_then(|name| {
-            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            dir.canonicalize().ok().map(|d| d.join(name))
-        })
-        .unwrap_or_else(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-    match import_dirs().iter().find_map(|d| real.strip_prefix(d).ok().filter(|r| !r.as_os_str().is_empty())) {
-        // Backslashes start escapes in a model.
-        Some(r) => r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
-        None => path.display().to_string(),
-    }
-}
-
-pub(super) fn not_read(path: &Path, e: &std::io::Error) -> String {
-    let index = path.with_file_name(family::INDEX);
-    match family::in_dir(path.parent().unwrap_or(Path::new(""))) {
-        Ok(Some(_)) if e.kind() == std::io::ErrorKind::NotFound && path.extension().is_some_and(|x| x == "ink") => {
-            format!("cannot read {}: no such file, and {} names no member {}", shown(path), shown(&index), path.file_stem().unwrap_or_default().to_string_lossy())
-        }
-        _ => format!("cannot read {}: {e}", shown(path)),
-    }
-}
-
-pub(super) fn index_read(index: &Path) -> (std::path::PathBuf, Option<u128>) {
-    (index.to_path_buf(), std::fs::read(index).ok().map(|b| Doc::content_key(&b)))
-}
-
-pub(super) fn sibling(path: &Path, written: &str) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let mut names: Vec<String> = std::fs::read_dir(path.parent()?).ok()?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-    if let Ok(Some((fams, _))) = family::in_dir(path.parent()?) {
-        names.extend(fams.names().map(|n| format!("{n}.ink")));
-    }
-    let found = near(name, names.iter().map(String::as_str)).into_iter().next()?;
-    let dir = written.rsplit_once('/').map_or("", |(d, _)| d);
-    Some(format!("did you mean \"{dir}{}{found}\"?", if dir.is_empty() { "" } else { "/" }))
-}
-
 impl Doc {
-    fn empty(registry: &'static Registry) -> Doc {
-        Doc {
-            solved: HashMap::new(),
-            registry,
-            g: Graph::new(),
-            params_of: Default::default(),
-            params: Vec::new(),
-            texts: Vec::new(),
-            refused: Vec::new(),
-            fonts: Default::default(),
-            cases: Vec::new(),
-            defs: Vec::new(),
-            fns: HashMap::new(),
-            bodies: Vec::new(),
-            assemblies: Vec::new(),
-            arg_defs: HashMap::new(),
-            built: HashMap::new(),
-            args: Env::new(),
-            asserts: Vec::new(),
-            requires: Vec::new(),
-            claim_declarations: HashMap::new(),
-            ext: Vec::new(),
-            solves: Vec::new(),
-            published: Vec::new(),
-            wanted: HashSet::new(),
-            provided: Default::default(),
-            follow: Default::default(),
-            t_span: None,
-            placed: HashMap::new(),
-            placed_labels: HashMap::new(),
-            imported: HashMap::new(),
-            set_at: HashMap::new(),
-            parsed: HashMap::new(),
-            std_imported: false,
-            json: HashMap::new(),
-            json_by_loc: HashMap::new(),
-            sources_read: Vec::new(),
-            files_read: Vec::new(),
-            load_warnings: Vec::new(),
-            dropped_limits: HashMap::new(),
-            param_said: HashMap::new(),
-            param_requirements: HashMap::new(),
-            checks: Vec::new(),
-            checks_seen: HashSet::new(),
-            calls: Vec::new(),
-            solved_params: HashSet::new(),
-            found_from: Vec::new(),
-            ranged: Vec::new(),
-            allowances: Vec::new(),
-            allowance_next: HashMap::new(),
-            typical_seen: std::cell::Cell::new((0, false)),
-            value_bounds: HashMap::new(),
-            param_exact: HashMap::new(),
-            held: HashMap::new(),
-            rated: Vec::new(),
-            unsolved: None,
-            unsolved_t: Vec::new(),
-            conditions: Vec::new(),
-            magnitudes: Vec::new(),
-            claim_materials: false,
-            bound: None,
-            placed_fields: HashMap::new(),
-            warped: Vec::new(),
-            warps: HashMap::new(),
-            xyz_read: HashMap::new(),
-            integrand_of: None,
-            file: Rc::from(""),
-            scope: Scope::STD,
-            files: vec![SourceFile::new(Rc::from("std"), "std".into(), None, ".".into())],
-            running: Vec::new(),
-            origin: HashMap::new(),
-            depth: 0,
-            inputs: Vec::new(),
-            import_depth: 0,
-            overrides: Vec::new(),
-            baked: Default::default(),
-            materialized: Default::default(),
-            covered: Vec::new(),
-            load_t: Vec::new(),
-            undefined_at_load: Default::default(),
-            shape_of: HashMap::new(),
-            form_at: String::new(),
-            wild_written: None,
-            form_name: String::new(),
-            building: None,
-            local_assembly: None,
-            own_frame: false,
-            source: None,
-            coordinates_of: None,
-            states: false,
-            state_t: None,
-            coords: Vec::new(),
-            coordinate_params: Vec::new(),
-            member: None,
-        }
-    }
-
     pub fn load_file_in(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> R<Doc> {
         Self::load_file_reads(registry, path, overrides).map_err(|(e, _)| e)
     }
 
-    pub fn load_file_reads(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> Result<Doc, (InkError, Vec<(std::path::PathBuf, Option<u128>)>)> {
+    pub fn load_file_reads(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         Self::read_file(registry, path, overrides, false, &[])
     }
 
-    pub fn load_file_importing(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], dirs: &[std::path::PathBuf]) -> R<Doc> {
+    pub fn load_file_importing(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], dirs: &[PathBuf]) -> R<Doc> {
         Self::read_file(registry, path, overrides, false, dirs).map_err(|(e, _)| e)
     }
 
-    pub fn given_import_dirs(&self) -> &[std::path::PathBuf] {
+    pub fn given_import_dirs(&self) -> &[PathBuf] {
         self.source.as_ref().map_or(&[], |o| &o.import_dirs)
     }
 
@@ -237,48 +88,149 @@ impl Doc {
         path: &Path,
         overrides: &[(String, Given)],
         claim_materials: bool,
-        dirs: &[std::path::PathBuf],
-    ) -> Result<Doc, (InkError, Vec<(std::path::PathBuf, Option<u128>)>)> {
+        dirs: &[PathBuf],
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::read_mode(registry, path, overrides, claim_materials, dirs, false)
+    }
+
+    /// A drawing only. No command or package querying claims may use this document.
+    /// If a deferred default turns out to be referenced, use the ordinary evaluator.
+    pub(super) fn needs_full_eval(&self) -> bool {
+        let Some(draw) = &self.drawing else { return false };
+        let need_dynamics =
+            self.ext.iter().any(|e| e.package == "dynamics" && matches!(e.head, "simulate" | "following-error" | "springs" | "command" | "reaction" | "tension" | "rms"));
+        let need_rel = draw.deferred_relate && (draw.relations_asked || need_dynamics);
+        let need_joint = (draw.deferred_joint_clause || draw.deferred_mass || draw.deferred_limits) && need_dynamics;
+        need_rel || need_joint
+    }
+
+    pub fn load_drawing(registry: &'static Registry, path: &Path, dirs: &[PathBuf]) -> R<Doc> {
+        Self::load_drawing_reads(registry, path, dirs, true).map_err(|(e, _)| e)
+    }
+
+    /// Keep the inputs of a failed drawing so a viewer can retry on repair.
+    /// Named targets need the ordinary evaluator, including all defaults.
+    pub fn load_drawing_reads(registry: &'static Registry, path: &Path, dirs: &[PathBuf], default_target: bool) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        let mut drawing_reads = Vec::new();
+        if default_target {
+            match Self::read_mode(registry, path, &[], false, dirs, true) {
+                Ok(doc) if (!doc.drawing.as_ref().is_some_and(|draw| draw.deferred) || doc.assembly("root").is_some() || doc.body("root").is_some()) && !doc.needs_full_eval() => {
+                    return Ok(doc);
+                }
+                Ok(doc) => drawing_reads.extend(doc.files_to_watch().cloned()),
+                Err((_, files)) => drawing_reads = files,
+            }
+        }
+        // The fallback can fail earlier, for example on a claim the drawing skipped.
+        Self::read_file(registry, path, &[], false, dirs).map_err(|(e, mut files)| {
+            files.extend(drawing_reads);
+            (e, files)
+        })
+    }
+
+    fn read_mode(
+        registry: &'static Registry,
+        path: &Path,
+        overrides: &[(String, Given)],
+        claim_materials: bool,
+        dirs: &[PathBuf],
+        drawing: bool,
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let _dirs = ImportDirs::set(dirs);
+        let mut hints = graph::Fingerprint::default();
+        hints.str("load hints").str(&canonical(path).to_string_lossy());
+        dirs.iter().for_each(|d| _ = hints.str(&d.to_string_lossy()));
+        let (hints, polygons) = (hints.value(), Arc::<profile::Solved>::default());
+        let read = profile::prefetch(hints);
         let base = path.parent().unwrap_or(Path::new("."));
-        let index = path.parent().unwrap_or(Path::new("")).join(family::INDEX);
-        let member = family::member_of(path).map_err(|e| (InkError::msg(e), vec![(path.to_path_buf(), None), index_read(&index)]))?;
-        let src = if let Some(m) = &member {
-            std::fs::read_to_string(&m.family).map_err(|e| (InkError::msg(format!("cannot read {}: {e}", shown(&m.family))), vec![(m.family.clone(), None)]))?
-        } else {
-            std::fs::read_to_string(path).map_err(|e| {
-                let error = InkError { hint: sibling(path, &path.display().to_string()), ..InkError::msg(not_read(path, &e)) };
-                (error, vec![(path.to_path_buf(), None), index_read(&index)])
-            })?
+        let mut probes = Vec::new();
+        let member = match family::lookup(path, Some(&mut probes)) {
+            Ok(member) => member,
+            Err(e) => return Err((InkError::msg(e), probes)),
         };
-        let origin = Origin { src, name: shown(path), path: path.to_path_buf(), base: base.to_path_buf(), member, import_dirs: dirs.to_vec(), polygons: Default::default() };
-        Self::load_origin(registry, origin, overrides, None, claim_materials)
+        let source = member.as_ref().map_or(path, |m| m.family.as_path());
+        let src = match read_text(source, &mut probes) {
+            Ok(src) => src,
+            Err(e) => {
+                let error = if member.is_some() {
+                    InkError::msg(format!("cannot read {}: {e}", shown(source)))
+                } else {
+                    InkError { hint: sibling(path, &path.display().to_string()), ..InkError::msg(not_read(path, &e)) }
+                };
+                return Err((error, probes));
+            }
+        };
+        let origin = Origin {
+            src,
+            name: shown(path),
+            path: path.to_path_buf(),
+            base: base.to_path_buf(),
+            member,
+            import_dirs: dirs.to_vec(),
+            polygons: polygons.clone(),
+            from_file: true,
+            drawing,
+        };
+        let mut r = Self::load_origin(registry, origin, overrides, None, claim_materials);
+        let reads: Vec<_> = match &mut r {
+            Ok(d) => {
+                d.lookups.append(&mut probes);
+                d.files_to_watch().cloned().collect()
+            }
+            Err((_, f)) => {
+                f.append(&mut probes);
+                f.clone()
+            }
+        };
+        profile::remember(hints, &read, &polygons, &reads);
+        r
     }
 
     pub(super) fn read(&mut self, name: &str, path: Option<&Path>, bytes: &[u8]) {
         let key = path.map(source_name);
         let label = key.as_deref().unwrap_or(name);
         let mut fp = graph::Fingerprint::default();
-        fp.str(label).word(bytes.len() as u64).raw(bytes);
+        fp.str(label).word(bytes.len() as u64);
+        match path {
+            // Its source key and its content key (`content_key`) in one pass.
+            Some(p) => {
+                let mut content = graph::Fingerprint::default();
+                fp.raw_with(content.word(bytes.len() as u64), bytes);
+                self.files_read.push((p.to_path_buf(), Some(content.value())));
+            }
+            None => _ = fp.raw(bytes),
+        }
         self.sources_read.push(fp.value());
-        self.files_read.extend(path.map(|p| (p.to_path_buf(), Some(Doc::content_key(bytes)))));
     }
 
     pub(crate) fn member_record(&mut self, path: &Path) -> Result<Option<serde_json::Value>, String> {
         if path.extension().is_none_or(|x| x != "json") {
             return Ok(None);
         }
-        let Some(m) = family::member_of(&path.with_extension("ink"))? else { return Ok(None) };
+        let Some(m) = family::lookup(&path.with_extension("ink"), Some(&mut self.lookups))? else { return Ok(None) };
         self.member_read(&m);
         self.files_read.push((path.to_path_buf(), None));
         Ok(Some(m.record))
     }
 
-    pub(super) fn member_read(&mut self, m: &family::Member) {
-        self.files_read.extend([(m.family.with_file_name(format!("{}.ink", m.name)), None), (m.index.clone(), Some(m.content))]);
+    /// A member read: its index, and no file of its name beside it (`family::member_of`).
+    fn member_read(&mut self, m: &family::Member) {
+        let beside = |x: &str| (m.family.with_file_name(format!("{}.{x}", m.name)), None);
+        self.files_read.push(beside("ink"));
+        self.lookups.push(beside("json"));
+        self.read_member_index(&m.index, m.content, &m.name, &m.record);
+    }
+
+    /// A family opened directly uses its first record without looking up a member file.
+    pub(super) fn read_member_index(&mut self, index: &Path, content: u128, name: &str, record: &serde_json::Value) {
+        self.files_read.push((index.to_owned(), Some(content)));
         let mut fp = graph::Fingerprint::default();
-        fp.str(&format!("{}#{}", shown(&m.index), m.name)).str(&m.record.to_string());
+        fp.str(&format!("{}#{name}", source_name(index))).str(&record.to_string());
         self.sources_read.push(fp.value());
+    }
+
+    pub(crate) fn read_text(&mut self, path: &Path) -> std::io::Result<String> {
+        read_text(path, &mut self.files_read)
     }
 
     pub(crate) fn read_again(&mut self, path: &Path) {
@@ -294,8 +246,27 @@ impl Doc {
         graph::Fingerprint::default().word(bytes.len() as u64).raw(bytes).value()
     }
 
-    pub fn files_read(&self) -> &[(std::path::PathBuf, Option<u128>)] {
+    pub fn files_read(&self) -> &[(PathBuf, Option<u128>)] {
         &self.files_read
+    }
+
+    /// A load also depends on catalog lookups that could change which file it reads.
+    pub fn files_to_watch(&self) -> impl Iterator<Item = &(PathBuf, Option<u128>)> {
+        self.files_read.iter().chain(&self.lookups)
+    }
+
+    /// The forms from this revision, if still cached. Never read a newer file off disk.
+    pub fn parsed_forms(&self, path: &Path) -> Option<Arc<[Sexp]>> {
+        let key = self
+            .files_read
+            .iter()
+            .find(|(p, _)| p == path)
+            .or_else(|| {
+                let real = canonical(path);
+                self.files_read.iter().find(|(p, _)| p.file_name() == path.file_name() && canonical(p) == real)
+            })?
+            .1?;
+        self.parsed.get(&key).cloned().or_else(|| parsed(key))
     }
 
     pub fn sources(&self) -> u128 {
@@ -314,6 +285,8 @@ impl Doc {
             member: None,
             import_dirs: Vec::new(),
             polygons: Default::default(),
+            from_file: false,
+            drawing: false,
         };
         Self::load_origin(registry, origin, overrides, None, false).map_err(|(e, _)| e)
     }
@@ -336,29 +309,58 @@ impl Doc {
         overrides: &[(String, Given)],
         coordinates_of: Option<(String, bool)>,
         claim_materials: bool,
-    ) -> Result<Doc, (InkError, Vec<(std::path::PathBuf, Option<u128>)>)> {
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let _dirs = ImportDirs::set(&origin.import_dirs);
         let mut d = Doc::empty(registry);
+        if origin.drawing && coordinates_of.is_none() {
+            d.drawing = Some(drawing::Drawing { par_cache: Some(Arc::new(crate::par_import::ParCache::default())), ..Default::default() });
+        }
         d.claim_materials = claim_materials;
         d.overrides = overrides.to_vec();
-        d.file = Rc::from(origin.name.as_str());
+        d.file = Arc::from(origin.name.as_str());
         (d.coordinates_of, d.states) = coordinates_of.map_or((None, false), |(t, s)| (Some(t), s));
         d.source = Some(origin.clone());
         d.member = origin.member.clone();
-        let mut read = d.run_source_as(&origin.src, &origin.name, Some(&origin.path), &origin.base, None, Vec::new()).map(|_| ());
-        d.parsed.clear();
-        if read.is_ok() && !d.refused.is_empty() {
+        let key = d.warm_key(&origin);
+        let mut read = match key.as_ref().and_then(|k| Doc::finished(k, &origin)) {
+            Some(copy) => {
+                d = copy;
+                Ok(())
+            }
+            None => {
+                d.warm.clone_from(&key);
+                let mut read = d.run_source_as(&origin.src, &origin.name, Some(&origin.path), &origin.base, None, Vec::new()).map(|_| ());
+                d.parsed.clear();
+                d.path_calls = Default::default();
+                if let Some(draw) = &mut d.drawing {
+                    draw.par_cache = None;
+                }
+                if key.is_some() {
+                    d.count_warm();
+                }
+                if read.is_ok() && !d.refused.is_empty() {
+                    return Ok(d);
+                }
+                if read.is_ok()
+                    && let Some((k, _)) = d.overrides.iter().find(|(_, g)| g.case.is_some() && g.text.is_none() && g.value.is_nan())
+                {
+                    read = Err(InkError::msg(crate::claims::cases_not_everywhere(k, "is declared at the params' values but not at this combination")));
+                }
+                if read.is_ok() {
+                    d.rate_joints();
+                    if let Some(key) = key
+                        && !d.needs_full_eval()
+                    {
+                        d.keep_finished(key);
+                    }
+                }
+                read
+            }
+        };
+        d.scope = Scope { file: 1 };
+        if read.is_ok() && d.needs_full_eval() {
             return Ok(d);
         }
-        if read.is_ok()
-            && let Some((k, _)) = d.overrides.iter().find(|(_, g)| g.case.is_some() && g.text.is_none() && g.value.is_nan())
-        {
-            read = Err(InkError::msg(crate::claims::cases_not_everywhere(k, "is declared at the params' values but not at this combination")));
-        }
-        if read.is_ok() {
-            d.rate_joints();
-        }
-        d.scope = Scope { file: 1 };
         if read.is_ok() && d.coordinates_of.is_none() {
             read = registry.packages.iter().try_for_each(|p| {
                 let mut r = Reader::new(&mut d);
@@ -390,6 +392,7 @@ impl Doc {
                 e
             }
         };
+        d.files_read.append(&mut d.lookups);
         Err((failed, d.files_read))
     }
 
@@ -426,11 +429,11 @@ impl Doc {
     pub(super) fn run_source_as(&mut self, src: &str, name: &str, path: Option<&Path>, base: &Path, ns: Option<&str>, given: Vec<ImportValue>) -> R<usize> {
         let member = path.and(self.member.take());
         let id = if let Some(path) = path {
-            let mut f = SourceFile::new(Rc::from(name), canonical(path), ns.map(str::to_string), base.to_path_buf());
+            let mut f = SourceFile::new(Arc::from(name), canonical(path), ns.map(str::to_string), base.to_path_buf());
             f.given = given;
             f.member = member.clone();
             f.stem = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
-            self.files.push(f);
+            self.files.push(Arc::new(f));
             self.files.len() as u32 - 1
         } else {
             0
@@ -439,17 +442,20 @@ impl Doc {
         if let Some(m) = &member {
             self.member_read(m);
         }
-        let saved = std::mem::replace(&mut self.file, Rc::from(name));
+        let saved = std::mem::replace(&mut self.file, Arc::from(name));
         let saved_scope = std::mem::replace(&mut self.scope, Scope { file: id });
         self.running.push(id);
+        let content = path.map(|_| Doc::content_key(src.as_bytes())).unwrap_or_default();
         let forms = if path.is_none() {
             std_forms().clone()
-        } else if let Some(forms) = self.parsed.get(src) {
-            forms.clone()
+        } else if let Some(forms) = self.parsed.get(&content).cloned().or_else(|| parsed(content)) {
+            self.parsed.entry(content).or_insert_with(|| forms.clone());
+            forms
         } else {
-            let forms: std::sync::Arc<[Sexp]> =
+            let forms: Arc<[Sexp]> =
                 parse(src).map_err(|e| InkError { message: e.msg, file: name.to_string(), line: e.line, col: e.col, hint: None, called_from: Vec::new(), open: None })?.into();
-            self.parsed.insert(src.to_owned(), forms.clone());
+            self.parsed.insert(content, forms.clone());
+            keep_parsed(content, &forms);
             forms
         };
         let ahead = forms
@@ -459,9 +465,16 @@ impl Doc {
                 _ => None,
             })
             .collect();
-        self.files[id as usize].ahead = ahead;
-        self.files[id as usize].declared = top_names(&forms, self.registry);
-        let r = self.run_forms(&forms, base);
+        let declared = top_names(&forms, self.registry);
+        let f = self.file_mut(id);
+        (f.ahead, f.declared) = (ahead, declared);
+        let r = if self.warm.is_some() {
+            self.run_root(&forms, base, src)
+        } else if self.drawing.is_some() && id > 1 && ns.is_some() {
+            self.draw_import(&forms, base, content)
+        } else {
+            self.run_forms(&forms, base)
+        };
 
         self.file = saved;
         self.scope = saved_scope;
@@ -469,11 +482,22 @@ impl Doc {
         r.map(|_| id as usize)
     }
 
-    fn run_forms(&mut self, forms: &[Sexp], base: &Path) -> R<()> {
-        for f in forms {
+    pub(super) fn run_forms(&mut self, forms: &[Sexp], base: &Path) -> R<()> {
+        let mut idx = 0;
+        while idx < forms.len() {
             if !self.refused.is_empty() {
                 return Ok(());
             }
+            if self.drawing.is_some()
+                && self.overrides.is_empty()
+                && self.coordinates_of.is_none()
+                && let Some(consumed) = self.par_import_run(&forms[idx..], base)?
+            {
+                idx += consumed;
+                continue;
+            }
+            let f = &forms[idx];
+            idx += 1;
             if let Some((outer, var, list, body)) = author::for_parts(f) {
                 let (var, values) = self.at_form(f, |d| d.for_values_in(var, list, &mut d.arg_env()))?;
                 for (val, text) in values {
@@ -482,12 +506,17 @@ impl Doc {
                 }
                 continue;
             }
+            if author::is_let(f) {
+                let made = self.at_form(f, |d| d.let_made(f, &mut d.arg_env()))?;
+                self.run_forms(&made, base)?;
+                continue;
+            }
             self.at_form(f, |d| d.top(f, base))?;
         }
         Ok(())
     }
 
-    fn at_form<T>(&mut self, f: &Sexp, run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub(super) fn at_form<T>(&mut self, f: &Sexp, run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let head: Vec<String> = f.list().unwrap_or_default().iter().take(2).filter_map(|x| x.sym().map(str::to_string)).collect();
         self.form_at = format!("{}:{} ({} ...)", self.file, f.line, head.join(" "));
         self.form_name = head.last().cloned().unwrap_or_default();
@@ -500,6 +529,9 @@ impl Doc {
     }
 
     pub(super) fn load_eval(&self, f: NodeId) -> f64 {
+        if let Some(value) = self.g.as_const(f) {
+            return value;
+        }
         let (tape, ctx) = (Tape::new(&self.g, f), self.load_ctx_for(&[f]));
         let cases = ink_core::eval::undefined_cases(&tape, &ctx, &[[0.0; 3]]);
         self.undefined_at_load.borrow_mut().extend(cases.iter().map(|u| u.what));

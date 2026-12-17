@@ -36,9 +36,8 @@ fn field() -> (Graph, Tape) {
     (g, tape)
 }
 
-fn points() -> Vec<V3> {
-    let v = [-1.0, -0.0, 0.0, 0.5, 1.0, 2.0];
-    let mut pts = Vec::new();
+fn grid<const N: usize>(v: [f64; N]) -> Vec<V3> {
+    let mut pts = Vec::with_capacity(N.pow(3));
     for a in v {
         for b in v {
             for c in v {
@@ -46,6 +45,11 @@ fn points() -> Vec<V3> {
             }
         }
     }
+    pts
+}
+
+fn points() -> Vec<V3> {
+    let mut pts = grid([-1.0, -0.0, 0.0, 0.5, 1.0, 2.0]);
     pts.extend([[1.0, 0.0, 1.0]; 3]);
     pts
 }
@@ -174,51 +178,199 @@ fn batched_undefined_cases_are_each_points_own() {
     assert!(kinds.contains(&("ln of a negative", Some("else".to_string()))), "{kinds:?}");
 }
 
+const OPERANDS: [f64; 11] = [f64::NEG_INFINITY, -1.5, -1.0, -0.0, 0.0, 0.3, 1.0, 2.0, 1e300, f64::INFINITY, f64::NAN];
+
+fn operation(op: impl Fn(&mut Graph, u32, u32) -> u32) -> Tape {
+    let mut g = Graph::new();
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let xy = g.mul(x, y);
+    let e1 = g.sub(xy, z);
+    let e2 = g.add(y, z);
+    let e3 = g.mul(z, x);
+    let in_place = op(&mut g, e1, e2);
+    let apart = op(&mut g, e2, e3);
+    let apart = g.mul(apart, e2);
+    let f = g.add(in_place, apart);
+    let f = g.add(f, e3);
+    Tape::new(&g, f)
+}
+
 #[test]
 fn every_operations_batched_gradient_is_each_points_own() {
-    let v = [f64::NEG_INFINITY, -1.5, -1.0, -0.0, 0.0, 0.3, 1.0, 2.0, 1e300, f64::INFINITY, f64::NAN];
-    let mut pts = Vec::new();
-    for a in v {
-        for b in v {
-            for c in v {
-                pts.push([a, b, c]);
-            }
-        }
-    }
+    let pts = grid(OPERANDS);
     assert!(pts.len() > L && !pts.len().is_multiple_of(L));
     let ctx = Ctx::new(0.0, vec![]);
     let sizes = [1, 3, 8, 13, 16, 31, 32, 50, L, pts.len()];
     let check = |name: String, tape: &Tape| assert_grads_match_dual(tape, &ctx, &pts, &sizes, &name);
-    let fields = |g: &mut Graph, op: &dyn Fn(&mut Graph, u32, u32) -> u32| {
-        let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
-        let xy = g.mul(x, y);
-        let e1 = g.sub(xy, z);
-        let e2 = g.add(y, z);
-        let e3 = g.mul(z, x);
-        let in_place = op(g, e1, e2);
-        let apart = op(g, e2, e3);
-        let apart = g.mul(apart, e2);
-        let f = g.add(in_place, apart);
-        g.add(f, e3)
-    };
     for op in UnOp::ALL {
-        let mut g = Graph::new();
-        let f = fields(&mut g, &|g, a, _| g.un(op, a));
-        let tape = Tape::new(&g, f);
+        let tape = operation(|g, a, _| g.un(op, a));
         assert!(tape.code.iter().any(|i| matches!(i.op, Op::Un(o) if o == op) && i.out == i.a), "{op:?} in place");
         check(format!("{op:?}"), &tape);
     }
     for op in BinOp::ALL {
-        let mut g = Graph::new();
-        let f = fields(&mut g, &|g, a, b| g.bin(op, a, b));
-        check(format!("{op:?}"), &Tape::new(&g, f));
-        let mut g = Graph::new();
-        let f = fields(&mut g, &|g, a, _| g.bin(op, a, a));
-        check(format!("{op:?} of one operand"), &Tape::new(&g, f));
+        check(format!("{op:?}"), &operation(|g, a, b| g.bin(op, a, b)));
+        check(format!("{op:?} of one operand"), &operation(|g, a, _| g.bin(op, a, a)));
     }
+    check("select".into(), &operation(|g, a, b| g.select(a, b, a)));
+}
+
+/// Every operation's values in every lane width, at every fill of one: a library
+/// call skips the lanes that pad a batch, and the rest of the arithmetic does not.
+#[test]
+fn every_operations_batched_value_is_each_points_own() {
+    use super::point::CALLED;
+    let pts = grid(OPERANDS);
+    let ctx = Ctx::new(0.0, vec![]);
+    // `calls`: the tape's instructions that call the library, each once a point.
+    let check = |name: String, tape: &Tape, calls: usize| {
+        let expected: Vec<_> = pts.iter().map(|&p| values(tape, &ctx, p).last().unwrap().to_bits()).collect();
+        for n in [1, 3, 8, 9, 13, 16, 17, 31, 32, 33, 50, L, L + 1, pts.len()] {
+            let mut got = Vec::new();
+            CALLED.set(0);
+            eval_points(tape, &ctx, &pts[..n], &mut got);
+            assert_eq!(CALLED.get(), calls * n, "{name}: {n} points");
+            assert_eq!(got.len(), n);
+            for (i, v) in got.iter().enumerate() {
+                let p = pts[i];
+                assert_eq!(v.to_bits(), expected[i], "{name} at {p:?} in {n}");
+            }
+        }
+    };
+    for op in UnOp::ALL {
+        let tape = operation(|g, a, _| g.un(op, a));
+        assert!(tape.code.iter().any(|i| matches!(i.op, Op::Un(o) if o == op) && i.out == i.a), "{op:?} in place");
+        let library = matches!(op, UnOp::Exp | UnOp::Ln | UnOp::Sin | UnOp::Cos | UnOp::Tan);
+        check(format!("{op:?}"), &tape, if library { 2 } else { 0 });
+    }
+    for op in BinOp::ALL {
+        let library = matches!(op, BinOp::Atan2 | BinOp::Pow | BinOp::Emax);
+        let of = |tape: &Tape| tape.ssa.iter().filter(|i| matches!(i.op, Op::Bin(o) if o == op)).count();
+        let tape = operation(|g, a, b| g.bin(op, a, b));
+        check(format!("{op:?}"), &tape, if library { of(&tape) } else { 0 });
+        let tape = operation(|g, a, _| g.bin(op, a, a));
+        check(format!("{op:?} of one operand"), &tape, if library { of(&tape) } else { 0 });
+    }
+}
+
+/// A gyroid's term and a turn: sines and cosines of shared operands, in either
+/// order, one of them alone, and one whose operand's slot the first reuses.
+fn waves() -> Tape {
     let mut g = Graph::new();
-    let f = fields(&mut g, &|g, a, b| g.select(a, b, a));
-    check("select".into(), &Tape::new(&g, f));
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let k = g.constant(0.75);
+    let (u, v) = (g.mul(k, x), g.mul(y, z));
+    let (su, cv) = (g.un(UnOp::Sin, u), g.un(UnOp::Cos, v));
+    let (cu, sv) = (g.un(UnOp::Cos, u), g.un(UnOp::Sin, v));
+    let alone = g.un(UnOp::Sin, z);
+    let (a, b) = (g.mul(su, cv), g.mul(sv, cu));
+    let f = g.add(a, b);
+    let turned = g.mul(x, cu);
+    let f = g.add(f, turned);
+    let f = g.add(f, alone);
+    let w = g.sub(f, y);
+    let (sw, cw) = (g.un(UnOp::Sin, w), g.un(UnOp::Cos, w));
+    let f = g.mul(sw, cw);
+    Tape::new(&g, f)
+}
+
+#[test]
+fn a_sine_and_cosine_of_one_operand_call_the_library_once_between_them() {
+    use super::point::CALLED;
+    let tape = waves();
+    let trig = |op: UnOp| tape.ssa.iter().filter(|i| matches!(i.op, Op::Un(o) if o == op)).count();
+    assert_eq!((trig(UnOp::Sin), trig(UnOp::Cos)), (4, 3));
+    let pts = grid([f64::NEG_INFINITY, -1.5, -0.0, 0.0, 0.3, 1.0, 2.0, 1e300, f64::INFINITY, f64::NAN]);
+    let ctx = Ctx::new(0.0, vec![]);
+    assert!(pts.len() > L && !pts.len().is_multiple_of(L));
+    assert_grads_match_dual(&tape, &ctx, &pts, &[1, 3, 8, 13, 16, 31, 32, 50, L, pts.len()], "waves");
+    // Four operands (k x, y z, z, w), each one's sine and cosine once a point: not
+    // the seven instructions' two each, and not the lanes that pad 13 points to 16.
+    for n in [1, 13, L, L + 5] {
+        CALLED.set(0);
+        eval_grads(&tape, &ctx, &pts[..n]);
+        assert_eq!(CALLED.get(), 4 * n, "{n} points");
+        CALLED.set(0);
+        let mut got = Vec::new();
+        eval_points(&tape, &ctx, &pts[..n], &mut got);
+        assert_eq!(CALLED.get(), 7 * n, "{n} points' values");
+    }
+    // Each sine and cosine read on its own is its own cone's.
+    let at: Vec<usize> = (0..tape.len()).filter(|&i| matches!(tape.ssa[i].op, Op::Un(UnOp::Sin | UnOp::Cos))).collect();
+    let rows = super::eval_grads_at(&tape, &ctx, &pts, &at);
+    for (row, &i) in rows.iter().zip(&at) {
+        let cone = tape.cone(i);
+        for (p, g) in pts.iter().zip(row) {
+            let d = eval_dual(&cone, &ctx, *p);
+            assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "instruction {i} at {p:?}");
+        }
+    }
+}
+
+/// A sine and a cosine of one operand under a max: with a side picked, the other's
+/// is dead and the live one calls the library for itself.
+#[test]
+fn a_picked_sides_sine_or_cosine_is_its_simplified_tapes() {
+    use super::point::CALLED;
+    use crate::tape::{BOTH, FIRST, SECOND};
+    let mut g = Graph::new();
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let u = g.mul(x, y);
+    let (su, cu) = (g.un(UnOp::Sin, u), g.un(UnOp::Cos, u));
+    let lifted = g.add(cu, z);
+    let m = g.max(su, lifted);
+    let f = g.mul(m, y);
+    let tape = Tape::new(&g, f);
+    let at = tape.ssa.iter().position(|i| matches!(i.op, Op::Bin(BinOp::Max))).unwrap();
+    let pts: Vec<V3> = (0..L + 13).map(|k| [0.37 * k as f64 - 9.0, 1.5 - 0.11 * k as f64, 0.25 * (k % 7) as f64 - 0.5]).collect();
+    let ctx = Ctx::new(0.0, vec![]);
+    for (pick, calls) in [(BOTH, 1), (FIRST, 1), (SECOND, 1)] {
+        let mut choices = vec![BOTH; tape.len()];
+        choices[at] = pick;
+        let (live, simple) = (tape.live(&choices), tape.simplify(&choices));
+        for n in [1, 13, L, pts.len()] {
+            let mut got = Vec::new();
+            CALLED.set(0);
+            super::eval_grads_at_live_in(&tape, &ctx, &pts[..n], &[tape.len() - 1], Some((&choices, &live)), &mut got);
+            assert_eq!(CALLED.get(), calls * n, "{pick}: {n} points");
+            for (p, g) in pts[..n].iter().zip(&got) {
+                let d = eval_dual(&simple, &ctx, *p);
+                assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "{pick} at {p:?} in {n}");
+            }
+        }
+    }
+}
+
+/// More operands than are kept: the ones past the last kept call the library each
+/// time, and every value is still its own.
+#[test]
+fn sines_and_cosines_of_more_operands_than_are_kept_are_each_their_own() {
+    use super::point::CALLED;
+    const OPERANDS: usize = 20;
+    let mut g = Graph::new();
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let mut f = g.mul(y, z);
+    let mut sines = Vec::new();
+    for k in 0..OPERANDS {
+        let c = g.constant(0.3 + 0.17 * k as f64);
+        let u = g.mul(c, x);
+        sines.push((g.un(UnOp::Sin, u), u));
+        f = g.add(f, sines[k].0);
+    }
+    for &(s, u) in &sines {
+        let c = g.un(UnOp::Cos, u);
+        let t = g.mul(s, c);
+        f = g.add(f, t);
+    }
+    let tape = Tape::new(&g, f);
+    let pts: Vec<V3> = (0..L + 13).map(|k| [0.37 * k as f64 - 9.0, 1.5 - 0.11 * k as f64, 0.25 * (k % 7) as f64 - 0.5]).collect();
+    let ctx = Ctx::new(0.0, vec![]);
+    assert_grads_match_dual(&tape, &ctx, &pts, &[1, 13, L, pts.len()], "many waves");
+    let kept = 16;
+    for n in [1, 13, pts.len()] {
+        CALLED.set(0);
+        eval_grads(&tape, &ctx, &pts[..n]);
+        assert_eq!(CALLED.get(), (kept + 2 * (OPERANDS - kept)) * n, "{n} points");
+    }
 }
 
 fn cornered() -> (Tape, Tape) {
@@ -278,8 +430,10 @@ fn batched_corner_checks_are_each_points_own() {
         }
     }
     assert!(filled > 20 && not > 5, "{filled} filled, {not} not");
+    // Every lane width, full and part full: a filled corner's points are checked
+    // each for itself, the points that pad a batch not at all.
     for tape in [reach, field] {
-        for n in [1, 5, 8, 9, 17, L, pts.len()] {
+        for n in [1, 5, 8, 9, 13, 16, 17, 31, 32, 33, L, pts.len()] {
             let mut got = Vec::new();
             eval_points(&tape, &ctx, &pts[..n], &mut got);
             let grads = eval_grads(&tape, &ctx, &pts[..n]);

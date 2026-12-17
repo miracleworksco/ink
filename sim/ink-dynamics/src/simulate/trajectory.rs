@@ -40,7 +40,9 @@ pub(super) fn quintic(start: [f64; 3], end: [f64; 3], displacement: f64, h: f64)
     m
 }
 
-fn crossings(c: &[f64]) -> Vec<f64> {
+/// The roots inside (0, 1) of the polynomial of coefficients `c`, in order: each bisected on a stretch between its
+/// slope's own roots, where it rises or falls throughout.
+pub(super) fn crossings(c: &[f64]) -> Vec<f64> {
     let Some(degree) = c.iter().rposition(|&v| v != 0.0) else { return Vec::new() };
     if degree == 0 {
         return Vec::new();
@@ -73,7 +75,7 @@ impl Trajectory {
         (quintic(self.x[j][i], self.x[j + 1][i], self.displacement[j][i], h), h)
     }
 
-    fn derived(m: &[f64; 6], h: f64, d: usize) -> Vec<f64> {
+    pub(super) fn derived(m: &[f64; 6], h: f64, d: usize) -> Vec<f64> {
         (d..6).map(|k| ((k + 1 - d)..=k).map(|f| f as f64).product::<f64>() * m[k] / h.powi(d as i32)).collect()
     }
 
@@ -162,6 +164,15 @@ impl Trajectory {
             }
         }
         band
+    }
+
+    /// Each group of mass sources' part of `mass_band`'s position band.
+    #[cfg(test)]
+    pub(crate) fn mass_parts(&self, i: usize, t: f64) -> Vec<f64> {
+        let j = self.t.partition_point(|&x| x <= t).clamp(1, self.t.len().max(2) - 1) - 1;
+        let h = self.t[j + 1] - self.t[j];
+        let s = (t - self.t[j]) / h;
+        self.mass[j].groups.iter().map(|(w, each)| w * each[i].iter().rev().fold(0.0, |y, c| y * s + c).abs()).collect()
     }
 
     pub fn mass_most(&self, i: usize, until: f64) -> f64 {
@@ -337,7 +348,7 @@ impl Trajectory {
 
 const MASSES: &str = "the bodies' masses, centres and inertias as measured, the motion known to within what their measures' proven bounds \
     move it: each of a body's ten measured moments, alone at the far side of its bounds, moves the motion by its first-order sensitivity, \
-    stepped beside it (the variational equations, by the exponential midpoint rule on its steps), and the band sums their sizes, a claim \
+    stepped beside it (the variational equations, by an exponential rule on its steps), and the band sums their sizes, a claim \
     within it of its bound not settled; first order, no bound: the motion is not linear in them";
 
 #[cfg(test)]

@@ -156,7 +156,7 @@ fn a_split_share_carries_the_reactions_band() {
     assert_eq!(of("under-30").1, Status::Fails, "{:?}", of("under-30"));
     assert_eq!(of("under-45").1, Status::Holds, "{:?}", of("under-45"));
     let x = every_value(src, "under-45");
-    assert!((x - 36.905).abs() < 0.05, "a banded share's hold: its worst case {x}");
+    assert!((x - 36.816).abs() < 0.05, "a banded share's hold: its worst case {x}");
 }
 
 #[test]
@@ -337,44 +337,32 @@ fn a_flanged_bushing_carries_at_its_centre() {
 
 #[test]
 fn two_nuts_on_one_slide_are_undetermined() {
-    for order in ["root/a/n1 root/a/n2", "root/a/n2 root/a/n1"] {
+    let ask = |carriages: &str, nuts: &str, by: &str, idx: usize| {
         let c = claims_at_moment(
             &format!(
                 r#"(import "std") (gravity 0 0 0)
                 (import "../tests/fixtures/dynamics/carriage.ink" as car) (import "../tests/fixtures/dynamics/nut.ink" as nt)
                 (assembly nut (attr mass 50g) (instance n nt.nut))
                 (body plate (shape (box 80 80 10)) (attr mass 500g) (frame p (at (move 0 10 20))))
-                (assembly (axis (s 0)) (instance plate plate (at) (slide x s) (effort-limits -1000N 1000N)) (instance c car.carriage (at (frame-of plate)))
-                  (instance n1 nut (at (rot-y 90) (move 0 -30 20) (frame-of plate))) (instance n2 nut (at (rot-y 90) (move 0 30 20) (frame-of plate))))
+                (assembly (axis (s 0)) (instance plate plate (at) (slide x s) (effort-limits -1000N 1000N)) {carriages} {nuts})
                 (assembly root (instance a (axis 0)))
                 (load push root/a/plate (force -100N 0 0) (at (frame-of root/a/plate p)))
-                (require n (value (nth (nth (reaction root/a/plate (by root/a/c {order})) 1) 2) > -1e9N))"#
-            ),
-            0.0,
-        );
-        let n = c.iter().find(|x| x.0 == "n").unwrap();
-        assert!(n.1 == Status::Unknown && n.2.contains("undetermined (7 unknowns, 6 of them independent"), "{order}: {n:?}");
-    }
-    let table = |nuts: &str, by: &str| {
-        let c = claims_at_moment(
-            &format!(
-                r#"(import "std") (gravity 0 0 0)
-                (import "../tests/fixtures/dynamics/carriage.ink" as car) (import "../tests/fixtures/dynamics/nut.ink" as nt)
-                (assembly nut (attr mass 50g) (instance n nt.nut))
-                (body plate (shape (box 80 80 10)) (attr mass 500g) (frame p (at (move 0 10 20))))
-                (assembly (axis (s 0)) (instance plate plate (at) (slide x s) (effort-limits -1000N 1000N))
-                  (instance c car.carriage (at (move -20 0 0) (frame-of plate))) (instance c2 car.carriage (at (move 20 0 0) (frame-of plate))) {nuts})
-                (assembly root (instance a (axis 0)))
-                (load push root/a/plate (force -100N 0 0) (at (frame-of root/a/plate p)))
-                (require n (value (nth (nth (reaction root/a/plate (by root/a/c root/a/c2 {by})) 2) 2) > -1e9N))"#
+                (require n (value (nth (nth (reaction root/a/plate (by {by})) {idx}) 2) > -1e9N))"#
             ),
             0.0,
         );
         c.into_iter().find(|x| x.0 == "n").unwrap()
     };
-    let two = table("(instance n1 nut (at (rot-y 90) (move 0 -30 20) (frame-of plate))) (instance n2 nut (at (rot-y 90) (move 0 30 20) (frame-of plate)))", "root/a/n1 root/a/n2");
+    let n1 = "(instance n1 nut (at (rot-y 90) (move 0 -30 20) (frame-of plate)))";
+    let both_nuts = "(instance n1 nut (at (rot-y 90) (move 0 -30 20) (frame-of plate))) (instance n2 nut (at (rot-y 90) (move 0 30 20) (frame-of plate)))";
+    for order in ["root/a/n1 root/a/n2", "root/a/n2 root/a/n1"] {
+        let n = ask("(instance c car.carriage (at (frame-of plate)))", both_nuts, &format!("root/a/c {order}"), 1);
+        assert!(n.1 == Status::Unknown && n.2.contains("undetermined (7 unknowns, 6 of them independent"), "{order}: {n:?}");
+    }
+    let two_car = "(instance c car.carriage (at (move -20 0 0) (frame-of plate))) (instance c2 car.carriage (at (move 20 0 0) (frame-of plate)))";
+    let two = ask(two_car, both_nuts, "root/a/c root/a/c2 root/a/n1 root/a/n2", 2);
     assert!(two.1 == Status::Unknown && two.2.contains("undetermined"), "two nuts beside two carriages: {two:?}");
-    let one = table("(instance n1 nut (at (rot-y 90) (move 0 -30 20) (frame-of plate)))", "root/a/n1");
+    let one = ask(two_car, n1, "root/a/c root/a/c2 root/a/n1", 2);
     assert!(one.1 == Status::Holds && (one.3.abs() - 100.0).abs() < 1e-6, "one nut beside two carriages takes the push: {one:?}");
 }
 

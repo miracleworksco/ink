@@ -373,3 +373,99 @@ fn a_shown_answer_is_matched_to_its_digits() {
     assert!(!differs(&shown(r#"{"a": 7}"#), &got, "").is_empty(), "a whole number shown is exact");
     assert_eq!(words(r#"ink eval b.ink --points '[[0, 0, 2]]'   # a comment"#), ["ink", "eval", "b.ink", "--points", "[[0, 0, 2]]"]);
 }
+
+// The public kernel has neither the agent package nor the distribution's plugins.
+// Set INK_DOCS_RUNTIME to a STEP-enabled unified binary to exercise those too.
+#[test]
+fn task_examples() {
+    use std::process::Command;
+    let dir = Scratch::new("task-examples");
+    let runtime = std::env::var_os("INK_DOCS_RUNTIME");
+    let ink = runtime.clone().unwrap_or_else(|| INK.into());
+    let run = |args: &[String]| Command::new(&ink).args(args).env("INK_NO_PLUGINS", "1").current_dir(&dir).output().unwrap();
+    let syntax = dir.ink(["help", "syntax"]).run().stdout;
+    let commands: Vec<_> = syntax.lines().filter(|line| line.starts_with("ink ")).collect();
+    assert_eq!(commands.len(), 14);
+    let std = dir.ink(["help", "std.box"]).run().stdout;
+    assert_eq!(std.matches("(fn box ").count(), 1);
+    assert_eq!(std, dir.ink(["std", "--section", "box"]).run().stdout);
+    let skill = root("../plugins/agent/skills/ink/SKILL.md");
+    if runtime.is_some() || std::path::Path::new(&skill).exists() {
+        let text = std::fs::read_to_string(&skill).unwrap();
+        let examples: Vec<_> = text.split('`').skip(1).step_by(2).filter(|s| s.starts_with("ink ")).collect();
+        assert_eq!(examples, [&commands[..1], &["ink help syntax"], &commands[1..]].concat());
+        // The distribution contract installs tiktoken. A fresh kernel-only
+        // CI worker can bootstrap the same dependency before running examples.
+        let count = Command::new("uv")
+            .arg("run")
+            .args(runtime.is_some().then_some("--offline"))
+            .args(["--with", "tiktoken", "python", "-c", "import sys,tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(open(sys.argv[1]).read())))", &skill])
+            .output()
+            .unwrap();
+        assert!(count.status.success(), "{}", String::from_utf8_lossy(&count.stderr));
+        let tokens: usize = String::from_utf8(count.stdout).unwrap().trim().parse().unwrap();
+        assert!(tokens < 700, "skill has {tokens} o200k tokens");
+    }
+    dir.model(
+        "model.ink",
+        r#"(import "std")
+(t-span 0 2s)
+(body plate (shape (box 20 20 4)) (frame tap (at (move 0 0 2))) (frame axle (at (move 40 0 0))))
+(body screw (shape (move (cylinder-z 2 4) 0 0 2)) (frame seat (at (rot-x 180))))
+(body wheel (shape (cylinder-z 3 4)) (frame output (at (move 2 0 0))))
+(assembly root (instance base plate) (instance bolt screw (frame-of base tap) seat)
+(instance rotor wheel (frame-of base axle) (turn z (* t 90deg/s))))
+(require size (value 1 < 2))"#,
+    );
+    dir.model(
+        "usb.ink",
+        r#"(import "std")
+(body panel (shape (subtract (box 40 20 2) (box 10 8 4))))
+(body usb (shape (box 12 6 10)))
+(assembly root (instance face panel) (instance gauge usb))"#,
+    );
+    dir.model("plate.ink", r#"(import "std") (body plate (shape (box 20 20 4)))"#);
+    dir.model(
+        "access.ink",
+        r#"(import "std")
+(body head (shape (cylinder-z 3.5 4)))
+(body barrier (shape (box 200 20 60)))
+(assembly root (instance bolt head) (instance wall barrier (at (move 0 40 20))))"#,
+    );
+    dir.model(
+        "sheet.ink",
+        r#"(import "std")
+(def blank (sheet (polygon (vec (vec 0 0) (vec 60 0) (vec 60 40) (vec 0 40))) (vec) 2 0.4 (vec (sheet-bend (vec 30 40) (vec 30 0) 90 2))))
+(body bracket (shape (sheet-folded blank)))"#,
+    );
+    dir.model(
+        "load.ink",
+        r#"(import "std")
+(body bar (shape (move (box 20 4 6) 10 0 0)))
+(study press (shape (shape-of bar)) (elastic (E 2000MPa) (nu 0.3))
+(fix wall (- x 2)) (load tip (force 0 0 -5N) (region (- 18 x))) (res 1))"#,
+    );
+    for command in commands {
+        let args = &words(command)[1..];
+        if runtime.is_none() && matches!(args[0].as_str(), "solve" | "verify" | "drawing" | "step" | "bom") {
+            continue;
+        }
+        let result = run(args);
+        let gauge = args[0] == "interfere";
+        assert_eq!(result.status.code(), Some(if gauge { 3 } else { 0 }), "{command}: {} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        let json = || serde_json::from_slice::<Value>(&result.stdout).unwrap();
+        if gauge {
+            assert_eq!(json()["verdict"], "failed");
+        }
+        if args[0] == "inspect" {
+            assert_eq!(json()["verdict"], "passed");
+        }
+        if args[1] == "tool-access" {
+            assert_eq!(json()["passed"], true);
+            let reverse = run(&words(&command.replace("--swing cw", "--swing ccw"))[1..]);
+            let blocked: Value = serde_json::from_slice(&reverse.stdout).unwrap();
+            assert_eq!(blocked["passed"], false, "{blocked}");
+            assert!(blocked.to_string().contains("wall"), "{blocked}");
+        }
+    }
+}

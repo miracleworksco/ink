@@ -137,7 +137,7 @@ ink require bracket.ink
 {"ok": true, "all_yes": true, "all_proven": true,
  "requirements": [{"name": "edge-distance", "verdict": "yes", "accuracy": 0.05,
               "claim": "(clearance (max holes plate) outside edge)", "from": "bracket.ink:21"},
-             {"name": "light", "verdict": "yes", "integral": {"estimate": 36.2}}]}
+             {"name": "light", "verdict": "yes", "value": 36.3, "value_bounds": [31.6, 39.4]}]}
 ```
 
 `edge-distance` is proven. Ink searched all of space and showed that no
@@ -146,11 +146,14 @@ ink never passes a 5.99 mm gap. The 0.05 is how fine the search went, so
 a true gap within about 0.05 of 6 mm would come back `unknown`, never
 wrong.
 
-`light` is proven too. Ink estimates the mass, 36.2 g, and bounds it on
+`light` is proven too. Ink estimates the mass, 36.3 g, and bounds it on
 a grid of boxes, refining them until the bounds lie wholly on one side of
-the limit; the estimate is shown, but only the bounds decide. Where they
-cannot (a limit within the bounds' width of the mass), the answer is not
-settled, whatever the estimate says. By hand: 13,030 mm³ before the
+the limit. What is proven is `value_bounds`: the mass is between 31.6 and
+39.4 g, under the 40 g limit. `value` is only the estimate where the
+search stopped, as coarse as the limit let it stop, so quote a mass from
+`ink mass`, not from here. Where the bounds cannot decide (a limit within
+their width of the mass), the answer is not settled, whatever the
+estimate says. By hand: 13,030 mm³ before the
 fillet, about 330 for it, at 0.0027 g/mm³, is 36.1 g, which agrees.
 
 ### When it fails
@@ -319,7 +322,7 @@ ink interfere swing.ink
 ```
 
 ```json
-{"ok": true, "accuracy": 0.1, "overlapping_pairs": 0, "undecided_pairs": 0,
+{"ok": true, "all_pairs_proven_clear": true, "accuracy": 0.1, "overlapping_pairs": 0, "undecided_pairs": 0,
  "pairs": [{"pair": ["root/b", "root/lever"], "status": "holds", "accuracy": 0.1,
             "motion": {"how": "t ranged", "span": [0, 1]}},
            {"pair": ["root/b", "root/pin"], "status": "holds", "accuracy": 0.1,
@@ -327,8 +330,12 @@ ink interfere swing.ink
            {"pair": ["root/lever", "root/pin"], "status": "holds", "accuracy": 0.1}]}
 ```
 
-Every pair is proven clear through the whole swing. Touching is not
-overlapping, so the pin pressed into the fork passes. Interference lets
+Here `all_pairs_proven_clear` is true over the whole swing. Check
+`verification_scope` for the assembly and time covered, and `loose` for
+floating parts. `interfere` exits 0 and returns `ok: true` whenever it
+answers, even with an overlap. `ink require` exits 0 only when every
+claim is yes. Touching is not overlapping, so the pin
+pressed into the fork passes. Interference lets
 through an overlap no deeper than its accuracy, so a shaft up to 0.4 mm
 over its bore's diameter would pass: a fine fit needs its own claim, as
 `pin-fit` is.
@@ -472,10 +479,11 @@ ink mesh bracket.ink --out bracket.stl
 ```
 
 ```json
-{"ok": true, "objects": [{"target": "bracket", "watertight": true}]}
+{"ok": true, "watertight": true, "objects": [{"target": "bracket", "watertight": true}]}
 ```
 
-`watertight` means a closed mesh, ready for a slicer. `deviation.max` is
+`ok` means the file was written. Check `watertight` for open or pinched
+edges and read the warnings for missing detail before slicing. `deviation.max` is
 how far the mesh strays from the true surface, sampled: a measurement,
 not a bound. The same STL can go to your own simulation tool. GLB carries
 the whole assembly, with the lever moving, to any glTF viewer. DXF is a

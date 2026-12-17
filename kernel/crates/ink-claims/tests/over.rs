@@ -82,3 +82,46 @@ fn a_comparison_says_how_much_room_it_had() {
     let banded = Design { facts: vec![Fact { band: Some((2.5, 3.5)), ..design.facts[0].clone() }], ..design };
     assert_eq!(Claims::new(&banded, &[]).answer(&about("light", "m")).margin, Some(1.5));
 }
+
+/// One moment of a sweep whose facts say when they are, as the motion's tools do (`at t = 0.615384...`).
+struct Timed(&'static [(f64, f64)], usize);
+
+impl Tool for Timed {
+    fn ask(&self, asked: &About, _: &mut Claims) -> Option<Fact> {
+        let (t, torque) = self.0[self.1];
+        (*asked == about("torque", "m")).then(|| Fact {
+            covers: vec![("t".into(), Covers::One)],
+            strength: Some(Strength::Estimated),
+            notes: vec![format!("at t = {t}")],
+            ..Fact::stated(asked.clone(), torque, "N*mm", "the motion")
+        })
+    }
+}
+
+/// Its tightest moment's room was printed bare beside "the 40 values of t" and read as a time: the note
+/// names the moment as t = and the room in its unit.
+#[test]
+fn the_tightest_moment_is_named_by_its_t_and_its_room_by_its_unit() {
+    const MOTION: &[(f64, f64)] = &[(0.0, 10.0), (0.6153846153846154, 22.461), (1.0, -12.0)];
+    let rule = Rule { about: about("ok", "m"), says: Says::Ordered(vec![Term::Size(about("torque", "m")), Term::Number(200.0, "N*mm".into())]), from: "ok".into() };
+    let design = Design { facts: vec![], rules: vec![rule] };
+    let at = |moment: usize| (moment < MOTION.len()).then(|| Box::new(Timed(MOTION, moment)) as Box<dyn Tool>);
+    let (fact, moment) = over(&design, &about("ok", "m"), "t", &[], 0, &at);
+    assert_eq!((fact.held, moment), (Some(Verdict::Yes), 1));
+    let note = fact.notes.iter().find(|n| n.starts_with("shown at ")).expect("a note on where it is shown");
+    assert!(note.starts_with("shown at t = 0.615, the tightest of the 3 values of t read: "), "{note}");
+    assert!(note.contains(" is 177.539 N*mm; "), "{note}");
+
+    // Sub-millisecond times are compared before rounding and keep their full precision instead of rounding to 0 or 0.001.
+    const TINY: &[(f64, f64)] = &[(0.0006, 120.0), (0.0008, 10.0), (1e-13, 150.0)];
+    let at_tiny = |moment: usize| (moment < TINY.len()).then(|| Box::new(Timed(TINY, moment)) as Box<dyn Tool>);
+    let (fact, _) = over(&design, &about("ok", "m"), "t", &[], 0, &at_tiny);
+    let note = fact.notes.iter().find(|n| n.starts_with("shown at ")).expect("a note on where it is shown");
+    assert!(note.starts_with("shown at t = 0.0000000000001, the tightest of the 3 values of t read: "), "{note}");
+
+    const SUB_MS: &[(f64, f64)] = &[(0.0006, 120.0), (0.0008, 10.0)];
+    let at_sub = |moment: usize| (moment < SUB_MS.len()).then(|| Box::new(Timed(SUB_MS, moment)) as Box<dyn Tool>);
+    let (fact, _) = over(&design, &about("ok", "m"), "t", &[], 0, &at_sub);
+    let note = fact.notes.iter().find(|n| n.starts_with("shown at ")).expect("a note on where it is shown");
+    assert!(note.starts_with("shown at t = 0.0006, the tightest of the 2 values of t read: "), "{note}");
+}

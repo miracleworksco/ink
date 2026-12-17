@@ -111,7 +111,7 @@ impl Args {
         self.get(k)
             .map(|s| match (s.parse::<f64>(), q) {
                 (Ok(v), _) => Ok(v),
-                (Err(_), Some(q)) => crate::sexp::number_of(s, q, &format!("--{k}")).map_err(InkError::msg),
+                (Err(_), Some(q)) => option_number(s, q, &format!("--{k}"), s),
                 (Err(_), None) => Err(InkError::msg(format!("--{k} expects a number, got '{s}'"))),
             })
             .transpose()
@@ -139,6 +139,43 @@ impl Args {
     }
 }
 
+/// An option's number, its error naming the option: `--at 5mmm: unknown unit 'mmm' ...`.
+pub fn option_number(s: &str, q: Quantity, flag: &str, given: &str) -> Result<f64, InkError> {
+    crate::sexp::number_of(s, q, flag).map_err(|e| InkError::msg(if e.starts_with(flag) { e } else { format!("{flag} {given}: {e}") }))
+}
+
+/// Refuses a cell size `h` giving more than `limit` cells across `ext` mm, naming the finest it takes.
+pub fn too_fine(flag: &str, h: f64, ext: f64, limit: f64, across: &str) -> Result<(), InkError> {
+    if ext <= limit * h {
+        return Ok(());
+    }
+    let short = |x: f64| match x.is_finite() && (1e-3..1e6).contains(&x) {
+        true => crate::claims::sig(x),
+        false => format!("{x:.2e}").replacen(".00e", "e", 1).replacen("0e", "e", 1),
+    };
+    let min_h = ext / limit;
+    let step = 10f64.powf(min_h.log10().floor() - 2.0);
+    let mut finest = (min_h / step).ceil() * step;
+    if !(ext <= limit * finest) {
+        finest += step;
+    }
+    let formatted = short(finest);
+    let hint_h = match formatted.parse::<f64>() {
+        Ok(v) if v.is_finite() && ext <= limit * v => formatted,
+        _ => {
+            let mut v = min_h;
+            if !(ext <= limit * v) {
+                v = v.next_up();
+            }
+            format!("{v:e}")
+        }
+    };
+    Err(InkError {
+        hint: Some(format!("give {flag} {hint_h} or coarser")),
+        ..InkError::msg(format!("{flag} {} gives {} cells across {across}; the limit is {}", short(h), short(ext / h), short(limit)))
+    })
+}
+
 fn option(w: &str) -> Option<&str> {
     match w {
         "-o" => Some("out"),
@@ -153,10 +190,21 @@ pub fn set_limit(at: f64) {
     DEADLINE.store(at.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Unix seconds: `ink mcp` sets INK_DEADLINE; the CLI sets it from `--timeout`.
+/// The call's limit (Unix seconds as f64 bits; 0: INK_DEADLINE's), for a process that answers one
+/// call after another (`ink mcp`'s worker) and so cannot take it from its environment.
+static CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts a call `ink mcp`'s worker answers: its limit in place of INK_DEADLINE's, and no `--timeout`'s yet.
+pub fn set_call_limit(at: f64) {
+    CALL.store(at.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    DEADLINE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Unix seconds: `ink mcp` sets INK_DEADLINE (its worker, `set_call_limit`); the CLI sets it from `--timeout`.
 pub fn limit() -> Option<f64> {
     let from_flag = f64::from_bits(DEADLINE.load(std::sync::atomic::Ordering::Relaxed));
-    let from_env = std::env::var("INK_DEADLINE").ok().and_then(|v| v.parse::<f64>().ok());
+    let call = f64::from_bits(CALL.load(std::sync::atomic::Ordering::Relaxed));
+    let from_env = if call > 0.0 { Some(call) } else { std::env::var("INK_DEADLINE").ok().and_then(|v| v.parse::<f64>().ok()) };
     match (from_flag > 0.0, from_env) {
         (true, Some(e)) => Some(from_flag.min(e)),
         (true, None) => Some(from_flag),
@@ -183,11 +231,6 @@ pub fn form_named<T: Form>(s: &ModelView, kind: &str, a: &Args, flag: &str) -> R
         Some(_) if e.hint.is_none() => InkError { hint: Some(format!("--{flag} NAME picks one")), ..e },
         _ => e,
     })
-}
-
-/// The reader's grammar (Doc::check_param_name), so a printed name sets it via `--param` unquoted.
-pub fn param_name(name: &str) -> bool {
-    name.split('.').all(param_word)
 }
 
 pub fn param_word(w: &str) -> bool {
@@ -221,6 +264,9 @@ fn param_specs(raw: &str) -> Vec<String> {
 }
 
 pub fn not_a_number(k: &str, v: &str) -> String {
+    if v.matches(':').count() > 1 {
+        return format!("--param {k}={v}: a range is lo:hi, with one ':' (w=38:42)");
+    }
     let num = |v: &str| crate::sexp::number(v.trim()).map(|_| ());
     let e = match v.split_once(':') {
         Some((lo, hi)) => num(lo).and_then(|_| num(hi)).err(),
@@ -234,7 +280,7 @@ pub fn param_args(a: &Args) -> Result<ParamArgs, InkError> {
     let mut p = ParamArgs { values: Vec::new(), ranges: Vec::new(), pinned: Vec::new() };
     let num = |k: &str, v: &str| crate::sexp::number(v.trim()).map_err(|e| InkError::msg(format!("--param {k}: {e}")));
     for spec in a.opts.get("param").into_iter().flatten().flat_map(|s| param_specs(s)) {
-        let (k, v) = spec.split_once('=').ok_or_else(|| InkError::msg(format!("--param expects name=value or name=lo:hi, got '{spec}'")))?;
+        let (k, v) = spec.split_once('=').filter(|(k, _)| !k.trim().is_empty()).ok_or_else(|| InkError::msg(format!("--param expects name=value or name=lo:hi, got '{spec}'")))?;
         let k = k.trim().to_string();
         if p.values.iter().any(|(n, _)| *n == k) {
             return Err(InkError::msg(format!("--param {k} is given twice: give each param one value (name=v), range (name=lo:hi) or pin (name=v:v)")));
@@ -271,6 +317,17 @@ pub fn param_args(a: &Args) -> Result<ParamArgs, InkError> {
         }
     }
     Ok(p)
+}
+
+/// The `--param` values (each repeatable or comma-separated, as [`param_args`] reads them) of a
+/// command that builds the model at one value of each param: a range is refused.
+pub fn one_value_params(cmd: &str, given: Vec<String>) -> Result<Vec<(String, crate::Given)>, InkError> {
+    let a = Args { cmd: cmd.into(), file: None, opts: HashMap::from([("param".to_string(), given)]), extra: Vec::new() };
+    let p = param_args(&a)?;
+    match p.ranges.first() {
+        Some((k, _)) => Err(InkError::msg(format!("--param {k}=lo:hi: '{cmd}' works at one value of each param. Ranges are for require and interfere"))),
+        None => Ok(p.values),
+    }
 }
 
 pub fn nominal(a: &Args) -> Result<bool, InkError> {
@@ -330,7 +387,22 @@ pub fn parse_points(a: &Args) -> Result<Vec<V3>, InkError> {
     if let Some(p) = json_v3(&v) {
         return Ok(vec![p]);
     }
-    v.as_array().and_then(|arr| arr.iter().map(json_v3).collect::<Option<Vec<_>>>()).ok_or_else(|| InkError::msg("--points must be [x,y,z] or [[x,y,z],...]"))
+    let usage = || InkError::msg("--points must be [x,y,z] or [[x,y,z],...]");
+    let arr = v.as_array().ok_or_else(usage)?;
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if arr.iter().any(|x| x.is_array()) {
+        arr.iter()
+            .enumerate()
+            .map(|(i, p)| json_v3(p).ok_or_else(|| InkError { hint: Some(format!("point {i} (from 0) is {p}: each point is [x,y,z], three numbers")), ..usage() }))
+            .collect()
+    } else if arr.len() != 3 {
+        Err(InkError { hint: Some(format!("got {} elements ({v}): each point is [x,y,z], three numbers", arr.len())), ..usage() })
+    } else {
+        let (i, bad) = arr.iter().enumerate().find(|(_, x)| !x.as_f64().is_some_and(f64::is_finite)).unwrap();
+        Err(InkError { hint: Some(format!("coordinate {i} (from 0) is {bad}: each point is [x,y,z], three numbers")), ..usage() })
+    }
 }
 
 /// Exact: rounding could move a bound past what it bounds.

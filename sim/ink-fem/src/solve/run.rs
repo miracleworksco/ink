@@ -1,6 +1,6 @@
-use crate::eigen::{lobpcg, unit_peak};
+use crate::eigen::{lobpcg, spare_of, unit_peak};
 use crate::multigrid::{Multigrid, pcg};
-use crate::numerics::dot;
+use crate::numerics::{dot, expansion_sum, grow_expansion, two_sum, worse_rhs_pair};
 use crate::system::System;
 use crate::{MAX_ITER, MODAL_ITER};
 use ink_core::{V3, v3};
@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use super::SolveError;
 use super::assemble::{Mesh, Model};
+use super::loads::RhsExact;
 use super::rigid::Rigid;
 use super::study::Study;
 
@@ -32,6 +33,7 @@ pub(super) struct Run {
     pub(super) iters: usize,
     pub(super) res: f64,
     pub(super) history: Vec<(f64, f64)>,
+    pub(super) breaks: Vec<f64>,
     pub(super) peak_time: Option<f64>,
     pub(super) peak: Option<(f64, f64, V3)>,
     pub(super) time_levels: Vec<(usize, f64, f64)>,
@@ -39,7 +41,7 @@ pub(super) struct Run {
 
 impl Run {
     pub(super) fn new(ndofs: usize) -> Self {
-        Run { x: vec![0.0; ndofs], iters: 0, res: 0.0, history: Vec::new(), peak_time: None, peak: None, time_levels: Vec::new() }
+        Run { x: vec![0.0; ndofs], iters: 0, res: 0.0, history: Vec::new(), breaks: Vec::new(), peak_time: None, peak: None, time_levels: Vec::new() }
     }
 }
 
@@ -95,8 +97,10 @@ pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid) 
     }
     let rigid_modes = free.len();
     // Hanging dofs are no unknowns, though the coarsest grid's factor holds them at 1.
-    let precond = |r: &[Vec<f64>]| {
-        let mut z = mg.vcycle_each(sys, r);
+    let mut scratch2 = mg.scratch::<2>(sys);
+    let mut scratch1 = mg.scratch::<1>(sys);
+    let mut precond = |r: &[Vec<f64>], spare: &mut Vec<Vec<f64>>| {
+        let mut z = mg.vcycle_each_with(sys, r, spare, &mut scratch2, &mut scratch1);
         if !sys.hang_of.is_empty() {
             z.iter_mut().flatten().enumerate().filter(|(i, _)| hanging(*i % sys.ndofs)).for_each(|(_, v)| *v = 0.0);
         }
@@ -105,16 +109,40 @@ pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid) 
     // Without `rigid`'s rest-holding terms (kept in the preconditioner, which they make SPD): they would
     // stiffen every mode not orthogonal to them in their own weighting.
     let holding = &sys.lowrank[rigid.support_terms..];
-    let stiffness = |v: &[f64]| {
-        let mut o = vec![0.0; v.len()];
-        sys.apply(v, &mut o);
-        for (w, h) in holding {
-            let c = w * dot(h, v);
-            o.par_iter_mut().zip(h).for_each(|(o, h)| *o -= c * h);
+    // Each product written whole over a vector from `spare`.
+    let mut products = |vs: &[Vec<f64>], spare: &mut Vec<Vec<f64>>| -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let mut ks = Vec::with_capacity(vs.len());
+        for chunk in vs.chunks(2) {
+            match chunk {
+                [v0, v1] => {
+                    let (mut o0, mut o1) = (spare_of(spare, sys.ndofs), spare_of(spare, sys.ndofs));
+                    sys.applies([v0.as_slice(), v1.as_slice()], [&mut o0, &mut o1]);
+                    ks.push(o0);
+                    ks.push(o1);
+                }
+                _ => {
+                    let mut o0 = spare_of(spare, sys.ndofs);
+                    sys.apply(&chunk[0], &mut o0);
+                    ks.push(o0);
+                }
+            }
         }
-        o
+        for (v, o) in vs.iter().zip(&mut ks) {
+            for (w, h) in holding {
+                let c = w * dot(h, v);
+                o.par_iter_mut().zip(h).for_each(|(o, h)| *o -= c * h);
+            }
+        }
+        let ms = vs
+            .iter()
+            .map(|v| {
+                let mut o = spare_of(spare, sys.ndofs);
+                o.par_iter_mut().zip(v).zip(&mdiag).for_each(|((o, x), m)| *o = x * m);
+                o
+            })
+            .collect();
+        (ks, ms)
     };
-    let mass = |v: &[f64]| v.par_iter().zip(&mdiag).map(|(x, m)| x * m).collect();
     // Residual in the dual stiffness norm (via the multigrid correction) over the mode's energy, which
     // for a unit-mass Ritz vector is its eigenvalue.
     let error = |lambda: f64, r: &[f64], z: &[f64], _: &[f64]| {
@@ -122,7 +150,7 @@ pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid) 
         if lambda > 0.0 && relative.is_finite() && relative >= 0.0 { relative.sqrt() / 1e-4 } else { f64::INFINITY }
     };
     // Start from mass-proportional body forces: equal nodal forces let near-massless slivers dominate.
-    let (vals, vecs, iters_used, modal_converged) = lobpcg(sys.ndofs, &stiffness, &mass, &precond, (s.modes, s.modes), &error, MODAL_ITER, &free, Some(&mdiag));
+    let (vals, vecs, iters_used, modal_converged) = lobpcg(sys.ndofs, &mut products, &mut precond, (s.modes, s.modes), &error, MODAL_ITER, &free, Some(&mdiag));
     let modal_ok = modal_converged && vals.len() == s.modes;
     // Effective mass fractions along translations x y z, then rotations about the centre of mass.
     let com: V3 = std::array::from_fn(|k| m.iter().zip(final_pos).map(|(m, p)| m * p[k]).sum::<f64>() / total_mass);
@@ -170,7 +198,7 @@ pub(super) fn lift(model: &Model, sys: &System) -> Vec<Option<f64>> {
     let Study { s, ndof, .. } = *model.st;
     let (clamps, clamp_cells) = (&model.holds.clamps, &model.mesh.clamp_cells);
     let (mut num, mut den) = (vec![0.0; sys.ndofs], vec![0.0; sys.ndofs]);
-    for &(cell, k) in clamp_cells.iter().filter(|c| s.fixes[clamps[c.1].fix].film.is_none()) {
+    for &(cell, k) in clamp_cells.iter().filter(|c| s.fixes[clamps[c.1].fix].film.is_none() && clamps[c.1].t.kh.iter().any(|&v| v != 0.0)) {
         let (cl, nodes) = (&clamps[k], sys.cells[cell].nodes);
         for i in 0..8 {
             let row: f64 = cl.t.mass[i * 8..i * 8 + 8].iter().sum();
@@ -183,14 +211,130 @@ pub(super) fn lift(model: &Model, sys: &System) -> Vec<Option<f64>> {
     num.iter().zip(&den).map(|(n, d)| (*d > 0.0).then(|| n / d)).collect()
 }
 
-pub(super) fn solve_static(sys: &System, mg: &Multigrid, f: &[f64], lift: &[Option<f64>], tol: f64, run: &mut Run) {
+pub(super) struct LiftedStats {
+    /// The RHS PCG solves with moved supports lifted, `f - K * lift`, on every row (held rows
+    /// too: PCG solves them), and its source tags: the loads' own, with the supports' tag `1`
+    /// merged only where their lifted term stands above its own rounding (tag `0` on a nonzero
+    /// row: rounding alone); both empty when no support moves.
+    pub(super) rhs: Vec<f64>,
+    pub(super) rhs_source: Vec<u16>,
+    /// Each row's scale of the supports' lifted term, `|f_held| + |K| |lift|`, whose rounding
+    /// rides on that row whatever survives its cancellation; empty when no support moves.
+    pub(super) held_abs: Vec<f64>,
+    pub(super) held_abs_max: [f64; 3],
+    pub(super) lifted_abs_max: [f64; 3],
+    pub(super) lifted_net_max: [f64; 3],
+    pub(super) lifted_dof_abs: f64,
+    pub(super) lifted_dof_net: f64,
+}
+
+pub(super) fn solve_static(
+    sys: &System,
+    mg: &Multigrid,
+    rhs: &Rhs,
+    f_held_abs: &[f64],
+    f_loads_abs: &[f64],
+    mut rhs_exact: RhsExact,
+    lift_opt: &[Option<f64>],
+    tol: f64,
+    run: &mut Run,
+) -> LiftedStats {
+    use ink_core::interval::add_dir;
     let Run { ref mut x, ref mut iters, ref mut res, .. } = *run;
-    let lift: Vec<f64> = lift.iter().map(|v| v.unwrap_or(0.0)).collect();
+    let Rhs { ref f, ref f_held, ref f_loads } = *rhs;
+    let lift: Vec<f64> = lift_opt.iter().map(|v| v.unwrap_or(0.0)).collect();
+    let has_lift = lift.iter().any(|&v| v != 0.0);
     let mut ax = vec![0.0; sys.ndofs];
-    sys.apply(&lift, &mut ax);
-    let b: Vec<f64> = f.iter().zip(&ax).map(|(f, a)| f - a).collect();
-    let precond = |r: &[f64]| mg.vcycle(0, sys, r);
-    let (it, r) = pcg(sys, &[], &precond, &b, x, tol, MAX_ITER);
+    let mut ax_abs = vec![0.0; sys.ndofs];
+    if has_lift {
+        sys.apply(&lift, &mut ax);
+        sys.apply_abs(&lift, &mut ax_abs);
+    }
+    // The loads join the supports' lifted term only once `K * lift` has cancelled its penalty
+    // part: added to `f_held` first, a load far below it rounds away to that term's ulp.
+    let b: Vec<f64> = if has_lift {
+        (0..sys.ndofs)
+            .map(|i| {
+                let (s_hi, s_lo) = two_sum(f_held[i], -ax[i]);
+                let (t_hi, t_lo) = two_sum(s_hi, f_loads[i]);
+                let b = t_hi + (t_lo + s_lo);
+                if b.is_finite() { b } else { f[i] - ax[i] }
+            })
+            .collect()
+    } else {
+        f.to_vec()
+    };
+    let max_nf = |acc: f64, v: f64| if v.is_nan() { f64::INFINITY } else { acc.max(v) };
+    let (mut held_abs_max, mut lifted_abs_max, mut lifted_net_max) = ([0.0_f64; 3], [0.0_f64; 3], [0.0_f64; 3]);
+    let mut lifted_dof_pair = (0.0_f64, 0.0_f64);
+    let mut supported = vec![false; if has_lift { sys.ndofs } else { 0 }];
+    let mut held_abs = Vec::with_capacity(supported.len());
+    let ndof = sys.ndof;
+    for i in 0..sys.ndofs {
+        let d = i % ndof;
+        let a_abs = max_nf(ax_abs[i], ax[i].abs());
+        let h_abs = add_dir(f_held_abs[i], a_abs, true);
+        held_abs_max[d] = max_nf(held_abs_max[d], h_abs);
+        if !has_lift {
+            continue;
+        }
+        held_abs.push(h_abs);
+        let t_abs = add_dir(h_abs, f_loads_abs[i], true);
+        lifted_abs_max[d] = max_nf(lifted_abs_max[d], t_abs);
+        lifted_net_max[d] = max_nf(lifted_net_max[d], b[i].abs());
+        // On every row PCG solves, the supports' lifted term `f_held - K * lift` is one source:
+        // its own rounding is relative to its penalty scale, so like `f_held` in `loads` it
+        // counts only above that rounding. Two or more counted sources can cancel.
+        let (s_hi, s_lo) = two_sum(f_held[i], -ax[i]);
+        let s_abs = if s_hi.is_finite() && s_lo.is_finite() { add_dir(s_hi.abs(), s_lo.abs(), true) } else { f64::INFINITY };
+        let support = !s_abs.is_finite() || s_abs > 1e-12 * h_abs;
+        supported[i] = support;
+        // Beside a load, though, any support term at all is checked, and at its penalty scale:
+        // that term's rounding grows with `h_abs`, not with what survives its cancellation, and
+        // can swamp the load there even where it counts as no source (a 1e12 mm move rounded a
+        // 1 N load's share by 0.0625 N on rows where it cancelled to rounding).
+        let beside = rhs_exact.load_count[i] > 0 && h_abs > 0.0;
+        if !beside && usize::from(support) + usize::from(rhs_exact.load_count[i]) < 2 {
+            continue;
+        }
+        let abs_i = add_dir(h_abs.max(s_abs), rhs_exact.load_abs[i], true);
+        let exact_b = if rhs_exact.exp_idx[i] != u32::MAX {
+            let exp = &mut rhs_exact.exps[rhs_exact.exp_idx[i] as usize];
+            if exp.first().is_some_and(|x| x.is_nan()) || !grow_expansion(exp, -ax[i]) { None } else { expansion_sum(exp) }
+        } else {
+            let mut exp = Vec::with_capacity(2);
+            if grow_expansion(&mut exp, f[i]) && grow_expansion(&mut exp, -ax[i]) { expansion_sum(&mut exp) } else { None }
+        };
+        let bi = b[i];
+        match exact_b {
+            Some(eb) if bi.is_finite() && abs_i.is_finite() => lifted_dof_pair = worse_rhs_pair(lifted_dof_pair, (abs_i, eb.abs().min(bi.abs()))),
+            _ => lifted_dof_pair = (f64::INFINITY, 0.0),
+        }
+    }
+    // The lifted tags start from the loads' own and add the supports' only where their lifted
+    // term survives its rounding: `f_held` alone can stand far above it while `K * lift` cancels it.
+    let (lifted_rhs, lifted_source) = if has_lift {
+        let tags = rhs_exact.load_source.iter().zip(&supported).map(|(&tag, &support)| if support { crate::solution::merge_rhs_source(tag, 1) } else { tag }).collect();
+        (b.clone(), tags)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    drop(rhs_exact);
+    let mut scratch = mg.scratch::<1>(sys);
+    let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch);
+    let (it, r) = pcg(sys, &[], &mut precond, &b, x, tol, MAX_ITER);
     (*iters, *res) = (*iters + it, r);
-    x.iter_mut().zip(&lift).for_each(|(x, l)| *x += l);
+    if has_lift {
+        x.iter_mut().zip(&lift).for_each(|(x, l)| *x += l);
+    }
+    LiftedStats {
+        rhs: lifted_rhs,
+        rhs_source: lifted_source,
+        held_abs,
+        held_abs_max,
+        lifted_abs_max,
+        lifted_net_max,
+        lifted_dof_abs: lifted_dof_pair.0,
+        lifted_dof_net: lifted_dof_pair.1,
+    }
 }

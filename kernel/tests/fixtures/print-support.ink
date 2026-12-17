@@ -38,11 +38,10 @@
 (require nonlinear-roof (empty (overhangs encoded 0 45 1)) (accuracy 0.01))
 
 ; A slender column leans 35 degrees, halfway between two tested directions.
-; Its straight interior support misses the rays. A failure must also rule
-; out that support across the whole section.
+; Its only interior support runs along both pairs of faces at once, where
+; the directions keeping each face level cross.
 (def stick (extrude-z (rect-2d 0.3 0.3) 0 8))
 (def leaning (warp stick (- x (* 0.7 z (cos (deg->rad 22.5)))) (- y (* 0.7 z (sin (deg->rad 22.5)))) z))
-; expect-status: between-directions unknown
 (require between-directions (empty (overhangs leaning 0 45 1)) (accuracy 0.1))
 
 ; Both pieces have a zero-valued face at their shared height. A single
@@ -130,7 +129,7 @@
 ; countersink entered from the bed, mirrored by symmetric-x. Each
 ; surface point's only support runs straight to or from the axis. One
 ; degree steeper (~0.025 mm past the 45-degree cone over 1 mm) fails at
-; 0.01 mm accuracy for the boss; the concave countersink stays unknown.
+; 0.01 mm accuracy for both.
 (fn boss (k) (move (max (extrude-z (circle-2d 6) 0 8) (- (circle-2d 6) (- (* z k) 2))) 3.3 -7.1 0))
 (fn countersunk (k)
   (max (box 40 20 12) (neg (symmetric-x (move (min (extrude-z (circle-2d 3) -1 13) (+ (circle-2d 5) (* z k))) 10 0 0)))))
@@ -139,7 +138,7 @@
 ; expect-status: boss-46 fails
 (require boss-46 (empty (overhangs (boss steeper) 0 45 1)) (accuracy 0.01))
 (require countersunk-45 (empty (overhangs (countersunk 1) 0 45 1)))
-; expect-status: countersunk-46 unknown
+; expect-status: countersunk-46 fails
 (require countersunk-46 (empty (overhangs (countersunk steeper) 0 45 1)) (accuracy 0.01))
 
 ; Countersinks overlapping across the mirror: their crease is flatter than 45 degrees.

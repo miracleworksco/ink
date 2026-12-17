@@ -1,5 +1,5 @@
 use crate::*;
-use ink::claims::{AccuracyBy, AssertResult, ClaimOptions, ResBy};
+use ink::claims::{AccuracyBy, AssertResult, ResBy};
 pub(crate) use ink::lang::answer::{ASK_FINER, Names, check_json, proof_json};
 
 use ink::lang::interfere::{self, Answer, Pair};
@@ -65,216 +65,6 @@ pub(crate) fn unchecked_fields<'a>(out: &mut J, claims: impl Iterator<Item = (&'
     }
 }
 
-pub(crate) struct ClaimsAnswer {
-    pub out: J,
-    pub at_values: (Vec<AssertResult>, Vec<String>),
-    pub at_cases: Vec<(serde_json::Map<String, J>, Vec<AssertResult>, Vec<String>)>,
-    pub cases: Option<CasesAsked>,
-}
-
-pub(crate) fn claims(s: &mut Session, a: &Args, only: &[String], own: bool, row: &dyn Fn(&AssertResult, &[String]) -> J) -> Result<ClaimsAnswer, InkError> {
-    let res = a.cell("res")?;
-    let mut context = json!({});
-    scope_fields(&mut context, s);
-    ink::claims::progress(json!({"answer": context}));
-    let names = param_names(s);
-    let rep = ink::claims::run_asserts_with(s, only, own, ClaimOptions { res, ..Default::default() }, None, |a| Some(row(a, &names)))?;
-    let asserts: Vec<J> = rep.asserts.iter().map(|a| assert_json(a, &names)).collect();
-    let mut out = json!({"requirements": asserts});
-    if let Some(note) = rep.note() {
-        out["note"] = json!(note);
-    }
-    if let Some(k) = rep.imported_not_run {
-        out["scope"] = json!("own");
-        out["imported_not_run"] = json!(k);
-    }
-    extend(&mut out, context);
-    let mut at_each = vec![];
-    let cases = at_cases(s, a, only, own, res, &mut out, &mut at_each)?;
-    Ok(ClaimsAnswer { out, at_values: (rep.asserts, names), at_cases: at_each, cases })
-}
-
-#[allow(clippy::type_complexity)]
-fn at_cases(
-    s: &Session,
-    a: &Args,
-    only: &[String],
-    own: bool,
-    res: Option<f64>,
-    out: &mut J,
-    at_each: &mut Vec<(serde_json::Map<String, J>, Vec<AssertResult>, Vec<String>)>,
-) -> Result<Option<CasesAsked>, InkError> {
-    let rows = out["requirements"].as_array().map_or(0, Vec::len);
-    let done = std::cell::Cell::new(rows);
-    let progress_total = |waiting: usize| ink::claims::progress(json!({"total": done.get() + waiting * rows, "of": "requirements", "kept": true}));
-    let out = std::cell::RefCell::new(out);
-    let begin = |combos: usize| {
-        progress_total(combos);
-        for row in out.borrow_mut()["requirements"].as_array_mut().expect("rows") {
-            row["at_values_result"] = json!({"status": row["status"], "accuracy": row["accuracy"]});
-        }
-    };
-    let asked = each_case(s, a, begin, progress_total, |at, mut v, waiting| {
-        let names = param_names(&v);
-        let rep = ink::claims::run_asserts_with(&mut v, only, own, ClaimOptions { res, ..Default::default() }, Some(&J::Object(at.clone())), |_| None)?;
-        done.set(done.get() + rep.asserts.len());
-        progress_total(waiting);
-        let mut out = out.borrow_mut();
-        let rows = out["requirements"].as_array_mut().expect("rows");
-        for r in &rep.asserts {
-            let mut c = assert_json(r, &names);
-            if !rows.iter().any(|x| x["name"] == r.name.as_str()) {
-                let mut row = c.clone();
-                for k in ["ms", "cached", "held", "near"] {
-                    row.as_object_mut().expect("a row").remove(k);
-                }
-                row["at_values"] = json!(false);
-                rows.push(row);
-            }
-            let row = rows.iter_mut().find(|x| x["name"] == r.name.as_str()).expect("its row");
-            if c["source"] == row["source"] {
-                c.as_object_mut().expect("a row").remove("source");
-            }
-            for k in ["name", "claim", "ms", "cached"] {
-                c.as_object_mut().expect("a row").remove(k);
-            }
-            c["case"] = J::Object(at.clone());
-            let rank = |st: &J| match st.as_str() {
-                Some("fails") => 2,
-                Some("unknown") => 1,
-                _ => 0,
-            };
-            if rank(&c["status"]) > rank(&row["status"]) {
-                row["status"] = c["status"].clone();
-                for k in ["held", "near"] {
-                    row.as_object_mut().expect("a row").remove(k);
-                }
-            }
-            if c["accuracy"].is_null() || row["accuracy"].as_f64().zip(c["accuracy"].as_f64()).is_some_and(|(x, y)| y > x) {
-                row["accuracy"] = c["accuracy"].clone();
-            }
-            row.as_object_mut().expect("a row").entry("cases").or_insert(json!([])).as_array_mut().expect("cases").push(c);
-        }
-        drop(out);
-        at_each.push((at.clone(), rep.asserts, names));
-        Ok(())
-    })?;
-    let Some(cases) = asked else { return Ok(None) };
-    let out = out.into_inner();
-    if !cases.not_loaded.is_empty() {
-        for row in out["requirements"].as_array_mut().expect("rows") {
-            if row["status"] == "holds" {
-                row["status"] = json!("unknown");
-                for k in ["held", "near"] {
-                    row.as_object_mut().expect("a row").remove(k);
-                }
-            }
-            row["accuracy"] = J::Null;
-            let at = row.as_object_mut().expect("a row").entry("cases").or_insert(json!([])).as_array_mut().expect("cases");
-            at.extend(cases.not_loaded.iter().map(|c| json!({"case": c, "status": "unknown", "accuracy": null, "hint": NOT_LOADED})));
-        }
-        out["cases_not_loaded"] = json!(cases.not_loaded);
-    }
-    out["cases"] = json!(cases.asked);
-    if !cases.not_allowed.is_empty() {
-        out["cases_not_allowed"] = json!(cases.not_allowed);
-    }
-    Ok(Some(cases))
-}
-
-pub(crate) struct CasesAsked {
-    pub asked: Vec<J>,
-    pub not_allowed: Vec<J>,
-    pub not_loaded: Vec<J>,
-}
-
-pub(crate) fn each_case(
-    s: &Session,
-    a: &Args,
-    begin: impl FnOnce(usize),
-    skipped: impl Fn(usize),
-    mut at_case: impl FnMut(&serde_json::Map<String, J>, Session, usize) -> Result<(), InkError>,
-) -> Result<Option<CasesAsked>, InkError> {
-    type Combo = std::collections::BTreeMap<String, usize>;
-    let given = ink::lang::command::param_args(a)?;
-    let set = |n: &str| given.values.iter().any(|(k, _)| k == n);
-    let root: Vec<(&str, usize)> = s.doc.cases.iter().filter(|(n, _)| !set(n)).map(|(n, c)| (n.as_str(), c.len())).collect();
-    if root.is_empty() {
-        return Ok(None);
-    }
-    if root.iter().try_fold(1usize, |k, (_, c)| k.checked_mul(c + 1)).is_none_or(|k| k - 1 > ink::claims::MOST_CASES) {
-        return Err(InkError::msg(format!("the params' cases make more than the {} combinations one run asks: declare fewer, or set one with --param", ink::claims::MOST_CASES)));
-    }
-    let mut combos = vec![Combo::new()];
-    for (p, k) in &root {
-        combos = combos
-            .iter()
-            .flat_map(|c| {
-                std::iter::once(c.clone()).chain((0..*k).map(|i| {
-                    let mut c = c.clone();
-                    c.insert(p.to_string(), i);
-                    c
-                }))
-            })
-            .collect();
-    }
-    combos.remove(0);
-    combos.sort_by_key(Combo::len);
-    let shown = |g: &ink::lang::Given| g.text.as_deref().map_or_else(|| n(g.value), |t| json!(t));
-    begin(combos.len());
-    let (mut asked, mut not_allowed): (Vec<J>, Vec<J>) = (Vec::new(), Vec::new());
-    let mut not_loaded: Vec<J> = Vec::new();
-    let by_place = |c: &Combo| J::Object(c.iter().map(|(k, c)| (k.clone(), json!({"case": c + 1}))).collect());
-    let moment = a.moment()?;
-    for (i, combo) in combos.iter().enumerate() {
-        if ink::stop::reached() {
-            not_loaded.push(by_place(combo));
-            continue;
-        }
-        let waiting = combos.len() - i - 1;
-        let changes: Vec<(String, ink::lang::Given)> = combo.iter().map(|(k, c)| (k.clone(), ink::lang::Given::case(*c))).collect();
-        let load = json!({"load": J::Object(combo.iter().map(|(k, c)| (k.clone(), json!({"case": c + 1}))).collect())});
-        ink::claims::progress(json!({"running": load}));
-        let start = std::time::Instant::now();
-        let here = |m: &str| format!("at the cases {}: {m}", load["load"]);
-        let mut v = match s.reload_at(&changes, moment) {
-            Err(_) if ink::stop::reached() => {
-                not_loaded.push(by_place(combo));
-                continue;
-            }
-            r => r.map_err(|e| InkError { message: here(&e.message), ..e })?,
-        };
-        let refused = !v.doc.refused.is_empty();
-        let declares = |p: &str| v.doc.cases.iter().any(|(c, _)| c == p);
-        if let Some((p, _)) = v.doc.cases.iter().find(|(p, _)| !set(p) && !root.iter().any(|(r, _)| r == p)) {
-            return Err(InkError::msg(here(&ink::claims::cases_not_everywhere(p, "is declared at this combination but not at the params' values"))));
-        }
-        if let Some((p, first, at_load)) = v.doc.cases.iter().find_map(|(p, c)| root.iter().find(|(r, k)| r == p && *k != c.len()).map(|(_, k)| (p, *k, c.len()))) {
-            return Err(InkError::msg(here(&ink::claims::cases_count_changes(p, first, at_load))));
-        }
-        if let Some((p, _)) = root.iter().find(|(p, _)| !refused && !declares(p)) {
-            return Err(InkError::msg(here(&ink::claims::cases_not_everywhere(p, "is declared at the params' values but not at this combination"))));
-        }
-        let took: std::collections::BTreeMap<&String, ink::lang::Given> =
-            v.overrides.iter().filter(|(_, g)| g.case.is_some() && (g.text.is_some() || g.value.is_finite())).map(|(k, g)| (k, g.clone())).collect();
-        let at: serde_json::Map<String, J> = combo.iter().map(|(k, c)| (k.clone(), took.get(k).map_or_else(|| json!({"case": c + 1}), shown))).collect();
-        ink::claims::progress(json!({"loaded": load, "values": J::Object(at.clone()), "ms": start.elapsed().as_secs_f64() * 1e3}));
-        if refused {
-            let why: Vec<String> = v.doc.refused.iter().map(|(p, t, r)| r.said(p, t)).collect();
-            not_allowed.push(json!({"case": J::Object(at), "why": why.join("; ")}));
-            skipped(waiting);
-            continue;
-        }
-        asked.push(J::Object(at.clone()));
-        let scoped = ink::lang::command::claim_scope(&v, a).and_then(|scope| v.set_claim_scope(&scope));
-        scoped.map_err(|e| InkError { message: here(&e.message), ..e })?;
-        at_case(&at, v, waiting)?;
-    }
-    Ok(Some(CasesAsked { asked, not_allowed, not_loaded }))
-}
-
-const NOT_LOADED: &str = "not checked at this case: the call's time limit (timeout_s) passed before it was loaded. A call with --param set to it checks it";
-
 const NOT_BEGUN: &str = "not checked: the call's time limit (timeout_s) had passed. A call on just the assembly holding it (target) checks it";
 
 struct Rows<'a> {
@@ -337,7 +127,27 @@ fn pair_json(p: &Pair, rows: &Rows) -> J {
 
 const PAIR_FINER: &str = "A smaller --accuracy looks finer";
 
+/// Items that `interfere::plan` is guaranteed to box as `Still` (no refused inputs, no time
+/// dependency over motion, and no speed reads that `FieldMotion::of_item` could classify as
+/// `UnboundedSpeed` even at a fixed moment).
+pub(crate) fn interfere_prefetch_items(s: &mut Session, all: &[Item]) -> Vec<Item> {
+    let has_speed = s.doc.g.has_speed_reads();
+    all.iter()
+        .filter(|it| {
+            let (f, reads) = (s.doc.placed_field(it), s.doc.placed_reads(std::slice::from_ref(it)));
+            s.refusal(&reads).is_none()
+                && (s.motion.is_none() || !ink::claims::reads_t(s, &[f]))
+                && !(has_speed && (reads.iter().any(|&r| !s.doc.g.motion_reads(r).is_empty()) || ink::claims::reads_t(s, &reads)))
+        })
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
+    clearance(s, a, true, &|_| {})
+}
+
+pub(crate) fn clearance(s: &mut Session, a: &Args, check_loose: bool, planned: &dyn Fn(&J)) -> Result<J, InkError> {
     let target = s.doc.target(a.get("target").unwrap_or("root"));
     s.motion_over(s.doc.spans_hull())?;
     let all = match a.get("target") {
@@ -350,9 +160,30 @@ pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
         Some(x) if ink::graph::wild(x) => return Err(InkError::msg(format!("--accuracy {x:e} is outside ink's range (0, or 1e-100 to 1e100 in size)"))),
         x => x,
     };
+    let whole = a.get("target").is_none() || target.as_ref().is_some_and(|t| t.above.is_empty() && !s.doc.placed(&t.def));
+    let loose_items = (check_loose && whole).then(|| all.clone());
+    let items = all.clone();
+    // Only prefetch parts that `interfere::plan` is guaranteed to box as `Still`: at least two
+    // instances, no refused inputs, no time dependency over motion, and no speed reads that
+    // `FieldMotion::of_item` could classify as `UnboundedSpeed` even at a fixed moment.
+    if all.len() >= 2 && !ink::stop::reached() {
+        s.scope_question()?;
+        let still = interfere_prefetch_items(s, &all);
+        bound_all(s, &still);
+    }
+    // Record the question before refinement can narrow the session to a time slice.
+    let mut scope = json!({"instances": items.len(), "target": a.get("target"), "outside_contact_zones": true});
+    if let Some((start, end)) = s.motion {
+        scope["t_span"] = json!([n(start), n(end)]);
+    } else {
+        scope["at_time"] = n(s.ctx.t);
+    }
     let plan = interfere::plan(s, all, target.as_ref(), res, accuracy)?;
+    // The progress snapshot is provisional, even when every first-pass row holds.
+    let mut out = json!({"all_pairs_proven_clear": false, "verification_scope": scope, "accuracy": n(plan.accuracy)});
     if plan.planning_incomplete {
-        let mut out = json!({"accuracy": n(plan.accuracy), "planning_incomplete": true, "pairs": []});
+        out["planning_incomplete"] = json!(true);
+        out["pairs"] = json!([]);
         scope_fields(&mut out, s);
         return Ok(out);
     }
@@ -363,7 +194,7 @@ pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
         kinds: plan.relations.iter().map(|r| r.kind.as_ref().map(|k| s.kind_json(k))).collect(),
         ranged: !s.ctx.p_spans.is_empty(),
     };
-    let mut out = json!({"accuracy": n(plan.accuracy), "pairs_apart_by_bounding_boxes": plan.apart});
+    out["pairs_apart_by_bounding_boxes"] = json!(plan.apart);
     if !plan.unsolved_items.is_empty() {
         out["unsolved_items"] = J::Array(plan.unsolved_items.iter().map(|(it, e)| json!({"item": it, "unavailable": e.message})).collect());
     }
@@ -377,11 +208,113 @@ pub(crate) fn cmd_interfere(s: &mut Session, a: &Args) -> Result<J, InkError> {
     if let Some(note) = ink::claims::one_moment_note(&plan.one_moment) {
         out["note"] = json!(note);
     }
+    planned(&out);
     ink::claims::progress(json!({"answer": out.clone()}));
+    let related: Vec<(String, String)> = plan.relations.iter().map(|r| (r.a.clone(), r.b.clone())).collect();
     let row = |p: &Pair| pair_json(p, &rows);
-    let checked = plan.run(s, res, &|p| Some(row(p)))?;
-    finish_pairs(&mut out, checked.iter().map(row).collect());
+    let asked_accuracy = plan.accuracy;
+    let apart = plan.apart;
+    let mut checked = plan.run(s, res, &|p| Some(row(p)))?;
+    let fastened = super::fastener::exempt(s, &items, &mut checked, asked_accuracy);
+    let mut pairs: Vec<J> = checked.iter().map(row).collect();
+    for f in &fastened {
+        pairs[f.pair]["auto_fastener_contact"] = json!(true);
+        pairs[f.pair]["allowed_overlap"] = f.overlap_json(&names);
+        if let Some(c) = f.certificate {
+            pairs[f.pair]["rigid_carrier_proof"] = json!(format!("{c:032x}"));
+        }
+    }
+    out["auto_fastener_contact_pairs"] = json!(fastened.len());
+    if !fastened.is_empty() {
+        out["auto_fastener_contact_note"] = json!(super::fastener::NOTE);
+    }
+    let sliced = super::sliced::slice_undecided(s, &checked, &mut pairs, &mut |s, sl, pair| slice_one(s, &items, target.as_ref(), res, accuracy, &names, sl, pair));
+    if sliced > 0 {
+        out["sliced_pairs"] = json!(sliced);
+    }
+    // Count only proven boxes against the original selection. An omitted body or
+    // estimated box leaves a gap even if all the rows we got are proven.
+    let covered = apart + pairs.len() == items.len() * (items.len() - 1) / 2;
+    let proven = pairs.iter().zip(&checked).all(|(r, p)| {
+        let asked = match &p.accuracy_by {
+            Some(AccuracyBy::Tolerance(parts)) => parts.iter().map(|(_, t)| *t).reduce(f64::min).unwrap_or(asked_accuracy),
+            _ => asked_accuracy,
+        };
+        r["status"] == "holds" && r["accuracy"].as_f64().is_some_and(|a| a <= asked)
+    });
+    out["all_pairs_proven_clear"] = json!(covered && proven);
+    finish_pairs(&mut out, pairs);
+    if let Some(items) = loose_items {
+        loose_fields(&mut out, s, &items, &related);
+    }
     Ok(out)
+}
+
+/// Checks one undecided moving pair over a time sub-slice in-process (reusing the already-loaded `Session`).
+fn slice_one(
+    s: &mut Session,
+    all: &[Item],
+    target: Option<&ink::lang::Target>,
+    res: Option<f64>,
+    accuracy: Option<f64>,
+    names: &[String],
+    sl: (f64, f64),
+    pair: &[String; 2],
+) -> Option<J> {
+    if ink::stop::reached() {
+        return None;
+    }
+    let items: Vec<Item> = all.iter().filter(|it| pair.contains(&it.label)).cloned().collect();
+    if items.len() != 2 {
+        return None;
+    }
+    s.set_motion(Some(sl)).ok()?;
+    let plan = interfere::plan(s, items, target, res, accuracy).ok()?;
+    if plan.planning_incomplete {
+        return None;
+    }
+    let rows = Rows {
+        names,
+        zones: plan.relations.iter().map(|r| json!([r.a, r.b])).collect(),
+        kinds: plan.relations.iter().map(|r| r.kind.as_ref().map(|k| s.kind_json(k))).collect(),
+        ranged: !s.ctx.p_spans.is_empty(),
+    };
+    let (apart, acc) = (plan.apart == 1, plan.accuracy);
+    match plan.run_ranged(s, res, &|_| None).ok()?.first() {
+        Some(p) => Some(pair_json(p, &rows)),
+        None if apart => Some(json!({"status": "holds", "accuracy": n(acc), "pair": pair, "apart": true})),
+        None => None,
+    }
+}
+
+/// Of the time left after the pairs, what the loose check may take.
+const LOOSE_SHARE: f64 = 0.9;
+
+/// What `ink require` names under `placement.loose`, for a whole design (no `--target`, or one naming a top-level
+/// assembly nothing places): asked after the pairs, so it takes none of their time and changes no verdict, and within
+/// `LOOSE_SHARE` of the time left, so a limit it reaches stops it alone. Where the limit comes first, or the check cannot
+/// be asked, `loose` is left out and `loose_note` says why; the pairs stand as found.
+fn loose_fields(out: &mut J, s: &mut Session, items: &[ink::lang::Item], related: &[(String, String)]) {
+    const UNCHECKED: &str = "Loose parts were not checked";
+    let found = match ink::stop::reached() {
+        true => Ok(None),
+        false => ink::stop::within(LOOSE_SHARE, || ink::lang::loose::at_start(s, items, related, ink::lang::loose::GAP)).0,
+    };
+    match found {
+        Ok(Some(groups)) => {
+            if !groups.is_empty() {
+                let when = if s.motion.or(s.doc.t_span).is_some() { " Checked at the start of the motion." } else { "" };
+                out["loose_note"] = json!(format!("{}{when}", ink::lang::loose::said(&groups, ink::lang::loose::GAP)));
+            }
+            out["loose"] = json!(groups);
+        }
+        Ok(None) => out["loose_note"] = json!(format!("{UNCHECKED}: the time limit came first.")),
+        Err(e) => out["loose_note"] = json!(format!("{UNCHECKED}: {}", e.message)),
+    }
+}
+
+pub(crate) fn near_depth(row: &J) -> f64 {
+    row["near"]["depth"].as_f64().unwrap_or(0.)
 }
 
 fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
@@ -394,7 +327,7 @@ fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
             }
             Some("holds") => {
                 estimated_holds += usize::from(r["accuracy"].is_null());
-                near += usize::from(r["near"]["depth"].as_f64().is_some_and(|d| d > 0.0));
+                near += usize::from(near_depth(r) > 0.);
             }
             Some("unknown") => undecided += 1,
             _ => unreachable!("every pair row has a status"),
@@ -543,7 +476,7 @@ mod tests {
             let (a, b) = (field("a"), field("b"));
             let ctx = doc.ctx(&[], 0.0).unwrap();
             let mut v = ModelView::new(doc, ctx);
-            let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 3.5), None, ClaimOptions::default()).unwrap();
+            let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 3.5), None, ink::claims::ClaimOptions::default()).unwrap();
             assert_eq!(c.status, Status::Unknown, "{c:?}");
             let row = check_json(&c, &["u".into()]);
             let (key, other) = if unbounded { ("accuracy_attained_in_window", "accuracy_attained") } else { ("accuracy_attained", "accuracy_attained_in_window") };

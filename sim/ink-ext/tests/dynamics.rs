@@ -1,8 +1,29 @@
 use ink_ext as ink;
 
-mod common;
+#[path = "dynamics/closed_loops.rs"]
+mod closed_loops;
+#[path = "dynamics/shaft_coupling.rs"]
+mod shaft_coupling;
 
 use ink::claims::{ClaimOptions, Status, run_asserts};
+use std::path::PathBuf;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("ink-{tag}-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn a_light_members_imbalance_is_kept_beside_a_heavy_one() {
@@ -15,8 +36,8 @@ fn a_light_members_imbalance_is_kept_beside_a_heavy_one() {
         (assembly root (instance s (spinner (* 360 100 (/ t 1s)))))
         (def r (reaction root/s/plate (at)))
         (require fx-small (value (abs (nth r 0)) < 0.006198N))"#;
-    let dir = common::Scratch::new("lump");
-    let f = dir.join("m.ink");
+    let dir = Scratch::new("lump");
+    let f = dir.0.join("m.ink");
     std::fs::write(&f, src).unwrap();
     let mut v = ink::view::ModelView::load_in(ink::registry(), &f, &[], 0.0).unwrap();
     v.set_motion(v.doc.t_span).unwrap();
