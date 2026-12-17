@@ -1,0 +1,45 @@
+# Guard release tags against [skip ci] commits and require validation to pass.
+name: release-check
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  tag-guard:
+    name: Reject [skip ci] on release tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - name: Check tag commit message
+        run: |
+          msg="$(git log -1 --format=%B HEAD)"
+          if printf '%s' "$msg" | grep -qiE '\[skip ci\]|\[ci skip\]|\[no ci\]'; then
+            echo "::error::Release tag points at a commit with [skip ci]. Re-tag a validated commit without [skip ci]."
+            exit 1
+          fi
+
+  validation:
+    name: validation (benchmarks/run.sh)
+    needs: tag-guard
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kernel
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.95 --profile minimal
+          rustup override set 1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kernel
+          key: validation
+      - run: benchmarks/run.sh
