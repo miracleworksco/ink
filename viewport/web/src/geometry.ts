@@ -29,21 +29,24 @@ export function geoRoom(bytes: number, limit: number): number {
 /** `geo_hi` holding `hi`, the words past Bank 0 (none: one empty texel). */
 export function makeGeoHi(device: GPUDevice, hi: Uint32Array | null): GPUTexture {
   const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const maxLayers = Math.max(1, device.limits.maxTextureArrayLayers ?? 256);
   if (!hi) {
-    const tex = device.createTexture({ label: 'geo-hi-empty', size: [1, 1, 1], format: 'rgba32uint', usage });
+    const tex = device.createTexture({ label: 'geo-hi-empty', size: [1, 1, Math.min(2, maxLayers)], format: 'rgba32uint', usage });
     device.queue.writeTexture({ texture: tex }, new Uint32Array(4), { bytesPerRow: 16, rowsPerImage: 1 }, [1, 1, 1]);
     return tex;
   }
   const hiWords = hi.length;
   const texels = Math.ceil(hiWords / 4);
   const layers = Math.ceil(texels / GEO_TEX_LAYER_TEXELS);
-  if (layers > device.limits.maxTextureArrayLayers) {
+  if (layers > maxLayers) {
     throw new Error(
-      `Geometry overflow needs ${layers} layers of 16 MiB, exceeding device maxTextureArrayLayers (${device.limits.maxTextureArrayLayers})`,
+      `Geometry overflow needs ${layers} layers of 16 MiB, exceeding device maxTextureArrayLayers (${maxLayers})`,
     );
   }
+  // Keep at least two layers so 2d-array views never hit single-layer 2D texture heuristics on GLES backends.
+  const allocLayers = Math.min(Math.max(layers, 2), maxLayers);
   const h = layers > 1 ? GEO_TEX_HEIGHT : Math.ceil(texels / GEO_TEX_WIDTH);
-  const tex = device.createTexture({ label: 'geo-hi', size: [GEO_TEX_WIDTH, h, layers], format: 'rgba32uint', usage });
+  const tex = device.createTexture({ label: 'geo-hi', size: [GEO_TEX_WIDTH, h, allocLayers], format: 'rgba32uint', usage });
   const layerWords = GEO_TEX_WIDTH * h * 4;
   let scratch: Uint32Array | null = null;
   for (let l = 0; l < layers; l++) {

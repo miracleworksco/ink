@@ -119,10 +119,10 @@ impl Viewport {
                 break;
             }
             if !shot.begun {
-                // Keep pipeline swaps (`speed_up`) deferred while a snapshot is accumulating
-                // so every sample of the snapshot runs on the same shader pipeline.
+                // Snapshot-only hosts need to pick up a prepared march before the first
+                // sample. Keep the pipeline fixed for the rest of this picture.
                 let was_snap = self.v.in_snapshot;
-                self.v.in_snapshot = true;
+                self.v.in_snapshot |= shot.drawn > 0;
                 self.tick(0.0);
                 self.v.in_snapshot = was_snap;
                 if shot.drawn > 0 && !self.v.wants_draw() && !self.v.moving() {

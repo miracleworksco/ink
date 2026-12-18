@@ -173,16 +173,31 @@ pub fn process(p: &Plugin, c: &Cmd) -> Command {
     {
         run.env("INK_BIN", crate::winpath::clean_path(&exe));
     }
-    let has_ink_path = std::env::var_os("INK_PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| !d.as_os_str().is_empty()));
-    if !has_ink_path {
-        let defaults = ink::lang::default_catalog_dirs();
-        if !defaults.is_empty()
-            && let Ok(joined) = std::env::join_paths(&defaults)
-        {
-            run.env("INK_PATH", joined);
-        }
+    if let Some(dirs) = default_ink_path() {
+        run.env("INK_PATH", dirs);
     }
     run
+}
+
+/// The `INK_PATH` a tool is given when the user set none: the catalog this `ink` finds on its own
+/// (`ink::lang::default_catalog_dirs`), which a plugin reading only `INK_PATH` would miss. `None`
+/// when `INK_PATH` names a directory, or no catalog is found.
+pub fn default_ink_path() -> Option<std::ffi::OsString> {
+    let has_ink_path = std::env::var_os("INK_PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| !d.as_os_str().is_empty()));
+    let defaults = if has_ink_path { Vec::new() } else { ink::lang::default_catalog_dirs() };
+    (!defaults.is_empty()).then(|| std::env::join_paths(&defaults).ok()).flatten()
+}
+
+/// Gives this process `default_ink_path`, for a built-in tool run in it: it then finds the catalog
+/// an external plugin's executable is given (`process`).
+///
+/// # Safety
+/// As `std::env::set_var`: call it on the process's first thread, before it starts another.
+pub unsafe fn give_default_ink_path() {
+    if let Some(dirs) = default_ink_path() {
+        // SAFETY: the caller's.
+        unsafe { std::env::set_var("INK_PATH", dirs) };
+    }
 }
 
 /// `ink CMD ARGS...`: the executable's exit code, its output ink's.

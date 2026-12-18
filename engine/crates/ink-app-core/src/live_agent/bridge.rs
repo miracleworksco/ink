@@ -30,7 +30,7 @@ pub struct LiveAgentBridge {
     events: mpsc::Receiver<AgentEvent>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -42,9 +42,9 @@ impl LiveAgentBridge {
         let (tx_events, events) = mpsc::channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let note = tx_events.clone();
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         let ends = ended.clone();
         let thread = std::thread::Builder::new().name("ink-agent".into()).spawn(move || {
             let mut out = Out::new(tx_events);
@@ -60,7 +60,7 @@ impl LiveAgentBridge {
                 }
                 Err(e) => out.note(format!("The agent's runtime would not start: {e}")),
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ends.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let thread = match thread {
@@ -75,7 +75,7 @@ impl LiveAgentBridge {
             events,
             stop: Some(stop),
             thread,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ended,
         }
     }

@@ -1,5 +1,12 @@
 # Changes
 
+## 0.3.3
+
+- **OpenGL and GLES viewer fix.** The viewer now keeps a scene's geometry overflow texture a true 2D texture array on every backend. On OpenGL and GLES, a single-layer overflow texture read back as all zeros, so large scenes could render empty across the geometry chunk boundary. Native and WebGPU now allocate at least two layers, and a GPU test checks exact reads across both single-layer and multi-layer overflow.
+- **Snapshots on Apple Metal.** A snapshot now adopts a finished Proving shader before its first sample, then keeps that shader for the rest of the picture. Before, snapshot-only callers held the Sampling shader forever, and on an Apple M4 a snapshot could time out after 120 seconds.
+- **Built-in tools find the catalog.** A tool built into `ink`, such as `ink engine`, now gets the catalog `ink` finds beside its binary as `INK_PATH` when none is set, as an external plugin already did.
+- **macOS Clippy.** A test-only field in `ink-app-core` is now compiled only for the Linux tests that read it, so Clippy is clean on macOS.
+
 ## 0.3.2
 
 - **Open-source 3D viewer and live engine (MIT).** The repository now includes `viewport/`, the wgpu 3D viewer with its WebGPU web player, and `engine/`, the live engine that serves it over HTTP, server-sent events and MCP, with its app core, agent side and schema. Building `engine/` gives you an `ink` binary with `ink engine` built in.

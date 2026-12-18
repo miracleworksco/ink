@@ -43,7 +43,8 @@ pub(super) fn upload_geo_hi(device: &wgpu::Device, queue: &wgpu::Queue, hi_words
     };
     let make_view = |tex: &wgpu::Texture| tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
     if hi_words.is_empty() {
-        let tex = make_tex("the scene's geometry overflow (empty)", 1, 1, 1);
+        let alloc_layers = 2.min(device.limits().max_texture_array_layers.max(1));
+        let tex = make_tex("the scene's geometry overflow (empty)", 1, 1, alloc_layers);
         queue.write_texture(
             tex.as_image_copy(),
             &[0u8; 16],
@@ -51,7 +52,7 @@ pub(super) fn upload_geo_hi(device: &wgpu::Device, queue: &wgpu::Queue, hi_words
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let view = make_view(&tex);
-        return Ok((tex, view, 16));
+        return Ok((tex, view, alloc_layers as u64 * 16));
     }
     let w = frame::GEO_TEX_WIDTH;
     let max_h = frame::GEO_TEX_HEIGHT;
@@ -62,8 +63,12 @@ pub(super) fn upload_geo_hi(device: &wgpu::Device, queue: &wgpu::Queue, hi_words
     if layers > max_layers {
         return Err(format!("the scene's overflow geometry needs {layers} layers of 16 MB and this GPU allows {max_layers} (max_texture_array_layers)"));
     }
+    // wgpu's GLES backend maps a 1-layer 2D texture to GL_TEXTURE_2D instead of
+    // GL_TEXTURE_2D_ARRAY, making a D2Array view read as all zeros. Allocating at
+    // least 2 layers guarantees a real 2D array target on every backend.
+    let alloc_layers = layers.max(2).min(max_layers);
     let h = if layers > 1 { max_h } else { texels.div_ceil(w as usize) as u32 };
-    let tex = make_tex("the scene's geometry overflow", w, h, layers);
+    let tex = make_tex("the scene's geometry overflow", w, h, alloc_layers);
     let layer_words = (w * h * 4) as usize;
     let mut pad: Vec<u32> = Vec::new();
     for l in 0..layers {
@@ -85,7 +90,7 @@ pub(super) fn upload_geo_hi(device: &wgpu::Device, queue: &wgpu::Queue, hi_words
         );
     }
     let view = make_view(&tex);
-    Ok((tex, view, w as u64 * h as u64 * layers as u64 * 16))
+    Ok((tex, view, w as u64 * h as u64 * alloc_layers as u64 * 16))
 }
 
 impl Passes {

@@ -29,6 +29,7 @@ pub use help::{COMMANDS, MODEL_OPTIONS, NO_FILE, OPTION_HELP, commands, no_file,
 use help::{check, help_asked, usage, usage_of};
 pub use mcp::registry::{ActionSpec, set_action_specs};
 pub use mcp::{REFUSED, STOPPED};
+pub use plugin::give_default_ink_path;
 
 pub mod meshes {
     pub use crate::cli::queries::{
@@ -72,15 +73,18 @@ pub fn main(reg: &'static Registry, spec: &'static str, version: &'static str, s
 
 /// `main`, with tools built into this binary (`BuiltinTool`): `ink NAME ARGS...` runs one
 /// in-process, ahead of any external plugin of that name. Call it on the process's first thread,
-/// before it starts another: a built-in tool is told it runs as `ink NAME` (`INK_PLUGIN_COMMAND`),
-/// as an external plugin's executable is.
+/// before it starts another: a built-in tool is told it runs as `ink NAME` (`INK_PLUGIN_COMMAND`)
+/// and given the catalog this `ink` finds (`INK_PATH`), as an external plugin's executable is.
 pub fn main_with_builtins(reg: &'static Registry, spec: &'static str, version: &'static str, solvers: Option<Plug>, builtins: &'static [BuiltinTool]) {
     DISTRIBUTION.set((reg, spec, version, solvers)).ok();
     builtin::set(builtins);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(t) = args.first().and_then(|c| builtin_tool(c)) {
         // SAFETY: the process's first thread, before it starts another (this function's contract).
-        unsafe { std::env::set_var("INK_PLUGIN_COMMAND", t.name) };
+        unsafe {
+            std::env::set_var("INK_PLUGIN_COMMAND", t.name);
+            plugin::give_default_ink_path();
+        }
     }
     if args.first().is_some_and(|c| c == "mcp") {
         std::process::exit(run(args));

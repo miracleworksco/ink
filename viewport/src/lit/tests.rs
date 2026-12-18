@@ -568,37 +568,10 @@ fn geometry_reads_stay_exact_across_chunk_boundaries() {
         return;
     };
 
-    // 2. Direct GPU probe across BOTH prg -> geo_hi boundary AND multi-layer (>16 MiB) boundary!
+    // 2. Direct GPU probe across prg -> geo_hi boundary for BOTH single-layer (<=16 MiB)
+    //    and multi-layer (>16 MiB) overflow textures (GLES requires a true 2D array target even
+    //    when overflow fits in one layer).
     let small_split = 16u32;
-    let total_words = (small_split + GEO_TEX_LAYER_WORDS + 1024) as usize;
-    let probe_indices: Vec<u32> = vec![
-        0,
-        1,
-        15,
-        16, // first word of geo_hi layer 0
-        17,
-        18,
-        19,
-        16 + 4 * 1024,                // row 1 of layer 0
-        16 + GEO_TEX_LAYER_WORDS - 1, // last word of layer 0
-        16 + GEO_TEX_LAYER_WORDS,     // first word of layer 1
-        16 + GEO_TEX_LAYER_WORDS + 777,
-    ];
-    let mut all_words = vec![0u32; total_words];
-    for (i, &idx) in probe_indices.iter().enumerate() {
-        all_words[idx as usize] = 0xa500_0000u32 ^ ((i as u32 + 1) * 0x0101_0101);
-    }
-    let bank0 = crate::readback::upload(&device, &queue, "probe-bank0", bytemuck::cast_slice(&all_words[..small_split as usize]), wgpu::BufferUsages::STORAGE);
-    let (_tex, view, _) = upload_geo_hi(&device, &queue, &all_words[small_split as usize..]).unwrap();
-    let idx_buf = crate::readback::upload(&device, &queue, "probe-idx", bytemuck::cast_slice(&probe_indices), wgpu::BufferUsages::STORAGE);
-    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("probe-out"),
-        size: (probe_indices.len() * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let lay = frame::Meta { geo_split: small_split, ..Default::default() };
-    let lay_buf = crate::readback::upload(&device, &queue, "probe-lay", bytemuck::bytes_of(&lay), wgpu::BufferUsages::UNIFORM);
     let text = frame::first_hit(&frame::Switches { geo_hi: true, ..Default::default() })
         + "\n@group(0) @binding(60) var<storage, read> probe_idx: array<u32>;\n\
            @group(0) @binding(61) var<storage, read_write> probe_out: array<u32>;\n\
@@ -606,30 +579,64 @@ fn geometry_reads_stay_exact_across_chunk_boundaries() {
              probe_out[id.x] = geo_word(probe_idx[id.x]);\n\
            }\n";
     let pipe = frame::pipeline(&device, "probe", &text, true, None, false);
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipe.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry { binding: 4, resource: bank0.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 7, resource: lay_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 60, resource: idx_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 61, resource: out_buf.as_entire_binding() },
+    let lay = frame::Meta { geo_split: small_split, ..Default::default() };
+    let lay_buf = crate::readback::upload(&device, &queue, "probe-lay", bytemuck::bytes_of(&lay), wgpu::BufferUsages::UNIFORM);
+    let run_probe = |total_words: usize, probe_indices: &[u32]| {
+        let mut all_words = vec![0u32; total_words];
+        for (i, &idx) in probe_indices.iter().enumerate() {
+            all_words[idx as usize] = 0xa500_0000u32 ^ ((i as u32 + 1) * 0x0101_0101);
+        }
+        let bank0 = crate::readback::upload(&device, &queue, "probe-bank0", bytemuck::cast_slice(&all_words[..small_split as usize]), wgpu::BufferUsages::STORAGE);
+        let (_tex, view, _) = upload_geo_hi(&device, &queue, &all_words[small_split as usize..]).unwrap();
+        let idx_buf = crate::readback::upload(&device, &queue, "probe-idx", bytemuck::cast_slice(probe_indices), wgpu::BufferUsages::STORAGE);
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe-out"),
+            size: (probe_indices.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 4, resource: bank0.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 7, resource: lay_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 60, resource: idx_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 61, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(probe_indices.len() as u32, 1, 1);
+        }
+        queue.submit([enc.finish()]);
+        let got_bytes = crate::readback::read(&device, &queue, &out_buf, 0, out_buf.size());
+        let got: &[u32] = bytemuck::cast_slice(&got_bytes);
+        for (i, &idx) in probe_indices.iter().enumerate() {
+            assert_eq!(got[i], all_words[idx as usize], "mismatch at virtual word {idx} (total_words={total_words})");
+        }
+    };
+    run_probe((small_split + 4 * 1024 + 32) as usize, &[0, 1, 15, 16, 17, 18, 19, 16 + 4 * 1024, 16 + 4 * 1024 + 31]);
+    run_probe(
+        (small_split + GEO_TEX_LAYER_WORDS + 1024) as usize,
+        &[
+            0,
+            1,
+            15,
+            16, // first word of geo_hi layer 0
+            17,
+            18,
+            19,
+            16 + 4 * 1024,                // row 1 of layer 0
+            16 + GEO_TEX_LAYER_WORDS - 1, // last word of layer 0
+            16 + GEO_TEX_LAYER_WORDS,     // first word of layer 1
+            16 + GEO_TEX_LAYER_WORDS + 777,
         ],
-    });
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(probe_indices.len() as u32, 1, 1);
-    }
-    queue.submit([enc.finish()]);
-    let got_bytes = crate::readback::read(&device, &queue, &out_buf, 0, out_buf.size());
-    let got: &[u32] = bytemuck::cast_slice(&got_bytes);
-    for (i, &idx) in probe_indices.iter().enumerate() {
-        assert_eq!(got[i], all_words[idx as usize], "mismatch at virtual word {idx}");
-    }
+    );
 
     // 3. End-to-end render equivalence: force Bank 0 = 16 words so meta, tree, surf, moment, and interp
     //    all span the chunk boundary, and verify bit-exact RGBA equality with single-bank rendering!

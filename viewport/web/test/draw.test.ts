@@ -1,6 +1,6 @@
 import { F_WALK_ARGS } from '../src/layout';
 import { GpuTimer } from '../src/timer';
-import { geoSplitOf, writeGeoHi } from '../src/geometry';
+import { geoSplitOf, makeGeoHi, writeGeoHi } from '../src/geometry';
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'fs';
 import { parseBundleAsync } from '../src/bundle';
@@ -53,6 +53,21 @@ test('a motion upload crossing a texture row preserves adjacent words and pads o
   expect(writes).toEqual([[9, 9, 9, 1], [2, 9, 9, 0]]);
   expect(hi[4095]).toBe(9);
   expect(() => writeGeoHi(device, tex, hi, 4098, new Uint32Array(2))).toThrow();
+});
+
+test('geo_hi always allocates at least two array layers so 2d-array views work on GLES/WebGPU', () => {
+  const sizes: number[][] = [];
+  const device = {
+    limits: { maxTextureArrayLayers: 256 },
+    createTexture: (desc: { size: number[] }) => {
+      sizes.push(desc.size);
+      return {} as GPUTexture;
+    },
+    queue: { writeTexture: () => {} },
+  } as unknown as GPUDevice;
+  makeGeoHi(device, null);
+  makeGeoHi(device, new Uint32Array(64));
+  expect(sizes).toEqual([[1, 1, 2], [1024, 1, 2]]);
 });
 
 test('a second profile cannot reuse timestamp buffers during readback', async () => {
