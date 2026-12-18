@@ -35,7 +35,7 @@
 
 ; A flange at each end, with eight bolt holes.
 (def flange-ring (max (- (len2 x y) 44) (neg (- (len2 x y) 28)) (- (abs z) 4)))
-(def bolts (pattern-polar (move (cylinder-z 3 20) 38 0 0) 8))
+(def bolts (rotate-z (pattern-polar (move (cylinder-z 3 20) 38 0 0) 8) 22.5))
 (def flange (max flange-ring (neg bolts)))
 (def flanges (min (move flange 0 0 (- half 4)) (move flange 0 0 (- 4 half))))
 
@@ -51,10 +51,10 @@
   ; The wall warm on the face toward one channel and cool toward the other
   ; (the gyroid's sign); the barrel and flanges bare metal.
   (attr color (mix (vec 0.72 0.74 0.77)
-                   (mix (vec 0.15 0.55 0.95) (vec 1.0 0.45 0.12) (clamp (+ 0.5 (/ g wall)) 0 1))
+                   (mix (vec 0.32 0.47 0.56) (vec 0.88 0.52 0.34) (clamp (+ 0.5 (/ g wall)) 0 1))
                    (clamp (- 0.5 paint-bore) 0 1)))
-  (attr metallic 0.6)
-  (attr roughness 0.35))
+  (attr metallic 0.78)
+  (attr roughness 0.29))
 
 ; The two channels, the bore on either side of the wall, never meet: the
 ; wall keeps them at least 0.5 mm apart everywhere (the twist thins its 1.2
@@ -62,3 +62,29 @@
 (def hot (max bore (- (* 0.5 wall) g)))
 (def cold (max bore (+ g (* 0.5 wall))))
 (require channels-apart (clearance hot cold 0.5))
+
+; The clearance claim covers the core only. These sectioned collars show
+; the mounting interface. Separate headers for the two fluids are omitted.
+; Section both port adapters on the same planes as the barrel. The spigot
+; steps down to a 44 mm bore with a raised sealing lip at its mouth.
+(def adapter
+  (revolve-z (min (max (- x 44) (- 28 x) (neg y) (- y 5) (- (+ x y) 48))
+                  (max (- x 32) (- 22 x) (- 3 y) (- y 8))
+                  (max (- x 25) (- 22 x) (- 7 y) (- y 19))
+                  (max (- x 27) (- 23 x) (- 16 y) (- y 19) (- (+ x y) 45.3)))))
+(body port (shape (max cut (subtract adapter bolts)))
+  (attr material "aluminum-6061") (attr metallic 0.85)
+  (attr color "#A9B6C2") (attr roughness 0.28))
+; M5 heads on the adapter, shanks through the flange.
+(def screw (min (extrude-z (circle-2d 2.5) -8 6)
+                (subtract (extrude-z (circle-2d 4.25) 5 10)
+                          (extrude-z (hexagon-2d 4) 7.5 11))))
+; Six positions remain outside the open quadrant.
+(body hardware
+  (shape (reduce min (map (lambda (i) (rotate-z (move screw 38 0 0) (+ 22.5 (* i 45)))) (range 6))))
+  (attr material "steel") (attr metallic 0.9) (attr color "#48515C") (attr roughness 0.25))
+(assembly root
+  (instance core exchanger)
+  (for i (vec -1 1)
+    (instance port$i port (at (move 0 0 half) (rot-x (* 90 (- 1 i))) (rot-z (* -45 (- 1 i)))))
+    (instance bolts$i hardware (frame-of port$i))))

@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::{DOCS, REFERENCES};
 use serde_json::Value;
 
 #[test]
@@ -13,6 +14,21 @@ fn commands() -> Vec<String> {
         .skip_while(|l| *l != "commands:")
         .take_while(|l| !l.starts_with("options"))
         .filter_map(|l| l.strip_prefix("  ").filter(|r| !r.starts_with(' ')).and_then(|r| r.split_whitespace().next()).map(String::from))
+        .collect()
+}
+
+fn words(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every command the docs' run blocks run (docs.rs), its words as written.
+fn run_in_docs() -> Vec<String> {
+    let run = |b: &Block| b.lang == "sh" && b.marker.as_deref().is_some_and(|m| m.split(' ').next() == Some("run"));
+    DOCS.iter()
+        .chain(REFERENCES)
+        .flat_map(|rel| blocks(&std::fs::read_to_string(root(rel)).unwrap()))
+        .filter(run)
+        .flat_map(|b| b.body.lines().map(|l| words(l.split(" #").next().unwrap_or(""))).collect::<Vec<_>>())
         .collect()
 }
 
@@ -34,6 +50,9 @@ fn every_command_has_help_and_its_examples_run() {
         }
         examples.extend(own.into_iter().map(|e| (name.clone(), e)));
     }
+    // An example a doc runs is held to its ok answer there (docs.rs), the
+    // same command: run once (`ink flow examples/pipe.ink` takes minutes on lavapipe).
+    let in_docs = &run_in_docs();
     let ran: Vec<String> = std::thread::scope(|s| {
         let runs: Vec<_> = examples
             .iter()
@@ -42,6 +61,9 @@ fn every_command_has_help_and_its_examples_run() {
                     let w: Vec<&str> = example.split_whitespace().collect();
                     if w.first() != Some(&"ink") || w.get(1) != Some(&name.as_str()) {
                         return Some(format!("ink help {name}'s example is not `ink {name} ...`: {example}"));
+                    }
+                    if in_docs.contains(&words(example)) {
+                        return None;
                     }
                     if name == "flow" && !has_vulkan_driver() {
                         eprintln!("skipped ink help flow example `{example}` (no Vulkan ICD on this host)");

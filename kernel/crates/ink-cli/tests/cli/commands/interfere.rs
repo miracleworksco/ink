@@ -70,6 +70,18 @@ fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear(
 }
 
 #[test]
+#[ignore = "slow: owed for a change to interfere's t-ranged proof of parts on a path (a chain's links)"]
+fn a_chain_of_links_is_proven_clear_over_its_run_with_no_pair_left_to_its_moments() {
+    let d = ink(["interfere", &root("examples/chain-drive.ink")]);
+    assert!(d["all_pairs_proven_clear"] == true && d["undecided_pairs"] == 0 && d["overlapping_pairs"] == 0, "{}", pretty(&d));
+    // Two sprockets and 32 links: each link against its neighbours' neighbours and the wheels it passes.
+    assert!(pairs(&d).len() >= 100, "{} pairs asked", pairs(&d).len());
+    for p in pairs(&d) {
+        assert!(verdict(p) == "holds" && p["motion"]["how"] == "t ranged" && p["motion"]["span"] == json!([0.0, 2.0]), "{}", pretty(p));
+    }
+}
+
+#[test]
 fn parts_seated_by_frames_hold_guaranteed() {
     let d = ink(["interfere", &fixture("frames.ink")]);
     assert!(!pairs(&d).is_empty() && pairs(&d).iter().all(|p| verdict(p) == "holds"), "{}", pretty(&d));

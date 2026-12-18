@@ -36,12 +36,6 @@ impl NotApplied {
     }
 }
 
-pub fn loads_written(doc: &mut Doc, target: &str) -> Vec<(String, [NodeId; 3])> {
-    let mut on: Vec<(String, [NodeId; 3])> = doc.forms::<Load>().filter(|l| l.run).map(|l| (l.path.clone(), l.force)).collect();
-    on.extend(clause::loads_under(doc, target).into_iter().map(|l| (l.path, l.force)));
-    on
-}
-
 pub fn loads_to_ground(doc: &mut Doc, target: &str) -> Vec<String> {
     let mut on: Vec<(String, String)> = doc.forms::<Load>().filter(|l| l.run).map(|l| (l.name.clone(), l.path.clone())).collect();
     on.extend(clause::loads_under(doc, target).into_iter().map(|l| (l.name, l.path)));

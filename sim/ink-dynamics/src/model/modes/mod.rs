@@ -437,7 +437,7 @@ fn check_dead_points(model: &Model, t: f64, nr: usize, closing: &ClosingLines) -
 
 #[test]
 fn incompatible_slide_speeds_are_not_a_singular_pose() {
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let source = r#"(import "std") (t-span 0 1s)
 (fn pin-link (p q) (lambda (fa fb sa sb) (relation pin-link (couple (vec (vec "link" q (unit (- p q)))) 0))))
 (body block (shape (box 10 10 10)) (attr density 1g/cm3))

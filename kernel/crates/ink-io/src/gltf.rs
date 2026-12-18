@@ -124,7 +124,7 @@ fn shade(m: &Mesh, normals: &[[f32; 3]], paint: &[[u32; 3]]) -> (Vec<[f32; 3]>, 
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         if l > 0.0 { v.map(|c| c / l) } else { v }
     };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let dot = ink_core::v3::dot;
     let mut start = vec![0u32; m.verts.len() + 1];
     for t in &m.tris {
         for &i in t {
@@ -232,7 +232,7 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
             for v in pos.iter_mut().chain(&mut nrm) {
                 v[0] = -v[0];
             }
-            for tri in idx.chunks_exact_mut(3) {
+            for tri in idx.as_chunks_mut::<3>().0 {
                 tri.swap(1, 2);
             }
         }

@@ -2,7 +2,7 @@ use crate::GRAIN;
 use crate::cells::{ALPHA, place};
 use crate::eigen::dense_sym_eigen;
 use crate::mechanisms::rigid_mode;
-use crate::numerics::dot;
+use crate::numerics::{dot, max_nonfinite};
 use crate::occupancy::at_xi;
 use crate::report::{NamedMessage, Subject};
 use crate::system::System;
@@ -14,11 +14,6 @@ use super::assemble::{Mesh, Model};
 use super::holds::Clamp;
 use super::study::Study;
 use super::{PENALTY, SolveError};
-
-#[inline]
-fn max_nonfinite(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::INFINITY } else { a.max(b) }
-}
 
 fn dot_abs(a: &[f64], b_abs: &[f64]) -> f64 {
     a.iter().zip(b_abs).fold(0.0_f64, |acc, (&x, &yb)| add_dir(acc, mul_dir(x.abs(), yb, true), true))
@@ -239,18 +234,24 @@ impl Model<'_> {
                     }
                 });
                 let term = |c: [f64; 6]| -> ((f64, Vec<f64>), f64, Vec<f64>, f64) {
-                    let mut g = vec![0.0; sys.ndofs];
-                    let mut g_abs = vec![0.0; sys.ndofs];
-                    for (m, (wm, wma)) in wr.iter().zip(&wr_abs).enumerate().filter(|(m, _)| c[*m] != 0.0) {
-                        let cm = c[m];
-                        let cma = cm.abs();
-                        g.par_iter_mut().with_min_len(GRAIN).zip(g_abs.par_iter_mut()).zip(wm).zip(wma).for_each(|(((g, ga), &w), &wa)| {
-                            let t = cm * w;
-                            *g += t;
-                            let ta = max_nonfinite(mul_dir(cma, wa, true), t.abs());
-                            *ga = max_nonfinite(add_dir(*ga, ta, true), g.abs());
-                        });
-                    }
+                    // Each dof's sum over the modes in one pass, written once: summed into zeroed vectors a
+                    // mode at a time, each page was faulted in twice from every thread (read, then copied on
+                    // write, flushing every core's TLB), a fifth of a pinned beam's solve.
+                    let modes: Vec<usize> = (0..6).filter(|&m| c[m] != 0.0).collect();
+                    let (g, g_abs): (Vec<f64>, Vec<f64>) = (0..sys.ndofs)
+                        .into_par_iter()
+                        .with_min_len(GRAIN)
+                        .map(|i| {
+                            let (mut g, mut ga) = (0.0_f64, 0.0_f64);
+                            for &m in &modes {
+                                let t = c[m] * wr[m][i];
+                                g += t;
+                                let ta = max_nonfinite(mul_dir(c[m].abs(), wr_abs[m][i], true), t.abs());
+                                ga = max_nonfinite(add_dir(ga, ta, true), g.abs());
+                            }
+                            (g, ga)
+                        })
+                        .unzip();
                     let v: f64 = (0..6).map(|m| c[m] * rv[m]).sum();
                     let v_abs = (0..6).fold(0.0_f64, |acc, m| {
                         let t = c[m] * rv[m];
@@ -414,7 +415,7 @@ impl Model<'_> {
 
 pub(super) fn free_supports(model: &Model, sys: &mut System, f: &mut [f64], f_abs: &mut [f64]) -> Result<Vec<Freed>, SolveError> {
     let (freed, terms) = model.freeing(sys)?;
-    sys.lowrank = sys.folded(terms);
+    sys.lowrank = sys.folded(terms).into();
     for fr in &freed {
         if let Some(mean) = &fr.mean {
             for ((g, v), (g_abs, v_abs)) in mean.held.iter().zip(&mean.held_abs) {

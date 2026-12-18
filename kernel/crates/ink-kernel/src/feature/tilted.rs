@@ -21,7 +21,7 @@ use super::thickness::Frame;
 use ink_core::V3;
 use ink_core::eval::Ctx;
 use ink_core::graph::{BinOp, UnOp, Var};
-use ink_core::interval::{self, I, add_o, add_up, div_o, mag, mul_o, mul_up, sub_o};
+use ink_core::interval::{self, I, add_o, add_up, cross_o, div_o, dot_o, mag, mul_o, mul_up, sub_o};
 use ink_core::tape::{Ins, Op, Tape};
 use ink_core::v3::{cross, dot, norm, scale, sub, unit};
 use num_rational::BigRational as Q;
@@ -328,17 +328,6 @@ fn cap_transfer(n: &[I; 3], frame: &Frame, padded: (V3, V3), line: [f64; 2], acr
     let rounding = add_up(mul_up(4.0 * f64::EPSILON, size), 8.0 * f64::from_bits(1));
     let transfer = constructed.max(add_up(shift, rounding));
     transfer.is_finite().then_some(transfer)
-}
-
-fn dot_o(x: &[I; 3], y: &[I; 3]) -> I {
-    (0..3).fold(I::point(0.0), |s, k| add_o(s, mul_o(x[k], y[k])))
-}
-
-fn cross_o(x: &[I; 3], y: &[I; 3]) -> [I; 3] {
-    std::array::from_fn(|k| {
-        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-        sub_o(mul_o(x[i], y[j]), mul_o(x[j], y[i]))
-    })
 }
 
 /// Whether `f` and `g` are one direction (or either reads nothing): f x g is 0.

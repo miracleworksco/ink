@@ -286,7 +286,7 @@ impl Poly {
                     if less[i].1 == 0 {
                         less.remove(i);
                     }
-                    let cos2 = mono_mul(&less, &vec![(cos_atom, 2)])?;
+                    let cos2 = mono_mul(&less, &[(cos_atom, 2)])?;
                     let neg_c = c.neg();
                     work.push((less, c));
                     work.push((cos2, neg_c));
@@ -355,9 +355,10 @@ fn mul_i(a: I, b: I) -> I {
     I::new(p.iter().map(|x| x.0).fold(f64::INFINITY, f64::min), p.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max))
 }
 
-/// None where a power passes u8: a wrapped power would be another polynomial.
-fn mono_mul(m: &Mono, n: &Mono) -> Option<Mono> {
-    let mut out: Mono = Vec::with_capacity(m.len() + n.len());
+/// The product of two monomials, each a run of atoms in order with its power. None where a
+/// power passes u8: a wrapped power would be another polynomial.
+pub fn mono_mul<A: Copy + Ord>(m: &[(A, u8)], n: &[(A, u8)]) -> Option<Vec<(A, u8)>> {
+    let mut out = Vec::with_capacity(m.len() + n.len());
     let (mut i, mut j) = (0, 0);
     while i < m.len() || j < n.len() {
         match (m.get(i), n.get(j)) {
@@ -383,8 +384,8 @@ fn mono_mul(m: &Mono, n: &Mono) -> Option<Mono> {
     Some(out)
 }
 
-/// Squares, so an even power is not negative.
-pub(super) fn ipow(x: I, k: u8) -> I {
+/// An interval to a whole power. Squares, so an even power is not negative.
+pub fn ipow(x: I, k: u8) -> I {
     match k {
         0 => I::point(1.0),
         1 => x,

@@ -6,8 +6,7 @@ mod invariance;
 mod mechanisms;
 mod singularities;
 
-use super::doc;
-use crate::{Model, build_states, gravity};
+use crate::Model;
 
 /// What std's kinds would be. A pin closing a loop: its two parts turn about F's z through its origin, and it holds them together
 /// across it, its tensions the force on B along F's x and y. A rigid link pinned at P on A and at Q on B: its tension pulls them
@@ -257,8 +256,7 @@ pub(super) fn fourbar_free(dims: [f64; 4], masses: [f64; 3], crank: [f64; 3], g:
 }
 
 pub(super) fn states(src: &str) -> Model {
-    let doc = doc(src);
-    build_states(&doc.reloader().unwrap(), "root", gravity(&doc).expect("a gravity")).unwrap_or_else(|e| panic!("{} ({:?})", e.message, e.hint))
+    crate::tests::states_in(src, "answers.ink")
 }
 
 /// Trial 9's lid: a servo's horn (12 mm, at (28, -22)) and a 31 mm link lift a lid hinged at the origin by a lug 40 mm along it.

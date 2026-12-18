@@ -3,46 +3,9 @@
 use crate::eval::{Ctx, eval_interval};
 use crate::tape::Tape;
 use ink_core::{V3, interval};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-#[derive(Default)]
-pub(super) struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &c in chunks {
-            let v = u64::from_ne_bytes(c);
-            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
-        }
-        for &b in rem {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-        }
-        self.0 = h;
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) use crate::numerics::FxHashMap;
 
 mod follow;
 mod found;

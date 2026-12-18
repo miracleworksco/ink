@@ -640,12 +640,6 @@ pub fn reported(what: &str, cached: bool, t: Instant) {
     ink::claims::progress(json!({"done": what, "status": status, "ms": n(t.elapsed().as_secs_f64() * 1e3)}));
 }
 
-pub fn span_times(span: (f64, f64), n: usize, (lo, hi): (usize, usize), rate: f64) -> Vec<f64> {
-    let len = span.1 - span.0;
-    let n = ((rate * len).ceil() as usize).clamp(lo, hi).min(n).max(1);
-    (0..=n).map(|i| span.0 + len * i as f64 / n as f64).collect()
-}
-
 /// One export's placement samples. Use the very poses that passed the
 /// rigidity check when writing the animation, including its brief events.
 #[derive(Default)]
@@ -772,7 +766,7 @@ fn coarse_glb_keeps_thin_prototypes_and_both_washer_placements() {
         let field = Tape::new(&s.doc.g, s.doc.body(body).unwrap().shape);
         let view = &glb["bufferViews"][pos["bufferView"].as_u64().unwrap() as usize];
         let offset = 28 + len + view["byteOffset"].as_u64().unwrap() as usize;
-        for xyz in bytes[offset..][..view["byteLength"].as_u64().unwrap() as usize].chunks_exact(12) {
+        for xyz in bytes[offset..][..view["byteLength"].as_u64().unwrap() as usize].as_chunks::<12>().0 {
             let point = std::array::from_fn(|i| f32::from_le_bytes(xyz[i * 4..][..4].try_into().unwrap()) as f64);
             assert!(ink::eval::eval_point(&field, &s.ctx, point).abs() < 0.05, "{name} {point:?}");
         }

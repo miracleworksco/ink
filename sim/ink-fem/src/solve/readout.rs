@@ -489,7 +489,7 @@ pub(super) fn buckling(
             // per sector, freeze u and its stresses and flip only the trace penalty; supports stay in every sector.
             drop(mg);
             sys.lowrank.truncate(support_terms);
-            let releases = std::mem::take(&mut sys.lowrank);
+            let releases = sys.lowrank.take();
             let mut reversed = vec![false; s.fixes.len()];
             let zero = vec![0.0; sys.ndofs];
             for mask in 1..(1 << cuts.len()) {

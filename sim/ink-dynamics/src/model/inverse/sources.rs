@@ -341,7 +341,7 @@ impl Model {
 
 #[test]
 fn a_shared_pose_matches_individual_derivatives_bit_for_bit() {
-    static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY;
     let d = ink_lang::Doc::load_str_in(&REGISTRY, crate::tests::ARM, "arm.ink", std::path::Path::new("."), &[]).unwrap();
     let model = crate::mechanism::build(&d.reloader().unwrap(), "root", [0.0, 0.0, -9.81], 0.0, &[], true).unwrap();
     let b = &model.bodies[0];

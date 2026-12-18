@@ -76,11 +76,6 @@ pub fn resolve_executable_for_platform(base: &Path, raw: &str, is_windows: bool)
     None
 }
 
-/// Resolves an executable path for the current host platform.
-pub fn resolve_executable(base: &Path, raw: &str) -> Option<PathBuf> {
-    resolve_executable_for_platform(base, raw, cfg!(windows))
-}
-
 /// Finds an executable named `base_name` in `dirs` in priority order.
 pub fn find_binary_in_dirs(dirs: &[PathBuf], base_name: &str, is_windows: bool) -> Option<PathBuf> {
     for dir in dirs {

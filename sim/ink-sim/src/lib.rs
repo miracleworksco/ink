@@ -175,11 +175,6 @@ fn study_cases<'a>(doc: &mut lang::Doc, at: &'a [(Ctx, lang::RunOpts)], rates: &
     Ok(cases)
 }
 
-/// Pre-solve study `name` at each moment, as many at once as memory allows.
-pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) -> Result<(), InkError> {
-    study_cases(doc, at, &[], name).map(|_| ())
-}
-
 /// A held solve at this setup's tolerance or tighter: its own, or its `both_ways` twin, which holds all its own does.
 fn solved<'a>(doc: &'a lang::Doc, setup: SetupRef<'_>, ctx: &Ctx) -> Option<&'a Kept> {
     let held = |key: Option<(u128, Ctx)>| doc.solved.get(&key?.0).and_then(|v| v.downcast_ref::<Kept>()).filter(|k| k.tol <= setup.tol());

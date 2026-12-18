@@ -9,7 +9,8 @@ mod poly;
 #[cfg(test)]
 mod tests;
 
-use poly::{Atom, Mono, Poly, Reading, Rounding, ipow};
+use poly::{Atom, Mono, Poly, Reading, Rounding};
+pub use poly::{ipow, mono_mul};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rigid {

@@ -4,7 +4,7 @@
 
 use crate::V3;
 use crate::eval::Ctx;
-use crate::interval::I;
+use crate::interval::{I, octant};
 use crate::tape::{Op, Tape};
 
 #[inline]
@@ -91,7 +91,7 @@ fn air_beside(tape: &Tape, ctx: &Ctx, p: V3, b: [I; 3], depth: u32) -> bool {
         // open cone of air with its tip at p, directed into that box.
         let q = std::array::from_fn(|k| I::new(b[k].lo - p[k], b[k].hi - p[k]));
         return (0..8).any(|o| {
-            let q = halves(q, o);
+            let q = octant(q, o);
             let cone = crate::eval::Region::Sector { c: p, r: [1.0; 3], q, s: I::new(0.0, 1.0) };
             q.iter().all(|i| i.lo < i.hi) && crate::eval::eval_interval_linear(tape, ctx, &cone, None).none_inside()
         });
@@ -99,11 +99,7 @@ fn air_beside(tape: &Tape, ctx: &Ctx, p: V3, b: [I; 3], depth: u32) -> bool {
     if depth == 0 || crate::eval::eval_interval(tape, ctx, b, None).all_inside() {
         return false;
     }
-    (0..8).any(|o| air_beside(tape, ctx, p, halves(b, o), depth - 1))
-}
-
-fn halves(b: [I; 3], o: usize) -> [I; 3] {
-    std::array::from_fn(|k| if o >> k & 1 == 0 { I::new(b[k].lo, b[k].mid()) } else { I::new(b[k].mid(), b[k].hi) })
+    (0..8).any(|o| air_beside(tape, ctx, p, octant(b, o), depth - 1))
 }
 
 pub const SOLID: f64 = -f64::MIN_POSITIVE;
@@ -132,8 +128,7 @@ fn corner_refutes(tape: &Tape, ctx: &Ctx, b: [I; 3], want_positive: bool) -> boo
     if !b.iter().all(|iv| iv.is_finite()) {
         return false;
     }
-    let corners: [V3; 8] =
-        std::array::from_fn(|k| [if k & 1 == 0 { b[0].lo } else { b[0].hi }, if k & 2 == 0 { b[1].lo } else { b[1].hi }, if k & 4 == 0 { b[2].lo } else { b[2].hi }]);
+    let corners = crate::v3::box_corners(b.map(|x| x.lo), b.map(|x| x.hi));
     let mut vals = Vec::with_capacity(8);
     crate::eval::eval_points(tape, ctx, &corners, &mut vals);
     for (c, &v) in corners.iter().zip(&vals) {

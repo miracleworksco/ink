@@ -3,6 +3,7 @@
 use crate::cells::{ALPHA, MIN_FRACTION, place, void_stiffness};
 use crate::element::{element_basis, full_moments, laminate_extended, laminate_matrix, shape_n, signs, traction, uncondensed};
 use crate::laminate::Laminate;
+use crate::numerics::max_nonfinite;
 use crate::occupancy::at_xi;
 use crate::solve::PENALTY;
 use crate::solve::holds::{Clamp, Cross, FixMask, clamp, material_of};
@@ -111,7 +112,7 @@ impl CellTerms<'_> {
                                     let term = v * at[&o][j];
                                     terms[k].gu[i] -= term;
                                     let ta = ink_core::interval::mul_dir(v.abs(), at[&o][j].abs(), true);
-                                    let ta = if term.is_nan() || ta.is_nan() { f64::INFINITY } else { ta.max(term.abs()) };
+                                    let ta = max_nonfinite(ta, term.abs());
                                     terms[k].gu_abs[i] = ink_core::interval::add_dir(terms[k].gu_abs[i], ta, true);
                                 }
                             }
@@ -125,7 +126,7 @@ impl CellTerms<'_> {
                                     let term = v * at[&o2][j];
                                     terms[k].gw[i] += term;
                                     let ta = ink_core::interval::mul_dir(v.abs(), at[&o2][j].abs(), true);
-                                    let ta = if term.is_nan() || ta.is_nan() { f64::INFINITY } else { ta.max(term.abs()) };
+                                    let ta = max_nonfinite(ta, term.abs());
                                     terms[k].gw_abs[i] = ink_core::interval::add_dir(terms[k].gw_abs[i], ta, true);
                                 }
                             }
@@ -260,7 +261,7 @@ impl CellTerms<'_> {
                                         ga[idx] += term;
                                         let diff_abs = ink_core::interval::add_dir(v_a[d].abs(), v_b[d].abs(), true);
                                         let ta = ink_core::interval::mul_dir(wa, diff_abs, true);
-                                        let ta = if term.is_nan() || ta.is_nan() { f64::INFINITY } else { ta.max(term.abs()) };
+                                        let ta = max_nonfinite(ta, term.abs());
                                         ga_abs[idx] = ink_core::interval::add_dir(ga_abs[idx], ta, true);
                                     }
                                 }
@@ -291,7 +292,7 @@ impl CellTerms<'_> {
                                             let idx = i * ndof + d;
                                             g[idx] += term;
                                             let ta = ink_core::interval::mul_dir(wa, v[d].abs(), true);
-                                            let ta = if term.is_nan() || ta.is_nan() { f64::INFINITY } else { ta.max(term.abs()) };
+                                            let ta = max_nonfinite(ta, term.abs());
                                             g_abs[idx] = ink_core::interval::add_dir(g_abs[idx], ta, true);
                                         }
                                     }
@@ -317,7 +318,7 @@ impl CellTerms<'_> {
                                 g[idx] += term;
                                 let diff_abs = ink_core::interval::add_dir(gm[d].abs(), gb[d].abs(), true);
                                 let ta = ink_core::interval::mul_dir(wa, diff_abs, true);
-                                let ta = if term.is_nan() || ta.is_nan() { f64::INFINITY } else { ta.max(term.abs()) };
+                                let ta = max_nonfinite(ta, term.abs());
                                 g_abs[idx] = ink_core::interval::add_dir(g_abs[idx], ta, true);
                             }
                         }

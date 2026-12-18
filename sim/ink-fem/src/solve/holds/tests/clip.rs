@@ -290,3 +290,38 @@ fn contact_per_point_volume_projection_and_sharp_edge_normal() {
     }
     assert!(inside_ct > 0 && outside_ct > 0, "expected straddling traces on both sides: inside={inside_ct}, outside={outside_ct}");
 }
+
+/// A film's terms are summed cell by cell as its points land, not held to be sorted: one clamp a
+/// cell, in the cells' order. Of the points themselves, only those in a cell keeping free material
+/// beside a hold are read again (`connect`), and only those are kept past the held cells.
+#[test]
+fn a_films_points_are_summed_as_they_land_and_kept_only_beside_a_hold() {
+    let shape = tagged_box([0.0, -1.2, -1.2], [4.014, 1.2, 1.2], 0.0);
+    let ctx = Ctx::new(0.0, vec![]);
+    let cold = temperature("cold", RegionSel::Field(plane_x_le(0.1, 1.0)), 20.0);
+    let side_film = film("side", face(&shape, [0.0, 1.0, 0.0]), 120.0, 0.001);
+    let setup = make_setup(Physics::Heat, shape.clone(), 0.1, [-0.5, -1.5, -1.5], [4.5, 1.5, 1.5], 0.5, vec![cold, side_film], vec![]);
+    let st = Study::new(&setup, &ctx).unwrap();
+    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let mut cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
+    let mut surf = Surfaces::new(&st, &cells);
+    let mut holds = hold_fixes(&st, &cells, &mut surf).unwrap();
+    let film_cells: Vec<usize> = holds.clamps.iter().filter(|cl| cl.fix == 1).map(|cl| cl.cell).collect();
+    assert!(film_cells.len() > 8 && film_cells.is_sorted_by(|a, b| a < b), "one clamp a cell, ascending: {film_cells:?}");
+    // Every cell a point landed in has its clamp, and no other has.
+    let mut landed: Vec<usize> = holds.film_points.iter().map(|p| p.1).collect();
+    let points = landed.len();
+    landed.sort_unstable();
+    landed.dedup();
+    assert_eq!(landed, film_cells);
+    assert!(points > 4 * film_cells.len(), "{points} points over {} cells", film_cells.len());
+    let held = crate::solve::held::held_cells_setup(&st, &mut cells, &mut holds).unwrap();
+    assert!(!holds.film_points.is_empty() && holds.film_points.len() < points / 2, "{} of {points} points kept", holds.film_points.len());
+    assert!(holds.film_points.iter().all(|p| held.free_material.contains_key(&p.1)));
+    // All of them: those of every film cell keeping free material beside the cold end.
+    let beside: Vec<usize> = film_cells.iter().copied().filter(|ci| held.free_material.contains_key(ci)).collect();
+    let mut kept: Vec<usize> = holds.film_points.iter().map(|p| p.1).collect();
+    kept.sort_unstable();
+    kept.dedup();
+    assert_eq!(kept, beside);
+}

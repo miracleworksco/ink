@@ -704,7 +704,7 @@ impl Doc {
             a.frames = a.frames.into_iter().map(|(n, xf)| (n, map_xf(xf))).collect();
             if let Some(m) = &mut a.mass {
                 m.mass = map_node(m.mass);
-                m.density = m.density.map(&map_node);
+                m.density = m.density.map(map_node);
             }
             for inst in &mut a.instances {
                 inst.at = map_xf(inst.at);
@@ -723,7 +723,7 @@ impl Doc {
             for rel in &mut a.relations {
                 if let Some(z) = &mut rel.zone {
                     z.a = map_node(z.a);
-                    z.b = z.b.map(&map_node);
+                    z.b = z.b.map(map_node);
                 }
                 if let Some(k) = &mut rel.kind {
                     let data = k.data.iter().map(|(n, v)| (n.clone(), remap_value(v.clone(), &map_node, remap_scope))).collect();
@@ -736,13 +736,13 @@ impl Doc {
         let assemblies_end = self.assemblies.len();
 
         let child_built_args = child_draw.built_args;
-        for (name, env, site, made) in child_built_args {
+        for ((name, env, site, swaps), made) in child_built_args {
             let env: Env = if node_map_opt.is_none() && file_offset == 0 { env } else { env.into_iter().map(|(k, v)| (k, remap_value(v, &map_node, remap_scope))).collect() };
             let site = site.map(|(sc, d)| (remap_scope(sc), d));
-            let key = (name.clone(), format!("{env:?}"), site);
+            let key = (name.clone(), format!("{env:?}"), site, swaps.clone());
             self.built.insert(key, made.clone());
             if let Some(draw) = &mut self.drawing {
-                draw.built_args.push((name, env, site, made));
+                draw.built_args.push(((name, env, site, swaps), made));
             }
         }
 
@@ -760,7 +760,7 @@ impl Doc {
         for mut a in child.asserts {
             a.scope = remap_scope(a.scope);
             a.claim = remap_claim(a.claim, &map_node, &map_xf);
-            a.bound = a.bound.map(&map_node);
+            a.bound = a.bound.map(map_node);
             a.terms = a.terms.into_iter().map(|(n, id)| (n, map_node(id))).collect();
             a.fixed = a.fixed.into_iter().map(|k| param_map[k]).collect();
             self.asserts.push(a);
@@ -888,26 +888,7 @@ impl Doc {
                 file_offset,
             );
         }
-        if let Some(drawing) = &mut self.drawing {
-            drawing.imported(self.scope.file, root_file_id as u32);
-        }
-        let named = |n: &String| format!("{}.{n}", prep.as_name);
-        let (from, me) = (Arc::clone(&self.files[root_file_id]), self.scope.file);
-        let bindings = &mut self.file_mut(me).bindings;
-        bindings.reserve(from.bindings.len());
-        for (n, key) in &from.bindings {
-            match bindings.entry(named(n)) {
-                std::collections::hash_map::Entry::Occupied(own) if own.get().file == me => {}
-                std::collections::hash_map::Entry::Occupied(mut o) => _ = o.insert(key.clone()),
-                std::collections::hash_map::Entry::Vacant(v) => _ = v.insert(key.clone()),
-            }
-        }
-        for (n, o) in &from.objects {
-            let name = named(n);
-            if self.files[me as usize].objects.get(&name) != Some(&self.public(&name)) {
-                self.file_mut(me).objects.insert(name, o.clone());
-            }
-        }
+        self.import_names(root_file_id, Some(&prep.as_name));
         let _ = form;
         Ok(())
     }
@@ -1428,7 +1409,7 @@ fn collect_child_roots(child: &Doc, child_draw: &drawing::Drawing) -> Vec<NodeId
             }
         }
     }
-    for (_, env, _, _) in &child_draw.built_args {
+    for ((_, env, _, _), _) in &child_draw.built_args {
         for (_, v) in env {
             push_value(&mut roots, v);
         }
@@ -1862,6 +1843,16 @@ fn remap_claim(c: Claim, map_node: &impl Fn(NodeId) -> NodeId, map_xf: &impl Fn(
 mod tests {
     use super::*;
 
+    fn both(dir: &Path) -> (Doc, Doc) {
+        static REG: Registry = Registry::new(&[]);
+        // Each test has its own path, and drawing is part of the cache key.
+        let path = dir.join("main.ink");
+        let par = Doc::load_drawing(&REG, &path, &[]).unwrap();
+        let seq = Doc::load_file_in(&REG, &path, &[]).unwrap();
+        assert_eq!((par.resumed, seq.resumed), (0, 0));
+        (par, seq)
+    }
+
     #[test]
     fn parallel_imports_match_sequential_items_files_and_values() {
         let dir = std::env::temp_dir().join(format!("ink-par-import-test-{}", std::process::id()));
@@ -1897,12 +1888,7 @@ mod tests {
         )
         .unwrap();
 
-        let path = dir.join("main.ink");
-        static REG: Registry = Registry::new(&[]);
-        forget_warm(None);
-        let mut par = Doc::load_drawing(&REG, &path, &[]).unwrap();
-        forget_warm(None);
-        let mut seq = Doc::load_file_in(&REG, &path, &[]).unwrap();
+        let (mut par, mut seq) = both(&dir);
 
         assert_eq!(par.files_read(), seq.files_read());
         assert_eq!(par.sources(), seq.sources());
@@ -1955,12 +1941,7 @@ mod tests {
         )
         .unwrap();
 
-        let path = dir.join("main.ink");
-        static REG: Registry = Registry::new(&[]);
-        forget_warm(None);
-        let par = Doc::load_drawing(&REG, &path, &[]).unwrap();
-        forget_warm(None);
-        let seq = Doc::load_file_in(&REG, &path, &[]).unwrap();
+        let (par, seq) = both(&dir);
 
         assert_eq!(par.files_read(), seq.files_read(), "files_read mismatch");
         assert_eq!(par.sources(), seq.sources(), "sources fingerprint mismatch ({:032x} vs {:032x})", par.sources(), seq.sources());
@@ -2009,12 +1990,7 @@ mod tests {
         )
         .unwrap();
 
-        let path = dir.join("main.ink");
-        static REG: Registry = Registry::new(&[]);
-        forget_warm(None);
-        let par = Doc::load_drawing(&REG, &path, &[]).unwrap();
-        forget_warm(None);
-        let seq = Doc::load_file_in(&REG, &path, &[]).unwrap();
+        let (par, seq) = both(&dir);
 
         assert_eq!(par.files_read(), seq.files_read(), "files_read mismatch");
         assert_eq!(par.sources(), seq.sources(), "sources fingerprint mismatch ({:032x} vs {:032x})", par.sources(), seq.sources());

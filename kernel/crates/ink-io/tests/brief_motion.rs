@@ -23,7 +23,7 @@ fn brief_lift_in_binary_animation() {
             let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
             let start = end + 8 + view["byteOffset"].as_u64().unwrap() as usize;
             let size = view["byteLength"].as_u64().unwrap() as usize;
-            bytes[start..start + size].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
+            bytes[start..start + size].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<_>>()
         };
         let (t, xyz) = (track("input"), track("output"));
         assert!(t.windows(2).all(|p| p[0] < p[1]));

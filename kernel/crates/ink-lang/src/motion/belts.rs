@@ -38,13 +38,7 @@ pub(super) fn clear(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Optio
         probes::check(v, a, b, span)?;
         "covered each probe throughout the drive in the coordinates of the moving material and the wheels"
     };
-    let m = Motion::none(ink_kernel::ranged::Status::Proven, span);
-    Some(Check {
-        motion: Some(Stepped { ranged: true, ..Stepped::of(m, true, None) }),
-        held: Some(claims::Held::Outright),
-        note: Some(note),
-        ..checked(Status::Holds, Evidence::Stepped)
-    })
+    Some(proven(span, note))
 }
 
 fn supported(v: &ModelView, roots: [u32; 2], parts: impl IntoIterator<Item = Placed>) -> bool {

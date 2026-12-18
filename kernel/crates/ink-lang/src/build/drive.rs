@@ -6,6 +6,7 @@
 //! roller-chain-around, cable-route); this places it and wires it up. A belt and a chain run in one plane, here;
 //! a cable runs from wheel to wheel in space (cable.rs).
 use super::*;
+use ink_core::v3::{cross, dot};
 
 mod cable;
 
@@ -65,14 +66,6 @@ struct Plane {
     x: [f64; 3],
     y: [f64; 3],
     n: [f64; 3],
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 impl Plane {
@@ -214,7 +207,7 @@ impl Doc {
     /// A point on the part at `path`, in the assembly's coordinates: a frame the part names, or a point in the
     /// part's own coordinates.
     fn station_point(&mut self, path: &str, path_at: &Sexp, xf: &Xf, size: &Sexp, what: &str, usage: &str) -> R<[NodeId; 3]> {
-        let child = self.end_child_of(path).map_err(|m| self.err(path_at, m))?;
+        let child = self.end_child(path).map_err(|m| self.err(path_at, m))?;
         let named = size.sym().filter(|n| self.frames_of(&child).iter().any(|(m, _)| m == n) && self.arg_env().iter().all(|(k, _)| k != n) && self.def(n).is_none());
         Ok(match named {
             Some(n) => self.frame_of(path, Some(n)).map_err(|m| self.err(size, m))?.0.t,
@@ -277,18 +270,6 @@ impl Doc {
         Ok(Station { kind, path, at: path_at.clone(), xf, size: zero, back: false, idle: false, o: o.map(|f| self.still(f)), c: [zero; 2] })
     }
 
-    /// The shape of the instance at `path`, in its own coordinates: a body's, or all an assembly places.
-    fn end_shape_of(&mut self, path: &str) -> Result<NodeId, String> {
-        let child = self.end_child_of(path)?;
-        if let Some(b) = self.body(&child) {
-            return Ok(b.shape);
-        }
-        let id = self.identity();
-        let items = self.flatten(&child, &id, &child, &[])?;
-        let shapes: Vec<NodeId> = items.iter().map(|i| self.placed_field(i)).collect();
-        Ok(self.reduce(BinOp::Min, &shapes))
-    }
-
     /// The turn (degrees) of the joint that carries the instance `name` of the assembly being built, where it is
     /// placed on something a turning joint carries (a pulley on a motor's shaft): the design turns it.
     fn rides_a_turn(&self, name: &str, depth: usize) -> Option<NodeId> {
@@ -309,19 +290,48 @@ impl Doc {
         })
     }
 
-    fn end_child_of(&self, path: &str) -> Result<String, String> {
-        let mut segs = path.split('/');
-        let first = segs.next().unwrap_or_default();
-        let b = self.building.as_ref().unwrap();
-        let mut child = b.asm.instances.iter().find(|i| i.name == first).map(|i| i.child.clone()).ok_or_else(|| format!("no instance '{first}'"))?;
-        for seg in segs {
-            child = self
-                .assembly(&child)
-                .and_then(|a| a.instances.iter().find(|i| i.name == seg))
-                .map(|i| i.child.clone())
-                .ok_or_else(|| format!("no instance '{seg}' in '{child}'"))?;
-        }
-        Ok(child)
+    /// The member's body from its clauses, which read its shape and what it carries as `drive.shape` and `drive.carried`.
+    fn drive_body(&mut self, body: &str, shape: Value, carried: Value, clauses: &[Sexp], c: &Sexp) -> R<Body> {
+        let kept = self.args.len();
+        self.args.push(("drive.shape".into(), shape));
+        self.args.push(("drive.carried".into(), carried));
+        let built = self.body_clauses(body.to_string(), None, Vec::new(), clauses, c);
+        self.args.truncate(kept);
+        built
+    }
+
+    /// The member's instance, placed on no part: its material's push is on what its runs and wraps lie on.
+    fn drive_instance(&mut self, name: &str, body: &str, at: Xf) {
+        let b = self.building.as_mut().unwrap();
+        b.later.retain(|l| l != name);
+        b.asm.instances.push(Instance { name: name.to_string(), child: body.to_string(), at, joint: None, on: Vec::new(), reads: Vec::new(), met: None, facts: Vec::new() });
+    }
+
+    /// Refuses to turn a wheel that another instance is already placed on.
+    fn drive_unridden(&self, name: &str, path: &str, at: &Sexp) -> R<()> {
+        let asm = &self.building.as_ref().unwrap().asm;
+        let Some(rider) = asm.instances.iter().find(|x| x.name != name && (x.reads.iter().any(|r| r == path) || x.on.iter().any(|r| r.up == 0 && r.path == path))) else {
+            return Ok(());
+        };
+        let hint = format!("place '{}' below the drive: (frame-of {path}) then turns with the wheel", rider.name);
+        Err(self.err_hint(at, format!("the drive turns '{path}', which '{}' is already placed on", rider.name), Some(hint)))
+    }
+
+    /// Turns the wheel at instance `k` about its own z by `deg` degrees, the drive `name` its joint.
+    fn drive_turns(&mut self, k: usize, name: &str, deg: NodeId, c: &Sexp) -> R<()> {
+        let (zero, one) = (self.g.constant(0.0), self.g.constant(1.0));
+        let motion = self.rotation([zero, zero, one], deg, c)?;
+        // As an instance's own (turn z ...) is: its rate read from the same sine and cosine.
+        let read = turn_sin_cos(&mut self.g, deg);
+        self.g.speed_read(deg, &read);
+        let anchor = self.building.as_ref().unwrap().asm.instances[k].at;
+        let placed = self.compose(&motion, &anchor);
+        let below = self.identity();
+        let text = format!("(drive {name})");
+        let inst = &mut self.building.as_mut().unwrap().asm.instances[k];
+        inst.at = placed;
+        inst.joint = Some(Joint { turn: true, axis: 2, anchor, below, motion, drive: deg, text, limits: None, speed_limits: None, clauses: Vec::new() });
+        Ok(())
     }
 
     pub(super) fn drive(&mut self, c: &Sexp, parts: &[Sexp]) -> R<()> {
@@ -689,7 +699,7 @@ impl Doc {
                 continue;
             }
             let teeth_n = self.g.as_const(s.size).unwrap();
-            let shape = self.end_shape_of(&s.path).map_err(|m| self.err(&s.at, m))?;
+            let shape = self.end_shape(&s.path).map_err(|m| self.err(&s.at, m))?;
             let s = &stations[i];
             // Half a belt tooth inside the tip circle, on the belt's plane; a sprocket on its pitch circle.
             let r = match chain {
@@ -931,12 +941,7 @@ impl Doc {
             clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the chain's attributes parse"));
         }
         clauses.extend(attrs);
-        let kept = self.args.len();
-        self.args.push(("drive.shape".into(), shape));
-        self.args.push(("drive.carried".into(), carried));
-        let built = self.body_clauses(body.clone(), None, Vec::new(), &clauses, c);
-        self.args.truncate(kept);
-        let mut built = built?;
+        let mut built = self.drive_body(&body, shape, carried, &clauses, c)?;
 
         // Its instance, on the plane.
         let zero = self.g.constant(0.0);
@@ -983,12 +988,8 @@ impl Doc {
                 }
             }
         }
-        {
-            let b = self.building.as_mut().unwrap();
-            b.later.retain(|l| *l != name);
-            // On the plane, placed on no part: its material's push is on what its runs and wraps lie on.
-            b.asm.instances.push(Instance { name: name.clone(), child: body.clone(), at: place, joint: None, on: Vec::new(), reads: Vec::new(), met: None, facts: Vec::new() });
-        }
+        // On the plane.
+        self.drive_instance(&name, &body, place);
         // The wheels: one the design leaves still is turned; one it turns is claimed to mesh.
         let (mut record, mut turned) = (Vec::new(), Vec::new());
         for (w, &i) in wheels.iter().enumerate() {
@@ -998,13 +999,8 @@ impl Doc {
             let (toothed, path, at, size, sign) = (s.kind == Kind::Pulley, s.path.clone(), s.at.clone(), s.size, signs[i]);
             let own = free_of(self, &stations[i]);
             let free = own.is_some();
-            let asm_now = &self.building.as_ref().unwrap().asm;
-            if free {
-                let k = own.unwrap();
-                if let Some(rider) = asm_now.instances.iter().find(|x| x.name != name && (x.reads.contains(&path) || x.on.iter().any(|r| r.up == 0 && r.path == path))) {
-                    let hint = format!("place '{}' below the drive: (frame-of {path}) then turns with the wheel", rider.name);
-                    return Err(self.err_hint(&at, format!("the drive turns '{path}', which '{}' is already placed on", rider.name), Some(hint)));
-                }
+            if let Some(k) = own {
+                self.drive_unridden(&name, &path, &at)?;
                 let rest = self.load_eval(e[1]).atan2(self.load_eval(e[0])).to_degrees();
                 let mut deg = want;
                 if rest.abs() > 1e-12 {
@@ -1014,18 +1010,7 @@ impl Doc {
                 if sign < 0.0 {
                     deg = self.g.neg(deg);
                 }
-                let one = self.g.constant(1.0);
-                let motion = self.rotation([zero, zero, one], deg, c)?;
-                // As an instance's own (turn z ...) is: its rate read from the same sine and cosine.
-                let read = turn_sin_cos(&mut self.g, deg);
-                self.g.speed_read(deg, &read);
-                let anchor = self.building.as_ref().unwrap().asm.instances[k].at;
-                let placed = self.compose(&motion, &anchor);
-                let below = self.identity();
-                let text = format!("(drive {name})");
-                let inst = &mut self.building.as_mut().unwrap().asm.instances[k];
-                inst.at = placed;
-                inst.joint = Some(Joint { turn: true, axis: 2, anchor, below, motion, drive: deg, text, limits: None, speed_limits: None, clauses: Vec::new() });
+                self.drive_turns(k, &name, deg, c)?;
                 turned.push(path.clone());
             } else if toothed {
                 let args = vec![fld(e[0]), fld(e[1]), fld(want), fld(size), fld(p)];
@@ -1115,29 +1100,30 @@ impl Doc {
                     self.building.as_mut().unwrap().asm.relations.push(Relation { a: path.clone(), b: name.clone(), zone: Some(Zone { a: zone, b: None }), kind: None });
                 }
             }
-            let mut wrap = None;
-            if chain {
+            // How far round each wheel the member runs, and on a toothed one its teeth in mesh.
+            let k_at = num(self, w as f64);
+            let deg = match open {
+                true => self.std_field("belt-route-wrap", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), k_at], &at)?,
+                false => self.std_field("belt-loop-wrap", vec![circles.clone(), k_at], &at)?,
+            };
+            if chain && toothed && !stations[i].idle {
                 // A sprocket that passes power holds enough of the chain: a third of its teeth.
-                let k_at = num(self, w as f64);
-                let deg = self.std_field("belt-loop-wrap", vec![circles.clone(), k_at], &at)?;
-                if toothed && !stations[i].idle {
-                    let (lo, hi) = (self.g.constant(LEAST_WRAP), self.g.constant(360.0));
-                    self.drive_within(c, format!("drive:{asm}/{name}/wrap-{path}"), "wrap", deg, lo, hi)?;
-                }
-                wrap = Some(self.load_eval(deg));
+                let (lo, hi) = (self.g.constant(LEAST_WRAP), self.g.constant(360.0));
+                self.drive_within(c, format!("drive:{asm}/{name}/wrap-{path}"), "wrap", deg, lo, hi)?;
             }
+            let wrap = self.load_eval(deg);
             let s = &stations[i];
             let mut row = serde_json::json!({
                 "kind": if !toothed { "idler" } else if chain { "sprocket" } else { "pulley" }, "part": s.path,
                 (if toothed { "teeth" } else { "radius" }): self.g.as_const(s.size),
                 "turned_by": if free { "drive" } else if moves { "design" } else { "none" },
+                "wrap_deg": wrap,
             });
-            if let Some(deg) = wrap {
-                row["wrap_deg"] = serde_json::json!(deg);
-                if toothed {
-                    row["teeth_engaged"] = serde_json::json!(deg / 360.0 * self.g.as_const(s.size).unwrap());
-                    row["passes_power"] = serde_json::json!(!s.idle);
-                }
+            if toothed {
+                row["teeth_engaged"] = serde_json::json!(self.g.as_const(s.size).map(|n| wrap / 360.0 * n));
+            }
+            if chain && toothed {
+                row["passes_power"] = serde_json::json!(!s.idle);
             }
             record.push(row);
         }

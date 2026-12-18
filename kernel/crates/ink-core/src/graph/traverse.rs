@@ -2,6 +2,15 @@ use super::{Graph, Node, NodeId, VAR_PARAM, VAR_SPATIAL, VAR_T, VAR_UNKNOWN, VAR
 use rustc_hash::FxHashMap as HashMap;
 
 impl Graph {
+    /// `n` with the tags round it peeled off: the node they name.
+    #[inline]
+    pub fn peel_tags(&self, mut n: NodeId) -> NodeId {
+        while let Node::Tag(_, a) = self.nodes[n as usize] {
+            n = a;
+        }
+        n
+    }
+
     /// Sorted ascending: a valid evaluation order.
     pub fn reachable(&self, roots: &[NodeId]) -> Vec<NodeId> {
         self.reach(roots, true, true)

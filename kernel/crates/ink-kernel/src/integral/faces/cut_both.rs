@@ -20,12 +20,6 @@ pub(super) struct CutBoth<'a> {
 
 impl CutBoth<'_> {
     #[inline(always)]
-    fn exact_round(&self, i: u32) -> Option<u8> {
-        let r = self.meta.round_of_face[i as usize];
-        (r != u8::MAX).then_some(r)
-    }
-
-    #[inline(always)]
     fn as_in(&mut self) -> Cut<'_, false> {
         Cut { parts: self.parts, rounds: self.rounds, bounds: self.bounds_in, meta: self.meta, left: self.left_in, weighed: self.weighed_in.as_deref_mut() }
     }
@@ -127,7 +121,7 @@ impl CutBoth<'_> {
         let bit = 1u32 << i;
         let need_in = ((*yes_in | *no_in) & bit) == 0;
         let need_out = ((*yes_out | *no_out) & bit) == 0;
-        if let Some(r) = self.exact_round(i) {
+        if let Some(r) = self.meta.exact_round(i) {
             let ru = r as usize;
             if ((parent_valid >> r) & 1) != 0 {
                 let reads = self.meta.round_reads[ru];
@@ -206,7 +200,7 @@ impl CutBoth<'_> {
         while rem != 0 {
             let i = rem.trailing_zeros();
             rem &= rem - 1;
-            if let Some(r) = self.exact_round(i) {
+            if let Some(r) = self.meta.exact_round(i) {
                 let a = &fitted.bounds[r as usize].a;
                 sums[0] += a[0].abs();
                 sums[1] += a[1].abs();
@@ -265,7 +259,7 @@ impl CutBoth<'_> {
             let v_in = self.handoff_single_in(Sub { x, yes: yes_in, no: no_in }, i, halvings, &x, &fitted, child_valid);
             return (v_in, v_out);
         }
-        let Some(r) = self.exact_round(i) else {
+        let Some(r) = self.meta.exact_round(i) else {
             let v_in = self.as_in().one_weighed(i as usize, &x);
             let v_out = self.as_out().one_weighed(i as usize, &x);
             return (v_in, v_out);

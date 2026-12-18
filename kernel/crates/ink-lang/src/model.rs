@@ -210,10 +210,11 @@ pub struct Target {
 }
 
 pub(crate) const INSTANCE: &str = "(instance NAME CHILD WHERE [CFRAME] [MOTION] [(limits LO HI [(accuracy x)])] [(speed-limits LO HI [(accuracy x)])] \
-    [CLAUSE ...]): CHILD a body or assembly, or (CHILD ARG ...) to pass its arguments; WHERE a frame in this assembly's \
+    [(swap INSTANCE CHILD) ...] [CLAUSE ...]): CHILD a body or assembly, or (CHILD ARG ...) to pass its arguments; WHERE a frame in this assembly's \
     coordinates, e.g. (at (move 0 0 5)) or (frame-of b top); CFRAME the name of a frame CHILD declares, met face to face with \
     WHERE; MOTION (turn AXIS deg) or (slide AXIS mm), AXIS x, y or z of WHERE; limits bound the motion's value, speed limits \
-    its rate (deg/s or mm/s, t in seconds); (accuracy x), how far past them the claim allows, in their units; CLAUSE a package's joint clause";
+    its rate (deg/s or mm/s, t in seconds); (accuracy x), how far past them the claim allows, in their units; (swap INSTANCE CHILD) \
+    places the assembly with its instance INSTANCE made CHILD instead; CLAUSE a package's joint clause";
 
 #[derive(Clone)]
 pub(crate) struct Building {
@@ -222,7 +223,20 @@ pub(crate) struct Building {
     pub(crate) passed: Option<(Arc<str>, u32, Scope)>,
     pub(crate) mass: Vec<(String, Value, Sexp)>,
     pub(crate) read: Vec<String>,
+    /// The instances of this build its placement swaps for another child, each taken as it is placed.
+    pub(crate) swaps: Vec<Swap>,
 }
+
+/// `(swap INSTANCE CHILD)` on an instance of an assembly: its instance `which` is `child` instead.
+#[derive(Clone)]
+pub(crate) struct Swap {
+    pub(crate) which: String,
+    pub(crate) child: String,
+    pub(crate) at: Sexp,
+}
+
+pub(crate) const SWAP: &str = "(swap INSTANCE CHILD): on an instance of an assembly, its instance INSTANCE is CHILD instead (a body or assembly, or \
+    (CHILD ARG ...)), placed and moving as INSTANCE is, its frames read from CHILD";
 
 pub struct ArgDef {
     pub params: Vec<(String, Sexp)>,

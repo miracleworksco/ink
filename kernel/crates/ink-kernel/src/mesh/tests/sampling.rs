@@ -402,15 +402,20 @@ fn bits(values: &[f64]) -> Vec<u64> {
 fn filleted_corner() -> (Graph, [NodeId; 3]) {
     let mut g = Graph::new();
     let (x, y) = (g.var(Var::X), g.var(Var::Y));
-    let (one, guard, least) = (g.constant(1.0), g.constant(-1.0), g.constant(1e-6));
-    let reach = g.corner_reach(x, y, one, guard);
+    let nodes = corner(&mut g, x, y, 1.0);
+    (g, nodes)
+}
+
+fn corner(g: &mut Graph, x: NodeId, y: NodeId, radius: f64) -> [NodeId; 3] {
+    let (r, guard, least) = (g.constant(radius), g.constant(-1.0), g.constant(radius * 1e-6));
+    let reach = g.corner_reach(x, y, r, guard);
     let fill = g.sub(least, reach);
     let sharp = g.min(x, y);
-    let (u, v) = (g.sub(one, x), g.sub(one, y));
+    let (u, v) = (g.sub(r, x), g.sub(r, y));
     let far = g.bin(BinOp::Emax, u, v);
-    let round = g.sub(one, far);
+    let round = g.sub(r, far);
     let f = g.select(fill, round, sharp);
-    (g, [f, round, sharp])
+    [f, round, sharp]
 }
 
 fn corner_points() -> Vec<V3> {
@@ -515,6 +520,54 @@ fn a_brick_turned_about_an_axis_is_shown_off_the_cut() {
     assert_eq!(bits(&got), bits(&read_by_bounds(&tape, &ctx, &pts)));
 }
 
+/// Two cylinders of radius 3 for the wall and the floor, tangent to them along z = 0: the balls a
+/// corner's reach reads are along gradients that turn across a box, so its bound over a cell is far
+/// wider than the cell.
+fn filleted_round_corner() -> (Graph, NodeId) {
+    let mut g = Graph::new();
+    let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+    let (one, three, guard, least) = (g.constant(1.0), g.constant(3.0), g.constant(-1.0), g.constant(1e-6));
+    let drum = |g: &mut Graph, c: NodeId| {
+        let off = g.add(c, three);
+        let (o2, z2) = (g.un(UnOp::Square, off), g.un(UnOp::Square, z));
+        let sum = g.add(o2, z2);
+        let r = g.un(UnOp::Sqrt, sum);
+        g.sub(r, three)
+    };
+    let (a, b) = (drum(&mut g, x), drum(&mut g, y));
+    let reach = g.corner_reach(a, b, one, guard);
+    let fill = g.sub(least, reach);
+    let sharp = g.min(a, b);
+    let (u, v) = (g.sub(one, a), g.sub(one, b));
+    let far = g.bin(BinOp::Emax, u, v);
+    let round = g.sub(one, far);
+    let f = g.select(fill, round, sharp);
+    (g, f)
+}
+
+/// The samples of crossings closing on a fillet's face from inside its fill, as `refine_crossings`
+/// reads them: each run nearer its crossing by half. A cell's box settles the switch of none of them;
+/// the boxes inside a cell settle them all, each read as its bounds at the point had it.
+#[test]
+fn a_fills_samples_closing_on_its_face_are_settled_by_boxes_inside_a_cell() {
+    let ctx = Ctx::new(0.0, vec![]);
+    let (g, f) = filleted_round_corner();
+    let tape = Tape::new(&g, f);
+    let pts: Vec<V3> = (0..12)
+        .flat_map(|run| {
+            let (y, z) = (0.03 + 0.02 * run as f64, 0.05 + 0.02 * run as f64);
+            (1..=10).map(move |k| [0.02 + 0.2 * (1.0 - 0.5f64.powi(k)), y, z])
+        })
+        .collect();
+    // A brick whose cells are over twice the fillet's radius, as a coarse view's are.
+    let samples = Samples::new(&tape, &tape, &ctx, [I::new(-8.5, 9.5); 3], None);
+    let mut got = Vec::new();
+    assert!(samples.read(&pts, &mut got));
+    assert!(got.iter().all(|&v| v < 0.0), "each is in the fill");
+    assert_eq!(bits(&got), bits(&read_by_bounds(&tape, &ctx, &pts)));
+    assert_eq!(samples.switched.get(), pts.len(), "settled by a box's switch: a cell's alone settles none");
+}
+
 #[test]
 fn a_brick_switched_by_a_corners_reach_resolves_its_fill_by_sub_box_switches() {
     let ctx = Ctx::new(0.0, vec![]);
@@ -530,4 +583,44 @@ fn a_brick_switched_by_a_corners_reach_resolves_its_fill_by_sub_box_switches() {
     let mut got_near = Vec::new();
     samples.read(&near, &mut got_near);
     assert_eq!(bits(&got_near), bits(&read_by_bounds(&tape, &ctx, &near)));
+}
+
+/// Sample each face of the finest subdivision and its two neighbours, then reuse
+/// the same switch masks in reverse order. The wall is thinner than a sub-box.
+#[test]
+fn shared_corner_switches_match_point_bounds_across_thin_walls() {
+    let ctx = Ctx::new(0.0, vec![]);
+    for radius in [1.0, 1e-9] {
+        let mut g = Graph::new();
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let (width, scale, slope) = (g.constant(radius / 1024.0), g.constant(4.0), g.constant(1e-8));
+        let distance = g.un(UnOp::Abs, x);
+        let wall = g.sub(distance, width);
+        let scaled = g.mul(scale, y);
+        let tilt = g.mul(slope, y);
+        let almost_parallel = g.sub(tilt, x);
+        let root = g.un(UnOp::Sqrt, distance);
+        for (a, b) in [(wall, scaled), (wall, almost_parallel), (root, y)] {
+            let [f, ..] = corner(&mut g, a, b, radius);
+            let tape = Tape::new(&g, f);
+            let samples = Samples::new(&tape, &tape, &ctx, [I::new(-radius, radius); 3], None);
+            let mut pts: Vec<_> = (0..=128)
+                .flat_map(|i| {
+                    let x = -radius + 2.0 * radius * (i as f64 / 128.0);
+                    [x.next_down().max(-radius), x, x.next_up().min(radius)].map(|u| [u, radius / 32.0, 0.0])
+                })
+                .collect();
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                samples.read(&pts, &mut got);
+                if b == scaled {
+                    assert!(samples.switched.get() > 0, "the scaled wall must exercise shared switches");
+                }
+                for ((p, v), expected) in pts.iter().zip(&got).zip(read_by_bounds(&tape, &ctx, &pts)) {
+                    assert_eq!(v.to_bits(), expected.to_bits(), "{p:?} at radius {radius}, {v} vs {expected}");
+                }
+                pts.reverse();
+            }
+        }
+    }
 }

@@ -28,11 +28,20 @@ pub fn norm(a: V3) -> f64 {
     dot(a, a).sqrt()
 }
 #[inline]
+pub fn mid(a: V3, b: V3) -> V3 {
+    std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
+}
+#[inline]
 /// Counter-clockwise seen from where it points.
 pub fn normal(t: [V3; 3]) -> V3 {
     cross(sub(t[1], t[0]), sub(t[2], t[0]))
 }
 pub const EMPTY_BOX: (V3, V3) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+/// The box's eight corners: bit k of the index picks axis k's `hi`.
+#[inline]
+pub fn box_corners(lo: V3, hi: V3) -> [V3; 8] {
+    std::array::from_fn(|k| std::array::from_fn(|a| if k >> a & 1 == 0 { lo[a] } else { hi[a] }))
+}
 #[inline]
 pub fn box_union(a: (V3, V3), b: (V3, V3)) -> (V3, V3) {
     (std::array::from_fn(|k| a.0[k].min(b.0[k])), std::array::from_fn(|k| a.1[k].max(b.1[k])))

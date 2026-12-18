@@ -42,6 +42,11 @@ pub const ALONE: &[&str] = &["benchmarks/24-snap-fit.ink"];
 
 pub const SHAPED_BY_A_STUDY: &[&str] = &["examples/topology.ink", "examples/gyroid-blade-mode.ink", "benchmarks/15-"];
 
+/// A JSON number, else a panic naming what it was.
+pub(crate) fn num(v: &serde_json::Value) -> f64 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
 pub(crate) fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     match (a, b) {
         (serde_json::Value::Number(x), serde_json::Value::Number(y)) => x.as_f64() == y.as_f64(),

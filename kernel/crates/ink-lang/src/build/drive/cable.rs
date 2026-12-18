@@ -7,6 +7,7 @@
 //! and its claims: that it keeps its length over the motion, that no wheel bends it tighter than its rope allows,
 //! that it meets each wheel within the fleet angle, and that a capstan the design holds does not slip.
 use super::*;
+use ink_core::v3;
 
 const USAGE_CABLE: &str = "usage: (drive NAME (cable DIAMETER ROPE) STATION ... OPTION ...), (tendon DIAMETER ROPE) the same: ROPE a rope's record \
                      (wire-rope-7x19, wire-rope-7x7, wire-rope-7x49, braided-rope, the design's own); STATION (anchor PATH POINT), an end fixed on PATH; \
@@ -52,21 +53,13 @@ impl Stop {
     }
 }
 
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn norm3(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
-
 /// Where a cable is tangent to a wheel (centre c, unit axis u, radius r, wrapped dir) on its way to x (side 1) or
 /// from it (side -1): std's cable-tangent-point, in numbers. None where x is not outside the wheel's circle.
 fn tangent(c: [f64; 3], u: [f64; 3], r: f64, dir: f64, x: [f64; 3], side: f64) -> Option<[f64; 3]> {
-    let q = sub3(x, c);
+    let q = v3::sub(x, c);
     let along = dot(q, u);
     let qp: [f64; 3] = std::array::from_fn(|i| q[i] - along * u[i]);
-    let rho = norm3(qp);
+    let rho = v3::norm(qp);
     if !(rho > r * (1.0 + 1e-9)) {
         return None;
     }
@@ -213,7 +206,7 @@ impl Doc {
             .iter()
             .map(|s| {
                 let u = at_load(self, s.u);
-                let l = norm3(u);
+                let l = v3::norm(u);
                 if l > 0.0 { u.map(|v| v / l) } else { u }
             })
             .collect();
@@ -257,9 +250,9 @@ impl Doc {
                     for k in 1..=MOST_TURNS {
                         let Some(p1) = tangent(o_load[i], u_load[i], ra, a.dir, q, 1.0) else { return Err(outside(self, i, j)) };
                         let Some(q1) = tangent(o_load[j], u_load[j], rb, b.dir, p1, -1.0) else { return Err(outside(self, j, i)) };
-                        let moved = norm3(sub3(p1, p)) + norm3(sub3(q1, q));
+                        let moved = v3::norm(v3::sub(p1, p)) + v3::norm(v3::sub(q1, q));
                         (p, q) = (p1, q1);
-                        if moved <= 1e-13 * (1.0 + norm3(sub3(o_load[j], o_load[i]))) {
+                        if moved <= 1e-13 * (1.0 + v3::norm(v3::sub(o_load[j], o_load[i]))) {
                             turns = Some(k);
                             break;
                         }
@@ -274,7 +267,7 @@ impl Doc {
                 }
                 (true, false) if tangent(o_load[i], u_load[i], ra, a.dir, o_load[j], 1.0).is_none() => return Err(outside(self, i, j)),
                 (false, true) if tangent(o_load[j], u_load[j], rb, b.dir, o_load[i], -1.0).is_none() => return Err(outside(self, j, i)),
-                (false, false) if norm3(sub3(o_load[j], o_load[i])) <= 1e-9 => {
+                (false, false) if v3::norm(v3::sub(o_load[j], o_load[i])) <= 1e-9 => {
                     return Err(self.err(&b.at, format!("'{}' and '{}' hold the cable at one point: it has no run between them", a.path, b.path)));
                 }
                 _ => 1,
@@ -307,8 +300,8 @@ impl Doc {
             let (Some(k_in), Some(k_out)) = (into(i), from(i)) else { unreachable!("a fairlead is no end") };
             let (a, b) = (runs[k_in][0], runs[k_out][1]);
             let (al, bl) = (at_load(self, a), at_load(self, b));
-            let (d1, d2) = (sub3(o_load[i], al), sub3(bl, o_load[i]));
-            if norm3(cross(d1, d2)) <= 1e-9 * norm3(d1) * norm3(d2) {
+            let (d1, d2) = (v3::sub(o_load[i], al), v3::sub(bl, o_load[i]));
+            if v3::norm(cross(d1, d2)) <= 1e-9 * v3::norm(d1) * v3::norm(d2) {
                 let hint = "a fairlead turns the cable; where it only passes through, leave it out of the drive, or move it off the straight line";
                 return Err(self.err_hint(&s.at, format!("the cable runs straight through '{}', or doubles back at it: it has no bend to round", s.path), Some(hint.into())));
             }
@@ -354,7 +347,7 @@ impl Doc {
         let up = match stops.iter().position(|s| s.wheel()) {
             Some(w) => u_load[w],
             None => {
-                let t = sub3(o_load[1], o_load[0]);
+                let t = v3::sub(o_load[1], o_load[0]);
                 let k = (0..3).min_by(|&a, &b| t[a].abs().total_cmp(&t[b].abs())).unwrap();
                 std::array::from_fn(|i| if i == k { 1.0 } else { 0.0 })
             }
@@ -410,19 +403,10 @@ impl Doc {
             clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the cable's attributes parse"));
         }
         clauses.extend(attrs);
-        let kept = self.args.len();
-        self.args.push(("drive.shape".into(), shape));
-        self.args.push(("drive.carried".into(), carried));
-        let built = self.body_clauses(body.clone(), None, Vec::new(), &clauses, c);
-        self.args.truncate(kept);
-        let mut built = built?;
-        {
-            let place = self.identity();
-            let b = self.building.as_mut().unwrap();
-            b.later.retain(|l| *l != name);
-            // In the assembly's own coordinates, placed on no part: its pull is on what its runs and wraps lie on.
-            b.asm.instances.push(Instance { name: name.clone(), child: body.clone(), at: place, joint: None, on: Vec::new(), reads: Vec::new(), met: None, facts: Vec::new() });
-        }
+        let mut built = self.drive_body(&body, shape, carried, &clauses, c)?;
+        // In the assembly's own coordinates.
+        let place = self.identity();
+        self.drive_instance(&name, &body, place);
 
         // The fleet angle it may meet a wheel at: the design's, else its rope's.
         let has_wheel = stops.iter().any(Stop::wheel);
@@ -530,25 +514,11 @@ impl Doc {
                 _ => own.filter(|_| !moves && self.rides_a_turn(&path, 0).is_none()),
             };
             if let Some(k) = free {
-                let asm_now = &self.building.as_ref().unwrap().asm;
-                if let Some(rider) = asm_now.instances.iter().find(|x| x.name != name && (x.reads.contains(&path) || x.on.iter().any(|r| r.up == 0 && r.path == path))) {
-                    let hint = format!("place '{}' below the drive: (frame-of {path}) then turns with the wheel", rider.name);
-                    return Err(self.err_hint(&at, format!("the drive turns '{path}', which '{}' is already placed on", rider.name), Some(hint)));
-                }
-                let (a0, to_deg, one) = (self.g.constant(angle0), self.g.constant(180.0 / std::f64::consts::PI), self.g.constant(1.0));
+                self.drive_unridden(&name, &path, &at)?;
+                let (a0, to_deg) = (self.g.constant(angle0), self.g.constant(180.0 / std::f64::consts::PI));
                 let rad = self.g.sub(angle, a0);
                 let deg = self.g.mul(rad, to_deg);
-                let motion = self.rotation([zero, zero, one], deg, c)?;
-                // As an instance's own (turn z ...) is: its rate read from the same sine and cosine.
-                let read = turn_sin_cos(&mut self.g, deg);
-                self.g.speed_read(deg, &read);
-                let anchor = self.building.as_ref().unwrap().asm.instances[k].at;
-                let placed = self.compose(&motion, &anchor);
-                let below = self.identity();
-                let text = format!("(drive {name})");
-                let inst = &mut self.building.as_mut().unwrap().asm.instances[k];
-                inst.at = placed;
-                inst.joint = Some(Joint { turn: true, axis: 2, anchor, below, motion, drive: deg, text, limits: None, speed_limits: None, clauses: Vec::new() });
+                self.drive_turns(k, &name, deg, c)?;
                 turned.push(path.clone());
             } else if kind == Node::Capstan && !holds_end {
                 let (r_at, a0) = (num(self, r), num(self, angle0));
@@ -577,7 +547,7 @@ impl Doc {
             }
             let [p, q] = line_of(k);
             let (pl, ql) = (at_load(self, p), at_load(self, q));
-            span_lengths.push((stops[i].path.clone(), stops[j].path.clone(), norm3(sub3(ql, pl))));
+            span_lengths.push((stops[i].path.clone(), stops[j].path.clone(), v3::norm(v3::sub(ql, pl))));
             let Some(tension) = &tension else { continue };
             // Both ends on one part: its pull stays inside the part.
             if stops[i].path == stops[j].path {

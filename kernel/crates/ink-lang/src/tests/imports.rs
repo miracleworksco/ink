@@ -328,3 +328,65 @@ fn drawing_aliases_share_a_body_between_bare_references_and_calls_with_defaults(
         assert_eq!(instances[1].child, "b.ball");
     }
 }
+
+#[test]
+fn a_drawing_swaps_an_imported_assemblys_instance_as_a_load_does() {
+    let dir = Scratch::new("drawing-swap");
+    let path = dir.join("main.ink");
+    std::fs::write(
+        dir.join("servo.ink"),
+        "(body case (shape (- x 1)) (frame mount (at (move 0 0 1))))\n(body arm (shape (- y 1)))\n\
+         (assembly (drive (a 0)) (instance case case) (instance out arm (at (move 0 0 2) (frame-of case mount)) (turn z a)))",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        "(import \"servo.ink\" as sv)\n(body cut (shape (- x 2)) (frame mount (at (move 0 0 3))))\n(assembly root (instance s (sv.drive 5) (at) (swap case cut)))",
+    )
+    .unwrap();
+    for d in [Doc::load_drawing(&CORE, &path, &[]).unwrap(), Doc::load_file_in(&CORE, &path, &[]).unwrap()] {
+        let s = d.assembly("root/s").unwrap();
+        assert_eq!(s.instances.iter().map(|i| i.child.as_str()).collect::<Vec<_>>(), ["cut", "sv.arm"]);
+        assert!(s.instances[1].joint.is_some(), "its output still turns");
+    }
+}
+
+#[test]
+fn swap_builds_keep_distinct_children_even_with_dotted_instance_names() {
+    let source = "(body (part (r 1)) (shape (- x r))) (assembly unit (instance arm part))
+        (assembly root
+          (instance a unit (at) (swap arm (part 2)))
+          (instance a.arm (part 3))
+          (instance b unit (at) (swap arm (part 4)))
+          (instance plain unit)
+          (instance again unit (at) (swap arm (part 2))))";
+    let d = Doc::load_str_in(&CORE, source, "main", Path::new("."), &[]).unwrap();
+    let items = &d.assembly("root").unwrap().instances;
+    let arm = |i: usize| &d.assembly(&items[i].child).unwrap().instances[0].child;
+    assert_ne!(arm(0), &items[1].child);
+    assert_ne!(arm(0), arm(2));
+    assert_eq!(arm(3), "part");
+    assert_eq!(arm(4), arm(0));
+}
+
+#[test]
+fn drawing_imports_keep_swaps_separate_from_the_default_build() {
+    let dir = Scratch::new("swap-imports");
+    std::fs::write(dir.join("other.ink"), "(body other (shape x))").unwrap();
+    std::fs::write(
+        dir.join("unit.ink"),
+        "(body a (shape x)) (body b (shape y)) (body c (shape z))
+         (assembly (unit (n 0)) (instance arm a (at (move n 0 0))))
+         (assembly pair (instance left (unit 0) (at) (swap arm b)) (instance right (unit 0) (at) (swap arm c)))",
+    )
+    .unwrap();
+    let path = dir.join("main.ink");
+    std::fs::write(&path, r#"(import "other.ink" as o) (import "unit.ink" as u) (import "unit.ink" as v) (assembly root (instance p v.pair))"#).unwrap();
+    let d = Doc::load_drawing(&CORE, &path, &[]).unwrap();
+    for ns in ["u", "v"] {
+        let name = format!("{ns}.unit");
+        let mut children: Vec<_> = d.built.iter().filter(|(key, _)| key.0 == name).map(|(_, made)| d.assembly(made).unwrap().instances[0].child.clone()).collect();
+        children.sort();
+        assert_eq!(children, ["a", "b", "c"].map(|s| format!("{ns}.{s}")));
+    }
+}

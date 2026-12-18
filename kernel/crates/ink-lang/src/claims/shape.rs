@@ -206,12 +206,10 @@ pub(super) fn all_of(each: impl Iterator<Item = Status>) -> Status {
 
 /// A direct STL read with unchanged X and Y. Its Z coordinate may vary
 /// arbitrarily throughout the scope: the radial enclosure covers every Z.
-fn axial_mesh(v: &ModelView, mut f: u32) -> Option<(&ink_core::grid::GridData, f64)> {
+fn axial_mesh(v: &ModelView, f: u32) -> Option<(&ink_core::grid::GridData, f64)> {
     use ink_core::graph::Node;
     let g = &v.doc.g;
-    while let Node::Tag(_, inner) = g.nodes[f as usize] {
-        f = inner;
-    }
+    let f = g.peel_tags(f);
     let Node::Read(id, path, _, frame) = g.nodes[f as usize] else { return None };
     let Node::Frame([x, y, _]) = g.nodes[frame as usize] else { return None };
     if !g.paths[path as usize].is_empty() || x != g.var_node(Var::X)? || y != g.var_node(Var::Y)? {

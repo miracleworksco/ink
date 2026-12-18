@@ -4,7 +4,7 @@ use super::kernels::{plain_cells_3_avx2, plain_cells_3_avx512};
 use super::stencil::apply_stencil;
 use super::{PAR_CELLS, Ptr, Simd, System, simd_tier};
 use crate::cells::SimCell;
-use crate::numerics::{PAR_DOFS, dot};
+use crate::numerics::{DOTS, PAR_DOFS, dot_at, dots};
 use crate::{CELL_GRAIN, GRAIN};
 use rayon::prelude::*;
 
@@ -201,7 +201,7 @@ impl System {
                 *yi = add_dir(*yi, mul_dir(si.abs(), xi.abs(), true), true);
             }
         }
-        for (w, g) in &self.lowrank {
+        for (w, g) in self.lowrank.iter() {
             let dot_abs = g.iter().zip(x).fold(0.0_f64, |acc, (&gi, &xi)| add_dir(acc, mul_dir(gi.abs(), xi.abs(), true), true));
             let c_abs = mul_dir(w.abs(), dot_abs, true);
             if c_abs != 0.0 {
@@ -225,16 +225,44 @@ impl System {
                 }
             }
         }
-        for (w, g) in &self.lowrank {
-            let c = w * dot(g, x);
-            if self.ndofs >= PAR_DOFS {
-                y.par_iter_mut().with_min_len(GRAIN).zip(g).for_each(|(y, g)| *y += c * g);
-            } else {
-                for (y, &g) in y.iter_mut().zip(g) {
-                    *y += c * g;
+        // Each dof gains the terms in their order: a sparse term at its own dofs, and each run of
+        // whole ones together, their products in one pass down `x` and their sums in one down `y`.
+        let mut whole: Vec<(f64, &[f64])> = Vec::new();
+        for (w, g, at) in self.lowrank.each() {
+            match at {
+                Some(at) => {
+                    self.add_whole(&mut whole, x, y);
+                    let c = w * dot_at(g, x, at);
+                    for &i in at {
+                        y[i as usize] += c * g[i as usize];
+                    }
                 }
+                None => whole.push((w, g)),
             }
         }
+        self.add_whole(&mut whole, x, y);
+    }
+
+    /// `y += w (g . x) g` for each of `terms` in turn, and empties them.
+    fn add_whole(&self, terms: &mut Vec<(f64, &[f64])>, x: &[f64], y: &mut [f64]) {
+        for some in terms.chunks(DOTS) {
+            let gs: Vec<&[f64]> = some.iter().map(|t| t.1).collect();
+            let mut c = dots(&gs, x);
+            c.iter_mut().zip(some).for_each(|(c, t)| *c *= t.0);
+            let add = |lo: usize, yc: &mut [f64]| {
+                for (g, &c) in gs.iter().zip(&c) {
+                    for (y, &g) in yc.iter_mut().zip(&g[lo..]) {
+                        *y += c * g;
+                    }
+                }
+            };
+            if self.ndofs >= PAR_DOFS {
+                y.par_chunks_mut(GRAIN).enumerate().for_each(|(ci, yc)| add(ci * GRAIN, yc));
+            } else {
+                add(0, y);
+            }
+        }
+        terms.clear();
     }
 
     /// Exact element-by-element matrix-vector product (preserves local element rigid-body cancellation on

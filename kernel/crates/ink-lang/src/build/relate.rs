@@ -3,7 +3,8 @@ use super::*;
 const KERNEL_CLAUSES: &[&str] = &["zone", "claim", "data", "turn", "slide", "limits", "speed-limits"];
 
 impl Doc {
-    fn end_child(&self, path: &str) -> Result<String, String> {
+    /// The body or assembly an instance path ends on.
+    pub(super) fn end_child(&self, path: &str) -> Result<String, String> {
         let mut segs = path.split('/');
         let first = segs.next().unwrap_or_default();
         let b = self.building.as_ref().unwrap();
@@ -52,7 +53,8 @@ impl Doc {
         })
     }
 
-    fn end_shape(&mut self, path: &str) -> Result<NodeId, String> {
+    /// The shape of the instance at `path`, in its own coordinates: a body's, or all an assembly places.
+    pub(super) fn end_shape(&mut self, path: &str) -> Result<NodeId, String> {
         let child = self.end_child(path)?;
         if let Some(b) = self.body(&child) {
             return Ok(b.shape);

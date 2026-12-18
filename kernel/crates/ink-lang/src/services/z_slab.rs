@@ -3,13 +3,6 @@ use super::*;
 use crate::graph::Node;
 use rayon::prelude::*;
 
-fn unwrap_tag(g: &Graph, mut n: NodeId) -> NodeId {
-    while let Node::Tag(_, inner) = g.nodes[n as usize] {
-        n = inner;
-    }
-    n
-}
-
 fn const_val(g: &Graph, n: NodeId, ctx: &Ctx) -> Option<f64> {
     if g.value_depends_on(n, |v| matches!(v, Var::X | Var::Y | Var::Z | Var::T)) {
         return None;
@@ -20,21 +13,21 @@ fn const_val(g: &Graph, n: NodeId, ctx: &Ctx) -> Option<f64> {
 }
 
 fn is_var(g: &Graph, n: NodeId, var: Var) -> bool {
-    matches!(g.nodes[unwrap_tag(g, n) as usize], Node::Var(v) if v == var)
+    matches!(g.nodes[g.peel_tags(n) as usize], Node::Var(v) if v == var)
 }
 
 fn z_interval(g: &Graph, n: NodeId, ctx: &Ctx) -> Option<(f64, f64)> {
-    let u = unwrap_tag(g, n);
+    let u = g.peel_tags(n);
     match g.nodes[u as usize] {
         Node::Bin(BinOp::Sub, a, b) => {
             let h = const_val(g, b, ctx)?;
             if !(h > 0.0) {
                 return None;
             }
-            let Node::Un(UnOp::Abs, inner) = g.nodes[unwrap_tag(g, a) as usize] else {
+            let Node::Un(UnOp::Abs, inner) = g.nodes[g.peel_tags(a) as usize] else {
                 return None;
             };
-            let ui = unwrap_tag(g, inner);
+            let ui = g.peel_tags(inner);
             if matches!(g.nodes[ui as usize], Node::Var(Var::Z)) {
                 return Some((-h, h));
             }
@@ -59,7 +52,7 @@ fn z_interval(g: &Graph, n: NodeId, ctx: &Ctx) -> Option<(f64, f64)> {
         }
         Node::Bin(BinOp::Max, a, b) => {
             let bound = |x: NodeId| -> Option<(bool, f64)> {
-                match g.nodes[unwrap_tag(g, x) as usize] {
+                match g.nodes[g.peel_tags(x) as usize] {
                     Node::Bin(BinOp::Sub, lhs, rhs) if is_var(g, lhs, Var::Z) => Some((true, const_val(g, rhs, ctx)?)),
                     Node::Bin(BinOp::Sub, lhs, rhs) if is_var(g, rhs, Var::Z) => Some((false, const_val(g, lhs, ctx)?)),
                     _ => None,
@@ -87,7 +80,7 @@ pub(super) fn detect(g: &Graph, f: NodeId, ctx: &Ctx) -> Option<SlabInfo> {
     if g.value_depends_on(f, |v| v == Var::T) || ctx.t_span.is_some() || !ctx.p_spans.is_empty() {
         return None;
     }
-    match g.nodes[unwrap_tag(g, f) as usize] {
+    match g.nodes[g.peel_tags(f) as usize] {
         Node::Bin(BinOp::Max, a, b) => {
             for (slab_n, field_n) in [(b, a), (a, b)] {
                 if let Some((z0, z1)) = z_interval(g, slab_n, ctx)
@@ -111,7 +104,7 @@ fn detect_shifted_grid(g: &Graph, whole: NodeId, gn: NodeId, q: f64) -> Option<S
     if !(q > 0.0) {
         return None;
     }
-    let ug = unwrap_tag(g, gn);
+    let ug = g.peel_tags(gn);
     let (gid, [ax, ay, az]) = match g.nodes[ug as usize] {
         Node::Grid(gid, _, at) => (gid, at),
         Node::Read(gid, path, _, frame) if g.paths[path as usize].is_empty() => {

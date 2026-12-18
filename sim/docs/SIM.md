@@ -748,7 +748,7 @@ n)`, `min-buckling-factor` a static study (no `(modes n)`); heat studies give
 not reach its tolerance has no results: its claims are `unknown` with the
 reason, `ink solve` reports `solver.failure`, and it is not cached.
 Before a solve allocates, it estimates its memory from its cells
-(`grid.memory_estimate_mb`; rough: 0.43 to 1.35 times what solves take),
+(`grid.memory_estimate_mb`; rough: 0.3 to 1.5 times what solves take),
 and where that is more than the memory and swap available (or
 `INK_MEMORY`, `8G` or bytes) it says so on stderr and goes on: it may
 run out of memory.

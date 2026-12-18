@@ -493,9 +493,9 @@ pub fn at_once<J: Sync, T: Send>(n: usize, jobs: &[J], run: impl Fn(&J) -> T + S
 }
 
 /// Solves of `need` bytes each that fit in available memory, at least one. `memory_estimate` is
-/// 0.43 to 1.35x the true need, so they may fill 0.4 of it.
+/// 0.31 to 1.47x the true need, so they may fill 0.3 of it.
 pub fn solves_at_once(need: f64) -> usize {
-    memory::available().map_or(1, |have| (0.4 * have / need.max(1.0)) as usize).max(1)
+    memory::available().map_or(1, |have| (0.3 * have / need.max(1.0)) as usize).max(1)
 }
 
 #[cfg(test)]

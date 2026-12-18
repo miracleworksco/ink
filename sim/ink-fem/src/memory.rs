@@ -22,9 +22,10 @@ impl Cells {
     }
 }
 
-/// Bytes per (full cell, cut cell, unit of surface), fitted to peak RSS in benchmarks/memory:
-/// 0.43 to 1.35 times what solves take.
-fn per_cell(s: &Setup) -> [f64; 3] {
+/// Bytes per (full cell, cut cell, unit of surface) and for any solve at all, fitted to the peak
+/// resident sets benchmarks/memory/run.py measures (67 studies on 16 threads): 0.31 to 1.47 times
+/// what solves take, 54 of them within a third.
+fn per_cell(s: &Setup) -> ([f64; 3], f64) {
     match (s.physics, s.modes > 0, s.transient.is_some()) {
         (Physics::Elastic { .. }, true, _) => MODES,
         (Physics::Elastic { .. }, false, _) => ELASTIC,
@@ -33,15 +34,15 @@ fn per_cell(s: &Setup) -> [f64; 3] {
     }
 }
 
-const ELASTIC: [f64; 3] = [3800.0, 8900.0, 4900.0];
-const MODES: [f64; 3] = [2600.0, 1750.0, 4900.0];
-const HEAT: [f64; 3] = [1560.0, 0.0, 4900.0];
-const TRANSIENT: [f64; 3] = [1330.0, 0.0, 4900.0];
+const ELASTIC: ([f64; 3], f64) = ([6100.0, 0.0, 25000.0], 130e6);
+const MODES: ([f64; 3], f64) = ([1700.0, 0.0, 15000.0], 300e6);
+const HEAT: ([f64; 3], f64) = ([1800.0, 0.0, 11700.0], 120e6);
+const TRANSIENT: ([f64; 3], f64) = ([2300.0, 2100.0, 3900.0], 45e6);
 const PER_MODE: f64 = 500.0;
 
 pub(crate) fn needed(s: &Setup, c: Cells) -> f64 {
-    let [f, k, a] = per_cell(s);
-    f * c.full + k * c.cut + a * c.surface + PER_MODE * s.modes as f64 * (c.full + c.cut)
+    let ([f, k, a], any) = per_cell(s);
+    any + f * c.full + k * c.cut + a * c.surface + PER_MODE * s.modes as f64 * (c.full + c.cut)
 }
 
 pub(crate) fn available() -> Option<f64> {
@@ -111,7 +112,7 @@ pub(crate) fn warn(s: &Setup, h: f64, c: Cells, said: bool) -> bool {
     let Some(have) = available().filter(|&have| need > have) else { return false };
     let mm = format!("{h:.6}");
     eprintln!(
-        "ink: a solve on cells of {} mm ({:.0} cells) needs about {} of memory, {} available; it may run out of memory (the estimate is rough: 0.43 to 1.35 times what solves take)",
+        "ink: a solve on cells of {} mm ({:.0} cells) needs about {} of memory, {} available; it may run out of memory (the estimate is rough: 0.3 to 1.5 times what solves take)",
         mm.trim_end_matches('0').trim_end_matches('.'),
         c.full + c.cut,
         size(need),

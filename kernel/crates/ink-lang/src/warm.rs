@@ -18,7 +18,6 @@
 use super::*;
 use rayon::prelude::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The file whose load this is: the first after `std` (`Doc::empty`).
 pub(super) const ROOT: u32 = 1;
@@ -127,34 +126,6 @@ static KEPT: Mutex<Vec<std::sync::Arc<Kept>>> = Mutex::new(Vec::new());
 
 pub(super) fn kept() -> std::sync::MutexGuard<'static, Vec<std::sync::Arc<Kept>>> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-static WHOLE: AtomicU64 = AtomicU64::new(0);
-static RESUMED: AtomicU64 = AtomicU64::new(0);
-static COLD_LOADS: AtomicU64 = AtomicU64::new(0);
-
-/// What the process's warm loads have done: loads of a file that started from a copy of a load
-/// of it after all its forms (`whole`) or after its imports (`resumed`), loads from the start
-/// that could have started from one (`cold`), and the copies held now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WarmStats {
-    pub whole: u64,
-    pub resumed: u64,
-    pub cold: u64,
-    pub kept: usize,
-    pub kept_nodes: usize,
-}
-
-/// This process's warm-load counts, and what its cache holds.
-pub fn warm_stats() -> WarmStats {
-    let all = kept();
-    WarmStats {
-        whole: WHOLE.load(Ordering::Relaxed),
-        resumed: RESUMED.load(Ordering::Relaxed),
-        cold: COLD_LOADS.load(Ordering::Relaxed),
-        kept: all.len(),
-        kept_nodes: all.iter().map(|k| k.nodes).sum(),
-    }
 }
 
 /// Drops the copies kept of loads of `path` (as given or its real path), or every copy for
@@ -310,13 +281,7 @@ impl Doc {
         k.polygons.copy_into(&origin.polygons);
         d.source = Some(origin.clone());
         d.resumed = k.run;
-        WHOLE.fetch_add(1, Ordering::Relaxed);
         Some(d)
-    }
-
-    /// A load that could have started from a copy counted: from one after its imports, or from the start.
-    pub(super) fn count_warm(&self) {
-        (if self.resumed == 0 { &COLD_LOADS } else { &RESUMED }).fetch_add(1, Ordering::Relaxed);
     }
 
     /// A copy of this load after all its forms kept, for a load of the same text to start from.

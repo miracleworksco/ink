@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+use crate::tests::REGISTRY;
 
 fn of(src: &str) -> Result<Modes, InkError> {
     let d = Doc::load_str_in(&REGISTRY, src, "modes.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));

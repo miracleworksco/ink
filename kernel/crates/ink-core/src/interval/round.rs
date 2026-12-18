@@ -311,8 +311,19 @@ pub fn add_o(a: I, b: I) -> I {
 pub fn sub_o(a: I, b: I) -> I {
     add_o(a, -b)
 }
-pub(super) fn dot_o(x: &[I; 3], y: &[I; 3]) -> I {
+/// x . y, outward.
+#[inline]
+pub fn dot_o(x: &[I; 3], y: &[I; 3]) -> I {
     (0..3).fold(I::point(0.0), |acc, k| add_o(acc, mul_o(x[k], y[k])))
+}
+
+/// x × y, outward.
+#[inline]
+pub fn cross_o(x: &[I; 3], y: &[I; 3]) -> [I; 3] {
+    std::array::from_fn(|k| {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        sub_o(mul_o(x[i], y[j]), mul_o(x[j], y[i]))
+    })
 }
 
 /// Their dot product is below the product of their least lengths throughout.

@@ -4,6 +4,7 @@ use crate::cells::{nearest_piece, place};
 use crate::creases::Mask;
 use crate::element::{b_matrix, d_matrix, element_basis, full_moments, laminate_mean, laminate_strains, shape_dn, shape_n, small_turn};
 use crate::laminate::Laminate;
+use crate::numerics::max_nonfinite;
 use crate::report::spread_of;
 use crate::system::cells_at;
 use ink_core::{V3, grid};
@@ -88,7 +89,7 @@ impl Solution {
         let c = &self.cells[ci];
         let (ctr, size) = place(&self.grid(), c);
         let corners: [V3; 8] = std::array::from_fn(|k| std::array::from_fn(|a| ((if k >> a & 1 == 1 { hi[a] } else { lo[a] }) - ctr[a]) * 2.0 / size));
-        let most = |vs: &mut dyn Iterator<Item = f64>| vs.fold(f64::NEG_INFINITY, |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v) });
+        let most = |vs: &mut dyn Iterator<Item = f64>| vs.fold(f64::NEG_INFINITY, max_nonfinite);
         let over = |v: f64, scale: f64| if scale > 0.0 { v / scale } else { f64::INFINITY };
         let own = |(e, nu): (f64, f64)| match self.physics {
             Physics::Elastic { .. } => e / (1.0 + nu),

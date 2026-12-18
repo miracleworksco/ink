@@ -3,6 +3,7 @@
 use crate::cells::{K, cell_box, lattice, place};
 use crate::element::shape_n;
 use crate::eval::{Ctx, eval_interval};
+use crate::numerics::max_nonfinite;
 use crate::occupancy::{
     Cov, Faces, at_xi, clipped_cov, occupied_centroid, occupied_parts_with_tangents, planes_part, region_faces, sets_part, spread_moments, unit_normal, unit_plane,
 };
@@ -304,7 +305,7 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
                             let idx = i * ndof + d;
                             p.g[idx] += term;
                             let term_abs = ink_core::interval::mul_dir(ink_core::interval::mul_dir(dv.abs(), n[i].abs(), true), v[d].abs(), true);
-                            let ta = if term.is_nan() || term_abs.is_nan() { f64::INFINITY } else { term_abs.max(term.abs()) };
+                            let ta = max_nonfinite(term_abs, term.abs());
                             p.g_abs[idx] = ink_core::interval::add_dir(p.g_abs[idx], ta, true);
                             if (0..j).all(|b| mask >> b & 1 == 0 || !s.fixes[reach[b]].dofs[d]) {
                                 p.hn[d][i] += dv * n[i];

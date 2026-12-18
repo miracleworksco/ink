@@ -1,9 +1,10 @@
-use super::super::{Exact, Form, coplanar, cross_o, dot_o, parallel};
+use super::super::{Exact, Form, coplanar, parallel};
 use super::{circle, takes_shortcut};
 use crate::test_fields::B;
 use ink_core::eval::Ctx;
 use ink_core::graph::{BinOp, Var};
 use ink_core::interval::I;
+use ink_core::interval::{cross_o, dot_o};
 use std::sync::Arc;
 
 /// The form a x + b y + c z.

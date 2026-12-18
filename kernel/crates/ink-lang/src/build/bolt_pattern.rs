@@ -95,7 +95,7 @@ impl Doc {
                         [ch, cf] => (ch, Some(cf)),
                         _ => return Err(self.err_hint(sc, "usage: (bolt CHILD [CFRAME])", Some(usage.into()))),
                     };
-                    let child = self.resolve_child(child_e, &format!("{prefix}-bolt-0"))?;
+                    let child = self.resolve_child(child_e, &format!("{prefix}-bolt-0"), Vec::new())?;
                     let (below, met) = resolve_cframe(self, &child, cf_e)?;
                     bolt_spec = Some((child, below, met));
                 }
@@ -103,7 +103,7 @@ impl Doc {
                     let Some((child_e, rest)) = sp[1..].split_first() else {
                         return Err(self.err_hint(sc, "usage: (nut CHILD [GRIP [PITCH]] [CFRAME])", Some(usage.into())));
                     };
-                    let child = self.resolve_child(child_e, &format!("{prefix}-nut-0"))?;
+                    let child = self.resolve_child(child_e, &format!("{prefix}-nut-0"), Vec::new())?;
                     let (grip, pitch, cf_e, written) = match rest {
                         [] => {
                             let Some(g) = default_grip.take() else {

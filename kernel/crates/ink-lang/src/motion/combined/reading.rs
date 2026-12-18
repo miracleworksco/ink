@@ -102,40 +102,10 @@ impl Form {
 }
 
 fn mono_times(m: &Mono, n: &Mono) -> Option<Mono> {
-    let mut out: Mono = Vec::with_capacity(m.len() + n.len());
-    let (mut i, mut j) = (0, 0);
-    while i < m.len() || j < n.len() {
-        match (m.get(i), n.get(j)) {
-            (Some(&(a, k)), Some(&(b, l))) if a == b => {
-                out.push((a, k.checked_add(l)?));
-                (i, j) = (i + 1, j + 1);
-            }
-            (Some(&x), Some(&(b, _))) if x.0 < b => {
-                out.push(x);
-                i += 1;
-            }
-            (Some(_), Some(&y)) | (None, Some(&y)) => {
-                out.push(y);
-                j += 1;
-            }
-            (Some(&x), None) => {
-                out.push(x);
-                i += 1;
-            }
-            (None, None) => unreachable!(),
-        }
-    }
-    (out.iter().map(|x| x.1 as u32).sum::<u32>() <= DEGREE).then_some(out)
+    ink_kernel::rigid::mono_mul(m, n).filter(|out| out.iter().map(|x| x.1 as u32).sum::<u32>() <= DEGREE)
 }
 
-pub(super) fn power(x: I, k: u8) -> I {
-    match k {
-        0 => I::point(1.0),
-        1 => x,
-        _ if k.is_multiple_of(2) => power(interval::un(UnOp::Square, x), k / 2),
-        _ => interval::mul_o(x, power(x, k - 1)),
-    }
-}
+pub(super) use ink_kernel::rigid::ipow as power;
 
 pub(super) fn finite(x: I) -> bool {
     x.lo.is_finite() && x.hi.is_finite()

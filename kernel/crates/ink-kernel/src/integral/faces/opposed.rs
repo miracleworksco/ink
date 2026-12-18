@@ -258,7 +258,7 @@ impl Region {
         }
         let rows = &r.rows[..n];
         let target: [f64; 3] = std::array::from_fn(|k| -(r.q[k] + f.d[k].mid()) / r.s);
-        let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let dot3 = ink_core::v3::dot;
         let row_d = |i: usize| [rows[i][1], rows[i][2], rows[i][3]];
         let mut g = [[0.0; 3]; 3];
         let mut rhs = [0.0; 3];

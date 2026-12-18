@@ -3,7 +3,7 @@ use crate::element::{M3, m3_det};
 use crate::eval::Ctx;
 use crate::memory;
 use crate::multigrid::Multigrid;
-use crate::numerics::{dot, expansion_sum, worse_rhs_pair};
+use crate::numerics::{dot, expansion_sum, max_nonfinite, worse_rhs_pair};
 use crate::report::{Footprint, Incomplete, NamedMessage, Report, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning};
 use crate::solution::{Landing, NO_FIX, Solution};
 use crate::surface::Facet;
@@ -345,7 +345,6 @@ fn solve_with(
     // Held material's samples served the loads alone; free them (often the study's largest allocation).
     holds.tables.values_mut().for_each(|t| t.held = Vec::new());
     let model = Model { st: &st, cells: &cells, holds: &holds, lent: &held.lent, mesh: &mesh };
-    let max_nonfinite = |acc: f64, v: f64| if v.is_nan() { f64::INFINITY } else { acc.max(v) };
     for i in 0..f.len() {
         let d = i % ndof;
         loads.rhs_stats.held_abs_max[d] = max_nonfinite(loads.rhs_stats.held_abs_max[d], f_held_abs[i]);

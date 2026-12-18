@@ -71,7 +71,7 @@ pub mod view;
 mod warm;
 mod words;
 pub use units::Given;
-pub use warm::{WarmStats, forget_warm, warm_stats};
+pub use warm::forget_warm;
 
 pub use self::build::FoldedSheet;
 pub use self::ext::*;
@@ -83,7 +83,7 @@ pub use self::model::{
     Accuracy, ArgDef, Assembly, AssemblyMass, AssertDef, Attrs, Body, Claim, Cmp, FlatBend, Formula, Instance, Item, Joint, Kind, Link, OwnedClause, Placed, PlacedClause,
     PlacedRelation, Relation, Require, Stated, Target, Xf, Zone,
 };
-use self::model::{Building, INSTANCE};
+use self::model::{Building, INSTANCE, SWAP, Swap};
 pub use self::reach::{Reach, axis_box, plane_reach, reach_in, reach_of};
 pub use self::reader::*;
 pub use self::results::sampled_result;
@@ -227,7 +227,7 @@ define_doc! {
     pub assemblies: Vec<Assembly>,
     assembly_index: FastMap<String, usize>,
     pub arg_defs: HashMap<String, Arc<ArgDef>>,
-    built: FastMap<(String, String, Option<(Scope, Option<usize>)>), String>,
+    built: FastMap<BuildKey<String>, String>,
     args: Env,
     pub asserts: Vec<AssertDef>,
     pub requires: Vec<Require>,
@@ -356,6 +356,31 @@ impl Clone for Doc {
 
 impl Doc {
     /// File `i`'s record to change: copied first where a kept copy of this load shares it (`files`).
+    /// Brings file `i`'s names into the file being read, each under `as_` where it is given,
+    /// but where this file names its own.
+    fn import_names(&mut self, i: usize, as_: Option<&str>) {
+        if let Some(drawing) = &mut self.drawing {
+            drawing.imported(self.scope.file, i as u32);
+        }
+        let named = |n: &String| as_.map_or(n.clone(), |a| format!("{a}.{n}"));
+        let (from, me) = (Arc::clone(&self.files[i]), self.scope.file);
+        let bindings = &mut self.file_mut(me).bindings;
+        bindings.reserve(from.bindings.len());
+        for (n, key) in &from.bindings {
+            match bindings.entry(named(n)) {
+                std::collections::hash_map::Entry::Occupied(own) if own.get().file == me => {}
+                std::collections::hash_map::Entry::Occupied(mut o) => _ = o.insert(key.clone()),
+                std::collections::hash_map::Entry::Vacant(v) => _ = v.insert(key.clone()),
+            }
+        }
+        for (n, o) in &from.objects {
+            let name = named(n);
+            if self.files[me as usize].objects.get(&name) != Some(&self.public(&name)) {
+                self.file_mut(me).objects.insert(name, o.clone());
+            }
+        }
+    }
+
     fn file_mut(&mut self, i: u32) -> &mut SourceFile {
         Arc::make_mut(&mut self.files[i as usize])
     }
@@ -407,6 +432,9 @@ pub struct Coord {
     pub passed: NodeId,
 }
 
+// Definition, arguments, claim site and resolved replacements. Parallel drawing
+// imports keep the arguments as values until their graph nodes have been remapped.
+type BuildKey<E> = (String, E, Option<(Scope, Option<usize>)>, Vec<(String, String)>);
 type Env = Vec<(String, Value)>;
 type R<T> = Result<T, InkError>;
 

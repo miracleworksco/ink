@@ -183,3 +183,40 @@ fn fast_op_matches_ebe_with_hanging_nodes() {
     let diff = y_fast.iter().zip(&y_ebe).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
     assert!(diff <= 1e-13 * norm, "hanging fast_op rel diff = {}", diff / norm);
 }
+
+/// A release (zero but at its fix's dofs) applied at those dofs alone, and whole terms applied
+/// together, give each dof the sum the terms give one at a time over every dof.
+#[test]
+fn terms_applied_where_they_are_not_zero_or_together_are_as_each_alone() {
+    // Past `PAR_DOFS` and under it.
+    for dims in [(40, 30, 12), (6, 6, 6)] {
+        let mut sys = make_grid_system(dims.0, dims.1, dims.2, false, false);
+        let n = sys.ndofs;
+        let wave = |a: f64, b: f64| -> Vec<f64> { (0..n).map(|i| (i as f64 * a).sin() + b).collect() };
+        // Across several of `dot`'s chunks, and none of others.
+        let few = |from: usize, every: usize| -> Vec<f64> { (0..n).map(|i| if i >= from && i < from + n / 2 && i % every == 0 { (i as f64 * 0.3).cos() } else { 0.0 }).collect() };
+        let terms = vec![(-1.0, few(100, 97)), (0.5, wave(0.37, 0.1)), (2.0, wave(0.11, -0.2)), (-0.25, few(n / 3, 41)), (1.5, wave(0.53, 0.0))];
+        let x = wave(0.71, 0.05);
+        let mut want = vec![0.0; n];
+        sys.apply(&x, &mut want);
+        for (w, g) in &terms {
+            let c = w * dot(g, &x);
+            want.iter_mut().zip(g).for_each(|(y, g)| *y += c * g);
+        }
+        sys.lowrank = terms.into();
+        assert_eq!(sys.lowrank.each().map(|t| t.2.is_some()).collect::<Vec<_>>(), [true, false, false, true, false]);
+        let mut got = vec![0.0; n];
+        sys.apply(&x, &mut got);
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{dims:?}: the exact product");
+        let mut fast = vec![0.0; n];
+        sys.applies_precond([&x], [&mut fast]);
+        let mut bare = vec![0.0; n];
+        sys.lowrank = Terms::default();
+        sys.applies_precond([&x], [&mut bare]);
+        for (w, g) in [(-1.0, few(100, 97)), (0.5, wave(0.37, 0.1)), (2.0, wave(0.11, -0.2)), (-0.25, few(n / 3, 41)), (1.5, wave(0.53, 0.0))] {
+            let c = w * dot(&g, &x);
+            bare.iter_mut().zip(&g).for_each(|(y, g)| *y += c * g);
+        }
+        assert!(fast.iter().zip(&bare).all(|(a, b)| a.to_bits() == b.to_bits()), "{dims:?}: the preconditioner's product");
+    }
+}

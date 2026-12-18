@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.1
+
+- **Meshing and simulation.** Meshing and rendering the filleted benchmark parts uses 9 to 18% fewer CPU instructions with byte-identical output. FEA solves with pins and rollers run up to 17% faster. Convection films now need about a third of the peak memory on the heat sink example (0.45 GB, down from 1.25 GB). The everyday CPU simulation tests run 15% faster.
+- **Belt drives.** Ink reports wrap angles and teeth in mesh. Use `belt-loop-solve` to estimate the idler position that closes a belt loop using the exact slope of its length curve.
+- **Assemblies and flow.** `(swap INSTANCE CHILD)` replaces one placed part and keeps its motion, actuators and speed limits. `ink flow FILE --setup` previews the lattice, ports and warnings in about a second without advancing the simulation.
+- **CI and reliability.** Simulation checks now scale to four-core runners. Pushes to the project's main branch and release tags use Blacksmith. Pull requests and forks use free GitHub runners. We fixed a build-order bug and stopped parallel tests from clearing each other's cached imports.
+- **Examples.** The shorter README shows seven refreshed studio demos, including a planetary gearhead, a walking linkage, a cutaway gyroid heat exchanger, a speaker grille, two pick-and-place clearance checks and a PCB enclosure.
+
 ## 0.3.0
 
 Ink 0.3.0 is the first release with GPU fluid flow, chains, cables, timing belts and the full simulation stack. An agent can design a mechanism, prove clearance through its motion, estimate the forces it needs and export parts to make.
@@ -44,7 +52,7 @@ Ink 0.3.0 is the first release with GPU fluid flow, chains, cables, timing belts
 ### New
 - **`ink print-check`** checks an FDM print mesh for bed contact, steep overhangs, mid-air islands, and unbridged holes in ~35 ms and returns a single `printable` verdict (with `--max-overhang`, `--layer-height`, and `--bead-width`).
 - **`ink render --highlight-overhangs`** highlights steep overhangs in red and swaps the top view for an underside view; renders also get studio lighting, ambient occlusion, and smoother edges.
-- **Tolerance-based printability & cavity claims:** `overhangs`, `unbridged`, `unbridged-along`, and `cavities` now decide within each claim's `accuracy` instead of demanding exact zeros — settling flush seams, cones, countersinks, and rotated walls cleanly, with concrete failure witnesses.
+- **Tolerance-based printability & cavity claims:** `overhangs`, `unbridged`, `unbridged-along`, and `cavities` now decide within each claim's `accuracy` instead of demanding exact zeros, settling flush seams, cones, countersinks, and rotated walls cleanly, with concrete failure witnesses.
 - **`ink solve --setup`** (and MCP `"setup": true`) runs study setup without solving, caches setups, and returns support reactions right away when a matching solve is already cached (~0.1 s instead of 6.5 s on a multi-part arm).
 - **Local mesh refinement:** `(refine field h)` lets a simulation study request finer cells around a feature like a fillet.
 - **CLI & stdlib quality of life:** repeatable `--name` on `ink check` / `ink require`, `-o FILE` short flag, repeatable `--hide NAME` and `--clean` on `ink render`, `extrude-z-chamfer-ends` in `std`, right-to-left Hebrew/Arabic lettering, and source file fingerprints in `ink check` JSON.

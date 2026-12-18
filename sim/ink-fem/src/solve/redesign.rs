@@ -56,7 +56,7 @@ impl Assembly for Asm<'_, '_> {
         self.sys.rebuild_fast_op();
         self.sys.across = self.model.across_of(self.sys);
         let (fr, lr) = self.model.freeing(self.sys).map_err(|e| e.to_string())?;
-        self.sys.lowrank = self.sys.folded(lr);
+        self.sys.lowrank = self.sys.folded(lr).into();
         self.sys.hold(self.holds);
         let sys = &*self.sys;
         let mg = Multigrid::build(sys, &self.model.mesh.final_idx);

@@ -1,17 +1,14 @@
 mod inverse;
 mod simulate;
 
-use crate::{Dynamics, Model, build, build_states, gravity};
+use crate::{Model, build, gravity};
 use ink_lang::Doc;
-use std::path::Path;
-
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
 
 const O: [f64; 3] = [0.0; 3];
 const WORLD: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 
 fn doc(src: &str) -> Doc {
-    Doc::load_str_in(&REGISTRY, src, "validation.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
+    crate::tests::doc_in(src, "validation.ink")
 }
 
 fn model(src: &str) -> Model {
@@ -26,9 +23,7 @@ fn reacting(src: &str, paths: &[&str]) -> Model {
 }
 
 fn states(src: &str) -> Model {
-    let doc = doc(src);
-    let g = gravity(&doc).expect("a gravity");
-    build_states(&doc.reloader().unwrap(), "root", g).unwrap_or_else(|e| panic!("{} ({:?})", e.message, e.hint))
+    crate::tests::states_in(src, "validation.ink")
 }
 
 fn simulated(m: Model, span: (f64, f64), start: &[(f64, f64)]) -> crate::simulate::Trajectory {

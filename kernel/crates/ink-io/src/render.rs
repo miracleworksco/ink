@@ -2,7 +2,7 @@
 //! object boundaries, so a view straight down an open tray still shows its pockets.
 
 use ink_core::V3;
-use ink_core::v3::{add, cross, dot, norm, normal, scale as times, unit};
+use ink_core::v3::{add, box_corners, cross, dot, norm, normal, scale as times, unit};
 use ink_kernel::mesh::Mesh;
 use rayon::prelude::*;
 
@@ -153,11 +153,6 @@ fn panel_ssaa(panel: usize, panels: usize) -> usize {
     if total <= SSAA_MAX_OUTPUT_PIXELS { 2 } else { 1 }
 }
 
-/// Maximum unresolved-region boxes drawn over geometry by default. Above this count (common on
-/// dense multi-part assemblies), default renders omit per-region boxes to keep the geometry
-/// clearly visible and show a single unboxed status caption instead.
-pub const MAX_OVERLAY_BOXES: usize = 6;
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options<'a> {
     /// `(axis, at)`: faces lying on that plane, as a cut leaves them, are hatched.
@@ -265,10 +260,6 @@ pub fn mm_per_px(lo: V3, hi: V3, cameras: &[Camera], size: usize) -> f64 {
         (x1 - x0).max(y1 - y0).max(1e-9) / (FILL * panel)
     };
     cameras.iter().map(per_px).fold(f64::INFINITY, f64::min)
-}
-
-fn box_corners(lo: V3, hi: V3) -> [V3; 8] {
-    std::array::from_fn(|k| std::array::from_fn(|a| if k >> a & 1 == 0 { lo[a] } else { hi[a] }))
 }
 
 fn grid(n: usize) -> (usize, usize) {

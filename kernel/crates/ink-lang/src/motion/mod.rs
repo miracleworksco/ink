@@ -52,6 +52,17 @@ pub(crate) use search::*;
 pub(crate) use span::*;
 use turning::*;
 
+/// A claim held outright over the whole span, by a proof made with t ranged.
+fn proven(span: (f64, f64), note: &'static str) -> Check {
+    let m = Motion::none(ink_kernel::ranged::Status::Proven, span);
+    Check {
+        motion: Some(Stepped { ranged: true, ..Stepped::of(m, true, None) }),
+        held: Some(claims::Held::Outright),
+        note: Some(note),
+        ..checked(Status::Holds, Evidence::Stepped)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

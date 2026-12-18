@@ -96,27 +96,7 @@ impl Doc {
                     for (v, at) in &given {
                         self.import_sets(i, v, at, p, first.as_deref())?;
                     }
-                    if let Some(drawing) = &mut self.drawing {
-                        drawing.imported(self.scope.file, i as u32);
-                    }
-                    let named = |n: &String| as_.as_ref().map_or(n.clone(), |a| format!("{a}.{n}"));
-                    // The import's names, but where this file names its own.
-                    let (from, me) = (Arc::clone(&self.files[i]), self.scope.file);
-                    let bindings = &mut self.file_mut(me).bindings;
-                    bindings.reserve(from.bindings.len());
-                    for (n, key) in &from.bindings {
-                        match bindings.entry(named(n)) {
-                            std::collections::hash_map::Entry::Occupied(own) if own.get().file == me => {}
-                            std::collections::hash_map::Entry::Occupied(mut o) => _ = o.insert(key.clone()),
-                            std::collections::hash_map::Entry::Vacant(v) => _ = v.insert(key.clone()),
-                        }
-                    }
-                    for (n, o) in &from.objects {
-                        let name = named(n);
-                        if self.files[me as usize].objects.get(&name) != Some(&self.public(&name)) {
-                            self.file_mut(me).objects.insert(name, o.clone());
-                        }
-                    }
+                    self.import_names(i, as_.as_deref());
                 }
             }
             "param" => {
@@ -546,14 +526,17 @@ impl Doc {
         let (env, texts) = self.def_args(&def, &n, Vec::new(), form)?;
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((self.scope, depth));
-        let key = (n.clone(), format!("{env:?}"), site);
+        let key = (n.clone(), format!("{env:?}"), site, Vec::new());
         let built_env = (!def.params.is_empty() && self.drawing.is_some()).then(|| env.clone());
-        self.build(n.clone(), None, &def, env, texts, None, body, form)?;
+        self.build(n.clone(), None, &def, env, texts, None, body, form, Vec::new())?;
         if !def.params.is_empty() {
             self.built.insert(key, n.clone());
             if let (Some(draw), Some(env)) = (&mut self.drawing, built_env) {
-                draw.built_args.push((n.clone(), env, site, n.clone()));
+                draw.built_args.push(((n.clone(), env, site, Vec::new()), n.clone()));
             }
+        }
+        // An assembly's definition is kept for a placement that swaps one of its instances; a body's only for its arguments.
+        if !def.params.is_empty() || !body {
             self.arg_defs.insert(n, def);
         }
         Ok(())

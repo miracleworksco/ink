@@ -3,6 +3,7 @@
 
 use crate::element::shape_n;
 use crate::eval::{eval_interval, eval_points};
+use crate::numerics::max_nonfinite;
 use crate::occupancy::{Classified, surface_normals};
 use crate::report::{NamedMessage, Subject, Warning};
 use crate::solve::SolveError;
@@ -22,28 +23,48 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
     let fx = &s.fixes[fi];
     let (facets, samples) = surf.sampled(st, false);
     let w = fx.region.on_surface(ctx, facets, samples, h);
-    let per_facet: Vec<(Vec<(usize, V3, f64, f64, V3)>, Option<(Facet, f64)>)> = facets
-        .par_iter()
-        .zip(&w)
-        .filter(|(_, w)| w.0 > 0.0)
-        .map(|(fc, &(reg, q))| {
-            let carried = carrier(fc, &s.shape, ctx, h);
-            let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried);
-            let quad = quadrature(pieces.as_deref(), fc, reg, q);
-            let vals = st.values_at(fx, &quad.iter().map(|x| x.0).collect::<Vec<V3>>());
-            let mut on = land.facet(fc, q);
-            let at = quad.iter().zip(vals).filter_map(|(&(p, weight), v)| on.land(p, fc.normal, weight, pieces.is_some()).map(|(ci, xi)| (ci, xi, weight, v[0], p))).collect();
-            (at, on.covered())
-        })
-        .collect();
-    let (mut at, mut covered) = (Vec::new(), Vec::new());
-    for (landed, cov) in per_facet {
-        out.film_points.extend(landed.iter().map(|&(ci, .., p)| (fi, ci, p)));
-        at.extend(landed);
-        covered.extend(cov);
+    let cooled: Vec<(&Facet, (f64, V3))> = facets.iter().zip(&w).filter(|(_, w)| w.0 > 0.0).map(|(fc, &w)| (fc, w)).collect();
+    // A cell's terms are summed as its points land, facet by facet and each in its quadrature's
+    // order: the sums the points give sorted by cell, without holding them all to sort (a heat
+    // sink's four million points, 72 bytes each and half as much again to sort, were most of its
+    // solve's memory), and the facets are landed a batch at a time for the same reason.
+    const BATCH: usize = 4096;
+    let mut sums: std::collections::BTreeMap<usize, ([f64; 64], Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    let mut covered = Vec::new();
+    for batch in cooled.chunks(BATCH) {
+        let per_facet: Vec<(Vec<(usize, V3, f64, f64, V3)>, Option<(Facet, f64)>)> = batch
+            .par_iter()
+            .map(|&(fc, (reg, q))| {
+                let carried = carrier(fc, &s.shape, ctx, h);
+                let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried);
+                let quad = quadrature(pieces.as_deref(), fc, reg, q);
+                let vals = st.values_at(fx, &quad.iter().map(|x| x.0).collect::<Vec<V3>>());
+                let mut on = land.facet(fc, q);
+                let at = quad.iter().zip(vals).filter_map(|(&(p, weight), v)| on.land(p, fc.normal, weight, pieces.is_some()).map(|(ci, xi)| (ci, xi, weight, v[0], p))).collect();
+                (at, on.covered())
+            })
+            .collect();
+        for (landed, cov) in per_facet {
+            out.film_points.extend(landed.iter().map(|&(ci, .., p)| (fi, ci, p)));
+            for (ci, xi, w, v, _) in landed {
+                let (m, g, g_abs) = sums.entry(ci).or_insert_with(|| ([0.0; 64], vec![0.0; ne], vec![0.0; ne]));
+                let n: [f64; 8] = std::array::from_fn(|k| shape_n(k, xi));
+                for i in 0..8 {
+                    let term = w * n[i] * v;
+                    g[i * ndof] += term;
+                    let term_abs = ink_core::interval::mul_dir(ink_core::interval::mul_dir(w.abs(), n[i].abs(), true), v.abs(), true);
+                    let ta = max_nonfinite(term_abs, term.abs());
+                    g_abs[i * ndof] = ink_core::interval::add_dir(g_abs[i * ndof], ta, true);
+                    for j in 0..8 {
+                        m[i * 8 + j] += w * n[i] * n[j];
+                    }
+                }
+            }
+            covered.extend(cov);
+        }
     }
     surf.measure(st, land.cells, &fx.name, "convection", Subject::Fix(fi), &covered, &fx.region);
-    if at.is_empty() {
+    if sums.is_empty() {
         return Err(SolveError::named(
             s,
             NamedMessage::with_subject(
@@ -54,24 +75,10 @@ pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfac
             ),
         ));
     }
-    at.sort_by_key(|a| a.0);
-    out.clamps.extend(at.chunk_by(|a, b| a.0 == b.0).map(|on| {
-        let (mut m, mut g, mut g_abs) = ([0.0; 64], vec![0.0; ne], vec![0.0; ne]);
-        for &(_, xi, w, v, _) in on {
-            let n: [f64; 8] = std::array::from_fn(|k| shape_n(k, xi));
-            for i in 0..8 {
-                let term = w * n[i] * v;
-                g[i * ndof] += term;
-                let term_abs = ink_core::interval::mul_dir(ink_core::interval::mul_dir(w.abs(), n[i].abs(), true), v.abs(), true);
-                let ta = if term.is_nan() || term_abs.is_nan() { f64::INFINITY } else { term_abs.max(term.abs()) };
-                g_abs[i * ndof] = ink_core::interval::add_dir(g_abs[i * ndof], ta, true);
-                for j in 0..8 {
-                    m[i * 8 + j] += w * n[i] * n[j];
-                }
-            }
-        }
-        Clamp { vol: m.iter().sum(), ..clamp(on[0].0, fi, hold::penalty_with_abs(ndof, &fx.dofs, &m, &g, Some(&g_abs), fx.film.unwrap_or(0.0))) }
-    }));
+    out.clamps.extend(
+        sums.into_iter()
+            .map(|(ci, (m, g, g_abs))| Clamp { vol: m.iter().sum(), ..clamp(ci, fi, hold::penalty_with_abs(ndof, &fx.dofs, &m, &g, Some(&g_abs), fx.film.unwrap_or(0.0))) }),
+    );
     Ok(())
 }
 

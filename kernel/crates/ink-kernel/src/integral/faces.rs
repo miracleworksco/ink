@@ -371,6 +371,15 @@ struct RegionMeta {
     matters: f64,
 }
 
+impl RegionMeta {
+    /// The round face `i` is exactly, if any.
+    #[inline(always)]
+    fn exact_round(&self, i: u32) -> Option<u8> {
+        let r = self.round_of_face[i as usize];
+        (r != u8::MAX).then_some(r)
+    }
+}
+
 /// A fitted linear bound of a round face over one piece: `r + a . (x - c)` (`neg == pos == a`).
 #[derive(Clone, Copy, Default)]
 struct FittedBound {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::Placed;
 use ink_core::eval::{Inputs, eval_interval, eval_interval_scope_every};
-use ink_core::interval::{I, add_o, add_up, div_o, mag, mul_o, mul_up, norm, sub_o};
+use ink_core::interval::{I, add_o, add_up, cross_o, div_o, dot_o, mag, mul_o, mul_up, norm, sub_o};
 use ink_core::symmetry::{Order, Symmetry, turn_symmetry};
 
 pub(super) fn clear(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Option<Check> {
@@ -35,13 +35,7 @@ pub(super) fn clear(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Optio
         return None;
     }
     prove(v, p, q, span).or_else(|| prove(v, q, p, span))?;
-    let m = Motion::none(ink_kernel::ranged::Status::Proven, span);
-    Some(Check {
-        motion: Some(Stepped { ranged: true, ..Stepped::of(m, true, None) }),
-        held: Some(claims::Held::Outright),
-        note: Some("the full tilt stays inside the round opening"),
-        ..checked(Status::Holds, Evidence::Stepped)
-    })
+    Some(proven(span, "the full tilt stays inside the round opening"))
 }
 
 // Every negative term of an intersection cuts material away. Only exact
@@ -113,16 +107,6 @@ fn covered(range: I, depth: u32, check: &mut impl FnMut(I) -> bool) -> bool {
 }
 
 type Row = [I; 3];
-fn dot(a: Row, b: Row) -> I {
-    (0..3).fold(I::point(0.), |s, i| add_o(s, mul_o(a[i], b[i])))
-}
-
-fn cross(a: Row, b: Row) -> Row {
-    std::array::from_fn(|i| {
-        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-        sub_o(mul_o(a[j], b[k]), mul_o(a[k], b[j]))
-    })
-}
 
 fn length(a: I, b: I) -> f64 {
     norm([mag(a), mag(b), 0.])
@@ -137,13 +121,13 @@ struct Section {
 fn section([u, v, w]: [Row; 3], socket: [Row; 3], delta: Row, r: f64, z: I) -> Option<Section> {
     // Ink reads local coordinates by dotting the displacement with each
     // frame column. Invert that actual map, even for computed axes.
-    let inv = [cross(v, w), cross(w, u), cross(u, v)];
-    let det = dot(u, inv[0]);
+    let inv = [cross_o(&v, &w), cross_o(&w, &u), cross_o(&u, &v)];
+    let det = dot_o(&u, &inv[0]);
     if det.contains(0.) || !det.is_finite() {
         return None;
     }
-    let [x, y, h] = socket.map(|axis| inv.map(|col| div_o(dot(axis, col), det)));
-    let d = socket.map(|axis| dot(axis, delta));
+    let [x, y, h] = socket.map(|axis| inv.map(|col| div_o(dot_o(&axis, &col), det)));
+    let d = socket.map(|axis| dot_o(&axis, &delta));
     if h[2].contains(0.) || !h[2].is_finite() {
         return None;
     }

@@ -359,3 +359,49 @@ fn seated_faces_hold_to_the_accuracy_at_cells_its_size_sets() {
     let a = &run(&s, &["require", &flush])["requirements"][0];
     assert!(verdict(a) == "holds" && a["accuracy"] == 0.05 && f(&a["res"]) >= 0.025, "{}", pretty(a));
 }
+
+#[test]
+fn a_placement_swaps_one_instance_of_an_assembly_and_keeps_its_motion() {
+    let s = sc("swap");
+    // A servo as a catalog part has it: a case, an output turned by its argument under a speed limit, frames read off both.
+    s.model(
+        "servo.ink",
+        "(import \"std\")\n(body case (shape (box 40 20 30)) (attr density 1g/cm3) (frame mount (at (move 0 0 15))))\n\
+         (body arm (shape (move (box 20 4 4) 10 0 2)) (attr density 1g/cm3))\n\
+         (assembly (drive (angle 0))\n  (instance case case)\n  \
+         (instance output arm (at (move 0 0 17) (frame-of case)) (turn z angle) (speed-limits -60deg/s 60deg/s))\n  \
+         (frame mount (frame-of case mount))\n  (frame tap (frame-of output)))\n\
+         (assembly still (instance case case) (instance output arm (at (move 0 0 17))))\n",
+    );
+    let car = |swaps: &str| {
+        format!(
+            "(import \"std\")\n(import \"servo.ink\" as sv)\n\
+             (body cut (shape (box 40 20 20)) (attr density 1g/cm3) (frame mount (at (move 0 0 10))))\n\
+             (body bare (shape (box 40 20 20)) (attr density 1g/cm3))\n(t-span 0 1s)\n\
+             (assembly root\n  (instance s (sv.drive (* 90 (/ t 1s))) (at (move 100 0 0)) {swaps})\n  \
+             (instance plain (sv.drive (* 30 (/ t 1s))) (at (move -100 0 0)))\n  (instance fixed sv.still (at (move 0 80 0)) (swap output cut)))\n"
+        )
+    };
+    let f = s.model("car.ink", &car("(swap case cut)"));
+    // The swapped servo is its case cut, its output where and as it was: the frame read off its case is the cut one's.
+    let d = run(&s, &["check", &f]);
+    let asm = |n: &str| d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == n).unwrap_or_else(|| panic!("no {n}: {}", pretty(&d))).clone();
+    let child = |a: &Value, i: &str| a["instances"].as_array().unwrap().iter().find(|x| x["name"] == i).unwrap()["child"].clone();
+    let (swapped, plain) = (asm("root/s"), asm("root/plain"));
+    assert!(child(&swapped, "case") == "cut" && child(&plain, "case") != "cut" && child(&asm("root/fixed"), "output") == "cut", "{}", pretty(&d));
+    let mount = |a: &Value| a["frames"].as_array().unwrap().iter().find(|x| x["name"] == "mount").unwrap()["frame"]["origin"][2].clone();
+    assert!(mount(&swapped) == 10.0 && mount(&plain) == 15.0, "{}", pretty(&swapped));
+    // Its output still turns under its speed limit: 90 deg/s past 60 fails there, 30 holds on the servo left whole.
+    let st = statuses(&run(&s, &["require", &f]));
+    assert!(st["speed-limits:root/s/output"] == "fails" && st["speed-limits:root/plain/output"] == "holds", "{st:?}");
+    // What it swaps is one of its instances, for a child that has the frames it reads; an assembly's, not a body's.
+    let e = refused(&s, &["check", &s.model("typo.ink", &car("(swap cas cut)"))]);
+    assert!(msg(&e).contains("has no instance 'cas'"), "{}", pretty(&e));
+    let e = refused(&s, &["check", &s.model("bare.ink", &car("(swap case bare)"))]);
+    assert!(msg(&e).contains("'bare' has no frame 'mount'"), "{}", pretty(&e));
+    let e = refused(&s, &["check", &s.model("twice.ink", &car("(swap case cut) (swap case bare)"))]);
+    assert!(msg(&e).contains("'case' is swapped twice"), "{}", pretty(&e));
+    let body = car("(swap case cut)").replace("(instance fixed sv.still (at (move 0 80 0)) (swap output cut))", "(instance fixed cut (at) (swap case bare))");
+    let e = refused(&s, &["check", &s.model("body.ink", &body)]);
+    assert!(msg(&e).contains("'cut' is a body: a swap replaces an instance of an assembly"), "{}", pretty(&e));
+}

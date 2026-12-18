@@ -1135,6 +1135,9 @@
 ;   (sync-belt-path p ta tb c) (sync-belt b ta tb c width shift) (sync-belt-carried ...)
 ; A closed belt round any wheels, inside the loop or on its back:
 ;   (belt-loop-path circles) (sync-belt-around b circles teeth width shift)
+;   (belt-loop-wrap circles i)                   circle i's wrap, deg
+;   (belt-loop-solve circles i axis length)      circle i's x (axis 0) or y
+;                                                (1) that closes it on length
 ;   (sync-belt-around-pitches b circles teeth)   its teeth's pitch along each piece
 ;   (sync-belt-around-station b circles teeth u) the station of the belt's
 ;                                                point u mm of belt on
@@ -1143,6 +1146,7 @@
 ;   (belt-route-path b start circles end)          its pitch path
 ;   (belt-route-length b start circles end)        mm
 ;   (belt-route-phase b start circles end i shift) circle i's turn, deg
+;   (belt-route-wrap b start circles end i)        circle i's wrap, deg
 ;   (belt-route-span b start circles end k z)      its k-th run at height z
 ;   (belt-route-carried b start circles end width shift)
 ; A roller chain of pitch p on sprockets of ta and tb teeth, c apart:
@@ -1439,6 +1443,26 @@
 (fn belt-back-pitch-r (b drum) (+ drum (- (get b "back") (get b "pitch-line-differential"))))
 ; The angle (degrees) belt-loop-path's loop wraps circle i.
 (fn belt-loop-wrap (circles i) (* (/ 180 pi) (abs (nth (nth (nth (belt-loop-path circles) 0) (* 2 i)) 6))))
+; Coordinate axis (0 x, 1 y) of circle i of belt-loop-path's circles where
+; the loop is length mm long: an idler's place that closes a bought belt.
+; Newton's method from where circle i is given, 6 steps. A circle moved by d
+; makes the loop longer by d . (in - out), in and out the unit directions
+; of the runs into and out of it, so each step's slope is read off the runs.
+; Use four-entry circles (x y r dir). Start near a solution with nonzero
+; slope and valid tangents. The result is an estimate: check the drive's
+; closure, since six steps need not converge and bounds can widen.
+(fn belt-loop-solve (circles i axis length)
+  (let ((n (len circles))
+        (moved (lambda (v) (map (lambda (j) (if (== j i)
+                                               (map (lambda (k) (if (== k axis) v (nth (nth circles j) k))) (range (len (nth circles j))))
+                                               (nth circles j)))
+                             (range n))))
+        (step (lambda (v k)
+                (let ((cs (moved v))
+                      (in (belt-route-tangent (nth cs (mod (+ i (- n 1)) n)) (nth cs i)))
+                      (out (belt-route-tangent (nth cs i) (nth cs (mod (+ i 1) n)))))
+                  (- v (/ (- (path-length (belt-loop-path cs)) length) (- (nth in (+ 4 axis)) (nth out (+ 4 axis)))))))))
+    (fold step (nth (nth circles i) axis) (range 6))))
 ; Run k of belt-loop-path's loop, (vec p q): p where it leaves circle k, q
 ; where it meets the next (z = 0).
 (fn belt-loop-span (circles k)
@@ -1520,6 +1544,10 @@
         (ex (+ z0 (- (nth prev 2) (nth node 0)))) (ey (+ z0 (- (nth prev 3) (nth node 1))))
         (xx (+ z0 (- (nth next 0) (nth node 0)))) (xy (+ z0 (- (nth next 1) (nth node 1)))))
     (+ pi (atan2 (neg (* (nth node 3) (- (* ex xy) (* ey xx)))) (neg (+ (* ex xx) (* ey xy)))))))
+; The angle (degrees) the open belt wraps circle i.
+(fn belt-route-wrap (b start circles end i)
+  (let ((nodes (belt-route-nodes b start circles end)) (segs (belt-route-segments nodes)))
+    (* (/ 180 pi) (belt-route-sweep (nth nodes (+ i 1)) (nth segs i) (nth segs (+ i 1))))))
 (fn belt-route-arc-length (node prev next)
   (* (nth node 2) (belt-route-sweep node prev next)))
 (fn belt-route-station (nodes segs i)

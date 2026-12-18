@@ -1,6 +1,7 @@
-use super::{LOAD, PD, PI, R, REGISTRY, ROTOR, WR, bisect, held, lift, lift_src, pinned, run, states};
+use super::{LOAD, PD, PI, R, ROTOR, WR, bisect, held, lift, lift_src, pinned, run, states};
 use crate::answers::near;
 use crate::simulate::{self, Trajectory, simulate};
+use crate::tests::REGISTRY;
 use crate::{Model, gravity};
 use ink_lang::Doc;
 use std::path::Path;

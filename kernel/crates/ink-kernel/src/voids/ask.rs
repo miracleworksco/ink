@@ -1,7 +1,7 @@
 use crate::query::{Cover, box_samples};
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval, eval_interval_grad, eval_points};
-use ink_core::interval::{I, norm};
+use ink_core::interval::{I, norm, octant};
 use ink_core::tape::{BOTH, Ins, Op, Tape};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,7 +74,7 @@ impl Ask {
             if depth == 0 || r.all_inside() {
                 return false;
             }
-            (0..8).all(|o: usize| full_cube(ask, ctx, std::array::from_fn(|k| if o >> k & 1 == 0 { I::new(b[k].lo, b[k].mid()) } else { I::new(b[k].mid(), b[k].hi) }), depth - 1))
+            (0..8).all(|o: usize| full_cube(ask, ctx, octant(b, o), depth - 1))
         }
         let e = self.cover.tol;
         // Material cells can include zeros on their boundary. At equality

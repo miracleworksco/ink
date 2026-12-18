@@ -11,7 +11,19 @@ thread_local! {
     pub(crate) static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
+/// The registry every test here loads its models with.
+pub(crate) static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
+
+/// `src` loaded as `file` (which its errors name), or a panic saying where it failed.
+pub(crate) fn doc_in(src: &str, file: &str) -> Doc {
+    Doc::load_str_in(&REGISTRY, src, file, Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
+}
+
+/// The root assembly of `src`, loaded as `file`, built with its states (`build_states`).
+pub(crate) fn states_in(src: &str, file: &str) -> crate::Model {
+    let doc = doc_in(src, file);
+    crate::build_states(&doc.reloader().unwrap(), "root", crate::gravity(&doc).expect("a gravity")).unwrap_or_else(|e| panic!("{} ({:?})", e.message, e.hint))
+}
 
 const PENDULUM: &str = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
         (body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))

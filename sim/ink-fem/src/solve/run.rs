@@ -1,6 +1,6 @@
 use crate::eigen::{lobpcg, spare_of, unit_peak};
 use crate::multigrid::{Multigrid, pcg};
-use crate::numerics::{dot, expansion_sum, grow_expansion, two_sum, worse_rhs_pair};
+use crate::numerics::{dot, expansion_sum, grow_expansion, max_nonfinite, two_sum, worse_rhs_pair};
 use crate::system::System;
 use crate::{MAX_ITER, MODAL_ITER};
 use ink_core::{V3, v3};
@@ -264,7 +264,6 @@ pub(super) fn solve_static(
     } else {
         f.to_vec()
     };
-    let max_nf = |acc: f64, v: f64| if v.is_nan() { f64::INFINITY } else { acc.max(v) };
     let (mut held_abs_max, mut lifted_abs_max, mut lifted_net_max) = ([0.0_f64; 3], [0.0_f64; 3], [0.0_f64; 3]);
     let mut lifted_dof_pair = (0.0_f64, 0.0_f64);
     let mut supported = vec![false; if has_lift { sys.ndofs } else { 0 }];
@@ -272,16 +271,16 @@ pub(super) fn solve_static(
     let ndof = sys.ndof;
     for i in 0..sys.ndofs {
         let d = i % ndof;
-        let a_abs = max_nf(ax_abs[i], ax[i].abs());
+        let a_abs = max_nonfinite(ax_abs[i], ax[i].abs());
         let h_abs = add_dir(f_held_abs[i], a_abs, true);
-        held_abs_max[d] = max_nf(held_abs_max[d], h_abs);
+        held_abs_max[d] = max_nonfinite(held_abs_max[d], h_abs);
         if !has_lift {
             continue;
         }
         held_abs.push(h_abs);
         let t_abs = add_dir(h_abs, f_loads_abs[i], true);
-        lifted_abs_max[d] = max_nf(lifted_abs_max[d], t_abs);
-        lifted_net_max[d] = max_nf(lifted_net_max[d], b[i].abs());
+        lifted_abs_max[d] = max_nonfinite(lifted_abs_max[d], t_abs);
+        lifted_net_max[d] = max_nonfinite(lifted_net_max[d], b[i].abs());
         // On every row PCG solves, the supports' lifted term `f_held - K * lift` is one source:
         // its own rounding is relative to its penalty scale, so like `f_held` in `loads` it
         // counts only above that rounding. Two or more counted sources can cancel.

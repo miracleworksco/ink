@@ -134,7 +134,7 @@ type Id = (u64, u64);
 #[cfg(not(unix))]
 type Id = PathBuf;
 
-fn file_id_stamp(path: &Path) -> Result<Option<(Id, Stamp)>, (String, Option<u128>)> {
+fn file_id_stamp(path: &Path) -> Result<Option<(Id, Stamp)>, Failed> {
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
         Ok(_) => return Ok(None),
@@ -155,14 +155,20 @@ fn file_id_stamp(path: &Path) -> Result<Option<(Id, Stamp)>, (String, Option<u12
     Ok(Some((id, stamp)))
 }
 
-fn read_full_index(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, (String, Option<u128>)> {
-    type Read = (Stamp, u128, Arc<Families>);
-    type Kept = HashMap<Id, (Option<Read>, Arc<Mutex<()>>)>;
-    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+type Failed = (String, Option<u128>);
+/// Each index file's last read: its stamp, content key and parse, and the lock its readers take in turn.
+type Kept<T> = Mutex<Option<HashMap<Id, (Option<(Stamp, u128, Arc<T>)>, Arc<Mutex<()>>)>>>;
+
+/// A directory's index, parsed once per change of the file. Kept by the file itself, however an
+/// import spells its path (a catalog's index is reached from many directories): its stamp is that
+/// file's. Read by one thread at a time (a load's, or one reading it ahead), the others waiting
+/// for it. A rejected index keeps its key: reading it again after a parse error could mistake a
+/// repair for the bytes that failed.
+fn read_kept<T>(all: &Kept<T>, dir: &Path, parse: impl FnOnce(Vec<u8>, &dyn Fn(String) -> Failed, &Path) -> Result<T, Failed>) -> Result<Option<(Arc<T>, u128)>, Failed> {
     let path = dir.join(INDEX);
     let Some((id, stamp)) = file_id_stamp(&path)? else { return Ok(None) };
     let kept = || {
-        let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
         let (read, reading) = all.get_or_insert_with(HashMap::new).entry(id.to_owned()).or_default();
         read.as_ref().filter(|r| r.0 == stamp).map(|r| (r.2.clone(), r.1)).ok_or_else(|| reading.clone())
     };
@@ -176,10 +182,19 @@ fn read_full_index(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, (String,
     }
     let bytes = std::fs::read(&path).map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?;
     let key = crate::Doc::content_key(&bytes);
-    let j: J = serde_json::from_slice(&bytes).map_err(|e| (format!("invalid JSON in {}: {e}", crate::shown(&path)), Some(key)))?;
-    let f = Arc::new(families(&j).map_err(|e| (format!("{}: {e}", crate::shown(&path)), Some(key)))?);
-    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((stamp, key, f.clone())), reading.clone()));
-    Ok(Some((f, key)))
+    let parsed = Arc::new(parse(bytes, &|message| (message, Some(key)), &path)?);
+    all.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((stamp, key, parsed.clone())), reading.clone()));
+    Ok(Some((parsed, key)))
+}
+
+fn parse_families(bytes: &[u8], failed: &dyn Fn(String) -> Failed, path: &Path) -> Result<Families, Failed> {
+    let j: J = serde_json::from_slice(bytes).map_err(|e| failed(format!("invalid JSON in {}: {e}", crate::shown(path))))?;
+    families(&j).map_err(|e| failed(format!("{}: {e}", crate::shown(path))))
+}
+
+fn read_full_index(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, Failed> {
+    static KEPT: Kept<Families> = Mutex::new(None);
+    read_kept(&KEPT, dir, |bytes, failed, path| parse_families(&bytes, failed, path))
 }
 
 static EMPTY_OBJ: LazyLock<J> = LazyLock::new(|| J::Object(Map::new()));
@@ -677,42 +692,12 @@ impl FamilyIndex {
     }
 }
 
-/// Keep the key of a rejected index. Reading it again after a parse error
-/// could mistake a repair for the bytes that failed.
-pub(crate) fn read_index(dir: &Path) -> Result<Option<(Arc<FamilyIndex>, u128)>, (String, Option<u128>)> {
-    type Read = (Stamp, u128, Arc<FamilyIndex>);
-    type Kept = HashMap<Id, (Option<Read>, Arc<Mutex<()>>)>;
-    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
-    let path = dir.join(INDEX);
-    let Some((id, stamp)) = file_id_stamp(&path)? else { return Ok(None) };
-    // By its file, however an import spells its path (a catalog's index is reached from
-    // many directories): its stamp is that file's. Read by one thread at a time (a load's,
-    // or one reading it ahead), the others waiting for it.
-    let kept = || {
-        let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let (read, reading) = all.get_or_insert_with(HashMap::new).entry(id.to_owned()).or_default();
-        read.as_ref().filter(|r| r.0 == stamp).map(|r| (r.2.clone(), r.1)).ok_or_else(|| reading.clone())
-    };
-    let reading = match kept() {
-        Ok(known) => return Ok(Some(known)),
-        Err(reading) => reading,
-    };
-    let _one = reading.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(known) = kept() {
-        return Ok(Some(known));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?;
-    let key = crate::Doc::content_key(&bytes);
-    let idx = match LazyFamilies::parse(bytes) {
-        Ok(lazy) => Arc::new(FamilyIndex::Lazy(lazy)),
-        Err(bytes) => {
-            let j: J = serde_json::from_slice(&bytes).map_err(|e| (format!("invalid JSON in {}: {e}", crate::shown(&path)), Some(key)))?;
-            let f = families(&j).map_err(|e| (format!("{}: {e}", crate::shown(&path)), Some(key)))?;
-            Arc::new(FamilyIndex::Full(f))
-        }
-    };
-    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((stamp, key, idx.clone())), reading.clone()));
-    Ok(Some((idx, key)))
+pub(crate) fn read_index(dir: &Path) -> Result<Option<(Arc<FamilyIndex>, u128)>, Failed> {
+    static KEPT: Kept<FamilyIndex> = Mutex::new(None);
+    read_kept(&KEPT, dir, |bytes, failed, path| match LazyFamilies::parse(bytes) {
+        Ok(lazy) => Ok(FamilyIndex::Lazy(lazy)),
+        Err(bytes) => parse_families(&bytes, failed, path).map(FamilyIndex::Full),
+    })
 }
 
 pub(crate) fn has_member(path: &Path) -> Result<bool, String> {

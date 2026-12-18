@@ -1,6 +1,7 @@
 use crate::buckle::HeldGeometry;
 use crate::cells::{ALPHA, MIN_FRACTION, SimCell, place, void_stiffness};
 use crate::element::{element_basis, full_moments, laminate_matrix, shape_n, uncondensed};
+use crate::numerics::max_nonfinite;
 use crate::system::{DofMatrix, System};
 use crate::{Physics, RegionSel};
 use ink_core::V3;
@@ -251,7 +252,7 @@ pub(super) fn assemble(
                         wq.abs(),
                         true,
                     );
-                    let ta = if term.is_nan() || t_abs.is_nan() { f64::INFINITY } else { t_abs.max(term.abs()) };
+                    let ta = max_nonfinite(t_abs, term.abs());
                     f_abs[dof] = add_dir(f_abs[dof], ta, true);
                 }
             }

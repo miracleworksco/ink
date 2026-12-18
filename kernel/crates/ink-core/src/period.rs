@@ -5,7 +5,7 @@
 
 use crate::eval::{Ctx, fixed, fixed_value, span_mid};
 use crate::graph::{BinOp, UnOp, Var};
-use crate::interval::{self, I};
+use crate::interval::{self, I, mul_o};
 use crate::tape::{Op, Tape};
 
 /// d > 0, in lowest terms.
@@ -130,10 +130,6 @@ pub fn common_base(cs: &[Coef]) -> Option<Coef> {
     let d = cs.iter().try_fold(1i128, |l, c| l.checked_mul(c.q.d / gcd(l.unsigned_abs(), c.q.d.unsigned_abs()) as i128))?;
     let n = cs.iter().try_fold(0u128, |g, c| Some(gcd(g, c.q.n.checked_mul(d / c.q.d)?.unsigned_abs())))?;
     Some(Coef { q: Q::new(i128::try_from(n).ok()?, d)?, pi })
-}
-
-fn mul_o(a: I, b: I) -> I {
-    interval::bin(BinOp::Mul, a, b).0
 }
 
 fn whole(n: i128) -> I {

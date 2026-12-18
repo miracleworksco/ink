@@ -95,16 +95,6 @@ pub(super) fn clear(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Optio
     Some(proven(span, "covered the full roller path in the rotating frame"))
 }
 
-fn proven(span: (f64, f64), note: &'static str) -> Check {
-    let m = Motion::none(ink_kernel::ranged::Status::Proven, span);
-    Check {
-        motion: Some(Stepped { ranged: true, ..Stepped::of(m, true, None) }),
-        held: Some(claims::Held::Outright),
-        note: Some(note),
-        ..checked(Status::Holds, Evidence::Stepped)
-    }
-}
-
 fn rigid(v: &ModelView, p: Placed, ctx: &Ctx) -> Option<Isometry> {
     let g = &v.doc.g;
     let xf = p.at;

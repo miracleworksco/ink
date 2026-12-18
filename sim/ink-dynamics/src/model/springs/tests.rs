@@ -3,10 +3,10 @@ use ink_lang::Doc;
 use std::path::Path;
 use std::sync::Arc;
 
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+use crate::tests::REGISTRY;
 
 fn doc(src: &str) -> Doc {
-    Doc::load_str_in(&REGISTRY, src, "springs.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
+    crate::tests::doc_in(src, "springs.ink")
 }
 
 fn sim(d: &Doc) -> Arc<Simulation> {

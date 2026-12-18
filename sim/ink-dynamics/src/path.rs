@@ -170,11 +170,10 @@ pub(crate) fn missing_paths(doc: &mut Doc, target: &str) -> Result<Vec<String>, 
 #[cfg(test)]
 mod tests {
     use super::missing_paths;
-    use crate::Dynamics;
     use ink_lang::Doc;
     use std::path::Path;
 
-    static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
+    use crate::tests::REGISTRY;
 
     fn gaps(src: &str) -> Vec<String> {
         let src = format!("(import \"std\") (body block (shape (box 10 10 10)) (attr density 1g/cm3)) {src}");

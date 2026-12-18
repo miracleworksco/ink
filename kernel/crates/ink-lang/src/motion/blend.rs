@@ -35,16 +35,9 @@ struct Blend {
     c: interval::I,
 }
 
-fn bare(g: &ink_core::graph::Graph, mut n: u32) -> u32 {
-    while let Node::Tag(_, a) = g.nodes[n as usize] {
-        n = a;
-    }
-    n
-}
-
 /// The real number a constant stands for, enclosed.
 fn number(g: &ink_core::graph::Graph, n: u32) -> Option<interval::I> {
-    let n = bare(g, n);
+    let n = g.peel_tags(n);
     let band = match g.nodes[n as usize] {
         Node::Real(a) => g.real_value(a)?.band,
         Node::Const(_) => g.real_value(n)?.band,
@@ -67,7 +60,7 @@ fn blend(g: &ink_core::graph::Graph, n: u32) -> Option<Blend> {
     };
     either(n, BinOp::Min)?.into_iter().find_map(|(m, blended)| {
         let Node::Bin(BinOp::Min, a, b) = g.nodes[m as usize] else { return None };
-        let Node::Bin(BinOp::Sub, from, less) = g.nodes[bare(g, blended) as usize] else { return None };
+        let Node::Bin(BinOp::Sub, from, less) = g.nodes[g.peel_tags(blended) as usize] else { return None };
         if from != m {
             return None;
         }

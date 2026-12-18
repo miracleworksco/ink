@@ -1,4 +1,4 @@
-# The public repository's checks on every push and pull request. The kernel
+# The public repository's checks on main, release tags and pull requests. The kernel
 # (kernel/): formatting, clippy, the release build and the tests, on Linux
 # and macOS, on stable and on the oldest Rust the workspace supports (its
 # rust-version). Clippy warnings fail only on the oldest. A second job, once
@@ -11,7 +11,7 @@ name: ci
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
   pull_request:
 
@@ -30,7 +30,10 @@ jobs:
   check:
     name: ${{ matrix.os }}, Rust ${{ matrix.rust }}
     timeout-minutes: 60
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push'
+      && (matrix.os == 'ubuntu-latest' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-6vcpu-macos-27')
+      || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +63,7 @@ jobs:
   validation:
     name: validation (benchmarks/run.sh)
     timeout-minutes: 120
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: kernel
@@ -79,7 +82,7 @@ jobs:
   sim:
     name: sim (simulation packages, CPU)
     timeout-minutes: 120
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: sim
@@ -96,5 +99,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Software Vulkan (lavapipe)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+        run: |
+          if command -v apt-get >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          elif ! compgen -G '/usr/share/vulkan/icd.d/lvp_icd*.json' >/dev/null; then
+            echo 'Install Mesa lavapipe (vulkan-swrast on Arch Linux) before running the simulation tests.' >&2
+            exit 1
+          fi
       - run: ./cpu-test.sh --quick

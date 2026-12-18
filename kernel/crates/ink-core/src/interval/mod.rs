@@ -15,7 +15,7 @@ pub use grad::{
 };
 pub use ops::{DEG, RAD, atan2_branch, bin, select, un};
 pub(crate) use round::mul_o_inline;
-pub use round::{add_dir, add_o, add_up, apart, div_o, inv_norm_down, mul_dir, mul_o, mul_up, norm, sqrt_up, sub_o, sum_up};
+pub use round::{add_dir, add_o, add_up, apart, cross_o, div_o, dot_o, inv_norm_down, mul_dir, mul_o, mul_up, norm, sqrt_up, sub_o, sum_up};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct I {
@@ -83,6 +83,12 @@ pub fn hull(a: I, b: I) -> I {
 pub fn meet(a: I, b: I) -> I {
     let r = I::new(a.lo.max(b.lo), a.hi.min(b.hi));
     if r.lo <= r.hi { r } else { hull(a, b) }
+}
+
+/// Eighth `o` of box `b`, split at each axis's mid: bit k of `o` picks axis k's upper half.
+#[inline]
+pub fn octant(b: [I; 3], o: usize) -> [I; 3] {
+    std::array::from_fn(|k| if o >> k & 1 == 0 { I::new(b[k].lo, b[k].mid()) } else { I::new(b[k].mid(), b[k].hi) })
 }
 
 pub fn widen(i: I, k: u32) -> I {

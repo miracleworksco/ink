@@ -211,6 +211,14 @@ ink flow examples/pipe.ink
   10 cells across it than without it, 0.3% at 20; against Clift, Grace and
   Weber's drag curve, +6.4% at 10 cells across, +2.2% at 15 and +0.9% at
   20 (at Reynolds 20, +5.5% at 10).
+- `ink flow FILE --setup` builds the flow's lattice (its geometry, ports
+  and kernels) and steps nothing, in the seconds a run's setup takes:
+  `setup_only: true`, `grid`, the lattice's cell size, time step,
+  relaxation time and lattice speed (`solver.lattice`), its `warnings`
+  (thin solids, moved walls), and each port's `section`, each as a run
+  stopped at its first step gives it; a port that meets no fluid is
+  refused as a run is. It checks one placement and returns no probes
+  or band. It does not wait for another process's turn on the GPU.
 - `ink flow [--name N] [--res MM] [--points ...]` reports:
   - each port's pressure (`pressure_mpa`) and flow into the fluid
     (`flow_in_mm3_s`; negative means leaving);
@@ -1271,7 +1279,9 @@ Known limits of what is found:
   fewer at once fail less often, so a GPU runs one thread's lattices at a
   time, of any process on the machine, though one at a time has failed
   too. A flow with a time limit does not wait for another process's
-  turn: it runs beside that process's work, and warns that it did. A
+  turn: it runs beside that process's work, and warns that it did (on a
+  GB10, 31 such flows each gave the answer it gives alone, and none
+  faulted the GPU). A
   lost device is an error naming it, not a wrong answer. Every read of a
   flow's results waits for the GPU to finish the steps before it: beside
   other processes' work, a GB10 read a field back wrong otherwise.

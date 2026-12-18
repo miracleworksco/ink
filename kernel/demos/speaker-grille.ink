@@ -56,6 +56,23 @@
 (body grille
   (shape (if (== art 0) (grille-with logo-k 0.5) (grille-with waves 0.3)))
   (attr material "aluminum-5052")
-  (attr color (vec 0.09 0.09 0.10))
-  (attr metallic 0.4)
-  (attr roughness 0.5))
+  (attr color (vec 0.11 0.14 0.17))
+  (attr metallic 0.6)
+  (attr roughness 0.32))
+
+; Turned bezel. The grille rests on the inner shoulder at z = -2.
+(def profile (min (max (- 73 x) (- x 90) (- -14 y) (+ y 2) (- x y 102))
+                  (max (- 86.2 x) (- x 90) (- -4 y) (- y 1) (- (+ x y) 89.5))))
+(body bezel (shape (subtract (revolve-z profile) (move screws 0 0 -6)))
+  (attr material "aluminum-6061") (attr color "#C4CDD3")
+  (attr metallic 0.88) (attr roughness 0.25))
+(def cap-screw
+  (min (extrude-z (circle-2d 2) -12 1)
+       (subtract (extrude-z (circle-2d 3.5) 0 4)
+                 (extrude-z (hexagon-2d 3) 2 5))))
+(body fasteners (shape (rotate-z (pattern-polar (move cap-screw 81 0 0) 4) 45))
+  (attr material "steel") (attr color "#424953") (attr metallic 0.9) (attr roughness 0.3))
+(assembly root
+  (instance face grille)
+  (instance rim bezel)
+  (instance screws fasteners))

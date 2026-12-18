@@ -19,12 +19,17 @@ use super::*;
 /// A GPU's turn is also the other processes': the thread with it holds a
 /// lock on the GPU (`lock_file`: `across`) until it passes it, so two
 /// processes' work is not on one GPU at once either (ink-lbm's tests, two
-/// runs at once, take turns as twenty threads of one run do).
+/// runs at once, take turns as twenty threads of one run do). On a GB10
+/// (driver 580, 2026-12-17) two runs of ink-lbm's tests at once passed 8
+/// in 8, and nothing in the kernel's log.
 ///
 /// A thread told not to wait (`wait_for_turns`: a flow with a time limit)
 /// takes another process's turn only where it is free, and else goes on
 /// without it, beside that process's work, and its solve warns of it
-/// (`beside`): its time is not another process's to spend. Waiting, an
+/// (`beside`): its time is not another process's to spend. On a GB10 an
+/// `ink flow` with a time limit so run beside another process's flow gave
+/// the answer it gives alone, to the bit, 31 times in 31, with no Xid in
+/// the kernel's log (2026-12-17). Waiting, an
 /// `ink flow` beside a refined flow that had an RTX 3080 2 s at a time
 /// (each of its waits, and of its answer's reads, behind one of those)
 /// ended 0.3 to 13 s past an 8 s limit, 6 times in 6, and not at all

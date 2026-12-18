@@ -57,14 +57,8 @@ pub struct Nearly {
 }
 
 pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
-    fn peel(g: &Graph, mut n: NodeId) -> NodeId {
-        while let Node::Tag(_, a) = g.nodes[n as usize] {
-            n = a;
-        }
-        n
-    }
     fn flatten(g: &Graph, op: BinOp, n: NodeId, out: &mut Vec<NodeId>) {
-        match g.nodes[peel(g, n) as usize] {
+        match g.nodes[g.peel_tags(n) as usize] {
             Node::Bin(o, a, b) if o == op => {
                 flatten(g, op, a, out);
                 flatten(g, op, b, out);
@@ -75,7 +69,7 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
     let shown = |s: &Symmetry| s.order != NONE;
     let mut operands = Vec::new();
     flatten(g, BinOp::Max, f, &mut operands);
-    let cut = |n: NodeId| match g.nodes[peel(g, n) as usize] {
+    let cut = |n: NodeId| match g.nodes[g.peel_tags(n) as usize] {
         Node::Un(UnOp::Neg, c) => Some(c),
         _ => None,
     };

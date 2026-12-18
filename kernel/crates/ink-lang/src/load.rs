@@ -335,9 +335,6 @@ impl Doc {
                 if let Some(draw) = &mut d.drawing {
                     draw.par_cache = None;
                 }
-                if key.is_some() {
-                    d.count_warm();
-                }
                 if read.is_ok() && !d.refused.is_empty() {
                     return Ok(d);
                 }

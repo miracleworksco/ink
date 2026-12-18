@@ -2,6 +2,8 @@ use super::super::{doc, every_claim_at, model, near, reacting, values_at};
 use super::{
     BENCH, Body, DIMS, FourBar, Free, JOINTS, KINDS, LID, LINE, MASSES, PINNED, V2, WORLD, across, at, bar, by, cross2, dot2, exact, fourbar, fourbar_free, lid, point_acc, sum,
 };
+use ink_core::V3;
+use ink_core::v3::{cross, dot};
 use ink_lang::claims::Status;
 
 /// The crank's torque, the closing pin's force and each joint's reaction, each against the free bodies' to 1e-9 of the largest
@@ -376,16 +378,6 @@ fn rssr(tail: &str) -> String {
     )
 }
 
-type V3 = [f64; 3];
-
-fn cross3(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn dot3(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
 /// The pushrod's force, the rocker's hinge's six loads and the crank's torque, by hand in three dimensions: the rocker's angle and
 /// its rates from the loop's equation differentiated twice, the rod's force from the rocker's moment about its axis, the rest
 /// Newton's and Euler's equations of the rocker (a thin bar about its end, its angular momentum along its axis).
@@ -410,20 +402,20 @@ fn a_spatial_pushrod_between_two_balls_is_its_free_bodies_in_three_dimensions() 
         let (q, dq, ddq): (V3, V3, V3) = ([r2 * psi.cos(), 0.0, r2 * psi.sin()], [-r2 * psi.sin(), 0.0, r2 * psi.cos()], [-r2 * psi.cos(), 0.0, -r2 * psi.sin()]);
         let pivot: V3 = [d, 0.0, h];
         let apart = sum(p, by(sum(pivot, q), -1.0));
-        near(dot3(apart, apart).sqrt(), len, 1e-9, "the rod's length");
+        near(dot(apart, apart).sqrt(), len, 1e-9, "the rod's length");
         // |P - Q|^2 = len^2, once and twice by t.
-        let wp = dot3(apart, dp) * w / dot3(apart, dq);
+        let wp = dot(apart, dp) * w / dot(apart, dq);
         let rate = sum(by(dp, w), by(dq, -wp));
-        let alp = (dot3(rate, rate) + dot3(apart, sum(by(ddp, w * w), sum(by(dp, al), by(ddq, -wp * wp))))) / dot3(apart, dq);
+        let alp = (dot(rate, rate) + dot(apart, sum(by(ddp, w * w), sum(by(dp, al), by(ddq, -wp * wp))))) / dot(apart, dq);
         let u = by(apart, 1.0 / len);
         let about = (m2 * r2 * r2 / 12.0 + m2 * r2 * r2 / 4.0) * 1e-6 * alp;
         let (centre, weight) = (by(q, 0.5), by(g, 1e-6 * m2));
-        let tension = (about - dot3(cross3(centre, weight), axis)) / dot3(cross3(q, u), axis);
+        let tension = (about - dot(cross(centre, weight), axis)) / dot(cross(q, u), axis);
         let acc = by(sum(by(dq, alp), by(ddq, wp * wp)), 0.5);
         let force = sum(by(acc, 1e-6 * m2), sum(by(weight, -1.0), by(u, -tension)));
-        let hinge = sum(by(axis, about), sum(by(cross3(centre, weight), -1.0), by(cross3(q, u), -tension)));
-        let moment = sum(hinge, cross3(pivot, force));
-        let torque = 1e-6 * (m1 * r1 * r1 / 3.0) * al - cross3(by(p, 0.5), by(g, 1e-6 * m1))[2] + cross3(p, by(u, tension))[2];
+        let hinge = sum(by(axis, about), sum(by(cross(centre, weight), -1.0), by(cross(q, u), -tension)));
+        let moment = sum(hinge, cross(pivot, force));
+        let torque = 1e-6 * (m1 * r1 * r1 / 3.0) * al - cross(by(p, 0.5), by(g, 1e-6 * m1))[2] + cross(p, by(u, tension))[2];
         let now = m.at(t);
         assert!(now.coupling.is_none() && m.reaction_refused(1, &now).is_none(), "t {t}: {:?}", now.coupling);
         near(now.tensions[0], tension, 1e-9 * 5.0, &format!("the pushrod's force at {t} s"));
@@ -433,7 +425,7 @@ fn a_spatial_pushrod_between_two_balls_is_its_free_bodies_in_three_dimensions() 
             near(got[k], force[k], 1e-9 * 5.0, &format!("the rocker's hinge's force {k} at {t} s"));
             near(about_origin[k], moment[k], 1e-9 * 500.0, &format!("the rocker's hinge's moment {k} at {t} s"));
         }
-        near(dot3(hinge, axis), 0.0, 1e-9 * 500.0, "the rocker's hinge passes nothing about its axis");
+        near(dot(hinge, axis), 0.0, 1e-9 * 500.0, "the rocker's hinge passes nothing about its axis");
     }
 }
 

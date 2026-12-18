@@ -1,13 +1,10 @@
 use crate::any_has;
 use crate::common::*;
+use crate::num;
 use serde_json::Value;
 
 fn bench(name: &str) -> String {
     root(&format!("benchmarks/{name}"))
-}
-
-fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
 }
 
 #[track_caller]

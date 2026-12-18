@@ -15,18 +15,18 @@ mod spin_band;
 mod springs;
 mod supports;
 
-use crate::{Dynamics, Model, build, gravity};
+use crate::{Model, build, gravity};
 use ink_lang::Doc;
 use ink_lang::claims::{ClaimOptions, Evidence, Status, run_asserts};
 use ink_lang::view::ModelView;
 use std::path::Path;
 
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
+use crate::tests::REGISTRY;
 
 const BAR: &str = "(body bar (shape (move (box 300 20 10) 150 0 0)) (attr density 2.7g/cm3))";
 
 fn doc(src: &str) -> Doc {
-    Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
+    crate::tests::doc_in(src, "answers.ink")
 }
 
 fn view(src: &str, overrides: &[(String, ink_lang::Given)], t: f64) -> ModelView {

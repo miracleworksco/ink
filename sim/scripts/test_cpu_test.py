@@ -158,6 +158,21 @@ class Threads(unittest.TestCase):
                 tests, rayon = c.budget(n, False, {}).plan(target)
                 self.assertGreaterEqual(min(tests, rayon), 1)
 
+    def test_four_cores_go_to_one_program(self):
+        b = c.budget(4, False, {})
+        self.assertEqual(b.jobs, 1)
+        self.assertEqual(b.plan("sim"), (4, 4))
+        self.assertEqual(b.plan("cli"), (2, 2))
+        self.assertEqual(b.plan("missed_beside_seen"), (1, 4))
+        self.assertEqual(c.budget(4, False, {"SIM_JOBS": "2"}).plan("sim"), (2, 2))
+
+    def test_binary_timeout_scales_below_sixteen_cores(self):
+        for n, seconds in [(4, 7200), (8, 3600), (16, 1800), (32, 1800)]:
+            self.assertEqual(c.binary_timeout(n, False, {}), seconds)
+        for seconds in (0, 45):
+            self.assertEqual(c.binary_timeout(4, False, {"SIM_BINARY_TIMEOUT": str(seconds)}), seconds)
+        self.assertEqual(c.binary_timeout(4, True, {"SIM_BINARY_TIMEOUT": "45"}), 0)
+
     def test_what_the_caller_says_holds(self):
         b = c.budget(16, False, {"TEST_THREADS": "3", "RAYON_NUM_THREADS": "5", "SIM_JOBS": "1"})
         self.assertEqual((b.jobs, b.plan("sim"), b.plan("cli")), (1, (3, 5), (3, 5)))

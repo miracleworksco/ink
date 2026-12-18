@@ -10,7 +10,7 @@
 
 use ink_core::eval::{Ctx, promise_valid};
 use ink_core::graph::{BinOp, UnOp, Var};
-use ink_core::interval::{I, add_o, div_o, mag, mul_o, mul_up, norm, sub_o, un};
+use ink_core::interval::{I, add_o, div_o, dot_o as dot, mag, mul_o, mul_up, norm, sub_o, un};
 use ink_core::tape::{Ins, Op, Tape};
 
 /// One real `g . x + c` of the point `x`: bounds of its `g` and `c`.
@@ -49,10 +49,6 @@ fn affine(tape: &Tape, over: &[I]) -> Vec<Option<Affine>> {
         out.push(v.filter(|f| f.1.is_finite() && f.0.iter().all(|g| g.is_finite())));
     }
     out
-}
-
-fn dot(x: &[I; 3], y: &[I; 3]) -> I {
-    (0..3).fold(I::point(0.0), |acc, k| add_o(acc, mul_o(x[k], y[k])))
 }
 
 /// The rows of a rotation whose third is along `m[0] x m[1]`: the first two rows of `m` made unit and square to

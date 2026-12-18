@@ -244,10 +244,22 @@ impl ElementBasis {
         if m[0] < 8.0 * MIN_FRACTION {
             return Some(xis.iter().map(|&xi| b_matrix(xi).map(|row| row.iter().zip(ue).map(|(b, u)| b * u).sum::<f64>() * 2.0 / h)).collect());
         }
-        Self::strains_ext(self.extended_modes(nu, m)?, ue, xis, h)
+        // The modes' rows are their material's and moments' alone, and every full cell of one
+        // material has the same: the thread keeps the last it worked out (most of a read's work).
+        type Modes = ((u64, [u64; 27]), (Vec<f64>, Vec<f64>));
+        thread_local!(static LAST: std::cell::RefCell<Option<Modes>> = const { std::cell::RefCell::new(None) });
+        let of = (nu.to_bits(), m.map(f64::to_bits));
+        LAST.with_borrow_mut(|last| {
+            if last.as_ref().is_none_or(|l| l.0 != of) {
+                *last = None;
+                *last = Some((of, self.extended_modes(nu, m)?));
+            }
+            let (kk, gm) = &last.as_ref()?.1;
+            Self::strains_ext((kk, gm), ue, xis, h)
+        })
     }
 
-    fn strains_ext((kk, gm): (Vec<f64>, Vec<f64>), ue: &[f64; 24], xis: &[V3], h: f64) -> Option<Vec<[f64; 6]>> {
+    fn strains_ext((kk, gm): (&[f64], &[f64]), ue: &[f64; 24], xis: &[V3], h: f64) -> Option<Vec<[f64; 6]>> {
         let mut a = [[0.0f64; 10]; 9];
         let tr: f64 = (24..33).map(|i| kk[i * 33 + i].abs()).sum::<f64>().max(1e-300);
         for i in 0..9 {
@@ -427,7 +439,8 @@ pub(crate) fn laminate_mean(lam: &Laminate, elastic: bool, e: &[f64]) -> [f64; 6
 }
 
 pub(crate) fn laminate_strains(lam: &Laminate, m: &[f64; 27], ue: &[f64; 24], xis: &[V3], h: f64) -> Option<Vec<[f64; 6]>> {
-    ElementBasis::strains_ext(laminate_extended(lam, m)?, ue, xis, h)
+    let (kk, gm) = laminate_extended(lam, m)?;
+    ElementBasis::strains_ext((&kk, &gm), ue, xis, h)
 }
 
 pub(crate) fn laminate_matrix(lam: &Laminate, p: Physics, m: &[f64; 27], scale: f64) -> Vec<f64> {
@@ -527,9 +540,12 @@ mod tests {
                 }
                 let ue: [f64; 24] = std::array::from_fn(|_| next() - 0.5);
                 let xis = [[0.0; 3], [0.3, -0.7, 1.0], [-1.0, 1.0, 0.5]];
-                let a = ElementBasis::strains_ext((all, g_all), &ue, &xis, 0.4).unwrap();
-                let b = basis.strains(nu, &m, &ue, &xis, 0.4).unwrap();
-                assert_eq!(a.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
+                let a = ElementBasis::strains_ext((&all, &g_all), &ue, &xis, 0.4).unwrap();
+                // Read twice: the second from the modes the thread kept of the first, the next case's from its own.
+                for _ in 0..2 {
+                    let b = basis.strains(nu, &m, &ue, &xis, 0.4).unwrap();
+                    assert_eq!(a.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
+                }
                 // Tractions read the strain operator: the same from either.
                 let (all, rows) =
                     (ElementBasis::strain_operator(basis.extended(nu, &m).unwrap(), true), ElementBasis::strain_operator(basis.extended_modes(nu, &m).unwrap(), true));

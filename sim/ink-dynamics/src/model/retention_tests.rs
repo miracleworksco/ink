@@ -201,7 +201,7 @@ fn random_sums_read_back_to_the_bit() {
 }
 
 fn build_model(src: &str, name: &str, paths: &[&str]) -> super::Model {
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let d = ink_lang::Doc::load_str_in(&REG, src, name, std::path::Path::new("."), &[]).unwrap();
     let paths: Vec<String> = paths.iter().map(|p| (*p).to_string()).collect();
     crate::build(&d.reloader().unwrap(), "root", [0.0, 0.0, -9.81], 0.0, &paths, true).unwrap()

@@ -4,12 +4,8 @@ mod bands;
 mod sticking;
 
 use super::{Trajectory, simulate};
+use crate::Model;
 use crate::answers::near;
-use crate::{Dynamics, Model, build_states, gravity};
-use ink_lang::Doc;
-use std::path::Path;
-
-static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
 
 const R: f64 = 1.0 / (2.0 * std::f64::consts::PI);
 const WR: f64 = 9.81 * R;
@@ -19,9 +15,7 @@ const PI: f64 = std::f64::consts::PI;
 const PD: &str = "(command root/l/rotor (+ 1.5613 (* 0.05 (- 360 a)) (* -0.0025 (diff a t))))";
 
 fn states(src: &str) -> Model {
-    let doc = Doc::load_str_in(&REGISTRY, src, "sticking.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
-    let g = gravity(&doc).expect("a gravity");
-    build_states(&doc.reloader().unwrap(), "root", g).unwrap_or_else(|e| panic!("{} ({:?})", e.message, e.hint))
+    crate::tests::states_in(src, "sticking.ink")
 }
 
 /// 1 kg on a 1 mm lead screw of efficiency `e`, its rotor's inertia 4000 g mm^2: W r = 1.5613 N mm.

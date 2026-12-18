@@ -155,7 +155,7 @@ pub(super) fn unit_dir_bounds(dx_iv: I, dy_iv: I) -> Option<(V3, f64)> {
 }
 
 pub(super) fn box_corners(q: [I; 3]) -> [V3; 8] {
-    std::array::from_fn(|i| [if i & 1 == 0 { q[0].lo } else { q[0].hi }, if i & 2 == 0 { q[1].lo } else { q[1].hi }, if i & 4 == 0 { q[2].lo } else { q[2].hi }])
+    ink_core::v3::box_corners(q.map(|x| x.lo), q.map(|x| x.hi))
 }
 
 pub(super) fn candidate_shifts(f: &Tape, ctx: &Ctx, q: [I; 3], r: f64) -> Vec<V3> {

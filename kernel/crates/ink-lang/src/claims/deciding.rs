@@ -308,6 +308,18 @@ pub(crate) fn banded_reads(v: &ModelView, roots: &[u32]) -> Vec<(usize, f64)> {
     band
 }
 
+/// The view's context with each banded param ranged over its band, rounded outward.
+fn over_band(v: &ModelView, band: &[(usize, f64)]) -> Ctx {
+    let spans: Vec<(u32, (f64, f64))> = band
+        .iter()
+        .map(|&(k, w)| {
+            let b = add_o(I::point(v.ctx.params[k]), I::new(-w, w));
+            (k as u32, (b.lo, b.hi))
+        })
+        .collect();
+    Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() }
+}
+
 fn substitute_ends(v: &mut ModelView, n: u32, band: &[(usize, f64)], ends: &[f64]) -> u32 {
     let at: Vec<_> = band.iter().zip(ends).map(|(&(k, _), &x)| (Var::Param(k as u32), v.doc.g.constant(x))).collect();
     v.subst(n, &at)
@@ -380,14 +392,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
             return None;
         }
         if band.iter().all(|b| v.ctx.p_spans.get(b.0 as u32).is_none()) {
-            let spans: Vec<(u32, (f64, f64))> = band
-                .iter()
-                .map(|&(k, w)| {
-                    let b = add_o(I::point(v.ctx.params[k]), I::new(-w, w));
-                    (k as u32, (b.lo, b.hi))
-                })
-                .collect();
-            let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() };
+            let over = over_band(v, &band);
             let inside = match *claim {
                 Claim::Empty(a) => Some(a),
                 Claim::Disjoint(a, b) => Some(v.doc.g.max(a, b)),
@@ -527,14 +532,7 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
         && band.iter().all(|b| b.1.is_finite())
     {
         let c = Comparison { cmp, bound, tol };
-        let spans: Vec<(u32, (f64, f64))> = band
-            .iter()
-            .map(|&(k, w)| {
-                let b = add_o(I::point(v.ctx.params[k]), I::new(-w, w));
-                (k as u32, (b.lo, b.hi))
-            })
-            .collect();
-        let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() };
+        let over = over_band(v, &band);
         let tape = Tape::new(&v.doc.g, f);
         let iv = ink_core::eval::eval_interval(&tape, &over, [I::point(0.0); 3], None);
         let x = ink_core::eval::eval_point(&tape, &v.ctx, [0.0; 3]);

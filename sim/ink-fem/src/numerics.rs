@@ -1,4 +1,12 @@
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// The larger of two bounds, NaN read as unbounded (`f64::max` would drop it).
+#[inline]
+pub(crate) fn max_nonfinite(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::INFINITY } else { a.max(b) }
+}
 
 pub(crate) const PAR_DOFS: usize = 32_768;
 
@@ -45,6 +53,41 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
         })
         .collect();
     parts.iter().sum()
+}
+
+/// How many vectors `dots` takes at once.
+pub(crate) const DOTS: usize = 8;
+
+/// `dot(g, x)` for each of up to `DOTS` vectors `gs`, in one pass down `x`: each to the bit.
+pub(crate) fn dots(gs: &[&[f64]], x: &[f64]) -> Vec<f64> {
+    debug_assert!(gs.len() <= DOTS && gs.iter().all(|g| g.len() == x.len()));
+    let chunk = |(ci, xc): (usize, &[f64])| {
+        let mut sums = [-0.0; DOTS];
+        for (s, g) in sums.iter_mut().zip(gs) {
+            for (&p, &q) in g[ci * 8192..].iter().zip(xc) {
+                *s += p * q;
+            }
+        }
+        sums
+    };
+    let parts: Vec<[f64; DOTS]> = if x.len() <= 16_384 { x.chunks(8192).enumerate().map(chunk).collect() } else { x.par_chunks(8192).enumerate().map(chunk).collect() };
+    (0..gs.len()).map(|k| parts.iter().map(|p| p[k]).sum()).collect()
+}
+
+/// `dot(g, x)` for a `g` that is zero but at the indices `at` (ascending): the products that are
+/// not zero, summed chunk by chunk as `dot` sums them. The same value; where `dot` gives a zero,
+/// a zero of either sign.
+pub(crate) fn dot_at(g: &[f64], x: &[f64], at: &[u32]) -> f64 {
+    let (mut sum, mut part, mut chunk) = (-0.0, -0.0, usize::MAX);
+    for &i in at {
+        let i = i as usize;
+        if i / 8192 != chunk {
+            sum += part;
+            (part, chunk) = (-0.0, i / 8192);
+        }
+        part += g[i] * x[i];
+    }
+    sum + part
 }
 
 /// `a -= alpha * b` and returns `dot(a, a)` in one 8192-chunked pass (bit-identical to `dot`).
@@ -377,3 +420,42 @@ mod tests {
         }
     }
 }
+
+/// FxHash (rustc's): a fast hash for maps keyed by small integers and
+/// cell coordinates, only ever looked up, never iterated in order.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            let v = u64::from_ne_bytes(c);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;

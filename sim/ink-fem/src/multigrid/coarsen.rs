@@ -2,6 +2,7 @@
 
 use super::{Coarsest, Transfer};
 use crate::cells::{ALL, SimCell};
+use crate::numerics::FxHashMap;
 use crate::system::System;
 use ink_kernel::mesh::find;
 use rayon::prelude::*;
@@ -113,7 +114,6 @@ fn galerkin_accumulate(a: &[f64], scale: f64, w: &[[f64; 8]; 8], nd: usize, ne: 
 }
 
 pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64; 3]>, Transfer) {
-    use std::collections::HashMap;
     let (nd, ne) = (fine.ndof, fine.ne);
     let stride = ne * ne;
     let sc = fine.scale;
@@ -136,7 +136,7 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         v
     };
     let reached: Vec<Vec<u32>> = fine.cells.par_iter().map(reach).collect();
-    let mut cell_of: HashMap<[i64; 3], usize> = HashMap::new();
+    let mut cell_of: FxHashMap<[i64; 3], usize> = FxHashMap::default();
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut gidx: Vec<[i64; 3]> = Vec::new();
     for (i, c) in fine.cells.iter().enumerate() {
@@ -151,9 +151,10 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
     let mut children: Vec<Vec<u32>> = Vec::new();
     let mut cidx: Vec<[i64; 3]> = Vec::new();
     let mut piece_of = vec![0u32; fine.cells.len()];
+    let mut first: FxHashMap<u32, u32> = FxHashMap::default();
     for (g, ch) in groups.iter().enumerate() {
         let mut local: Vec<u32> = (0..ch.len() as u32).collect();
-        let mut first: HashMap<u32, u32> = HashMap::new();
+        first.clear();
         for (i, &ci) in ch.iter().enumerate() {
             for &n in &reached[ci as usize] {
                 match first.get(&n) {
@@ -414,7 +415,7 @@ pub(super) fn dense_cholesky(sys: &System) -> Option<Coarsest> {
     for (i, s) in sys.shift.iter().enumerate() {
         a[i * n + i] += s;
     }
-    for (w, g) in &sys.lowrank {
+    for (w, g) in sys.lowrank.iter() {
         for i in (0..n).filter(|&i| g[i] != 0.0) {
             for j in 0..n {
                 a[i * n + j] += w * g[i] * g[j];

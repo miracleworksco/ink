@@ -1,6 +1,6 @@
 //! Flat-plane detection: rim snapping and the plane/collar checks on collapses.
 
-use super::{COS_COLLAR, COS_FLAT, Field, NONE, State, centroid, has_area, ids, max_edge2, midpoint, probe};
+use super::{COS_COLLAR, COS_FLAT, Field, NONE, State, centroid, has_area, ids, max_edge2, mid, probe};
 use ink_core::V3;
 use ink_core::sign::inside;
 use ink_core::v3::{cross, dot, norm, normal, sub};
@@ -411,7 +411,7 @@ impl State<'_> {
                     }
                     if norm(nn) > 0.0 && norm(no) > 0.0 {
                         let (pa, pb) = (a as usize, b as usize);
-                        items.push((vec![a, b], probe(midpoint(cand_pos[pa], cand_pos[pb]), nn, tol), probe(midpoint(self.orig[pa], self.orig[pb]), no, tol)));
+                        items.push((vec![a, b], probe(mid(cand_pos[pa], cand_pos[pb]), nn, tol), probe(mid(self.orig[pa], self.orig[pb]), no, tol)));
                     }
                 }
                 if items.is_empty() {

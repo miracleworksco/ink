@@ -499,13 +499,13 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
     let mut halves: [Option<Vec<i8>>; 2] = [None, None];
     let mut airs: [Option<bool>; 2] = [None, None];
     let mut solids: [Option<bool>; 2] = [None, None];
-    let mut half = |h: usize, read: &mut usize| -> Vec<i8> { halves[h].get_or_insert_with(|| ways(tape, ctx, &parts[h], shared, dirs, depth - 1, ls, read)).clone() };
+    let mut half = |h: usize, q: usize, read: &mut usize| -> i8 { halves[h].get_or_insert_with(|| ways(tape, ctx, &parts[h], shared, dirs, depth - 1, ls, read))[q] };
     let mut out = vec![0; dirs.len()];
     for (q, d) in dirs.iter().enumerate() {
         let Some(rise) = rise(*d) else { continue };
         // d along the plane: each line along d stays in one half, so the halves need only agree.
         if rise == 0.0 {
-            let (wl, wu) = (half(0, read)[q], half(1, read)[q]);
+            let (wl, wu) = (half(0, q, read), half(1, q, read));
             let agreed = match (wl, wu) {
                 (0, _) | (_, 0) => 0,
                 (2, w) | (w, 2) => w,
@@ -531,7 +531,7 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
                 continue;
             }
             let toward = rise * s;
-            let mut w = half(other, read)[q];
+            let mut w = half(other, q, read);
             if w == 0
                 && *solids[other].get_or_insert_with(|| {
                     let p = &parts[other];

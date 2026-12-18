@@ -568,7 +568,7 @@ fn check_glb_mirrors(src: &str, rotating: bool) {
         let mut weld = HashMap::new();
         let mut tris = Vec::new();
         let mut volume = 0.;
-        for t in g.indices(acc(&p["indices"])).chunks_exact(3) {
+        for t in g.indices(acc(&p["indices"])).as_chunks::<3>().0 {
             let ids = [t[0], t[1], t[2]].map(|j| j as usize);
             let xyz = ids.map(|j| positions[j]);
             let face = normal(xyz);

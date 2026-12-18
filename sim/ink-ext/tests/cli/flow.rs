@@ -3,6 +3,7 @@
 //! checks the solver's numbers).
 
 use crate::common::*;
+use crate::num as f;
 use serde_json::Value;
 
 fn sc(tag: &str) -> Scratch {
@@ -11,10 +12,6 @@ fn sc(tag: &str) -> Scratch {
 
 fn run(s: &Scratch, args: &[&str]) -> Value {
     s.ink(args).ok()
-}
-
-fn f(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -85,6 +82,63 @@ fn a_flow_past_its_time_limit_answers_at_once_with_the_state_reached_saying_why(
     assert!(why.contains("stopped for its time limit") && !why.contains("eddies"), "{why}");
 }
 
+/// `ink flow --setup` builds the lattice and steps nothing: the cells, time
+/// step, ports and warnings a run stopped at its first step gives, and no
+/// results, band or probes.
+#[test]
+fn a_flow_set_up_alone_builds_the_runs_lattice_and_steps_nothing() {
+    if !has_vulkan_driver() {
+        eprintln!("skipped: no Vulkan ICD on this host");
+        return;
+    }
+    let s = sc("setup");
+    let pipe = s.model("pipe.ink", PIPE);
+    let set = run(&s, &["flow", &pipe, "--res", "0.5", "--setup"]);
+    let ran = s.ink(["flow", pipe.as_str(), "--res", "0.5", "--placements", "1"]).env("INK_DEADLINE", past()).ok();
+    assert_eq!((&set["setup_only"], &set["flow"], &set["res"]), (&Value::Bool(true), &ran["flow"], &ran["res"]), "{}", pretty(&set));
+    assert!(set["grid"] == ran["grid"] && f(&set["grid"]["fluid_cells"]) > 0.0, "{}\n{}", pretty(&set["grid"]), pretty(&ran["grid"]));
+    let (sv, rv) = (&set["solver"], &ran["solver"]);
+    assert!(sv["lattice"].as_object().unwrap().iter().all(|(k, v)| rv["lattice"][k] == *v) && sv["adapter"] == rv["adapter"], "{}\n{}", pretty(sv), pretty(rv));
+    let ran_warns = strs(&rv["warnings"]);
+    assert!(strs(&sv["warnings"]).iter().all(|w| ran_warns.contains(w)), "{}\n{}", pretty(sv), pretty(rv));
+    // (each port's section: the bore's, 2 mm in radius, as the cells hold it; a run states it with a
+    // flow through it, so one stopped before a step does not)
+    let names = |d: &Value| d.as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&set["ports"]), names(&ran["results"]["ports"]));
+    assert!(
+        set["ports"].as_array().unwrap().iter().all(|p| (f(&p["section"]["area_mm2"]) - 4.0 * std::f64::consts::PI).abs() < 0.1 * 4.0 * std::f64::consts::PI),
+        "{}",
+        pretty(&set["ports"])
+    );
+    assert!(set.get("results").is_none() && set.get("band").is_none() && sv.get("steps").is_none(), "{}", pretty(&set));
+}
+
+#[test]
+fn setup_rejects_bad_arguments_and_missing_flows() {
+    let s = sc("setup-errors");
+    let pipe = s.model("pipe.ink", PIPE);
+    for (key, value) in [("--points", "[1,2]"), ("--res", "0"), ("--placements", "1.5")] {
+        let d = s.ink(["flow", &pipe, "--setup", key, value]).err();
+        assert!(d["error"]["message"].as_str().unwrap().contains(key), "{}", pretty(&d));
+    }
+    s.ink(["flow", &pipe, "--setup", "maybe"]).err();
+    let empty = s.model("empty.ink", "");
+    s.ink(["flow", &empty, "--setup"]).err();
+}
+
+#[test]
+fn setup_reports_inputs_outside_their_tolerance_band() {
+    if !has_vulkan_driver() {
+        eprintln!("skipped: no Vulkan ICD on this host");
+        return;
+    }
+    let s = sc("setup-band");
+    let src = PIPE.replace("(def pipe", "(param radius 2 (tol -0.1 -0.05))\n(def pipe").replace("(len2 y z) 2", "(len2 y z) radius");
+    let pipe = s.model("band.ink", &src);
+    let set = run(&s, &["flow", &pipe, "--res", "0.5", "--setup"]);
+    assert_eq!(set["outside_band"]["radius"]["value"], 2.0, "{}", pretty(&set));
+}
+
 /// At step zero, flow still needs the shape's enclosure: inside the
 /// document window, beyond it, or clipped to it for an unbounded shape.
 #[test]
@@ -108,6 +162,10 @@ fn a_flow_past_its_time_limit_uses_the_shapes_enclosure() {
         // Expire the limit before the extent search on any machine.
         let d = s.ink(["flow", &model, "--timeout", "0.001", "--placements", "1"]).env("INK_DEADLINE", past()).env("XDG_CACHE_HOME", s.path(name)).ok();
         assert_eq!(d["solver"]["steps"], 0, "{name}: {}", pretty(&d));
+        if name == "unbounded-slab" {
+            let set = s.ink(["flow", &model, "--setup"]).ok();
+            assert_eq!(set["grid"], d["grid"]);
+        }
         if let Some(dims) = dims {
             assert_eq!(d["grid"]["dims"], serde_json::json!(dims), "{name}");
         }
@@ -251,6 +309,8 @@ fn a_port_short_of_the_first_nodes_takes_them() {
     }
     let m = s.model("shroud-off.ink", &shroud("(move (box 130 130 4) 0 0 -10)"));
     let d = s.ink(["flow", m.as_str()]).env("INK_DEADLINE", past()).err();
+    let setup = s.ink(["flow", m.as_str(), "--setup"]).err();
+    assert_eq!(setup["error"]["message"], d["error"]["message"]);
     let why = d["error"]["message"].as_str().unwrap_or("");
     assert!(why.contains("port 'vents' touches no fluid") && why.contains("the nodes lie 4 mm apart, the first half a cell in"), "{}", pretty(&d));
 }

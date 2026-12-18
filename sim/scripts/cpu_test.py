@@ -16,14 +16,14 @@ What a change runs (SIM_TEST_SINCE, the commit the change is measured from):
   - crates: those crates and every crate that depends on them (read from each Cargo.toml), and
     of ink-ext's tests only those on the changed side (FEM or DYNAMICS below).
 
-The programs are built once, then run SIM_JOBS (default 2) at a time, the longest first (as they
-last ran), each with an even share of the cores: that many tests at once, and a rayon pool that
-size (rayon's pool is the process's, shared by its tests; see Budget). Two keep the cores busy
-through each other's tail (one at a time: 492 s, two: 442 s). TEST_THREADS and RAYON_NUM_THREADS, when set, are taken as they are.
+The programs are built once, then run SIM_JOBS at a time, the longest first (as they last ran).
+On up to four cores one program gets all cores. Otherwise two share them evenly to keep the cores
+busy through each other's tail (one at a time: 492 s, two: 442 s). See Budget for how each uses
+its share. TEST_THREADS and RAYON_NUM_THREADS, when set, are taken as they are.
 A program prints as it ends; one still running says so every 30 s; one that uses under 0.1 s of
 CPU (with every process it started) in SIM_STALL_TIMEOUT seconds (default 120) is stopped and
-fails, as is one still running at SIM_BINARY_TIMEOUT (default 1800, three times the sim's tests'
-cold on a busy 16-core box; 0 never, nor with --slow): a cap, not a check of speed.
+fails, as is one still running at SIM_BINARY_TIMEOUT (default 1800 s on 16 or more cores,
+scaled inversely below 16; 0 never, nor with --slow): a cap, not a check of speed.
 """
 from __future__ import annotations
 
@@ -288,7 +288,12 @@ def budget(n: int, slow: bool, env: dict[str, str]) -> Budget:
     if slow:
         # Memory, not cores, bounds the slow set: one program, two tests at a time (16 GB peak, 2026-11-24).
         return Budget(1, n, rayon, tests or 2)
-    return Budget(max(1, int(env.get("SIM_JOBS") or 2)), n, rayon, tests)
+    default_jobs = 1 if n <= 4 else 2
+    return Budget(max(1, int(env.get("SIM_JOBS") or default_jobs)), n, rayon, tests)
+
+
+def binary_timeout(n: int, slow: bool, env: dict[str, str]) -> float:
+    return 0.0 if slow else float(env.get("SIM_BINARY_TIMEOUT") or 1800 * max(1, 16 / n))
 
 
 # --- running ----------------------------------------------------------------------------------
@@ -419,7 +424,7 @@ def load_times(path: Path | None) -> dict[str, float]:
 def run(progs: list[Program], b: Budget, slow: bool, env: dict[str, str], times_file: Path | None = None) -> list[str]:
     """Runs the programs, `b.jobs` at a time, the longest first; the names of those that failed."""
     stall = float(env.get("SIM_STALL_TIMEOUT") or 120)
-    cap = 0.0 if slow else float(env.get("SIM_BINARY_TIMEOUT") or 1800)
+    cap = binary_timeout(b.n, slow, env)
     beat = float(env.get("SIM_HEARTBEAT") or 30)
     every = float(env.get("SIM_SAMPLE") or 5)  # how often CPU is read
     times = load_times(times_file)

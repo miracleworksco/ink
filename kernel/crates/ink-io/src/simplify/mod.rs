@@ -29,7 +29,7 @@ pub use deviation::{Deviation, deviation};
 
 use ink_core::V3;
 use ink_core::sign::inside;
-use ink_core::v3::{dot, norm, normal, sub};
+use ink_core::v3::{dot, mid, norm, normal, sub};
 use ink_kernel::mesh::Mesh;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -165,10 +165,6 @@ fn segment_dist2(p: V3, [a, b]: [V3; 2]) -> f64 {
     let s = if l > 0.0 { (dot(ap, ab) / l).clamp(0.0, 1.0) } else { 0.0 };
     let q = sub(ap, ab.map(|c| c * s));
     dot(q, q)
-}
-
-fn midpoint(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
 }
 
 fn probe(m: V3, n: V3, tol: f64) -> [V3; 2] {

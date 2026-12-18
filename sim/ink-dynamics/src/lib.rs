@@ -27,7 +27,7 @@ mod tests;
 mod validation;
 
 pub use self::command::{Read, read, read_kinematic};
-pub use self::loads::{Load, NotApplied, loads_not_applied, loads_to_ground, loads_written};
+pub use self::loads::{Load, NotApplied, loads_not_applied, loads_to_ground};
 pub use self::mechanism::{build, build_kinematic, build_states, drive_rate, joints, rate_bounds};
 pub use self::model::riding;
 pub use self::model::*;

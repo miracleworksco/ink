@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::num as n;
 use crate::same;
 use serde_json::Value;
 use std::f64::consts::PI;
@@ -11,10 +12,6 @@ mod reactions;
 mod shaft_coupling;
 mod simulation;
 mod study_loads;
-
-fn n(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
-}
 
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs())

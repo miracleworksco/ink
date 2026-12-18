@@ -19,7 +19,7 @@ mod tests;
 /// The package's commands.
 pub(crate) static COMMANDS: [Command; 1] = [Command {
     name: "flow",
-    options: &[Opt::reads("name"), Opt::reads("res"), Opt::reads("points"), Opt::reads("keys"), Opt::reads("placements")],
+    options: &[Opt::reads("name"), Opt::reads("res"), Opt::reads("points"), Opt::reads("keys"), Opt::reads("placements"), Opt::reads("setup")],
     help: "Run a (flow ...): incompressible flow (steady, or averaged where unsteady) and conjugate heat, by lattice
                 Boltzmann on a GPU, or on the CPU by Mesa's lavapipe (INK_GPU=llvmpipe); the fluid is where the shape is
                 negative, its walls the field's, no mesh. Gives port pressures and flows, pressure drop, drag and
@@ -28,8 +28,10 @@ pub(crate) static COMMANDS: [Command; 1] = [Command {
                 about 5.3). ink spec --section Flow: the form.
                 [--name NAME] (needed where the file has more than one) [--res MM] (the cell size; default the flow's)
                 [--placements N] (4; 1: one run, no band) [--points '[[x,y,z]]'] (probe velocity and pressure) [--keys K]
+                [--setup] (set up only, nothing stepped: the lattice built, its cells, time step and warnings (thin
+                solids, moved walls, ports), in the run's keys, in the seconds its setup takes; no results or probes)
                 example: ink flow examples/pipe.ink",
-    tool: r#"Runs a (flow ...) on a GPU or lavapipe: port pressures, flows, drag, heat, each with a measured band (runs it at 4 placements of its lattice, each at 2 and 4 times the cell size; placements 1: one run, no band). {"name": "duct", "res": 1, "placements": 4, "points": [[0, 0, 10]], "keys": "pressure_mpa"}"#,
+    tool: r#"Runs a (flow ...) on a GPU or lavapipe: port pressures, flows, drag, heat, each with a measured band (runs it at 4 placements of its lattice, each at 2 and 4 times the cell size; placements 1: one run, no band). {"name": "duct", "res": 1, "placements": 4, "points": [[0, 0, 10]], "keys": "pressure_mpa"}; set up only, nothing stepped: {"setup": true}"#,
     run: ink_lang::command::Run::Model(cmd_flow),
 }];
 
@@ -50,27 +52,57 @@ fn cmd_flow(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         }
     };
     let ctx = s.ctx.clone();
-    let (sol, mut out, _) = banded(&mut s.doc, &ctx, &name, a.cell("res")?, None, placements, true, a.get("points").is_some())?;
-    if a.get("points").is_some() {
-        let pts = parse_points(a)?;
-        let probes: Vec<J> = pts
-            .iter()
-            .map(|p| {
-                let c: [f64; 3] = std::array::from_fn(|k| ((p[k] - sol.origin[k]) / sol.h).floor());
-                let idx = (0..3).all(|k| c[k] >= 0.0 && (c[k] as usize) < sol.dims[k]).then(|| ink_core::grid::index(c.map(|v| v as usize), sol.dims));
-                match idx {
-                    Some(l) => json!({"point": v3(*p), "velocity_mm_s": v3(sol.velocity[l]), "pressure_mpa": n(sol.pressure[l])}),
-                    None => json!({"point": v3(*p), "outside": true}),
-                }
-            })
-            .collect();
-        out["probes"] = Records::new(a).shape(probes, &["outside"])?;
-    }
+    let res = a.cell("res")?;
+    let points = a.get("points").map(|_| parse_points(a)).transpose()?;
+    let mut out = if a.flag("setup")? {
+        set_up_only(&mut s.doc, &ctx, &name, res)?
+    } else {
+        let (sol, mut out, _) = banded(&mut s.doc, &ctx, &name, res, None, placements, true, points.is_some())?;
+        if let Some(pts) = points {
+            let probes: Vec<J> = pts
+                .iter()
+                .map(|p| {
+                    let c: [f64; 3] = std::array::from_fn(|k| ((p[k] - sol.origin[k]) / sol.h).floor());
+                    let idx = (0..3).all(|k| c[k] >= 0.0 && (c[k] as usize) < sol.dims[k]).then(|| ink_core::grid::index(c.map(|v| v as usize), sol.dims));
+                    match idx {
+                        Some(l) => json!({"point": v3(*p), "velocity_mm_s": v3(sol.velocity[l]), "pressure_mpa": n(sol.pressure[l])}),
+                        None => json!({"point": v3(*p), "outside": true}),
+                    }
+                })
+                .collect();
+            out["probes"] = Records::new(a).shape(probes, &["outside"])?;
+        }
+        out
+    };
     if let Some(e) = s.doc.ext.iter().find(|e| e.name == name) {
         let roots = s.doc.form_inputs(e);
         inexact_reads(s, &mut out, &roots);
     }
     Ok(out)
+}
+
+/// `ink flow --setup`: the flow's lattice built (its geometry, ports and
+/// kernels: what a run's first seconds find) and not stepped, in `ink
+/// flow`'s keys. It does not wait for another process's turn on the GPU
+/// (`gpu::Turn`): a setup is seconds, and a run beside it may hold the GPU
+/// for hours.
+fn set_up_only(doc: &mut ink_lang::Doc, ctx: &crate::eval::Ctx, name: &str, res: Option<f64>) -> Result<J, InkError> {
+    let waited = ink_lbm::wait_for_turns(false);
+    let sol = crate::run_with(doc, ctx, name, res, None, [0.0; 3], false, &mut |p: &Progress| p.lattice.is_none());
+    ink_lbm::wait_for_turns(waited);
+    let sol = sol?;
+    let r = &sol.report;
+    Ok(json!({
+        "setup_only": true,
+        "flow": name, "res": n(sol.res),
+        "grid": {"cells": r.cells, "fluid_cells": r.fluid_cells, "dims": sol.dims},
+        "solver": {"adapter": r.adapter, "lattice": {"dx_mm": n(sol.h), "dt_s": n(r.dt), "tau": n(r.tau), "u_lb": n(r.u_lb)},
+                   "warnings": r.warnings, "seconds": {"setup": n(r.setup_seconds)}},
+        "ports": r.ports.iter().enumerate().map(|(i, (k, ..))| match r.sections.get(i).copied().flatten() {
+            Some((area, diameter)) => json!({"name": k, "section": {"area_mm2": n(area), "diameter_mm": n(diameter)}}),
+            None => json!({"name": k, "section": null}),
+        }).collect::<Vec<_>>(),
+    }))
 }
 
 /// A flow's answer (`answer`), run with its lattice where the fluid begins

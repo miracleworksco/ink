@@ -1051,6 +1051,7 @@ arguments, and their `frame-of` paths start from the top level. See
   (instance NAME CHILD)                       ; CHILD: body or assembly, at the identity
   (instance NAME CHILD WHERE [CFRAME] [MOTION] [(limits LO HI)] [(speed-limits LO HI)] [CLAUSE ...])  ; CLAUSE: a package's
   (instance NAME (CHILD ARG ...) ...)         ; a body or an assembly given arguments
+  (instance NAME CHILD WHERE (swap INST NEW))  ; CHILD an assembly, its instance INST made NEW
   (frame FNAME F)                             ; a frame, in this assembly's coordinates
   (contact A B ZONE)                          ; overlap of A and B inside ZONE (in A's local frame) is intended
   (relate A B KIND)                           ; what A and B are to each other: a zone, claims, data
@@ -1073,6 +1074,16 @@ own axes line up with WHERE: `(instance n c (at (rot-z 90) (move 10 0
 names a frame the child declares, met face to face with WHERE, exactly:
 origin on origin, z opposite z, x along x. An assembly exports a frame by
 declaring one, usually `(frame tip (frame-of l2 tip))`.
+
+**Swaps.** `(swap INSTANCE CHILD)` on an instance of an assembly
+places that assembly with its own instance INSTANCE made CHILD instead (a
+body or assembly, or `(CHILD ARG ...)`, read where the swap is written):
+a bought servo whose case is cut for its leads, its output still turned
+by its argument under its speed limits and joint clauses. The assembly is
+built again for it: frames and placements that read INSTANCE read CHILD,
+which must declare the frames they name, and its claims are this
+placement's. Swap one level down; a deeper instance is swapped in the
+assembly that places it.
 
 **Bolt patterns.** `(bolt-pattern NAME FRAMES-OR-STACK (bolt BOLT [CFRAME])
 [(nut NUT [GRIP [PITCH]] [CFRAME])] [(nylock [MARGIN])] [(contact [TARGET]
@@ -1139,7 +1150,8 @@ From it come:
   `in-plane-PATH` (a pulley's origin within half the belt's width of its
   plane) and `clamp-PATH` (a loop's clamp stays on its run);
 - `(attr drive ...)` on the belt's body: the solved drive as data (its
-  stations, runs, length and plane).
+  stations, each with its wrap and a pulley's teeth in mesh, runs, length
+  and plane).
 
 Stations: `(pulley PATH TEETH)`, a toothed wheel, read where the belt
 runs: a rim without TEETH lands at the belt's pitch (a slab, a wrong
@@ -1166,11 +1178,11 @@ What stays the design's to write:
 - **Where the loop closes.** `closure` reports `gap = path - belt`, its
   path round the stations as placed less the belt's own length. Two
   pulleys close at `(sync-belt-center-distance PITCH TA TB TEETH)`; with
-  an idler, solve the one position left free from `(path-length
-  (belt-loop-path CIRCLES))` (CIRCLES as `ink std --section
-  belt-loop-path` gives them) and state the number found by its digits:
-  a claim reading the iteration itself, or a centre that is a `param`,
-  is not settled.
+  an idler, `(belt-loop-solve CIRCLES I AXIS LENGTH)` estimates circle I's
+  x (AXIS 0) or y (AXIS 1) using six Newton steps from its given position.
+  Use four entries per circle (x, y, pitch radius, direction). Start near
+  the solution where moving along the axis changes the length and every
+  run has a tangent. The drive's `closure` claim checks the resulting fit.
 - **The mesh as contact.** `(drive ...)` declares the mesh contact band
   for each wheel it runs on (a pulley's tooth zone, an idler's drum face,
   a sprocket's tooth ring) from the belt profile or chain standard, so

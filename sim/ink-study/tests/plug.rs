@@ -57,8 +57,21 @@ fn near(got: Option<f64>, want: f64) {
     assert!(got.is_some_and(|got| (got - want).abs() <= 1e-9 * want.abs()), "{got:?}, not {want}");
 }
 
+/// beam.ink's study solved once, on the grids a claim on it reads, for the tests that ask it (most here,
+/// as their own copies of the bar): asked at once, each solved it again where `ink` reads a solve back
+/// from its cache, the program's time eight solves of the beam. Waited for by the others.
+fn beam_solved_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let beam = include_str!("../../examples/beam.ink").to_string() + "\n(assembly root (instance bar bar (at)))\n";
+        let studied = plug(&written("beam-once.ink", &beam));
+        Claims::new(&Design::default(), &[&studied]).answer(&about("max-stress", BAR));
+    });
+}
+
 #[test]
 fn the_bar_gets_its_stress_and_its_sag_and_their_story_from_one_solve() {
+    beam_solved_once();
     let beam = include_str!("../../examples/beam.ink").to_string() + "\n(assembly root (instance bar bar (at)))\n";
     let (studied, design) = (plug(&written("beam-placed.ink", &beam)), Design::default());
     let tools: &[&dyn Tool] = &[&studied];
@@ -104,6 +117,7 @@ fn the_bar_gets_its_stress_and_its_sag_and_their_story_from_one_solve() {
 /// stress or sag.
 #[test]
 fn a_parts_ratings_are_answered_by_the_solver() {
+    beam_solved_once();
     let mut view = view(&data("rated-beam.ink"));
     let (design, tables) = ink_ratings::design(&mut view).unwrap();
     let studied = plugged(view, None, "root").unwrap();
@@ -162,6 +176,7 @@ fn push(band: Option<(f64, f64)>) -> Fact {
 
 #[test]
 fn the_solver_starts_only_when_what_is_stated_or_worked_by_hand_leaves_it_open() {
+    beam_solved_once();
     // A typed 200 MPa (a yes under the 240 yield) never beats the study's 305: they disagree.
     let stated = beam_with("beam-stated.ink", "(instance bar bar (at))", "(instance bar bar (at) (fact max-stress 200MPa) (fact max-displacement 3.5mm))");
     let (open, stress, runs) = within_or_open(&stated, None);
@@ -209,6 +224,7 @@ fn against(limit: f64) -> (Fact, Fact) {
 /// The stress is 305 MPa, band 248.5 to 343.0: a limit inside the band is not settled.
 #[test]
 fn a_limit_inside_the_band_is_not_settled() {
+    beam_solved_once();
     let straddles = Some(Verdict::NotSettled(Unsettled::Straddles));
     for (limit, held) in
         [(240.0, Some(Verdict::No)), (248.0, Some(Verdict::No)), (249.0, straddles), (304.0, straddles), (306.0, straddles), (343.0, straddles), (344.0, Some(Verdict::Yes))]
@@ -235,6 +251,7 @@ fn what_the_solver_cannot_stand_behind_is_open_and_has_no_number() {
 
 #[test]
 fn a_study_is_offered_only_where_it_is_one_and_not_over_a_ranged_size() {
+    beam_solved_once();
     let modal = beam_with("beam-modal.ink", "(res 0.5))", "(modes 2) (res 0.5))");
     assert!(plugged(view(&modal), None, "root").is_err_and(|why| why.contains("not a static elastic study")));
     let other = beam_with("beam-other.ink", "(shape (shape-of bar))", "(shape (move (box 210 10 10) 100 0 1))");
@@ -283,6 +300,7 @@ fn an_imported_parts_studies_are_its_load_cases_by_their_kept_names() {
 /// tests/data/two-loads.ink: studies at 1000 N (305 MPa, band across a 300 yield) and 500 N (152 MPa).
 #[test]
 fn a_parts_studies_are_its_load_cases_and_the_worst_answers() {
+    beam_solved_once();
     let mut view = view(&data("two-loads.ink"));
     let (design, tables) = ink_ratings::design(&mut view).unwrap();
     let view = std::cell::RefCell::new(view);

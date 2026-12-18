@@ -5,7 +5,7 @@
 mod check;
 
 use super::planes::add_plane;
-use super::{Candidate, DEAD, Field, NONE, Plan, Proposal, State, centroid, ids, midpoint, passes_flat, probe};
+use super::{Candidate, DEAD, Field, NONE, Plan, Proposal, State, centroid, ids, mid, passes_flat, probe};
 use check::{ProposeScratch, TrackScratch};
 use ink_core::V3;
 use ink_core::v3::normal;
@@ -432,7 +432,7 @@ impl State<'_> {
             }
         }
         for &(x, n) in edges.iter() {
-            at(probe(midpoint(pv, self.pos[x as usize]), n, tol));
+            at(probe(mid(pv, self.pos[x as usize]), n, tol));
         }
     }
 

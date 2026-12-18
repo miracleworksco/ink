@@ -77,14 +77,7 @@ impl Frame {
         if splits == 0 || r.none_inside() || b.iter().all(|x| x.lo == x.hi) {
             return false;
         }
-        (0..8).all(|m: usize| {
-            let h: [interval::I; 3] = std::array::from_fn(|j| {
-                let x = b[j];
-                let mid = x.mid();
-                if m >> j & 1 == 0 { interval::I::new(x.lo, mid) } else { interval::I::new(mid, x.hi) }
-            });
-            Frame::inside(tape, c, h, splits - 1)
-        })
+        (0..8).all(|m: usize| Frame::inside(tape, c, interval::octant(b, m), splits - 1))
     }
 
     fn proof(&self, v: &ModelView, f: u32, p: ink_kernel::ranged::Proof) -> Option<ink_kernel::ranged::Proof> {

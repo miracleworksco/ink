@@ -45,6 +45,12 @@ fn one_drive_is_its_belt_its_couplings_its_turns_and_its_claims() {
     let solved = &belt["attrs"]["drive"]["data"];
     assert!(solved["closed"] == true && solved["teeth"] == 92.0 && (f64_of(&solved["length"]) - 184.0).abs() < 0.01, "{}", pretty(solved));
     assert_eq!(strs(&solved["turns"]), ["driven", "idler"]);
+    // How far round each wheel the belt runs: the pulleys' wraps less the idler's back wrap are a whole turn, and a
+    // pulley's teeth in mesh are its share of its teeth.
+    let rows = solved["stations"].as_array().unwrap();
+    let wrap = |i: usize| f64_of(&rows[i]["wrap_deg"]);
+    assert!((wrap(0) + wrap(1) - wrap(2) - 360.0).abs() < 1e-9 && wrap(0) < 180.0 && wrap(2) > 0.0, "{}", pretty(solved));
+    assert!((f64_of(&rows[0]["teeth_engaged"]) - wrap(0) / 360.0 * 24.0).abs() < 1e-9 && rows[2]["teeth_engaged"].is_null(), "{}", pretty(solved));
     let runs: Vec<String> = solved["runs"].as_array().unwrap().iter().map(|r| format!("{}~{}", r["from"].as_str().unwrap(), r["to"].as_str().unwrap())).collect();
     assert_eq!(runs, ["motor~driven", "driven~idler", "idler~motor"], "a run from each station to the next: {}", pretty(solved));
 }
@@ -126,8 +132,15 @@ fn an_open_belt_is_claimed_at_its_cut_length() {
         );
         axis("(* a r)", &drive)
     };
-    let st = statuses(&run(&s, &["require", &s.model("open.ink", &open("360"))]));
+    let f = s.model("open.ink", &open("360"));
+    let st = statuses(&run(&s, &["require", &f]));
     assert_eq!(st["drive:root/axis/belt/closure"], "holds", "{st:?}");
+    // Each pulley holds half a turn of it: 10 of its 20 teeth in mesh.
+    let d = run(&s, &["check", &f]);
+    let belt = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/axis/belt").unwrap();
+    for row in belt["attrs"]["drive"]["data"]["stations"].as_array().unwrap().iter().filter(|r| r["kind"] == "pulley") {
+        assert!((f64_of(&row["wrap_deg"]) - 180.0).abs() < 1e-9 && (f64_of(&row["teeth_engaged"]) - 10.0).abs() < 1e-9, "{}", pretty(row));
+    }
     let st = statuses(&run(&s, &["require", &s.model("short.ink", &open("358"))]));
     assert_eq!(st["drive:root/axis/belt/closure"], "fails", "{st:?}");
     let e = refused(&s, &["check", &s.model("uncut.ink", &open("360").replace("(length 360)", ""))]);
@@ -251,6 +264,50 @@ fn an_idler_height_solved_through_a_param_says_why_it_is_not_settled() {
     // The same centre as a def is one number, and decided.
     let st = statuses(&run(&s, &["require", &s.model("def.ink", &solve("(def cd 95)"))]));
     assert_eq!(st["found"], "holds", "{st:?}");
+}
+
+#[test]
+fn an_idler_height_solved_by_std_closes_its_loop_through_a_param() {
+    let s = sc("drive-idler-solve");
+    // OSH Cut drive's layout with its centre distance a param, the idler's height solved for its 92 teeth: by std, whose
+    // steps read their slope off the runs, it is the catalog's digits and the drive closes; by a difference quotient, its
+    // bounds are lost and the same drive's closure is not settled.
+    let placed = |height: &str| {
+        loop_of(STATIONS, "(teeth 92) (advance s)", "")
+            .replace("(assembly (stage", &format!("(param cd 47)\n(fn long (y) (path-length (belt-loop-path (circles y))))\n{height}\n(assembly (stage"))
+            .replace("(instance driven large (at (move 47 0 0)))", "(instance driven large (at (move cd 0 0)))")
+            .replace("(instance idler drum (at (move 17 12.472988 0)))", "(instance idler drum (at (move 17 iy 0)))")
+            .replace(
+                "(param cd 47)",
+                "(param cd 47)\n(fn circles (y) (vec (vec 0 0 (sync-pitch-r 2 24) 1) (vec cd 0 (sync-pitch-r 2 60) 1) (vec 17 y (belt-back-pitch-r gt2-2mm 8) -1)))",
+            )
+    };
+    let std = placed("(def iy (belt-loop-solve (circles 4) 2 1 184))\n(require digits (value iy > 12.472987))\n(require digits-below (value iy < 12.472989))");
+    let st = statuses(&run(&s, &["require", &s.model("std.ink", &std)]));
+    for claim in ["digits", "digits-below", "drive:root/stage/belt/closure", "drive:root/stage/belt/mesh-motor"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    let quotient = placed("(def iy (fold (lambda (y i) (- y (/ (- (long y) 184) (/ (- (long (+ y 1e-4)) (long (- y 1e-4))) 2e-4)))) 4 (range 6)))");
+    let st = statuses(&run(&s, &["require", &s.model("quotient.ink", &quotient)]));
+    assert_eq!(st["drive:root/stage/belt/closure"], "unknown", "{st:?}");
+}
+
+#[test]
+fn a_solve_cannot_certify_a_belt_that_does_not_close() {
+    let s = sc("drive-no-solution");
+    // Two 24-tooth wheels, pitch 2, at least 94 mm of straight runs. Moving
+    // the second vertically cannot close a 140 mm belt. At y=0 the slope
+    // vanishes, and changing the second to a large back roller loses tangency.
+    for (name, start, radius, direction, expected) in [("short", 8, "r", 1, "fails"), ("flat", 0, "r", 1, "fails"), ("lost", 8, "50", -1, "unknown")] {
+        let source = loop_of("(pulley motor 24) (pulley driven 24)", "(teeth 70) (advance s)", "")
+            .replace(
+                "(assembly (stage",
+                &format!("(param cd 47) (def r (sync-pitch-r 2 24)) (def iy (belt-loop-solve (vec (vec 0 0 r 1) (vec cd {start} {radius} {direction})) 1 1 140)) (assembly (stage"),
+            )
+            .replace("driven large (at (move 47 0 0))", "driven small (at (move cd iy 0))");
+        let st = statuses(&run(&s, &["require", &s.model(&format!("{name}.ink"), &source)]));
+        assert_eq!(st["drive:root/stage/belt/closure"], expected, "{name}: {st:?}");
+    }
 }
 
 fn f64_of(v: &Value) -> f64 {

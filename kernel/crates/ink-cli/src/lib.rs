@@ -32,8 +32,7 @@ pub use mcp::{REFUSED, STOPPED};
 
 pub mod meshes {
     pub use crate::cli::queries::{
-        Budget, MeshHow, Meshed, Plan, Playback, Quality, REPORTED, SEEN, drawn, glb_attrs, left_out_json, looks, make_meshes, mesh_answer, motion, paint_tapes, plan_meshes,
-        reported, span_times, tape_of,
+        Budget, MeshHow, Meshed, Plan, Playback, Quality, REPORTED, SEEN, drawn, glb_attrs, left_out_json, looks, make_meshes, motion, paint_tapes, plan_meshes, reported, tape_of,
     };
     pub use crate::cli::session::{CliView, Session, union_bounds};
 }

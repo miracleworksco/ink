@@ -18,12 +18,6 @@ pub(super) struct Cut<'a, const UPPER: bool> {
 
 impl<const UPPER: bool> Cut<'_, UPPER> {
     #[inline(always)]
-    fn exact_round(&self, i: u32) -> Option<u8> {
-        let r = self.meta.round_of_face[i as usize];
-        (r != u8::MAX).then_some(r)
-    }
-
-    #[inline(always)]
     fn is_and(&self, p: Part) -> Option<(usize, usize)> {
         match p {
             Part::And(a, b) => Some((a as usize, b as usize)),
@@ -35,7 +29,7 @@ impl<const UPPER: bool> Cut<'_, UPPER> {
     /// Evaluates one undecided face `i` on `s.x`, updating `s.yes`/`s.no` and `fitted`/`child_valid`.
     #[inline]
     fn eval_face(&self, i: u32, s: &mut Sub, parent_x: &[[f64; 2]; 3], parent_fitted: &Fitted, parent_valid: u8, fitted: &mut Fitted, child_valid: &mut u8) {
-        if let Some(r) = self.exact_round(i) {
+        if let Some(r) = self.meta.exact_round(i) {
             let ru = r as usize;
             let has_parent = (parent_valid >> r) & 1 != 0;
             if has_parent {
@@ -368,7 +362,7 @@ impl<const UPPER: bool> Cut<'_, UPPER> {
     /// Measures an open single face `i` (flat or round, halving a round face while its curvature gap matters).
     #[inline]
     fn finish_single_face(&mut self, s: Sub, i: u32, halvings: u32, fitted: &Fitted, child_valid: u8) -> f64 {
-        let Some(r) = self.exact_round(i) else {
+        let Some(r) = self.meta.exact_round(i) else {
             return self.one_weighed(i as usize, &s.x);
         };
         let ru = r as usize;
@@ -473,7 +467,7 @@ impl<const UPPER: bool> Cut<'_, UPPER> {
                 while rem != 0 {
                     let i = rem.trailing_zeros();
                     rem &= rem - 1;
-                    if let Some(r) = self.exact_round(i) {
+                    if let Some(r) = self.meta.exact_round(i) {
                         let a = &fitted.bounds[r as usize].a;
                         sums[0] += a[0].abs();
                         sums[1] += a[1].abs();
@@ -577,7 +571,7 @@ impl<const UPPER: bool> Cut<'_, UPPER> {
         let part = self.parts[p];
         let v = match part {
             Part::Fixed => unreachable!("fixed parts are never open"),
-            Part::Face(i) => match self.exact_round(i) {
+            Part::Face(i) => match self.meta.exact_round(i) {
                 Some(r) => self.one_linear(&round_bound(r as usize), x),
                 None => self.one(&self.bounds[i as usize], x),
             },

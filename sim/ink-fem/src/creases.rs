@@ -3,6 +3,7 @@
 
 use crate::cells::place;
 use crate::eval::{Ctx, eval_points};
+use crate::numerics::max_nonfinite;
 use crate::solution::{NO_FIX, Solution};
 use crate::tape::Tape;
 use ink_core::interval::{I, add_dir, div_o, mul_dir, mul_o};
@@ -525,7 +526,7 @@ fn cell_band(r0: &[MaterialReadBounds], rsk: &[(f64, Vec<MaterialReadBounds>)], 
         });
         let hi = mul_dir(add_dir(v0_hi, delta, true), PAD_UP, true);
         let lo = if hi.is_finite() { mul_dir(add_dir(v0_lo, -delta, false).max(0.0), PAD_DN, false) } else { 0.0 };
-        hi_max = if hi.is_nan() { f64::INFINITY } else { hi_max.max(hi) };
+        hi_max = max_nonfinite(hi_max, hi);
         lo_max = lo_max.max(lo);
     }
     (hi_max, lo_max)
@@ -596,7 +597,7 @@ impl MaterialReadBounds {
 
 /// NaN reads as unbounded (`f64::max` would drop it).
 fn most(vs: impl Iterator<Item = f64>) -> f64 {
-    vs.fold(0.0, |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v) })
+    vs.fold(0.0, max_nonfinite)
 }
 
 fn over(v: f64, strength: f64) -> f64 {

@@ -85,7 +85,7 @@ pub(crate) struct System {
     pub(crate) ndofs: usize,
     pub(crate) shift: Vec<f64>,
     /// The system gains w g g^T per term; restricted to coarse levels exactly, as P^T g.
-    pub(crate) lowrank: Vec<(f64, Vec<f64>)>,
+    pub(crate) lowrank: Terms,
     pub(crate) runs: Vec<Vec<(u32, u32)>>,
     /// Cells hanging on nodes past their grid cell (a taken sliver's on its taker's), in colours
     /// whose cells write no dof in common.
@@ -96,6 +96,74 @@ pub(crate) struct System {
     pub(crate) scale: i64,
     pub(crate) across: Option<DofMatrix>,
     pub(crate) fast: Option<FastOp>,
+}
+
+/// A system's terms `w g g^T`, read as the list of `(w, g)` they are. A support's release is zero but
+/// at the dofs its fix holds, so each term keeps beside it where it is not zero when that is under a
+/// sixteenth of it (`SPARSE`), and is applied there alone (`System::apply_tail`).
+#[derive(Default)]
+pub(crate) struct Terms {
+    all: Vec<(f64, Vec<f64>)>,
+    at: Vec<Option<Box<[u32]>>>,
+}
+
+/// A term is applied at its nonzero dofs alone where they are at most one in this many.
+const SPARSE: usize = 16;
+
+fn nonzero_at(g: &[f64]) -> Option<Box<[u32]>> {
+    let most = g.len() / SPARSE;
+    let mut at = Vec::new();
+    for (i, v) in g.iter().enumerate() {
+        if *v != 0.0 {
+            if at.len() == most {
+                return None;
+            }
+            at.push(i as u32);
+        }
+    }
+    Some(at.into())
+}
+
+impl Terms {
+    pub(crate) fn push(&mut self, w: f64, g: Vec<f64>) {
+        self.at.push(nonzero_at(&g));
+        self.all.push((w, g));
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.all.truncate(len);
+        self.at.truncate(len);
+    }
+
+    /// The terms, leaving none.
+    pub(crate) fn take(&mut self) -> Vec<(f64, Vec<f64>)> {
+        self.at.clear();
+        std::mem::take(&mut self.all)
+    }
+
+    /// Each term with the dofs it is not zero at, where those are few.
+    pub(super) fn each(&self) -> impl Iterator<Item = (f64, &[f64], Option<&[u32]>)> {
+        self.all.iter().zip(&self.at).map(|((w, g), at)| (*w, &g[..], at.as_deref()))
+    }
+}
+
+impl std::ops::Deref for Terms {
+    type Target = [(f64, Vec<f64>)];
+    fn deref(&self) -> &[(f64, Vec<f64>)] {
+        &self.all
+    }
+}
+
+impl From<Vec<(f64, Vec<f64>)>> for Terms {
+    fn from(all: Vec<(f64, Vec<f64>)>) -> Terms {
+        Terms { at: all.iter().map(|(_, g)| nonzero_at(g)).collect(), all }
+    }
+}
+
+impl FromIterator<(f64, Vec<f64>)> for Terms {
+    fn from_iter<I: IntoIterator<Item = (f64, Vec<f64>)>>(terms: I) -> Terms {
+        terms.into_iter().collect::<Vec<_>>().into()
+    }
 }
 
 pub(crate) struct DofMatrix {
@@ -230,7 +298,7 @@ impl System {
             k_cut,
             ndofs: nodes * ndof,
             shift: Vec::new(),
-            lowrank: Vec::new(),
+            lowrank: Terms::default(),
             runs,
             loose,
             hang_of,
@@ -411,7 +479,7 @@ impl System {
         let d = self.cell_diagonal();
         for g in motions {
             let h: Vec<f64> = d.iter().zip(g).map(|(d, g)| d * g).collect();
-            self.lowrank.push((1.0 / dot(g, &h), h));
+            self.lowrank.push(1.0 / dot(g, &h), h);
         }
     }
 
@@ -420,7 +488,7 @@ impl System {
         for (d, s) in diag.iter_mut().zip(&self.shift) {
             *d += s;
         }
-        for (w, g) in &self.lowrank {
+        for (w, g) in self.lowrank.iter() {
             for (d, g) in diag.iter_mut().zip(g) {
                 *d += w * g * g;
             }

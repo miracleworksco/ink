@@ -158,15 +158,7 @@ pub fn loose(v: &mut ModelView, items: &[Item], relations: &[(String, String)], 
             groups.join(i, j);
         }
     }
-    let mut by: Vec<Vec<usize>> = Vec::new();
-    let mut at: HashMap<usize, usize> = HashMap::new();
-    for i in (0..n).filter(|&i| !whole[i] || bounds[i].is_some()) {
-        let k = *at.entry(groups.find(i)).or_insert_with(|| {
-            by.push(Vec::new());
-            by.len() - 1
-        });
-        by[k].push(i);
-    }
+    let mut by = groups.of((0..n).filter(|&i| !whole[i] || bounds[i].is_some()));
     by.sort_by_key(|g| std::cmp::Reverse(g.len()));
     Ok(Some(by.into_iter().skip(1).map(|g| g.into_iter().map(|i| items[i].label.clone()).collect()).collect()))
 }
@@ -201,15 +193,7 @@ pub fn box_disconnected(v: &mut ModelView, items: &[Item], relations: &[(String,
     for (i, j) in near {
         groups.join(i, j);
     }
-    let mut by: Vec<Vec<usize>> = Vec::new();
-    let mut at: HashMap<usize, usize> = HashMap::new();
-    for i in (0..n).filter(|&i| !whole[i] || bounds[i].is_some()) {
-        let k = *at.entry(groups.find(i)).or_insert_with(|| {
-            by.push(Vec::new());
-            by.len() - 1
-        });
-        by[k].push(i);
-    }
+    let mut by = groups.of((0..n).filter(|&i| !whole[i] || bounds[i].is_some()));
     by.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| items[a[0]].label.cmp(&items[b[0]].label)));
     by.into_iter().skip(1).map(|g| g.into_iter().map(|i| items[i].label.clone()).collect()).collect()
 }
@@ -301,6 +285,20 @@ impl Groups {
     fn join(&mut self, i: usize, j: usize) {
         let (a, b) = (self.find(i), self.find(j));
         self.0[a.max(b)] = a.min(b);
+    }
+
+    /// The items by their group, groups in the order of their first items.
+    fn of(&mut self, items: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+        let mut by: Vec<Vec<usize>> = Vec::new();
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        for i in items {
+            let k = *at.entry(self.find(i)).or_insert_with(|| {
+                by.push(Vec::new());
+                by.len() - 1
+            });
+            by[k].push(i);
+        }
+        by
     }
 
     /// Joins every item at or under `a` or `b` (a relation's or a joint's ends), where both ends name one.

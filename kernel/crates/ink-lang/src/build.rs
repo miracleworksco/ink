@@ -22,6 +22,7 @@ impl Doc {
         passed: Option<(Arc<str>, u32, Scope)>,
         body: bool,
         at: &Sexp,
+        swaps: Vec<Swap>,
     ) -> R<()> {
         let file = passed.as_ref().map_or(def.file.clone(), |p| p.0.clone());
         let (name, defined) = (n.clone(), of.is_none());
@@ -47,7 +48,7 @@ impl Doc {
                 mass: None,
                 scope: def.scope,
             };
-            Some(Building { asm, later: Vec::new(), passed, mass: Vec::new(), read: Vec::new() })
+            Some(Building { asm, later: Vec::new(), passed, mass: Vec::new(), read: Vec::new(), swaps })
         };
         let local = std::mem::replace(&mut self.local_assembly, building.as_ref().map(|b| Arc::from(b.asm.name.as_str())));
         let parent = std::mem::replace(&mut self.building, building);
@@ -82,6 +83,14 @@ impl Doc {
             }
             None => {
                 let b = b.unwrap();
+                if let Some(s) = b.swaps.first() {
+                    let of = b.asm.of.as_deref().unwrap_or(&name);
+                    if b.asm.instances.iter().any(|i| i.name == s.which) {
+                        return Err(self.err(&s.at, format!("'{of}' makes its instance '{}' by a drive or bolt pattern, which a swap cannot replace", s.which)));
+                    }
+                    let names = b.asm.instances.iter().map(|i| i.name.as_str());
+                    return Err(self.err_hint(&s.at, format!("'{of}' has no instance '{}'", s.which), closest(&s.which, names)));
+                }
                 let idx = self.assemblies.len();
                 self.assembly_index.insert(b.asm.name.clone(), idx);
                 self.assemblies.push(b.asm);
@@ -133,22 +142,40 @@ impl Doc {
         Ok(())
     }
 
-    fn resolve_child(&mut self, expr: &Sexp, sample_name: &str) -> R<String> {
+    fn resolve_child(&mut self, expr: &Sexp, sample_name: &str, swaps: Vec<Swap>) -> R<String> {
         let (head, args) = match expr.list() {
             Some([h, args @ ..]) => (h, args),
             _ => (expr, &[][..]),
         };
         let mut child = self.path_of(head)?;
-        let deferred_call = self.drawing.is_some() && expr.list().is_some() && self.arg_defs.contains_key(&child);
+        let deferred_call = self.drawing.is_some() && expr.list().is_some() && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
         if self.body(&child).is_none() && self.assembly(&child).is_none() && !deferred_call {
             let names = self.bodies.iter().filter(|b| b.of.is_none()).map(|b| b.name.as_str()).chain(self.assemblies.iter().filter(|a| a.of.is_none()).map(|a| a.name.as_str()));
             return Err(self.err_hint(head, format!("no body or assembly named '{child}' (define it before the assembly)"), closest(&child, names)));
         }
         let held = self.building_target() && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
-        if expr.list().is_some() || held {
-            child = self.instantiate(expr, sample_name, &child, args)?;
+        if expr.list().is_some() || held || !swaps.is_empty() {
+            if !swaps.is_empty() && self.body(&child).is_some() {
+                return Err(self.err_hint(&swaps[0].at, format!("'{child}' is a body: a swap replaces an instance of an assembly"), Some(SWAP.into())));
+            }
+            child = self.instantiate(expr, sample_name, &child, args, swaps)?;
         }
         Ok(child)
+    }
+
+    /// Each `(swap INSTANCE CHILD)` of instance `iname`, its CHILD resolved here, where the swap is written.
+    fn swaps(&mut self, iname: &str, written: &[Sexp]) -> R<Vec<Swap>> {
+        let mut out: Vec<Swap> = Vec::new();
+        for s in written {
+            let Some(("swap", [which, with])) = s.head_args() else { return Err(self.err_hint(s, "bad swap", Some(SWAP.into()))) };
+            let which = self.name_of(which)?;
+            if out.iter().any(|o| o.which == which) {
+                return Err(self.err(s, format!("'{which}' is swapped twice")));
+            }
+            let child = self.resolve_child(with, &format!("{iname}/{which}"), Vec::new())?;
+            out.push(Swap { which, child, at: s.clone() });
+        }
+        Ok(out)
     }
 
     fn body_clauses(&mut self, n: String, of: Option<String>, params: Vec<(String, String)>, clauses: &[Sexp], at: &Sexp) -> R<Body> {
@@ -333,9 +360,9 @@ impl Doc {
         Ok(out)
     }
 
-    fn instantiate(&mut self, c: &Sexp, iname: &str, child: &str, args: &[Sexp]) -> R<String> {
+    fn instantiate(&mut self, c: &Sexp, iname: &str, child: &str, args: &[Sexp], swaps: Vec<Swap>) -> R<String> {
         let body = self.body(child).is_some();
-        let Some(def) = self.arg_defs.get(child).cloned() else {
+        let Some(def) = self.arg_defs.get(child).cloned().filter(|d| !d.params.is_empty() || !swaps.is_empty()) else {
             return Err(self.err_hint(
                 c,
                 format!("'{child}' is {} without arguments: it takes none", if body { "a body" } else { "an assembly" }),
@@ -408,23 +435,26 @@ impl Doc {
         let passed = self.claim_site(c);
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((passed.2, depth));
-        let key = (child.to_string(), format!("{env:?}"), site);
+        // A swapped build is its own; an unswapped one is keyed as its definition's (top.rs), which a call with its
+        // defaults shares.
+        let replacements = swaps.iter().map(|s| (s.which.clone(), s.child.clone())).collect();
+        let key = (child.to_string(), format!("{env:?}"), site, replacements);
         if let Some(n) = self.built.get(&key) {
             return Ok(n.clone());
         }
         let name = format!("{}/{iname}", self.building.as_ref().unwrap().asm.name);
         self.calls.push((child.to_string(), self.file.clone(), c.line));
         let built_env = self.drawing.is_some().then(|| env.clone());
-        let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c);
+        let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c, swaps);
         self.calls.pop();
         r.map_err(|mut e| {
             e.called_from.push((child.to_string(), self.file.to_string(), c.line, c.col));
             e
         })?;
-        self.built.insert(key, name.clone());
         if let (Some(draw), Some(env)) = (&mut self.drawing, built_env) {
-            draw.built_args.push((child.to_string(), env, site, name.clone()));
+            draw.built_args.push(((child.to_string(), env, site, key.3.clone()), name.clone()));
         }
+        self.built.insert(key, name.clone());
         Ok(name)
     }
 
@@ -457,9 +487,19 @@ impl Doc {
                     if iname.contains('/') || asm.instances.iter().any(|i| i.name == iname) {
                         return Err(self.err(&parts[1], format!("instance name '{iname}' is invalid or duplicated")));
                     }
-                    let child = self.resolve_child(&parts[2], &iname)?;
+                    let is_swap = |d: &Doc, x: &Sexp| x.head_args().is_some_and(|(h, _)| h == "swap") && d.scoped("swap").is_none();
+                    let (swaps, rest): (Vec<Sexp>, Vec<Sexp>) = parts[3..].iter().cloned().partition(|x| is_swap(self, x));
+                    let b = self.building.as_mut().unwrap();
+                    let child = match b.swaps.iter().position(|s| s.which == iname) {
+                        // Swapped where this assembly is placed: its own child is not made.
+                        Some(k) => b.swaps.remove(k).child,
+                        None => {
+                            let swaps = self.swaps(&iname, &swaps)?;
+                            self.resolve_child(&parts[2], &iname, swaps)?
+                        }
+                    };
                     let mut facts = Vec::new();
-                    let (at, joint, (on, reads), met) = self.instance_placement(c, &iname, &child, &parts[3..], &mut facts)?;
+                    let (at, joint, (on, reads), met) = self.instance_placement(c, &iname, &child, &rest, &mut facts)?;
                     let b = self.building.as_mut().unwrap();
                     b.later.retain(|l| *l != iname);
                     b.asm.instances.push(Instance { name: iname, child, at, joint, on, reads, met, facts });

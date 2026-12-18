@@ -23,7 +23,7 @@ pub(super) struct Drawing {
     pub(super) deferred_mass: bool,
     pub(super) deferred_limits: bool,
     pub(super) relations_asked: bool,
-    pub(super) built_args: Vec<(String, Env, Option<(Scope, Option<usize>)>, String)>,
+    pub(super) built_args: Vec<(BuildKey<Env>, String)>,
     pub(super) json_reads: Vec<JsonRead>,
     pub(super) par_cache: Option<Arc<crate::par_import::ParCache>>,
     pub(super) no_par_import: bool,
@@ -70,7 +70,7 @@ impl Doc {
                 let Ok(child) = self.resolve(name) else { return false };
                 // Only call definitions already in scope. In particular, never make
                 // a recursive definition look callable before it was defined.
-                self.arg_defs.contains_key(&child) && args.iter().all(|a| a.list().is_none()) && self.no_reads(call, def.scope, &mut seen)
+                self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty()) && args.iter().all(|a| a.list().is_none()) && self.no_reads(call, def.scope, &mut seen)
             });
         if let Some(draw) = &mut self.drawing {
             draw.deferred |= defer;
@@ -104,7 +104,7 @@ impl Doc {
                     return false;
                 }
             }
-            if let Some(child) = file.objects.get(name).and_then(|n| self.arg_defs.get(n))
+            if let Some(child) = file.objects.get(name).and_then(|n| self.arg_defs.get(n)).filter(|d| !d.params.is_empty())
                 && seen.insert((scope, name.to_owned()))
             {
                 return child.params.iter().map(|(_, d)| d).chain(&child.clauses).all(|x| self.no_reads(x, child.scope, seen));
@@ -290,13 +290,14 @@ impl Doc {
         let builds: Vec<_> = self
             .built
             .iter()
-            .filter_map(|((name, env, site), made)| {
+            .filter_map(|((name, env, site, swaps), made)| {
                 let local = self.body_index.get(made).is_some_and(|i| prev.bodies.contains(i)) || self.assembly_index.get(made).is_some_and(|i| prev.assemblies.contains(i));
                 if !local || !name.starts_with(&from) {
                     return None;
                 }
                 let site = site.map(|(scope, depth)| (if scope.file == prev.file { self.scope } else { scope }, depth));
-                Some(((rename(name), env.clone(), site), rename(made)))
+                let swaps = swaps.iter().map(|(which, child)| (which.clone(), rename(child))).collect();
+                Some(((rename(name), env.clone(), site, swaps), rename(made)))
             })
             .collect();
         self.built.extend(builds);

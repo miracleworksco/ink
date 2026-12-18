@@ -16,8 +16,8 @@ fn a_stopped_measure_refuses_the_model_and_spinning_inertia() {
         return;
     }
 
-    use ink_lang::{Doc, Open, Registry, view::ModelView};
-    static REGISTRY: Registry = Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY;
+    use ink_lang::{Doc, Open, view::ModelView};
     let load = || {
         Doc::load_str_in(
             &REGISTRY,
@@ -404,7 +404,7 @@ fn non_finite_measures_on_a_balanced_shaft_fail_closed_to_infinity_not_nan() {
 (assembly (side (b 0))
   (instance a arm (at (move 0 200 0)) (turn z b) (effort-limits -1e9N*mm 1e9N*mm)))
 (assembly root (instance d (drive (* 360 (/ t 1s)))) (instance o (side (* 180 (/ t 1s)))))"#;
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let d = ink_lang::Doc::load_str_in(&REG, src, "test.ink", std::path::Path::new("."), &[]).unwrap();
     let mut m = crate::build(&d.reloader().unwrap(), "root", [0.0, -9.81, 0.0], 0.0, &[], false).unwrap();
     let lump = m.bodies.iter_mut().find(|b| b.label == "root/d/s/l").expect("lump");
@@ -470,7 +470,7 @@ fn still_model(motion: &str, cart: &str) -> super::Model {
 (assembly root (instance sys (sys {motion})))
 (load itq root/sys/idler (torque 0 0 -900N*mm))"#
     );
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let d = ink_lang::Doc::load_str_in(&REG, &src, "still.ink", std::path::Path::new("."), &[]).unwrap();
     let paths: Vec<String> = ["root/sys/cart", "root/sys/idler", "root/sys/p1"].map(String::from).to_vec();
     crate::build(&d.reloader().unwrap(), "root", [0.0, -9.81, 0.0], 0.0, &paths, true).unwrap()
@@ -615,7 +615,7 @@ fn the_preserved_dead_point_defaults_to_none_in_a_healthy_or_unsolved_moment() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
 (body a (shape (box 10 10 10)) (attr density 1g/cm3))
 (assembly root (instance a a (at) (slide x (* 10 (/ t 1s)))))"#;
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let d = ink_lang::Doc::load_str_in(&REG, src, "dp_default.ink", std::path::Path::new("."), &[]).unwrap();
     let m = crate::build(&d.reloader().unwrap(), "root", [0.0, 0.0, -9.81], 0.0, &[], false).unwrap();
     let moment = m.at_once(0.0);
@@ -660,7 +660,7 @@ const LINKS: &str = r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 1s)
 
 /// The models in `LINKS` under `root`, with a 900 N mm load on the belt's driven pulley.
 fn links_model(parts: &str) -> (ink_lang::Doc, super::Model) {
-    static REG: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics]);
+    use crate::tests::REGISTRY as REG;
     let src = format!("{LINKS}\n(assembly root (instance d (drive (* 360 (/ t 1s)))) (instance k (axis 0)) {parts})\n(load spin root/d/s/pulley (torque 0 0 -900N*mm))");
     let d = ink_lang::Doc::load_str_in(&REG, &src, "links.ink", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
     let m = crate::build(&d.reloader().unwrap(), "root", [0.0, -9.81, 0.0], 0.0, &[], false).unwrap_or_else(|e| panic!("{}", e.message));

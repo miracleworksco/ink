@@ -1,14 +1,10 @@
 # Ink simulation
 
-Solve for stress and deflection under load, or follow water through a manifold. Both solvers work directly from the design’s implicit geometry.
+<img src="../kernel/docs/media/bracket-stress.webp" alt="Von Mises stress under a 1,500 N pin load, deflection magnified 30×" width="49%"> <img src="../kernel/docs/media/manifold-flow.webp" alt="Water speed through a four-outlet manifold" width="49%">
 
-<img src="../kernel/docs/media/bracket-stress.webp" alt="The bracket bends under the pin load and springs back as stress subsides beneath the gusset tip" width="49%"> <img src="../kernel/docs/media/manifold-flow.webp" alt="Moving traces follow the flow from a tapered inlet bore into four branches" width="49%">
-
-At 1,500 N the model predicts 0.27 mm of peak deflection. The animation magnifies the computed displacement 30×. Colour shows von Mises stress. In the cutaway, white traces follow the water through all four outlets. Colour shows speed in metres per second.
+[FEA](docs/SIM.md) · [fluid flow](docs/FLOW.md) · [topology](docs/TOPOLOGY.md) · [dynamics](docs/DYNAMICS.md)
 
 ## Packages
-
-Build this workspace for a single `ink` binary with the kernel and all simulation commands. The kernel can also be built independently.
 
 | Crate | What it adds | Reference |
 |---|---|---|

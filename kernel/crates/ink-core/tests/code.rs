@@ -365,6 +365,8 @@ fn cargo(dir: &Path) -> std::process::Command {
             cmd.env_remove(k);
         }
     }
+    // Compiler caches can read sources again, obscuring the order of rustc's reads.
+    cmd.env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER");
     cmd.current_dir(dir).env("CARGO_TARGET_DIR", dir.join("target")).args(["--quiet", "--offline"]);
     cmd
 }

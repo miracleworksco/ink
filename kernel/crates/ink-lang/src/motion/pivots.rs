@@ -342,7 +342,7 @@ pub(super) fn placement_error(v: &mut ModelView, orig_f: u32, perm: Option<&[[f6
     let piece_ctx = |p: (f64, f64)| Ctx { t: ink_core::eval::span_mid(p), t_span: None, ..scope.with_band(k, p) };
     let s_tapes: [Tape; 12] = sk.map(|n| Tape::new(&v.doc.g, n));
     let w_tapes: [Tape; 12] = wk.map(|n| Tape::new(&v.doc.g, n));
-    let corners: [V3; 8] = std::array::from_fn(|c| [if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }, if c & 4 == 0 { lo[2] } else { hi[2] }]);
+    let corners = ink_core::v3::box_corners(lo, hi);
     let point_disp = |t_val: f64| -> Option<f64> {
         let ctx = piece_ctx((t_val, t_val));
         let eval12 = |ts: &[Tape; 12]| -> [f64; 12] { std::array::from_fn(|i| ink_core::eval::eval_interval_scope(&ts[i], &ctx, [I::point(0.0); 3], None).mid()) };

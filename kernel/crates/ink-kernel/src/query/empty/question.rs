@@ -359,7 +359,7 @@ impl Empty {
                 return false;
             }
             let e = Except { a: e.a.narrowed(&ch), b };
-            (0..8).all(|o: usize| parts(&e, ctx, std::array::from_fn(|k| if o >> k & 1 == 0 { I::new(x[k].lo, x[k].mid()) } else { I::new(x[k].mid(), x[k].hi) }), depth - 1))
+            (0..8).all(|o: usize| parts(&e, ctx, ink_core::interval::octant(x, o), depth - 1))
         }
         except.is_none_or(|e| parts(e, ctx, x, 3))
     }

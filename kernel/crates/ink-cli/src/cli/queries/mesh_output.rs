@@ -3,7 +3,7 @@ use super::mesh::{MeshHow, Meshed, Playback, RES_CELLS, looks, make_meshes, move
 use super::print;
 use super::target::EMPTY_CAUSE;
 use crate::{Arc, Args, CliView, HashMap, InkError, Instant, Item, J, Rigid, Session, V3, Value, bounds, export, json, max_extent, measured, mesh, n, v3};
-use ink::v3::{EMPTY_BOX, box_union};
+use ink::v3::{EMPTY_BOX, box_union, mid};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -381,10 +381,6 @@ fn odd_edge(tris: &[[u32; 3]]) -> Option<([u32; 2], usize)> {
         .collect();
     keys.sort_unstable();
     keys.chunk_by(|a, b| a.0 == b.0).find(|run| run.len() != 2).map(|run| ([(run[0].0 >> 32) as u32, run[0].0 as u32], run[0].1))
-}
-
-fn mid(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
 }
 
 fn at(p: V3) -> String {
@@ -913,13 +909,6 @@ fn encode(s: &mut Session, items: &[Item], playback: &Playback, out: &str, meshe
     Ok(bytes)
 }
 
-pub fn mesh_answer(s: &mut Session, a: &Args, out: &str, bytes: usize, mesh_ms: f64, meshed: &[Meshed], first: Vec<String>) -> Result<J, InkError> {
-    if out.ends_with(".stl") {
-        return Err(InkError::msg("STL reporting requires the placed mesh check during encoding"));
-    }
-    file_report(&s.items(a)?, a, out, bytes, Some(mesh_ms), meshed, first, &mut Reports::default())
-}
-
 fn file_report(items: &[Item], a: &Args, out: &str, bytes: usize, mesh_ms: Option<f64>, meshed: &[Meshed], first: Vec<String>, cache: &mut Reports) -> Result<J, InkError> {
     let format = PrintFormat::of(out);
     let objects: Vec<J> = meshed.iter().map(|m| mesh_report(m, cache, format)).collect();
@@ -1082,7 +1071,7 @@ mod tests {
         let bytes = stl_bytes(std::slice::from_ref(&m), 6, "", &mut reports).unwrap();
         check_strict("split.stl", std::slice::from_ref(&m), &mut reports).unwrap();
         assert_eq!(bytes.len(), 84 + 6 * 50);
-        assert!(bytes[84..].chunks_exact(50).all(|face| face[..12] != [0; 12]));
+        assert!(bytes[84..].as_chunks::<50>().0.iter().all(|face| face[..12] != [0; 12]));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! leaves, and each cell's free stiffness with its holds' terms.
 
 use crate::buckle::HeldGeometry;
-use crate::cells::{MIN_FRACTION, locate, place, rounded};
+use crate::cells::{MIN_FRACTION, cell_box, locate, place, rounded};
 use crate::eval::eval_interval;
 use crate::hold;
 use crate::occupancy::{Classified, at_xi};
@@ -169,10 +169,6 @@ fn proven_solid(t: &crate::tape::Tape, ctx: &crate::eval::Ctx, b: [interval::I; 
     v.hi <= 0.0 || (depth > 0 && v.lo <= 0.0 && halves(b).into_iter().all(|h| proven_solid(t, ctx, h, depth - 1)))
 }
 
-fn cell_box(ctr: V3, size: f64) -> [interval::I; 3] {
-    std::array::from_fn(|k| interval::I::new(ctr[k] - 0.5 * size, ctr[k] + 0.5 * size))
-}
-
 /// Halves of `b` across its widest axis.
 fn halves(b: [interval::I; 3]) -> [[interval::I; 3]; 2] {
     let a = (0..3).max_by(|&i, &j| (b[i].hi - b[i].lo).total_cmp(&(b[j].hi - b[j].lo))).expect("an axis");
@@ -268,7 +264,11 @@ pub(super) fn held_cells_setup(st: &Study, cells: &mut Cells, holds: &mut Holds)
     let (lent, absorbed, behind, thin_lip, absorbed_note, wholly_held) = prepare_held(st, cells, held_parts, tables, grid)?;
     decouple_held_barriers(st, cells, held_parts, &wholly_held);
     super::halt()?;
-    finish_held(st, cells, holds, lent, absorbed, behind, thin_lip, absorbed_note, s, grid)
+    let held = finish_held(st, cells, holds, lent, absorbed, behind, thin_lip, absorbed_note, s, grid)?;
+    // A film's points are read again only in the cells keeping free material beside a hold (`connect`).
+    holds.film_points.retain(|p| held.free_material.contains_key(&p.1));
+    holds.film_points.shrink_to_fit();
+    Ok(held)
 }
 
 fn prepare_held(

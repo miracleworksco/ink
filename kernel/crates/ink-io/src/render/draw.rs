@@ -559,7 +559,7 @@ mod tests {
         let rear = ([-0.5, -0.5, -2.0], [0.5, 0.5, -1.0]);
         let front = ([-0.5, -0.5, 1.0], [0.5, 0.5, 2.0]);
         assert!(render(&[rear]) == render(&[]));
-        assert!(render(&[front]).chunks_exact(3).any(|rgb| rgb == LEFT_OUT));
+        assert!(render(&[front]).as_chunks::<3>().0.contains(&LEFT_OUT));
     }
 
     #[test]

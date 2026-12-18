@@ -1,6 +1,7 @@
 //! A fix's hold by Nitsche's method: the held value imposed weakly and consistently on the held boundary.
 
 use crate::element::{shape_n, signs};
+use crate::numerics::max_nonfinite;
 use ink_core::interval::{add_dir, mul_dir};
 use ink_core::{V3, v3};
 
@@ -30,11 +31,6 @@ pub(crate) struct Terms {
     pub lift: Vec<f64>,
     /// Upper-rounded sum of `|term|` for every additive contribution into `lift`.
     pub lift_abs: Vec<f64>,
-}
-
-#[inline]
-fn max_nonfinite(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::INFINITY } else { a.max(b) }
 }
 
 impl Terms {
