@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "ink"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-io",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "ink-agent"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "ink-app-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "ink-bin"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-cli",
  "ink-engine",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "ink-carried"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-lang",
@@ -1446,11 +1446,11 @@ dependencies = [
 
 [[package]]
 name = "ink-claims"
-version = "0.3.3"
+version = "0.3.4"
 
 [[package]]
 name = "ink-cli"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink",
  "ink-claims",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "ink-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libm",
  "num-rational",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "ink-dynamics"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-carried",
  "ink-core",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "ink-effort"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-claims",
  "ink-dynamics",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "ink-engine"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "ink-ext"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink",
  "ink-claims",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "ink-fem"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "ink-flow"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -1552,14 +1552,14 @@ dependencies = [
 
 [[package]]
 name = "ink-formula"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-claims",
 ]
 
 [[package]]
 name = "ink-gpu-readback"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ash",
  "wgpu",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "ink-io"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "crc32fast",
  "ink-core",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "ink-kernel"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "libm",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "ink-lang"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "harfrust",
  "ink-core",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "ink-lbm"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytemuck",
  "ink-core",
@@ -1623,11 +1623,11 @@ dependencies = [
 
 [[package]]
 name = "ink-mma"
-version = "0.3.3"
+version = "0.3.4"
 
 [[package]]
 name = "ink-ratings"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-claims",
  "ink-formula",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "ink-sim"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-fem",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "ink-study"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-claims",
  "ink-lang",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "ink-topology"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "ink-viewport"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ash",
  "bytemuck",
@@ -2889,9 +2889,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2899,18 +2899,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -133,18 +133,33 @@ fn is_inside_handles_dots_and_missing_paths() {
 #[cfg(unix)]
 #[test]
 fn symlinks_are_resolved_before_parents_and_dangling_links_are_refused() {
+    let dirs = tempfile::tempdir().unwrap();
+    check_symlink_rules(dirs.path());
+}
+
+// macOS temp dirs sit under /var, a symlink to /private/var: absolute paths through it must still reach the project.
+#[cfg(unix)]
+#[test]
+fn absolute_paths_through_a_symlinked_ancestor_keep_the_symlink_rules() {
+    let dirs = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dirs.path().join("private")).unwrap();
+    std::os::unix::fs::symlink("private", dirs.path().join("var")).unwrap();
+    check_symlink_rules(&dirs.path().join("var"));
+}
+
+#[cfg(unix)]
+fn check_symlink_rules(base: &Path) {
     use std::os::unix::fs::symlink;
 
-    let dirs = tempfile::tempdir().unwrap();
-    let project = dirs.path().join("proj");
-    let sibling = dirs.path().join("proj-evil");
+    let project = base.join("proj");
+    let sibling = base.join("proj-evil");
     std::fs::create_dir_all(project.join("parts/deep")).unwrap();
     std::fs::create_dir_all(sibling.join("deep")).unwrap();
     symlink(sibling.join("deep"), project.join("escape")).unwrap();
     symlink(sibling.join("missing"), project.join("dangling")).unwrap();
     symlink("loop", project.join("loop")).unwrap();
     symlink("parts/deep", project.join("inside")).unwrap();
-    let alias = dirs.path().join("alias");
+    let alias = base.join("alias");
     symlink(&project, &alias).unwrap();
 
     assert!(!is_inside(&project, &sibling.join("deep/model.ink")));
@@ -156,6 +171,19 @@ fn symlinks_are_resolved_before_parents_and_dangling_links_are_refused() {
     assert!(is_inside(&alias, &alias.join("parts/new/model.ink")));
     assert!(is_inside(&alias, &project.join("parts/new/model.ink")));
     assert!(!is_inside(&project.join("missing"), Path::new("model.ink")));
+    for root in [&project, &alias] {
+        assert!(is_inside(root, &project.join("inside/../../new/model.ink")));
+        assert!(is_inside(root, &project.canonicalize().unwrap().join("parts/new/model.ink")));
+        assert!(!is_inside(root, &project.join("escape/../model.ink")));
+        assert!(!is_inside(root, &alias.join("escape/../model.ink")));
+        assert!(!is_inside(root, &project.join("dangling")));
+        assert!(!is_inside(root, &project.join("dangling/model.ink")));
+        assert!(!is_inside(root, &project.join("loop/model.ink")));
+        assert!(!is_inside(root, &project.join("../proj/model.ink")));
+        assert!(!is_inside(root, &base.join("missing/../proj/model.ink")));
+        assert!(!is_inside(root, &sibling.join("model.ink")));
+        assert!(!is_inside(root, &base.join("proj-evil/deep/model.ink")));
+    }
 }
 
 #[cfg(unix)]

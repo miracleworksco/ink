@@ -259,21 +259,20 @@ impl PermissionPolicy {
     }
 }
 
+/// Whether `path` lands inside `root` once symlinks are resolved. Relative paths start at `root`;
+/// absolute ones are walked from the filesystem root, so a symlinked ancestor (macOS `/var` ->
+/// `/private/var`) still reaches it. Each symlink resolves before a later `..`, dangling links and
+/// loops are refused, and once the walk is inside `root` it may not leave.
 pub fn is_inside(root: &Path, path: &Path) -> bool {
-    let Ok(absolute_root) = std::path::absolute(root) else { return false };
-    let Ok(root) = absolute_root.canonicalize() else { return false };
+    let Ok(root) = std::path::absolute(root).and_then(|root| root.canonicalize()) else { return false };
     if !root.is_dir() || path.as_os_str().is_empty() {
         return false;
     }
-    let relative = if path.is_absolute() {
-        let Ok(relative) = path.strip_prefix(&absolute_root).or_else(|_| path.strip_prefix(&root)) else { return false };
-        relative
-    } else {
-        path
-    };
-    let mut current = root.clone();
-    for component in relative.components() {
+    let mut current = if path.is_absolute() { PathBuf::new() } else { root.clone() };
+    for component in path.components() {
+        let entered = current.starts_with(&root);
         match component {
+            Component::Prefix(_) | Component::RootDir if path.is_absolute() => current.push(component),
             Component::CurDir => {}
             Component::ParentDir if current != root => {
                 current.pop();
@@ -281,22 +280,23 @@ pub fn is_inside(root: &Path, path: &Path) -> bool {
             Component::Normal(name) => {
                 current.push(name);
                 match current.symlink_metadata() {
+                    // Dangling symlinks and loops exist but fail to canonicalize.
                     Ok(_) => {
                         let Ok(resolved) = current.canonicalize() else { return false };
-                        if !resolved.starts_with(&root) {
-                            return false;
-                        }
                         current = resolved;
                     }
-                    // Dangling symlinks take the symlink_metadata Ok -> canonicalize Err branch above.
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    // A missing component outside the root can never lead back into it.
+                    Err(error) if error.kind() == ErrorKind::NotFound && entered => {}
                     Err(_) => return false,
                 }
             }
             _ => return false,
         }
+        if entered && !current.starts_with(&root) {
+            return false;
+        }
     }
-    true
+    current.starts_with(&root)
 }
 
 #[derive(Clone, Debug)]

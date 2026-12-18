@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.4
+
+- **macOS project path checks.** `ink-agent` now resolves symlinked ancestors such as `/var` pointing to `/private/var` on macOS when checking whether an absolute path stays inside the project. It still rejects dangling links and symlinks that escape the project.
+- **Dependency maintenance.** Updated the lockfiles to replace the yanked `serde` 1.0.229 release so `cargo install --locked` runs without yanked-crate warnings.
+
 ## 0.3.3
 
 - **OpenGL and GLES viewer fix.** The viewer now keeps a scene's geometry overflow texture a true 2D texture array on every backend. On OpenGL and GLES, a single-layer overflow texture read back as all zeros, so large scenes could render empty across the geometry chunk boundary. Native and WebGPU now allocate at least two layers, and a GPU test checks exact reads across both single-layer and multi-layer overflow.
