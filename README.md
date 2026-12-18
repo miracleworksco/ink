@@ -63,11 +63,16 @@ Requires Rust 1.95 or newer.
 |---|---|
 | [kernel/](kernel/) | CAD kernel, `.ink` language, standard library, CLI and MCP server |
 | [sim/](sim/) | Everything in the kernel plus [simulation](sim/README.md) |
+| [viewport/](viewport/) | The 3D viewer: a wgpu renderer of `.ink` models and its [WebGPU player](viewport/web/) |
+| [engine/](engine/) | Everything in sim plus `ink engine`, the live engine that serves the viewer |
 
 ```sh
 (cd kernel && cargo build --release && cargo test)
 (cd sim && cargo build --release && ./cpu-test.sh)
 (cd sim && ./gpu-test.sh)  # Vulkan or Metal
+(cd viewport && cargo build --release && cargo run --release -- ../kernel/examples/phone-stand.ink)
+(cd viewport/web && bun install && bun run build)
+(cd engine && cargo build --release && cargo test)  # the full ink: target/release/ink
 ```
 
 ## More

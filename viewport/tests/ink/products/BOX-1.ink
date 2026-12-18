@@ -1,0 +1,10 @@
+; A case, a clutch and two yokes, with a cover: a hobby car transmission as it is sold.
+(import "std")
+(def spec (read-json "BOX-1.json"))
+(body case (shape (box 40 30 30)) (attr density 1g/cm3))
+(body slipper (shape (cylinder-y 10 4)) (attr density 4g/cm3))
+(body yoke (shape (cylinder-y 4 10)) (attr density 1.5g/cm3))
+(body cover (shape (box 40 30 2)) (attr density 1g/cm3))
+(assembly open (instance housing case) (instance slipper slipper (at (move 0 20 0)))
+  (instance left-yoke yoke (at (move 0 -20 0))) (instance right-yoke yoke (at (move 0 25 0))))
+(assembly root (instance internals open) (instance cover cover (at (move 0 0 20))))

@@ -1,0 +1,598 @@
+//! The engine's locked state and its projections to viewer state and the wire DTO.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use ink_agent::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
+use ink_app_core::answers;
+use ink_app_core::assembly::Assembly;
+use ink_app_core::catalog::{self, CatalogModel};
+use ink_app_core::model_checks::{ModelChecks, Requirements};
+use ink_app_core::model_mass::ModelMass;
+use ink_app_core::state::{CheckRun, CheckStatus, CheckTarget, MassStatus, PartMass, mass_summary};
+use ink_viewport::SimOverlay;
+use ink_viewport::ink_open::clean_path;
+use ink_viewport::viewer::watch;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::dto::{
+    BoundsDto, BuildProgressDto, CatalogEntryDto, CheckDto, CheckStatusDto, ChecksMetaDto, DeclaredRequirementDto, ENGINE_PROTOCOL_VERSION, EngineEvent, EngineStateDto,
+    EvidenceState, PartDto, StudyDto, SubsystemDto,
+};
+use crate::load::{PartBounds, Reads, Recent, Shown};
+
+fn transform_point(m: &[f64; 12], [x, y, z]: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| {
+        let j = 4 * i;
+        m[j] * x + m[j + 1] * y + m[j + 2] * z + m[j + 3]
+    })
+}
+
+/// Only the hit belongs to the click. The part's properties belong to the current build.
+pub(crate) struct Pick {
+    pub(crate) part: String,
+    pub(crate) point: Option<Vec3>,
+    pub(crate) normal: Option<Vec3>,
+}
+
+/// Only the latest camera move and transport command can still be confirmed.
+/// Replacing a sender wakes the superseded caller. A dropped receiver rejects late replies.
+pub(crate) struct PendingCommand<T> {
+    pub(crate) id: String,
+    pub(crate) reply: oneshot::Sender<anyhow::Result<T>>,
+    // Count the recipients of this broadcast, never the connections at reply time.
+    remaining: usize,
+    issued: HashSet<String>,
+}
+
+pub(crate) const NO_VIEWER: &str = "No open browser viewer tab is displaying this thread. Open the 3D view in a connected tab and try again.";
+
+impl<T> PendingCommand<T> {
+    pub(crate) fn send(events: &broadcast::Sender<EngineEvent>, event: impl FnOnce(String) -> EngineEvent) -> anyhow::Result<(Self, oneshot::Receiver<anyhow::Result<T>>)> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let remaining = events.send(event(id.clone())).map_err(|_| anyhow::anyhow!(NO_VIEWER))?;
+        let (reply, receiver) = oneshot::channel();
+        Ok((Self { id, reply, remaining, issued: HashSet::new() }, receiver))
+    }
+
+    // Each SSE receiver gets its own opaque request_id. A retry can therefore
+    // never decline on behalf of a second tab that may still be rendering.
+    pub(crate) fn issue(&mut self, id: &mut String) -> bool {
+        if self.id != *id || self.reply.is_closed() {
+            return false;
+        }
+        *id = uuid::Uuid::new_v4().simple().to_string();
+        self.issued.insert(id.clone());
+        true
+    }
+
+    pub(crate) fn accepts(&self, id: &str) -> bool {
+        self.id == id || self.issued.contains(id)
+    }
+
+    pub(crate) fn decline(&mut self, id: &str) -> bool {
+        if !self.issued.remove(id) || self.reply.is_closed() {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+
+    pub(crate) fn all_declined(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
+pub(crate) struct EngineInner {
+    pub(crate) pending_camera: Option<PendingCommand<CameraPose>>,
+    pub(crate) pending_playback: Option<PendingCommand<(bool, f64)>>,
+    // Concurrent reads must never replace a play command or another thread's probe.
+    pub(crate) playhead_reads: Vec<PendingCommand<(bool, f64)>>,
+    pub(crate) instance_id: String,
+    pub(crate) revision: u64,
+    pub(crate) bundle_revision: u64,
+    /// A click cannot precede the current model or a selection already made on a newer picture.
+    pub(crate) selection_floor: u64,
+    pub(crate) shown: Option<Arc<Shown>>,
+    /// How the last client to ask for `/bundle` reads it: what a build warms (`Shown::warm`).
+    pub(crate) reads: Reads,
+    /// Models opened lately, to show again unloaded while what they read is unchanged.
+    pub(crate) recent: Recent,
+    /// Opens served from `recent`.
+    pub(crate) reopened: u64,
+    pub(crate) project: PathBuf,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) target: Option<String>,
+    pub(crate) assembly: Arc<Assembly>,
+    pub(crate) studies: Arc<Vec<StudyDto>>,
+    pub(crate) part_bounds: Arc<PartBounds>,
+    pub(crate) watched: Arc<Vec<watch::Entry>>,
+    pub(crate) case_files: Arc<Vec<watch::Entry>>,
+    pub(crate) case_revision: u64,
+    pub(crate) build: BuildStatus,
+    pub(crate) t: f64,
+    pub(crate) focus: Option<String>,
+    pub(crate) camera: Option<CameraPose>,
+    pub(crate) view: Option<ViewPreset>,
+    pub(crate) slice: Option<SlicePlane>,
+    pub(crate) ghosting: bool,
+    pub(crate) keep_parts: Vec<String>,
+    pub(crate) part_colors: BTreeMap<String, [f64; 3]>,
+    pub(crate) overlays: Vec<SimOverlay>,
+    pub(crate) focused_witness: Option<(String, String)>,
+    pub(crate) selection: Option<Pick>,
+    pub(crate) checks: Vec<CheckRun>,
+    pub(crate) declared_requirements: Vec<DeclaredRequirementDto>,
+    pub(crate) checks_meta: Option<ChecksMetaDto>,
+    pub(crate) part_masses: HashMap<String, PartMass>,
+    pub(crate) unbounded_parts: HashSet<String>,
+    pub(crate) checks_state: EvidenceState,
+    pub(crate) mass_status: MassStatus,
+    pub(crate) catalog: Vec<CatalogModel>,
+    pub(crate) examples: Vec<CatalogModel>,
+    pub(crate) catalog_poll_tick: u8,
+    pub(crate) load_ms: Option<u64>,
+    pub(crate) boxes: usize,
+    pub(crate) load_gen: u64,
+    pub(crate) loading: bool,
+    pub(crate) refining: bool,
+    pub(crate) build_progress: Option<BuildProgressDto>,
+    pub(crate) build_started: Option<Instant>,
+    pub(crate) build_wait_budget: Duration,
+    pub(crate) snapshot_capture_timeout: Duration,
+    pub(crate) cancel_load: Option<Arc<AtomicBool>>,
+    pub(crate) mcp_url: String,
+    pub(crate) model_checks: ModelChecks,
+    pub(crate) requirements: Requirements,
+    pub(crate) model_mass: ModelMass,
+    /// When non-zero and an SSE viewer tab is connected, defer launching background `ink check`
+    /// and `ink mass` subprocesses until after `/bundle` is delivered (or this fallback elapses),
+    /// keeping CPU cores free for bundle encoding and browser WebGPU shader compilation.
+    pub(crate) evidence_defer: Duration,
+    pub(crate) deferred_evidence: Option<(PathBuf, Instant)>,
+    pub(crate) checks_retried: bool,
+    pub(crate) mass_retried: bool,
+    pub(crate) pending_snapshots: HashMap<String, oneshot::Sender<anyhow::Result<Snapshot>>>,
+    pub(crate) snapshot_bundles: HashMap<String, Bytes>,
+    pub(crate) solve_jobs: HashMap<String, Arc<AtomicBool>>,
+    pub(crate) started_at: Instant,
+    pub(crate) binary_path: Option<PathBuf>,
+    pub(crate) ink_cli_path: Option<PathBuf>,
+    pub(crate) last_build_error: Option<String>,
+}
+
+impl EngineInner {
+    pub(crate) fn new(project: PathBuf, ink_cli: Option<PathBuf>, mcp_url: String) -> Self {
+        let project = clean_path(&project);
+        let ink_cli = ink_cli.map(|p| clean_path(&p));
+        let binary_path = std::env::current_exe().ok().map(|p| clean_path(&p));
+        let catalog = catalog::list_project_models(&project);
+        let examples = catalog::list_examples(&[project.as_path()]);
+        Self {
+            instance_id: uuid::Uuid::new_v4().simple().to_string(),
+            revision: 1,
+            bundle_revision: 0,
+            selection_floor: 0,
+            shown: None,
+            reads: Reads::default(),
+            recent: Recent::default(),
+            reopened: 0,
+            project,
+            file: None,
+            target: None,
+            assembly: Arc::new(Assembly::empty()),
+            studies: Arc::default(),
+            part_bounds: Arc::new(HashMap::new()),
+            watched: Arc::new(Vec::new()),
+            case_files: Arc::default(),
+            case_revision: 0,
+            build: BuildStatus::Empty,
+            t: 0.0,
+            focus: None,
+            camera: None,
+            view: Some(ViewPreset::Iso),
+            slice: None,
+            ghosting: false,
+            keep_parts: Vec::new(),
+            part_colors: BTreeMap::new(),
+            overlays: Vec::new(),
+            focused_witness: None,
+            selection: None,
+            checks: Vec::new(),
+            declared_requirements: Vec::new(),
+            checks_meta: None,
+            part_masses: HashMap::new(),
+            unbounded_parts: HashSet::new(),
+            checks_state: EvidenceState::Unavailable,
+            mass_status: MassStatus::Nothing,
+            catalog,
+            examples,
+            catalog_poll_tick: 0,
+            load_ms: None,
+            boxes: 0,
+            load_gen: 0,
+            loading: false,
+            refining: false,
+            build_progress: None,
+            build_started: None,
+            build_wait_budget: Duration::from_secs(90),
+            snapshot_capture_timeout: Duration::from_secs(30),
+            cancel_load: None,
+            mcp_url,
+            model_checks: ModelChecks::new(ink_cli.clone()),
+            requirements: Requirements::new(ink_cli.clone()),
+            model_mass: ModelMass::new(ink_cli.clone()),
+            evidence_defer: Duration::ZERO,
+            deferred_evidence: None,
+            checks_retried: false,
+            mass_retried: false,
+            pending_camera: None,
+            pending_playback: None,
+            playhead_reads: Vec::new(),
+            pending_snapshots: HashMap::new(),
+            snapshot_bundles: HashMap::new(),
+            solve_jobs: HashMap::new(),
+            started_at: Instant::now(),
+            binary_path,
+            ink_cli_path: ink_cli,
+            last_build_error: None,
+        }
+    }
+
+    pub(crate) fn relative_file(&self) -> Option<String> {
+        let f = clean_path(self.file.as_ref()?);
+        let proj = clean_path(&self.project);
+        let rel = f.strip_prefix(&proj).unwrap_or(&f);
+        Some(rel.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn current_sources(&self) -> Option<u128> {
+        self.assembly.sources.filter(|_| matches!(self.build, BuildStatus::Ok { .. }))
+    }
+
+    pub(crate) fn source_fingerprint(&self) -> Option<String> {
+        self.current_sources().map(|s| format!("{s:032x}"))
+    }
+
+    pub(crate) fn resolved_target(&self) -> Option<String> {
+        if !matches!(self.build, BuildStatus::Ok { .. }) {
+            return self.target.clone();
+        }
+        match self.assembly.what.as_str() {
+            "" | "every body" => None,
+            what => Some(what.strip_prefix("assembly ").or_else(|| what.strip_prefix("body ")).or_else(|| what.strip_prefix("definition ")).unwrap_or(what).to_owned()),
+        }
+    }
+
+    pub(crate) fn visible_overlays(&self) -> &[SimOverlay] {
+        if self.loading { &[] } else { &self.overlays }
+    }
+
+    /// Follow the same occurrence whether the click arrives before or after the edit.
+    pub(crate) fn follow_selection(&mut self, edited: bool) {
+        if let Some(pick) = &mut self.selection {
+            if !self.part_bounds.contains_key(&pick.part) {
+                self.selection = None;
+            } else if edited {
+                pick.point = None;
+                pick.normal = None;
+            }
+        }
+    }
+
+    /// A model being loaded shows no masses, not the last model's.
+    fn masses(&self) -> &HashMap<String, PartMass> {
+        static NONE: LazyLock<HashMap<String, PartMass>> = LazyLock::new(HashMap::new);
+        if self.loading || matches!(self.mass_status, MassStatus::Weighing) { &NONE } else { &self.part_masses }
+    }
+
+    fn build_status(&self) -> BuildStatus {
+        if let BuildStatus::Ok { .. } = self.build { answers::built(&self.checks) } else { self.build.clone() }
+    }
+
+    fn mass(&self, display: bool) -> (Option<MassSummary>, Option<String>) {
+        if self.loading {
+            return (None, None);
+        }
+        // Only the display can reuse the last reading during a refresh. Queries
+        // must never report a previous shape's grams or centre as current.
+        let mut masses = Cow::Borrowed(if display { &self.part_masses } else { self.masses() });
+        let mut status = self.mass_status.clone();
+        if let MassStatus::Done(Some(from)) = status
+            && let Some(shown) = &self.shown
+            && !shown.shape_reads_time()
+            && let Some(table) = shown.motion()
+        {
+            let t = self.t.clamp(self.assembly.time_span.0, self.assembly.time_span.1);
+            if from != t {
+                // CLI centres are in world space. Carry each through its local
+                // frame from the original measurement, never from the last seek.
+                let (_, new) = table.at(t);
+                for ((part, a), b) in self.assembly.parts.iter().zip(&table.base).zip(new) {
+                    if *a != b
+                        && let Some(m) = masses.to_mut().get_mut(&part.id)
+                    {
+                        m.center_mm = m.center_mm.and_then(|c| {
+                            let inv = ink_viewport::motion::inv34_f64(a)?;
+                            Some(transform_point(&b.map(f64::from), transform_point(&inv, c)))
+                        });
+                    }
+                }
+                status = MassStatus::Done(Some(t));
+            }
+        }
+        let mut sum = mass_summary(&self.assembly, self.focus.as_deref(), &masses, &self.unbounded_parts);
+        if matches!(status, MassStatus::Weighing) {
+            sum.center_mm = None;
+        }
+        let (mass, mut note) = answers::mass_answer(&status, sum, &self.assembly);
+        if status != self.mass_status && sum.center_mm.is_some() {
+            note.get_or_insert_default().push_str(" The centre follows the interpolated viewport pose.");
+        }
+        (mass, note)
+    }
+
+    fn selected(&self) -> Option<Selection> {
+        self.selection.as_ref().map(|pick| Selection { point: pick.point, normal: pick.normal, ..answers::selected(&self.assembly, self.masses(), &pick.part) })
+    }
+
+    pub(crate) fn viewer_state(&self) -> ViewerState {
+        let build = self.build_status();
+        let (mass, mass_note) = self.mass(false);
+        let mut notes = answers::model_notes(&self.assembly, self.part_colors.len());
+        notes.extend(mass_note);
+        ViewerState {
+            file: self.relative_file(),
+            target: self.resolved_target(),
+            focus: self.focus.clone(),
+            subsystems: self.assembly.subsystems.iter().map(|s| s.id.clone()).collect(),
+            camera: self.camera.clone(),
+            playing: None,
+            t: self.t,
+            time_span: matches!(build, BuildStatus::Ok { .. }).then(|| self.assembly.playback_span()).flatten(),
+            slice: self.slice.clone(),
+            forces_shown: false,
+            forces: None,
+            ghosting: self.ghosting,
+            colored_parts: self.part_colors.len(),
+            build,
+            selection: self.selected(),
+            products: answers::products(&self.assembly, self.focus.as_deref(), self.masses()),
+            mass,
+            overlays: self.visible_overlays().iter().filter_map(|o| serde_json::to_value(o.summary()).ok()).collect(),
+            notes,
+        }
+    }
+
+    /// The viewport's state. It sends no products or notes, so they are not built.
+    pub(crate) fn snapshot_dto(&self) -> EngineStateDto {
+        let parts = self
+            .assembly
+            .parts
+            .iter()
+            .map(|p| {
+                let (lo, hi) = self.part_bounds.get(&p.id).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+                PartDto {
+                    id: p.id.clone(),
+                    path: p.path.clone(),
+                    name: p.name.clone(),
+                    subsystem: p.subsystem.clone(),
+                    group: p.group.clone(),
+                    sku: p.sku.clone(),
+                    material: p.material.clone(),
+                    density_kg_m3: p.density_kg_m3,
+                    mass_g: if self.loading { None } else { self.part_masses.get(&p.id).map(|m| m.mass_g) },
+                    color: p.color,
+                    lo,
+                    hi,
+                    size_mm: p.size_mm,
+                    frames: p.frames.clone(),
+                    placed_on: p.placed_on.clone(),
+                    mpn: p.catalog.as_ref().and_then(|c| c.mpn.clone()),
+                    manufacturer: p.catalog.as_ref().and_then(|c| c.manufacturer.clone()),
+                    catalog_name: p.catalog.as_ref().and_then(|c| c.name.clone()),
+                    supplier_part: p.catalog.as_ref().and_then(|c| c.supplier.clone()),
+                }
+            })
+            .collect();
+        let checks: &[CheckRun] = if self.loading { &[] } else { &self.checks };
+        let checks = checks
+            .iter()
+            .map(|c| CheckDto {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                status: match c.status {
+                    CheckStatus::Pass => CheckStatusDto::Pass,
+                    CheckStatus::Warn => CheckStatusDto::Warn,
+                    CheckStatus::Fail => CheckStatusDto::Fail,
+                    CheckStatus::Running => CheckStatusDto::Running,
+                },
+                detail: c.detail.clone(),
+                subsystem: c.subsystem.clone(),
+                part: c.part.clone(),
+                witness_t: match &c.target {
+                    CheckTarget::Witness { t, .. } => *t,
+                    _ => None,
+                },
+                witness_pair: match &c.target {
+                    CheckTarget::Witness { pair, .. } => pair.clone(),
+                    _ => None,
+                },
+            })
+            .collect();
+        let catalog = self.catalog.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect();
+        let examples = self.examples.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect();
+        let build_progress = self.build_progress.clone().map(|mut p| {
+            if let Some(started) = self.build_started {
+                p.elapsed_ms = started.elapsed().as_millis() as u64;
+            }
+            p
+        });
+        EngineStateDto {
+            engine_protocol: ENGINE_PROTOCOL_VERSION,
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+            project: self.project.to_string_lossy().into_owned(),
+            file: self.relative_file(),
+            file_abs: self.file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            source_fingerprint: self.source_fingerprint(),
+            case_revision: self.case_revision,
+            target: self.resolved_target(),
+            model_name: self.assembly.name.clone(),
+            build: self.build_status(),
+            bounds: self.assembly.bounds.map(|(lo, hi)| BoundsDto { lo, hi }),
+            time_span: [self.assembly.time_span.0, self.assembly.time_span.1],
+            t: self.t,
+            focus: self.focus.clone(),
+            subsystems: self.assembly.subsystems.iter().map(|s| SubsystemDto { id: s.id.clone(), name: s.name.clone() }).collect(),
+            parts,
+            studies: if self.loading { Vec::new() } else { self.studies.as_ref().clone() },
+            declared_requirements: if self.loading { Vec::new() } else { self.declared_requirements.clone() },
+            checks_meta: if self.loading { None } else { self.checks_meta.clone() },
+            checks_state: if self.loading { EvidenceState::Unavailable } else { self.checks_state },
+            checks,
+            mass_state: match self.mass_status {
+                _ if self.loading => EvidenceState::Unavailable,
+                MassStatus::Weighing if !self.part_masses.is_empty() => EvidenceState::Ready,
+                _ => EvidenceState::from(&self.mass_status),
+            },
+            mass: self.mass(true).0,
+            camera: self.camera.clone(),
+            view: self.view,
+            slice: self.slice.clone(),
+            ghosting: self.ghosting,
+            keep_parts: self.keep_parts.clone(),
+            part_colors: self.part_colors.clone(),
+            overlays: self.visible_overlays().iter().map(SimOverlay::summary).collect(),
+            selection: self.selected(),
+            catalog,
+            examples,
+            load_ms: self.load_ms,
+            boxes: self.boxes,
+            bundle_revision: self.shown.as_ref().map_or(0, |shown| shown.revision),
+            refining: self.refining,
+            build_progress,
+            mcp_url: self.mcp_url.clone(),
+        }
+    }
+}
+
+impl EngineInner {
+    /// A revision belongs to one bundle for this engine instance, even across project switches.
+    pub(crate) fn show(&mut self, mut shown: Shown) {
+        self.bundle_revision = self.bundle_revision.wrapping_add(1);
+        shown.revision = self.bundle_revision;
+        self.shown = Some(Arc::new(shown));
+    }
+
+    pub(crate) fn upsert_overlay(&mut self, overlay: SimOverlay) {
+        if let Some(slot) = self.overlays.iter_mut().find(|o| o.id == overlay.id) {
+            *slot = overlay;
+        } else {
+            self.overlays.push(overlay);
+        }
+    }
+
+    pub(crate) fn set_check_metadata(&mut self, run: Option<ink_agent::checks::CheckRun>) {
+        let Some(run) = run else {
+            self.declared_requirements.clear();
+            self.checks_meta = None;
+            return;
+        };
+        self.declared_requirements = run.declared_requirements.into_iter().map(|r| DeclaredRequirementDto { name: r.name, claim: r.claim, source: r.source, own: r.own }).collect();
+        self.checks_meta = Some(ChecksMetaDto {
+            coverage_line: run.coverage_line,
+            has_cases: run.has_cases,
+            stopped: run.stopped,
+            not_checked: run.not_checked,
+            not_checked_note: run.not_checked_note,
+            t_span: run.t_span,
+        });
+    }
+
+    pub(crate) fn clear_evidence(&mut self, events: &broadcast::Sender<EngineEvent>) {
+        self.deferred_evidence = None;
+        self.model_checks.stop();
+        self.requirements.stop();
+        self.model_mass.stop();
+        self.checks.clear();
+        self.set_check_metadata(None);
+        self.part_masses.clear();
+        self.unbounded_parts.clear();
+        self.checks_state = EvidenceState::Unavailable;
+        self.mass_status = MassStatus::Nothing;
+        self.overlays.clear();
+        self.focused_witness = None;
+        for (job_id, cancel) in self.solve_jobs.drain() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = events.send(EngineEvent::OverlayFailed { job_id, error: "model changed".into(), cancelled: true });
+        }
+    }
+
+    /// A short automatic run can finish after a full run. Keep the inputs of
+    /// both until their answers are retired together.
+    pub(crate) fn watch_cases(&mut self, mut files: Vec<watch::Entry>) {
+        if !files.is_empty() {
+            let current = Arc::make_mut(&mut self.case_files);
+            files.append(current);
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files.dedup_by(|old, new| old.0 == new.0 && (old.1 == new.1 || old.2 == new.2));
+            *current = files;
+        }
+    }
+
+    pub(crate) fn begin_load(&mut self) {
+        self.refining = false;
+        self.deferred_evidence = None;
+        self.model_checks.stop();
+        self.model_mass.stop();
+        self.requirements.stop();
+        if !self.case_files.is_empty() {
+            self.case_files = Arc::default();
+            self.checks.clear();
+            self.set_check_metadata(None);
+        }
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.pending_camera = None;
+        self.pending_playback = None;
+        self.playhead_reads.clear();
+    }
+
+    /// Clears the loaded model and scene state (e.g. when switching to a project that does not own
+    /// the previously opened file), stopping background jobs and releasing allocated buffers.
+    pub(crate) fn clear_loaded_model(&mut self, events: &broadcast::Sender<EngineEvent>) {
+        if let Some(prev) = self.cancel_load.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.begin_load();
+        self.loading = false;
+        self.build_progress = None;
+        self.build_started = None;
+        self.shown = None;
+        self.recent.clear();
+        self.pending_snapshots = HashMap::new();
+        self.snapshot_bundles = HashMap::new();
+        self.file = None;
+        self.target = None;
+        self.assembly = Arc::new(Assembly::empty());
+        self.studies = Arc::default();
+        self.part_bounds = Arc::new(HashMap::new());
+        self.watched = Arc::new(Vec::new());
+        self.build = BuildStatus::Empty;
+        self.last_build_error = None;
+        self.t = 0.0;
+        self.focus = None;
+        self.selection = None;
+        self.clear_evidence(events);
+        self.part_colors.clear();
+        self.ghosting = false;
+        self.keep_parts.clear();
+        self.load_ms = None;
+        self.boxes = 0;
+    }
+}

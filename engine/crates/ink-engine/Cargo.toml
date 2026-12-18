@@ -1,0 +1,37 @@
+[package]
+name = "ink-engine"
+version = "0.3.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "The live engine behind Ink's viewer, a headless daemon: .ink loading and fitting, file watch, checks, mass, catalog, an SSE/HTTP API and the live viewer's MCP server. `ink engine` in an ink that carries it."
+
+[lib]
+name = "ink_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ink-engine"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+ink-app-core = { path = "../ink-app-core" }
+ink-agent = { path = "../ink-agent" }
+ink-viewport = { path = "../../../viewport", default-features = false }
+# `ink engine`'s place in an `ink` binary's command line (src/cli.rs).
+ink-cli = { path = "../../../kernel/crates/ink-cli" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+anyhow = "1"
+
+[dev-dependencies]
+schemars = "1"
+ink-viewport = { path = "../../../viewport", default-features = false, features = ["schemars"] }

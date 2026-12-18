@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ink_agent::checks::{CheckOutcome, CheckRun as InkCheckRun, CheckTarget, run_ink_check_importing, run_ink_require};
+use ink_viewport::viewer::watch;
+
+use crate::assembly::Assembly;
+use crate::runs::{Job, Running, Runs};
+use crate::state::{CheckRun, CheckSource, CheckStatus};
+
+pub const TIMEOUT: Duration = Duration::from_secs(120);
+
+pub type ModelChecks = Runs<PathBuf, InkCheckRun>;
+
+impl ModelChecks {
+    pub fn new(ink: Option<PathBuf>) -> ModelChecks {
+        Runs::with_job(
+            "ink-check",
+            ink.map(|ink| -> Job<PathBuf, InkCheckRun> {
+                Arc::new(move |model: PathBuf| -> Running<InkCheckRun> {
+                    let ink = ink.clone();
+                    Box::pin(async move {
+                        let dirs = ink_viewport::ink_open::cli_import_dirs(&model);
+                        run_ink_check_importing(&ink, &model, &dirs, TIMEOUT).await
+                    })
+                })
+            }),
+        )
+    }
+}
+
+// Publish load diagnostics first. The separate, cancellable pass never
+// requests a ratings study, plugin metric or imported requirement.
+type Request = (PathBuf, Vec<String>);
+type Answers = (InkCheckRun, Vec<watch::Entry>);
+pub type Requirements = Runs<Request, Answers>;
+
+impl Requirements {
+    pub fn new(ink: Option<PathBuf>) -> Self {
+        Runs::with_job(
+            "ink-require",
+            ink.map(|ink| -> Job<Request, Answers> {
+                Arc::new(move |(model, names)| {
+                    let ink = ink.clone();
+                    Box::pin(async move {
+                        let dirs = ink_viewport::ink_open::cli_import_dirs(&model);
+                        let mut run = run_ink_require(&ink, &model, &names, &dirs, TIMEOUT).await?;
+                        let files = run.case_sources.drain(..).map(|f| watch::as_read(f, run.case_load_failed)).collect();
+                        Ok((run, files))
+                    })
+                })
+            }),
+        )
+    }
+
+    pub fn start_for(&mut self, run: &InkCheckRun, a: &Assembly) -> bool {
+        if run.stopped || run.sources.is_none() || run.sources != a.sources {
+            return false;
+        }
+        let names: Vec<_> = run.declared_requirements.iter().filter(|r| r.quick()).map(|r| r.name.clone()).collect();
+        !names.is_empty() && self.start((a.file.clone(), names))
+    }
+
+    pub fn poll_for(&mut self, a: &Assembly) -> Option<(Result<InkCheckRun, String>, Vec<watch::Entry>)> {
+        let done = self.poll()?;
+        (done.asked.0 == a.file).then(|| match done.result {
+            Ok((run, files)) => {
+                let result = if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) {
+                    Err("the files changed during analysis".into())
+                } else {
+                    verify_sources(run.sources, a.sources).map(|_| run)
+                };
+                (result, files)
+            }
+            // A failed second process has no answers to publish. Keep the
+            // diagnostics from the matching, successful model check.
+            Err(error) => {
+                eprintln!("[ink-require] {error}");
+                (Ok(ink_agent::checks::unfinished_requirements(&done.asked.1)), vec![])
+            }
+        })
+    }
+}
+
+// The desktop has no separate full-report section. Make the limits of a
+// named run visible even if every requested requirement passed.
+pub fn remaining(run: &InkCheckRun, started: bool) -> Vec<CheckRun> {
+    let mut rows = Vec::new();
+    for r in run.declared_requirements.iter().filter(|r| started && r.quick()) {
+        rows.push(CheckRun { name: r.name.clone(), detail: r.claim.clone(), status: CheckStatus::Running, ..Default::default() });
+    }
+    let skipped = run.declared_requirements.len() - rows.len();
+    let mut lines = Vec::new();
+    if skipped > 0 {
+        lines.push(format!("This check skipped {skipped} declared requirement{}.", if skipped == 1 { "" } else { "s" }));
+    }
+    if run.has_cases {
+        lines.push("Other cases can declare additional requirements.".to_owned());
+    }
+    if !lines.is_empty() {
+        rows.push(CheckRun {
+            name: "Requirements incomplete".into(),
+            detail: format!("{} Run ink require --imports to include them.", lines.join(" ")),
+            status: CheckStatus::Warn,
+            ..Default::default()
+        });
+    }
+    rows
+}
+
+pub fn verify_sources(actual: Option<u128>, expected: Option<u128>) -> Result<(), String> {
+    match actual {
+        Some(sources) if Some(sources) == expected => Ok(()),
+        Some(_) => Err("the files changed during analysis".into()),
+        None => Err("the ink CLI did not report a source fingerprint".into()),
+    }
+}
+
+pub fn results(result: &Result<InkCheckRun, String>, a: &Assembly) -> Vec<CheckRun> {
+    let run = match result {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("[ink-check] {e}");
+            let detail = if e.contains("timed out") {
+                "Ink ran out of time while checking the model. Try again."
+            } else if e == "the ink CLI did not report a source fingerprint" {
+                "Update Ink to verify that the checks match the open model."
+            } else if e == "the files changed during analysis" {
+                "The model changed during the check. Run it again on the latest version."
+            } else {
+                "Ink could not check this model. Check the installation and try again."
+            };
+            return vec![CheckRun { name: "Model check".into(), status: CheckStatus::Warn, detail: detail.into(), source: CheckSource::Model, ..Default::default() }];
+        }
+    };
+    let nothing = run.results.len() == 1 && run.results[0].id == "ink-check" && run.results[0].status == CheckOutcome::Pass;
+    if nothing {
+        return Vec::new();
+    }
+    run.results
+        .iter()
+        .map(|r| CheckRun {
+            id: Some(r.id.clone()),
+            name: r.name.clone(),
+            subsystem: r.part.as_deref().and_then(|p| subsystem_of(a, p, &r.target)),
+            status: match r.status {
+                CheckOutcome::Pass => CheckStatus::Pass,
+                CheckOutcome::Warn => CheckStatus::Warn,
+                CheckOutcome::Fail => CheckStatus::Fail,
+            },
+            detail: r.detail.clone(),
+            part: r.part.clone(),
+            target: match &r.target {
+                CheckTarget::Witness { t: Some(t), .. } if !a.playback_span().is_some_and(|[lo, hi]| (lo..=hi).contains(t)) => CheckTarget::default(),
+                target => target.clone(),
+            },
+            source: CheckSource::Model,
+        })
+        .collect()
+}
+
+fn subsystem_of(a: &Assembly, name: &str, target: &CheckTarget) -> Option<String> {
+    let found = match target {
+        CheckTarget::Body if a.parts.iter().any(|p| p.body_name.is_some()) => a.find_body(name)?,
+        CheckTarget::Body | CheckTarget::PathOrName => a.find(name)?,
+        CheckTarget::Prefixes(prefixes) => a.find_prefixes(prefixes)?,
+        CheckTarget::Witness { .. } => return None,
+    };
+    let mut subs = found.ids.iter().filter_map(|id| a.part(id)).map(|p| &p.subsystem);
+    let first = subs.next()?;
+    subs.all(|s| s == first).then(|| first.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assembly::test_robot;
+    use crate::runs::wait;
+    use ink_agent::checks::{CheckResult, parse_ink_check_output};
+
+    fn result(id: &str, status: CheckOutcome, part: Option<&str>) -> CheckResult {
+        CheckResult { id: id.into(), name: format!("check {id}"), status, detail: format!("detail {id}"), part: part.map(Into::into), target: CheckTarget::PathOrName }
+    }
+
+    fn run(results: Vec<CheckResult>) -> InkCheckRun {
+        InkCheckRun { results, ..Default::default() }
+    }
+
+    #[test]
+    fn outcomes_map_and_parts_find_their_subsystem() {
+        let a = test_robot();
+        let checks = results(
+            &Ok(run(vec![
+                result("mass:arm", CheckOutcome::Pass, Some("arm")),
+                result("warning:0", CheckOutcome::Warn, Some("roller-1")),
+                result("mass:root", CheckOutcome::Fail, Some("root")),
+                result("stopped", CheckOutcome::Warn, None),
+                result("w", CheckOutcome::Warn, Some("root/elevator/carriage")),
+            ])),
+            &a,
+        );
+        let got: Vec<(CheckStatus, Option<&str>, Option<&str>)> = checks.iter().map(|c| (c.status, c.subsystem.as_deref(), c.part.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (CheckStatus::Pass, Some("arm"), Some("arm")),
+                (CheckStatus::Warn, Some("intake"), Some("roller-1")),
+                (CheckStatus::Fail, None, Some("root")),
+                (CheckStatus::Warn, None, None),
+                (CheckStatus::Warn, Some("elevator"), Some("root/elevator/carriage")),
+            ],
+            "the whole machine's parts span every subsystem: none"
+        );
+        assert!(checks.iter().all(|c| c.source == CheckSource::Model));
+        assert_eq!(checks[0].detail, "detail mass:arm");
+    }
+
+    #[test]
+    fn a_model_with_nothing_to_say_has_no_checks() {
+        let clean = parse_ink_check_output(r#"{"ok": true, "warnings": []}"#, "ink: plugin /opt/test/bench left out", true);
+        assert_eq!(clean.results.len(), 1, "ink-agent says one pass");
+        assert!(results(&Ok(clean), &test_robot()).is_empty());
+        let rejected = parse_ink_check_output(r#"{"ok": false, "error": {"message": "unknown form"}}"#, "", false);
+        let checks = results(&Ok(rejected), &test_robot());
+        assert_eq!(checks.iter().map(|c| (c.status, c.detail.as_str())).collect::<Vec<_>>(), [(CheckStatus::Fail, "unknown form")]);
+        let failed = results(&Err("ink check timed out after 120s for /opt/test/plate.ink".into()), &test_robot());
+        assert_eq!((failed[0].status, failed[0].detail.as_str()), (CheckStatus::Warn, "Ink ran out of time while checking the model. Try again."));
+    }
+
+    #[test]
+    fn no_ink_no_checks() {
+        let mut c = ModelChecks::new(None);
+        assert!(!c.enabled() && !c.start("a.ink".into()));
+        assert!(c.poll().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_runner_runs_the_cli_with_the_catalogs_imports() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ink-app-core-check-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::create_dir_all(dir.join("assemblies")).unwrap();
+        let model = dir.join("assemblies/m.ink");
+        std::fs::write(&model, "").unwrap();
+        let ink = dir.join("ink");
+        // Write via child so parallel test forks cannot inherit an open write fd (ETXTBSY).
+        let mut sh = std::process::Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&ink).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let script = r#"#!/bin/sh
+first=${INK_PATH%%:*}
+printf '{"ok": true, "imports": [{"file": "%s/parts/arm.ink"}], "warnings": ["body %sarm%s has an issue in %s/parts/arm.ink"]}\n' "$first" "'" "'" "$first"
+printf 'imports from %s' "$first" >&2
+"#;
+        sh.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
+        let mut c = ModelChecks::new(Some(ink));
+        c.start(model.clone());
+        let done = wait(&mut c).expect("ran");
+        let checks = results(&done.result, &test_robot());
+        assert_eq!(checks.iter().map(|c| (c.status, c.part.as_deref(), c.subsystem.as_deref())).collect::<Vec<_>>(), [(CheckStatus::Warn, Some("arm"), Some("arm"))]);
+        let root = dir.canonicalize().unwrap();
+        assert!(done.result.unwrap().raw_output.ends_with(&format!("imports from {}", root.display())));
+        assert_eq!(checks[0].detail, "body 'arm' has an issue in arm.ink");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

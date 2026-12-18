@@ -1,0 +1,274 @@
+// The byte layouts the passes share with the shaders (lit/common.wgsl, lit/mod.rs, frame.rs): the
+// frame's per-pixel buffers, the formulas' scratch and indirect arguments, and the uniforms
+// `cam`, `lay`, `lit` and `round`, packed here and nowhere else.
+
+import type { SceneManifest } from './bundle';
+import { F_MAX_GROUPS } from './shaders';
+import type { V3 } from './nav';
+import type { Frame } from './renderer/types';
+
+// `lit.flags` (lit/common.wgsl).
+export const LOOKS_FLAG = 1;
+export const SHADOW_FLAG = 2;
+export const GROUND_FLAG = 4;
+export const QUICK_FLAG = 256;
+export const CLEAR_FLAG = 512;
+export const AO_FLAG = 1 << 17;
+
+/** A pixel's `gbuf` and `veil` entries (`readHit`). */
+export const GBUF_BYTES = 32;
+export const VEIL_BYTES = 32;
+export const LEFT_BYTES = 4 * 80;
+/** The word of `left` that counts unfinished pixels (common.wgsl), and the painted ones (`PAINTED`). */
+export const LEFT_UNFINISHED = 13;
+export const LEFT_PAINTED = 15;
+
+// fctl (16 words) and a binned march's groups' counts, runs and cursors (frame.rs `FORMULA_CTL_BYTES`).
+export const FORMULA_CTL_WORDS = 16 + 3 * F_MAX_GROUPS;
+export const FORMULA_CTL_BYTES = 4 * FORMULA_CTL_WORDS;
+/** The word of `fatom` with the rounds a band used, its top bit an overflow (`F_USED`). */
+export const FORMULA_USED = 10;
+// (frame.rs `FORMULA_ARGS_BYTES`, then each group's normals: lit/formula_walk.wgsl `F_NORM_ARGS`.)
+export const FORMULA_ARGS_BYTES = 4 * (28 + 8 * F_MAX_GROUPS);
+const FORMULA_JOB_WORDS = 9;
+const FORMULA_BOX_WORDS = 8;
+const FORMULA_RES_WORDS = 4;
+export const FORMULA_ROUNDS = 8;
+
+export const F_WALK_ARGS = 0;
+export const F_MARCH_ARGS = 16;
+export const F_SETTLE_ARGS = 48;
+/** The clear walls' tiles over a band's rows (lit/plan_sheets.wgsl; frame.rs `F_SHEETS_ARGS`). */
+export const F_SHEETS_ARGS = 64;
+/** The painted pixels the shade left to `shade_paint` (lit/plan_sheets.wgsl `plan_paint`; frame.rs `F_PAINT_ARGS`). */
+export const F_PAINT_ARGS = 80;
+/** A binned march's (frame.rs `F_BIN_ARGS`, `F_GROUP_ARGS`): a thread a box, then group g's march at F_GROUP_ARGS + 16 g. */
+export const F_BIN_ARGS = 96;
+export const F_GROUP_ARGS = 112;
+/** Group g's normals at F_NORM_ARGS + 16 g: a thread a waiting slot, none where its group kept no box (lit/formula_walk.wgsl `F_NORM_ARGS`). */
+export const F_NORM_ARGS = 4 * (28 + 4 * F_MAX_GROUPS);
+
+/**
+ * A moving picture's switches in `round.spare.x` (lit/common.wgsl; bit 0 is the formula walk's
+ * parity): its eye's formula crossings closed to 2 µm (cross_sampling.wgsl `cross_fast`), and its
+ * clear walls in one layer (lit/sheets.wgsl `one_layer`).
+ */
+export const ROUND_FAST_CROSS = 0x40000000;
+export const ROUND_ONE_LAYER = 0x80000000;
+
+/** The most bytes one binding of `device` may hold. */
+export function bindLimit(device: GPUDevice): number {
+  return Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+}
+
+/** `cam` (80 bytes): the eye, its right, up and (jittered) forward, the lens, and the pixels drawn. */
+export function packCam(eye: V3, r: V3, u: V3, f: V3, lensScale: number, aspect: number, w: number, h: number): ArrayBuffer {
+  const buf = new ArrayBuffer(80);
+  const camF = new Float32Array(buf);
+  const camU = new Uint32Array(buf);
+  camF.set([eye[0], eye[1], eye[2], 0], 0);
+  camF.set([r[0], r[1], r[2], 0], 4);
+  camF.set([u[0], u[1], u[2], 0], 8);
+  camF.set([f[0], f[1], f[2], 0], 12);
+  camF[16] = lensScale;
+  camF[17] = aspect;
+  camU[18] = w;
+  camU[19] = h;
+  return buf;
+}
+
+/** `round` (48 bytes): the rows `[y0, y0 + rows)` a band draws, its switches (`ROUND_*`) and LOD radius. */
+export function packRound(y0: number, rows: number, frame?: Frame): ArrayBuffer {
+  const buf = new ArrayBuffer(48);
+  const roundU = new Uint32Array(buf);
+  roundU[0] = y0;
+  roundU[1] = rows;
+  roundU[2] = 0;
+  roundU[3] = 0xffffffff;
+  // Web rays have no work limit. The unused budget ladder carries the tile's
+  // origin (including its gutter) and the size of the full picture for shade.wgsl.
+  if (frame?.tile) roundU.set([frame.tile.ox, frame.tile.oy, frame.cw, frame.ch], 4);
+  roundU[8] = 0;
+  roundU[9] = 1;
+  roundU[10] = frame?.roundSpare ?? 0;
+  new Float32Array(buf)[11] = frame?.lodRad ?? 0;
+  return buf;
+}
+
+/** `lay` (48 bytes): where the scene's sections are in `geo` and the tables, and `sum` in `image`. */
+export function packLay(m: SceneManifest, irecAt: number, looksAt: number, sumAt: number, preset: number, geoSplit: number): ArrayBuffer {
+  const buf = new ArrayBuffer(48);
+  const layU = new Uint32Array(buf);
+  const layF = new Float32Array(buf);
+  layU[0] = m.meta_aidx;
+  layU[1] = m.meta_ops;
+  layU[2] = m.prg_len;
+  layF[3] = m.cell;
+  layU[4] = m.tree_at;
+  layU[5] = m.surf_at;
+  // (The shaders read the tables in 16-byte rows: each part starts on one.)
+  if ((irecAt | looksAt) & 3) throw new Error('the tables\' parts start on 16-byte rows');
+  layU[6] = irecAt;
+  layU[7] = looksAt;
+  layU[8] = 0; // sky table unused in //I: studio IBL mode
+  layU[9] = sumAt;
+  layU[10] = preset;
+  layU[11] = geoSplit;
+  return buf;
+}
+
+/** `lit` (96 bytes): the studio's light, the scene's floor and size, the frame's flags, roots and sample, and the slice plane. */
+export function packLit(l: {
+  sun: V3;
+  sunE: number;
+  sky: readonly number[];
+  exposure: number;
+  floorZ: number;
+  center: V3;
+  radius: number;
+  flags: number;
+  roots: readonly [number, number];
+  sample: number;
+  /** The slice plane's normal and the eye's height over it, or none. */
+  slice: { normal: V3; h: number } | null;
+}): ArrayBuffer {
+  const buf = new ArrayBuffer(96);
+  const litF = new Float32Array(buf);
+  const litU = new Uint32Array(buf);
+  litF.set([l.sun[0], l.sun[1], l.sun[2], l.sunE], 0);
+  litF.set([l.sky[0], l.sky[1], l.sky[2], l.floorZ], 4);
+  litF.set([l.center[0], l.center[1], l.center[2], l.radius * 2.4], 8);
+  litF[12] = l.exposure;
+  litF[13] = 2e-5 * l.radius;
+  litU[14] = l.flags;
+  litU[15] = 0;
+  litU[16] = l.roots[0];
+  litU[17] = l.roots[1];
+  litU[18] = l.sample;
+  litU[19] = 0;
+  const n = l.slice?.normal;
+  litF.set(n && Number.isFinite(l.slice!.h) ? [n[0], n[1], n[2], Math.max(-1e30, Math.min(1e30, l.slice!.h))] : [0, 0, 0, 0], 20);
+  return buf;
+}
+
+/**
+ * The formulas' scratch for `alloc` pixels within `maxBind`: `fmem`'s sections (words), its
+ * pixels' and boxes' room, and where a direct bin's group bytes go (`lut`: its groups and words).
+ */
+export function formulaScratch(alloc: number, maxBind: number, lut: { groups: number; words: { length: number } } | null) {
+  // Formula scratch: a packed job slot (36 B) + cur/next lists (8 B) = 44 B/px, plus
+  // parked list (min(cap, boxCap) * 4 B), shared box room (boxCap * 32 B) and a binned march's
+  // boxes by group (boxCap * 4 B). WebGPU never runs listed rounds or stage-1 proving marches,
+  // so carryCap = 0 and f_room() = 0, fitting 1920x1200 (2.3M px) in 1 band under Metal's
+  // 128 MiB cap with 821,000 boxes (~128 MiB; 900,000 where the cap is higher).
+  // Where the walk bins its boxes by group as it parks them (`FormulaPasses.directBin`): a run of fbin a
+  // group (each may hold every box), then its formulas' groups (lit/formula_walk.wgsl `f_group_lut`).
+  let cap = alloc;
+  // (A box a pixel up to 2.3M where the binding allows, as Vulkan's 1 GiB does: a view inside a part
+  // drawn from its formula, every pixel at its boxes, walks the whole picture in the first round.
+  // Past the binding, as few as `fewer` but not under three quarters of 900,000, else fewer pixels.)
+  const BASE_BOXES = 900_000;
+  let boxCap = Math.max(BASE_BOXES, Math.min(alloc, 2_304_000));
+  const binRuns = lut ? lut.groups : 1;
+  const lutWords = lut ? lut.words.length + 2 : 0;
+  const calcFmem = (c: number, bc: number) => {
+    const listWords = 2 * c + Math.min(c, bc);
+    const jobAt = 0;
+    const listAt = jobAt + c * FORMULA_JOB_WORDS;
+    const carryAt = listAt + listWords;
+    const boxAt = carryAt;
+    const binAt = boxAt + bc * FORMULA_BOX_WORDS;
+    const lutAt = binAt + binRuns * bc;
+    const totalWords = lutAt + lutWords;
+    return { jobAt, listAt, carryAt, boxAt, binAt, lutAt, bytes: totalWords * 4 };
+  };
+  let layout = calcFmem(cap, boxCap);
+  // Just past the cap: a little less room for boxes (each its box, its bins, a parked slot at most) before fewer
+  // pixels. (Binned as parked, 8 groups' runs at 1920x1200 under Metal's 128 MiB leave ~485,000: still one band.)
+  const fewer = Math.floor((maxBind - calcFmem(cap, 0).bytes) / 4 / (FORMULA_BOX_WORDS + binRuns + 1));
+  if (layout.bytes > maxBind && fewer >= (lut ? 262_144 : 0.75 * BASE_BOXES)) {
+    boxCap = Math.min(boxCap, fewer);
+    layout = calcFmem(cap, boxCap);
+  }
+  // Scale formula scratch down if a device reports a tighter binding cap than 128 MiB.
+  while (
+    (layout.bytes > maxBind || (FORMULA_CTL_WORDS + boxCap * FORMULA_RES_WORDS) * 4 > maxBind) &&
+    (cap > 4096 || boxCap > 4096)
+  ) {
+    cap = Math.max(4096, Math.floor(cap * 0.75));
+    boxCap = Math.max(4096, Math.floor(boxCap * 0.75));
+    layout = calcFmem(cap, boxCap);
+  }
+  return {
+    cap,
+    layout,
+    fatomBytes: (FORMULA_CTL_WORDS + boxCap * FORMULA_RES_WORDS) * 4,
+    /** `flay`: the scratch's room and sections. */
+    flay: new Uint32Array([cap, 0, boxCap, layout.jobAt, layout.listAt, layout.carryAt, layout.boxAt, layout.binAt]),
+  };
+}
+
+/**
+ * What a pixel's `gbuf` and `veil` entries (read back together) say was hit: the nearest instance
+ * and its distance, the solid's or the veil's nearer; null where the pixel is unfinished.
+ */
+export function readHit(raw: ArrayBuffer): { inst: number; t: number } | null {
+  return hitAt(new DataView(raw), 0, GBUF_BYTES);
+}
+
+/** `readHit` of the pixel whose `gbuf` entry is at byte `g` of `dv`, its `veil` entry at `v`. */
+function hitAt(dv: DataView, g: number, v: number): { inst: number; t: number } | null {
+  const flags = dv.getUint32(g + 24, true);
+  // Reject unfinished pixels (UNFINISHED = 4u in common.wgsl) so a pending closer
+  // formula box never yields a provisional/wrong hit.
+  if ((flags & 4) !== 0) return null;
+  let inst = dv.getInt32(g + 16, true);
+  let t = dv.getFloat32(g, true);
+  if ((flags & 1) !== 0) {
+    const veilT = dv.getFloat32(v + 12, true);
+    const veilInst = dv.getInt32(v + 28, true) & ~((1 << 30) | (1 << 29)); // UNSURE_HIT and VEIL_EXIT
+    if (veilInst >= 0 && (inst < 0 || veilT < t)) {
+      inst = veilInst;
+      t = veilT;
+    }
+  }
+  return { inst, t };
+}
+
+/**
+ * Rows of `w` pixels read back as each row's `gbuf` entries then its `veil` entries: per row, the
+ * runs of columns `[first, last]` that pick `instance` and the first and last known hits on any
+ * part. An unfinished pixel ends a run and marks the row incomplete.
+ */
+export function rowRuns(
+  raw: ArrayBuffer,
+  w: number,
+  rows: number,
+  instance: number,
+): Array<{ runs: Array<[number, number]>; scene: [number, number] | null; complete: boolean }> {
+  const dv = new DataView(raw);
+  const stride = w * (GBUF_BYTES + VEIL_BYTES);
+  const out: Array<{ runs: Array<[number, number]>; scene: [number, number] | null; complete: boolean }> = [];
+  for (let row = 0; row < rows; row++) {
+    const runs: Array<[number, number]> = [];
+    let scene: [number, number] | null = null;
+    let start = -1;
+    let complete = true;
+    for (let c = 0; c <= w; c++) {
+      const hit = c < w ? hitAt(dv, row * stride + c * GBUF_BYTES, row * stride + w * GBUF_BYTES + c * VEIL_BYTES) : null;
+      if (c < w && !hit) complete = false;
+      if (hit && hit.inst >= 0) {
+        if (scene) scene[1] = c;
+        else scene = [c, c];
+      }
+      if (hit?.inst === instance) {
+        if (start < 0) start = c;
+      } else if (start >= 0) {
+        runs.push([start, c - 1]);
+        start = -1;
+      }
+    }
+    out.push({ runs, scene, complete });
+  }
+  return out;
+}

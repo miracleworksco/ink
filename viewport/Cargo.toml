@@ -1,0 +1,155 @@
+[package]
+name = "ink-viewport"
+version = "0.3.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+autotests = false
+description = "Ink's 3D viewport: a ray-traced box-tree renderer of .ink models, embeddable in any wgpu host"
+
+[features]
+# The standalone window (src/bin/ink-viewport.rs). The library itself never
+# needs winit: a host app builds with `default-features = false`.
+default = ["standalone"]
+standalone = ["dep:winit", "dep:png"]
+
+[dependencies]
+# (counters: wgpu's own count of the device's memory, `Viewport::memory`.)
+wgpu = { version = "30", features = ["counters"] }
+pollster = "1"
+rayon = "1"
+# Bundles gzipped (bundle.rs `gzip`), as browsers inflate them.
+flate2 = "1"
+sha2 = "0.10"
+bytemuck = { version = "1", features = ["derive"] }
+# The kernel: what a formula means. The renderer has no evaluator of its
+# own: every value it works out on the CPU is the kernel's (compiled.rs
+# `value_of`).
+ink-core = { path = "../kernel/crates/ink-core" }
+# A .ink file opened directly (src/ink_open.rs): the kernel's loader, its
+# bounds and its looks, with the sim's packages (`gravity`, `study`, ...).
+ink = { package = "ink-ext", path = "../sim/ink-ext" }
+# A catalog part's record beside its file (ink_open/catalog.rs), the JSON
+# the kernel read: the kernel's own serde_json.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Only the engine wire contract test needs schemas for overlay summaries.
+schemars = { version = "1", optional = true }
+# The standalone window, and its snapshots.
+winit = { version = "0.30", optional = true }
+png = { version = "0.18", optional = true }
+
+# The driver's memory budget (memory.rs), through wgpu's Vulkan backend.
+[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))'.dependencies]
+ash = "0.38"
+
+# The same on Apple's GPUs, through wgpu's Metal backend (the objc2-metal it uses).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
+
+[dev-dependencies]
+# The shaders checked for Vulkan, Metal and DX12 on a machine with none of them.
+naga = { version = "30", features = ["wgsl-in", "msl-out", "hlsl-out", "spv-out"] }
+
+[[bin]]
+name = "ink-viewport"
+required-features = ["standalone"]
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "fitted"
+path = "tests/fitted.rs"
+
+[[test]]
+name = "interp"
+path = "tests/interp.rs"
+
+[[test]]
+name = "two_gpus"
+path = "tests/two_gpus.rs"
+
+[[test]]
+name = "viewport"
+path = "tests/viewport.rs"
+
+# Aligned with ../kernel/Cargo.toml so sccache and a shared CARGO_TARGET_DIR
+# reuse compiled crates without duplicate builds.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+overflow-checks = true
+
+[profile.test]
+opt-level = 0
+debug = "line-tables-only"
+codegen-units = 16
+incremental = true
+debug-assertions = false
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.test.package.ink-core]
+opt-level = 3
+
+[profile.test.package.ink-kernel]
+opt-level = 3
+
+[profile.test.package.ink-mma]
+opt-level = 3
+
+[profile.test.package.ink-fem]
+opt-level = 3
+
+[profile.test.package.ink-dynamics]
+opt-level = 3
+
+[profile.test.package.ink-effort]
+opt-level = 3
+
+[profile.test.package.ink-study]
+opt-level = 3
+
+[profile.test.package.ink-topology]
+opt-level = 3
+
+[profile.test.package.ink-lang]
+opt-level = 1
+
+[profile.test.package.ink-io]
+opt-level = 3
+
+[profile.test.package.ink-cli]
+opt-level = 0
+
+[profile.test.package.ink-claims]
+opt-level = 0
+
+[profile.test.package.ink-formula]
+opt-level = 0
+
+[profile.test.package.ink-ratings]
+opt-level = 0
+
+[profile.test.package.ink-carried]
+opt-level = 0
+
+[profile.test.package.ink-ext]
+opt-level = 0
+
+[profile.test.package.ink-sim]
+opt-level = 0
+
+# Its own workspace.
+[workspace]

@@ -1,0 +1,9 @@
+{
+  "HUB": {
+    "record": {"name": "Acme wheel hub for 3mm Shaft", "manufacturer": "Acme", "mpn": "1", "family": "hub", "mass-g": 3, "geometry": {"bore": 3}},
+    "members": {
+      "HUB-1": {},
+      "HUB-2": {"name": "Acme wheel hub for 4mm Shaft", "mpn": "2", "geometry": {"bore": 4}}
+    }
+  }
+}

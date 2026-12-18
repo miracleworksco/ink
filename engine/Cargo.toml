@@ -1,0 +1,103 @@
+# The live engine behind Ink's viewer, and an `ink` that carries it: a workspace of
+# its own on the kernel (../kernel), the simulation packages (../sim) and the
+# viewer (../viewport), as the simulation packages are one on the kernel.
+#
+#   crates/ink-engine    the engine daemon (`ink engine`): .ink loading, file watch,
+#                        checks, mass, an SSE/HTTP API and the live viewer's MCP server
+#   crates/ink-app-core  the app without its UI: the model, the rules, the 3D view's
+#                        backend, the agents and their viewer
+#   crates/ink-agent     the agents' side: ACP client, viewer MCP server, partner bots
+#   crates/ink-bin       `ink`: ink-ext's command line with `ink engine` built in
+#
+# cargo build --release --locked puts that `ink` at target/release/ink.
+[workspace]
+members = ["crates/ink-agent", "crates/ink-app-core", "crates/ink-bin", "crates/ink-engine"]
+resolver = "3"
+
+# What every crate here states: rust-version is the kernel's (../kernel/Cargo.toml),
+# the oldest toolchain these build and test with.
+[workspace.package]
+version = "0.3.2"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/miracleworksco/ink"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+overflow-checks = true
+
+[profile.dev.package.ink-core]
+opt-level = 2
+
+[profile.test]
+opt-level = 0
+debug = "line-tables-only"
+codegen-units = 16
+incremental = true
+debug-assertions = false
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.test.package.ink-core]
+opt-level = 3
+
+[profile.test.package.ink-kernel]
+opt-level = 3
+
+[profile.test.package.ink-mma]
+opt-level = 3
+
+[profile.test.package.ink-fem]
+opt-level = 3
+
+[profile.test.package.ink-dynamics]
+opt-level = 3
+
+[profile.test.package.ink-effort]
+opt-level = 3
+
+[profile.test.package.ink-study]
+opt-level = 3
+
+[profile.test.package.ink-topology]
+opt-level = 3
+
+[profile.test.package.ink-lang]
+opt-level = 1
+
+[profile.test.package.ink-io]
+opt-level = 3
+
+[profile.test.package.ink-cli]
+opt-level = 0
+
+[profile.test.package.ink-claims]
+opt-level = 0
+
+[profile.test.package.ink-formula]
+opt-level = 0
+
+[profile.test.package.ink-ratings]
+opt-level = 0
+
+[profile.test.package.ink-carried]
+opt-level = 0
+
+[profile.test.package.ink-ext]
+opt-level = 0
+
+[profile.test.package.ink-sim]
+opt-level = 0
+
+[profile.test.package.ink-viewport]
+opt-level = 0

@@ -1,0 +1,1704 @@
+//! Unit tests for the HTTP API, overlays, solve jobs, snapshots, project scoping, and diagnostics.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, State};
+use base64::Engine as _;
+use ink_agent::viewer_mcp::{BuildStatus, CameraRequest, SnapshotRequest, ViewerBuildingError, ViewerController};
+use ink_viewport::ink_open::BodyCache;
+use ink_viewport::{FocusTarget, SimOverlay, WitnessGeometry, WitnessOverlay, WitnessSeverity};
+use serde_json::json;
+
+use crate::dto::{EngineEvent, EvidenceState};
+use crate::engine::Engine;
+
+fn witness_overlay() -> SimOverlay {
+    SimOverlay {
+        id: "verify:clashes".into(),
+        title: "Clearance".into(),
+        visible: true,
+        scalar: None,
+        vectors: Vec::new(),
+        polylines: Vec::new(),
+        witnesses: vec![WitnessOverlay {
+            id: "clash-0".into(),
+            label: "a ↔ b (−0.500 mm)".into(),
+            detail: "Interference".into(),
+            severity: WitnessSeverity::Error,
+            geometry: WitnessGeometry::Segment { a_mm: [1.0, 2.0, 3.0], b_mm: [2.0, 2.0, 3.0] },
+            radius_mm: 2.0,
+            parts: vec!["a".into(), "b".into()],
+            camera_focus: Some(FocusTarget { target_mm: [1.5, 2.0, 3.0], radius_mm: 4.0, direction: None }),
+        }],
+    }
+}
+
+async fn command_reply(engine: &Engine, event: &serde_json::Value, mut result: serde_json::Value) -> axum::http::StatusCode {
+    result["request_id"] = event["request_id"].clone();
+    result["bundle_revision"] = event["bundle_revision"].clone();
+    crate::http::handle_command_reply(State(engine.clone()), result.to_string().into()).await.status()
+}
+
+async fn tab(engine: &Engine) -> axum::body::BodyDataStream {
+    use axum::response::IntoResponse;
+    let mut stream = crate::http::handle_events(State(engine.clone())).await.into_response().into_body().into_data_stream();
+    assert_eq!(next_event(&mut stream).await["type"], "state");
+    stream
+}
+
+async fn next_event(stream: &mut axum::body::BodyDataStream) -> serde_json::Value {
+    use futures::StreamExt;
+    let bytes = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap();
+    let data = std::str::from_utf8(&bytes).unwrap().lines().find_map(|line| line.strip_prefix("data:")).unwrap();
+    serde_json::from_str(data).unwrap()
+}
+
+#[tokio::test]
+async fn viewer_commands_fail_fast_only_when_no_tab_can_display_the_thread() {
+    use ink_agent::viewer_mcp::PlaybackAction::Play;
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file, None);
+    let camera = || engine.camera(CameraRequest { focus: Some("slider/carriage".into()), origin: Some("worker".into()), ..Default::default() });
+    let play = || engine.playback(Play, Some("worker".into()));
+    let limit = Duration::from_secs(1);
+    let message = "No open browser viewer tab is displaying this thread";
+    assert!(tokio::time::timeout(limit, camera()).await.unwrap().unwrap_err().to_string().contains(message));
+    assert!(tokio::time::timeout(limit, play()).await.unwrap().unwrap_err().to_string().contains(message));
+
+    let mut a = tab(&engine).await;
+    let mut b = tab(&engine).await;
+    let declined = json!({"kind":"declined"});
+    tokio::time::timeout(limit, async {
+        let mut call = camera();
+        assert!(futures::poll!(&mut call).is_pending());
+        let first = next_event(&mut a).await;
+        let second = next_event(&mut b).await;
+        assert_eq!(first["origin"], "worker");
+        assert_ne!(first["request_id"], second["request_id"]);
+        assert!(command_reply(&engine, &first, declined.clone()).await.is_success());
+        assert!(futures::poll!(&mut call).is_pending());
+        assert!(command_reply(&engine, &second, declined.clone()).await.is_success());
+        assert!(call.await.unwrap_err().to_string().contains(message));
+    })
+    .await
+    .unwrap();
+
+    // A hidden tab declines, retries and reconnects while the visible tab is still drawing.
+    let mut call = play();
+    assert!(futures::poll!(&mut call).is_pending());
+    let hidden = next_event(&mut a).await;
+    assert!(command_reply(&engine, &hidden, declined.clone()).await.is_success());
+    drop(a);
+    let mut reconnected = tab(&engine).await;
+    assert_eq!(command_reply(&engine, &hidden, declined.clone()).await, axum::http::StatusCode::CONFLICT);
+    let visible = next_event(&mut b).await;
+    let mut stale = visible.clone();
+    stale["bundle_revision"] = json!(visible["bundle_revision"].as_u64().unwrap() + 1);
+    assert_eq!(command_reply(&engine, &stale, declined.clone()).await, axum::http::StatusCode::CONFLICT);
+    assert!(futures::poll!(&mut call).is_pending());
+    assert!(command_reply(&engine, &visible, json!({"kind":"playback","playing":true,"t":0.5})).await.is_success());
+    assert_eq!(call.await.unwrap(), Some(0.5));
+
+    let mut old = camera();
+    assert!(futures::poll!(&mut old).is_pending());
+    let superseded = next_event(&mut reconnected).await;
+    let mut replacement = engine.camera(CameraRequest { focus: Some("slider".into()), origin: Some("worker".into()), ..Default::default() });
+    assert!(futures::poll!(&mut replacement).is_pending());
+    assert!(old.await.unwrap_err().to_string().contains("superseded"));
+    assert_eq!(command_reply(&engine, &superseded, declined.clone()).await, axum::http::StatusCode::CONFLICT);
+    let current = next_event(&mut reconnected).await;
+    let delayed = next_event(&mut b).await;
+    assert_eq!(delayed["focus"], "slider", "the superseded move must never reach a slow tab");
+    assert!(command_reply(&engine, &delayed, declined).await.is_success());
+    assert!(futures::poll!(&mut replacement).is_pending());
+    let pose = json!({"eye":[0,-50,0],"target":[0,0,0]});
+    assert!(command_reply(&engine, &current, json!({"kind":"camera","camera":pose})).await.is_success());
+    assert_eq!(replacement.await.unwrap().unwrap().eye, [0.0, -50.0, 0.0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn viewer_declines_use_the_original_audience_and_keep_the_playhead_fallback() {
+    use ink_agent::viewer_mcp::PlaybackAction::Play;
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file, None);
+    let pick = json!({"part":"slider/carriage", "point":[-32,0,4], "normal":[0,0,1]});
+    assert!(crate::http::handle_select(State(engine.clone()), pick.to_string().into()).await.status().is_success());
+    let offline = engine.live_state(None).await.unwrap();
+    assert!(offline.selection.as_ref().unwrap().point.is_some());
+    let mut a = tab(&engine).await;
+    let mut b = tab(&engine).await;
+    let mut call = engine.playback(Play, Some("worker".into()));
+    assert!(futures::poll!(&mut call).is_pending());
+    let first = next_event(&mut a).await;
+    let second = next_event(&mut b).await;
+    drop(b);
+    let declined = json!({"kind":"declined"});
+    assert!(command_reply(&engine, &first, declined.clone()).await.is_success());
+    assert!(futures::poll!(&mut call).is_pending(), "disconnect is not a decline");
+    let new_tab = tab(&engine).await;
+    let another_tab = tab(&engine).await;
+    assert!(command_reply(&engine, &second, declined.clone()).await.is_success());
+    assert!(call.await.unwrap_err().to_string().contains("No open browser viewer tab"));
+    drop((new_tab, another_tab));
+    let mut read = engine.live_state(Some("worker".into()));
+    assert!(futures::poll!(&mut read).is_pending());
+    let request = next_event(&mut a).await;
+    assert_eq!(request["type"], "playhead_request");
+    assert!(command_reply(&engine, &request, declined).await.is_success());
+    assert_eq!(futures::poll!(&mut read).map(|result| result.unwrap()), std::task::Poll::Ready(offline));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn viewer_unsupported_options_fail_before_changing_the_view() {
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file, None);
+    let before = state_json(&engine).await;
+    let mut events = engine.events.subscribe();
+    for (key, value) in [("forces", json!(true)), ("forces", json!(false)), ("force_study", json!("loads"))] {
+        let args = json!({(key): value, "ghost":true, "t":0.75, "overlay_path":"missing.inkv"});
+        let error = engine.inspect(serde_json::from_value(args).unwrap()).await.unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+    let req = SnapshotRequest { markup_id: Some(0), target: Some("missing".into()), ..Default::default() };
+    assert!(engine.snapshot(req).await.unwrap_err().to_string().contains("markup_id"));
+    assert_eq!(before, state_json(&engine).await);
+    assert!(events.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn camera_reply_never_substitutes_a_previous_pose() {
+    let (engine, dir, file) = moving_slider();
+    let focus = CameraRequest { focus: Some("slider/carriage".into()), ..Default::default() };
+    assert!(engine.camera(focus.clone()).await.unwrap_err().to_string().contains("no model"));
+    engine.open_sync(file, None);
+    assert!(engine.camera(focus.clone()).await.unwrap_err().to_string().contains("connected"));
+    let mut events = engine.events.subscribe();
+    let requested = ink_agent::viewer_mcp::CameraPose { eye: [0.0, -50.0, 0.0], target: [0.0; 3], up: [0.0, 0.0, 1.0], projection: Default::default(), fov_deg: None };
+    let mut observed = requested.clone();
+    observed.eye[1] = -51.0;
+    let view = CameraRequest { view: Some(ink_agent::viewer_mcp::ViewPreset::Top), ..Default::default() };
+    let exact = CameraRequest { pose: Some(requested), ..Default::default() };
+    for (req, origin) in [(exact, Some("first")), (focus.clone(), Some("second")), (view, None)] {
+        let mut call = engine.camera(CameraRequest { origin: origin.map(String::from), ..req.clone() });
+        assert!(futures::poll!(&mut call).is_pending());
+        let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+        assert_eq!(event["type"], "camera_command");
+        assert_eq!(event["focus"], json!(req.focus));
+        assert_eq!(event.get("origin"), origin.map(|s| json!(s)).as_ref());
+        assert!(event["request_id"].is_string());
+        let answer = json!({"kind":"camera", "camera":observed, "focus":req.focus, "view":req.view});
+        assert!(command_reply(&engine, &event, answer.clone()).await.is_success());
+        assert_eq!(call.await.unwrap(), Some(observed.clone()));
+        assert_eq!(engine.state().await.unwrap().camera.as_ref(), Some(&observed));
+        assert_eq!(command_reply(&engine, &event, answer).await, axum::http::StatusCode::CONFLICT);
+        assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. })));
+    }
+    let mut interrupted = engine.camera(focus.clone());
+    assert!(futures::poll!(&mut interrupted).is_pending());
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert!(command_reply(&engine, &event, json!({"kind":"camera_interrupted"})).await.is_success());
+    assert!(interrupted.await.unwrap_err().to_string().contains("interrupted"));
+    let mut call = engine.camera(focus);
+    assert!(futures::poll!(&mut call).is_pending());
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert!(command_reply(&engine, &event, json!({"kind":"missing_focus"})).await.is_success());
+    assert!(call.await.unwrap_err().to_string().contains("no visible part"));
+    assert_eq!(engine.state().await.unwrap().camera.as_ref(), Some(&observed));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn live_playhead_reads_are_scoped_and_never_commit_a_seek_or_replace_a_command() {
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file.clone(), None);
+    let offline = engine.live_state(None).await.unwrap();
+    assert_eq!(offline.playing, None);
+    assert!(offline.notes.iter().any(|note| note.contains("last committed")));
+    let mut events = engine.events.subscribe();
+    let mut play = engine.playback(ink_agent::viewer_mcp::PlaybackAction::Play, None);
+    assert!(futures::poll!(&mut play).is_pending());
+    let command = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    let mut read = engine.live_state(Some("thread-b".into()));
+    assert!(futures::poll!(&mut read).is_pending());
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(event["type"], "playhead_request");
+    assert_eq!(event["origin"], "thread-b");
+    let sample = json!({"kind":"playback","playing":true,"t":0.75});
+    assert!(command_reply(&engine, &event, sample.clone()).await.is_success());
+    let state = read.await.unwrap();
+    assert_eq!((state.playing, state.t), (Some(true), 0.75));
+    assert_eq!(engine.state().await.unwrap().t, offline.t);
+    assert!(futures::poll!(&mut play).is_pending());
+    assert!(command_reply(&engine, &command, sample.clone()).await.is_success());
+    assert_eq!(play.await.unwrap(), Some(0.75));
+
+    let mut read = engine.live_state(None);
+    assert!(futures::poll!(&mut read).is_pending());
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    engine.open_sync(file, None);
+    assert_eq!(command_reply(&engine, &event, sample).await, axum::http::StatusCode::CONFLICT);
+    assert_eq!(read.await.unwrap().playing, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn late_commands_cannot_confirm_a_replacement_or_a_new_scene() {
+    use ink_agent::viewer_mcp::PlaybackAction::{Pause, Play};
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file.clone(), None);
+    let mut events = engine.events.subscribe();
+    let mut first = engine.playback(Play, None);
+    assert!(futures::poll!(&mut first).is_pending());
+    let old = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    let mut second = engine.playback(Pause, None);
+    assert!(futures::poll!(&mut second).is_pending());
+    let latest = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert!(first.await.unwrap_err().to_string().contains("superseded"));
+    let reply = json!({"kind":"playback","playing":true,"t":0.5});
+    assert_eq!(command_reply(&engine, &old, reply.clone()).await, axum::http::StatusCode::CONFLICT);
+    assert!(futures::poll!(&mut second).is_pending());
+    engine.open_sync(file, None);
+    assert_eq!(command_reply(&engine, &latest, reply).await, axum::http::StatusCode::CONFLICT);
+    assert!(second.await.unwrap_err().to_string().contains("superseded"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn overlay_http_roundtrip_serves_inkv_and_focuses_witness() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let mut rx = engine.events.subscribe();
+
+    let ov = witness_overlay();
+    let bytes = ink_viewport::overlay::encode_inkv(&ov).unwrap();
+    let post_res = crate::http::handle_post_overlay(State(engine.clone()), axum::body::Bytes::from(bytes)).await;
+    assert_eq!(post_res.status(), axum::http::StatusCode::OK);
+    assert_eq!(engine.inner.lock().unwrap().snapshot_dto().overlays.len(), 1);
+
+    let get_res = crate::http::handle_get_overlay(State(engine.clone()), Path("verify:clashes".into()), axum::http::HeaderMap::new()).await;
+    assert_eq!(get_res.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(get_res.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..4], &ink_viewport::overlay::INKV_MAGIC);
+    let decoded = ink_viewport::overlay::decode_overlay(&body).unwrap();
+    assert_eq!(decoded, ov);
+
+    let focus_res = crate::http::handle_focus_witness(State(engine.clone()), Path(("verify:clashes".into(), "clash-0".into()))).await;
+    assert_eq!(focus_res.status(), axum::http::StatusCode::OK);
+    let mut saw_cam = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::CameraCommand { pose: Some(p), .. } = ev {
+            assert_eq!(p.target, [1.5, 2.0, 3.0]);
+            saw_cam = true;
+        }
+    }
+    assert!(saw_cam, "focusing a witness must broadcast a CameraCommand");
+
+    let del_res = crate::http::handle_delete_overlay(State(engine.clone()), Path("verify:clashes".into())).await;
+    assert_eq!(del_res.status(), axum::http::StatusCode::OK);
+    assert!(engine.inner.lock().unwrap().snapshot_dto().overlays.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn solve_overlay_validates_flow_field_and_colormap_options() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-solve-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+
+    let bad_field = crate::http::handle_solve_overlay(State(engine.clone()), axum::body::Bytes::from_static(br#"{"field":"vorticity"}"#)).await;
+    assert_eq!(bad_field.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    let bad_cmap = crate::http::handle_solve_overlay(State(engine.clone()), axum::body::Bytes::from_static(br#"{"field":"velocity","colormap":"rainbow"}"#)).await;
+    assert_eq!(bad_cmap.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    let no_file = crate::http::handle_solve_overlay(State(engine.clone()), axum::body::Bytes::from_static(br#"{"field":"pressure","colormap":"coolwarm"}"#)).await;
+    assert_eq!(no_file.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let file = dir.join("empty.ink");
+    std::fs::write(&file, "(import \"std\")\n(body b (shape (box 10 10 10)))\n").unwrap();
+    engine.open_sync(file, None);
+    let mut rx = engine.events.subscribe();
+    let accepted = crate::http::handle_solve_overlay(State(engine.clone()), axum::body::Bytes::from_static(br#"{"field":"velocity"}"#)).await;
+    assert_eq!(accepted.status(), axum::http::StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(accepted.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let job_id = json["jobId"].as_str().expect("jobId in 202 response").to_string();
+    assert_eq!(json["status"], "accepted");
+
+    let mut saw_progress = false;
+    let mut saw_failed = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !saw_failed {
+            match rx.recv().await.unwrap() {
+                EngineEvent::OverlayProgress { job_id: ref id, stage, .. } if id == &job_id => {
+                    assert_eq!(stage, "solving");
+                    saw_progress = true;
+                }
+                EngineEvent::OverlayFailed { job_id: ref id, cancelled, error } if id == &job_id => {
+                    assert!(!cancelled);
+                    assert!(!error.is_empty());
+                    saw_failed = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected overlay_progress and overlay_failed SSE events");
+    assert!(saw_progress, "expected overlay_progress event before failure");
+
+    // Cancelling a job that is registered emits overlay_failed with cancelled=true; cancelling an unknown job returns 404.
+    let fake_id = "cancel-test-job".to_string();
+    let flag = Arc::new(AtomicBool::new(false));
+    engine.inner.lock().unwrap().solve_jobs.insert(fake_id.clone(), flag.clone());
+    let cancel_ok = crate::http::handle_cancel_solve(State(engine.clone()), Path(fake_id.clone())).await;
+    assert_eq!(cancel_ok.status(), axum::http::StatusCode::OK);
+    assert!(flag.load(Ordering::Relaxed), "cancel must set the job's AtomicBool flag");
+    let cancel_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let EngineEvent::OverlayFailed { job_id, cancelled, .. } = rx.recv().await.unwrap()
+                && job_id == fake_id
+            {
+                break cancelled;
+            }
+        }
+    })
+    .await
+    .expect("expected overlay_failed cancel event");
+    assert!(cancel_ev, "cancel event must set cancelled=true");
+    let cancel_missing = crate::http::handle_cancel_solve(State(engine.clone()), Path("no-such-job".into())).await;
+    assert_eq!(cancel_missing.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn snapshot_fails_fast_with_zero_viewers_and_health_reports_unique_instance_id() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-zero-viewers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cube.ink");
+    std::fs::write(&file, "(import \"std\")\n(body cube (shape (box 10 10 10)))\n(assembly root (instance cube cube))\n").unwrap();
+
+    let engine_a = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let engine_b = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    assert_ne!(engine_a.inner.lock().unwrap().instance_id, engine_b.inner.lock().unwrap().instance_id, "every engine instance must have a unique instance_id");
+
+    let health_res = crate::http::handle_health(State(engine_a.clone())).await;
+    assert_eq!(health_res.status(), axum::http::StatusCode::OK);
+    let health_body = axum::body::to_bytes(health_res.into_body(), usize::MAX).await.unwrap();
+    let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["instanceId"], engine_a.inner.lock().unwrap().instance_id);
+
+    engine_a.open_sync(file, None);
+    // Verify /bundle exposes x-ink-bundle-revision for cross-origin readers.
+    let bundle_res = crate::http::handle_bundle(State(engine_a.clone()), "/bundle".parse().unwrap()).await;
+    assert_eq!(bundle_res.status(), axum::http::StatusCode::OK);
+    assert_eq!(bundle_res.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok()), Some("x-ink-bundle-revision"));
+
+    // With 0 SSE viewers attached, snapshot must fail immediately rather than waiting 30s.
+    let started = Instant::now();
+    let err = engine_a.snapshot(SnapshotRequest::default()).await.expect_err("snapshot with 0 viewers must fail");
+    assert!(started.elapsed() < Duration::from_secs(2), "zero-viewer snapshot must fail fast, took {:?}", started.elapsed());
+    assert!(err.to_string().contains("no browser viewer client"), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn project_models_are_scoped_to_project_and_examples_stay_separate() {
+    let root = std::env::temp_dir().join(format!("ink-engine-project-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let empty_dir = root.join("empty-project");
+    let bot_dir = root.join("frc-robot");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    let robot_file = bot_dir.join("robot.ink");
+    std::fs::write(&robot_file, "(import \"std\")\n(body chassis (shape (box 20 20 5)))\n(assembly root (instance chassis chassis))\n").unwrap();
+
+    let engine = Engine::with_cache(empty_dir.clone(), None, Arc::new(BodyCache::new()));
+    let empty_dto = engine.inner.lock().unwrap().snapshot_dto();
+    assert!(empty_dto.catalog.is_empty(), "empty project must have an empty model catalog");
+
+    let ex_res = crate::http::handle_examples(State(engine.clone())).await;
+    assert_eq!(ex_res.status(), axum::http::StatusCode::OK);
+    let ex_bytes = axum::body::to_bytes(ex_res.into_body(), usize::MAX).await.unwrap();
+    let ex_json: serde_json::Value = serde_json::from_slice(&ex_bytes).unwrap();
+    assert!(ex_json["examples"].is_array(), "GET /examples must return an examples array");
+    assert!(engine.inner.lock().unwrap().snapshot_dto().catalog.is_empty(), "querying examples must never pollute project catalog");
+
+    // Switch to a project with its own .ink file (autoOpen=false so test stays synchronous & deterministic).
+    let body = serde_json::json!({ "project": bot_dir.to_string_lossy(), "autoOpen": false }).to_string();
+    let switch_res = crate::http::handle_project(State(engine.clone()), axum::body::Bytes::from(body)).await;
+    assert_eq!(switch_res.status(), axum::http::StatusCode::OK);
+    let switched_dto = engine.inner.lock().unwrap().snapshot_dto();
+    assert_eq!(switched_dto.catalog.len(), 1);
+    assert_eq!(switched_dto.catalog[0].name, "robot");
+    assert_eq!(PathBuf::from(&switched_dto.catalog[0].path), robot_file);
+
+    // Open robot.ink, register a pending snapshot + solve job, then switch back to empty_dir ->
+    // stale model, cache, pending snapshots, and solve jobs must all clear cleanly.
+    engine.open_sync(robot_file.clone(), None);
+    assert!(engine.inner.lock().unwrap().file.is_some());
+    let (snap_tx, snap_rx) = tokio::sync::oneshot::channel();
+    let solve_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.pending_snapshots.insert("pending-1".into(), snap_tx);
+        g.solve_jobs.insert("solve-1".into(), solve_flag.clone());
+        assert_eq!(g.recent.len(), 1);
+    }
+
+    let back_body = serde_json::json!({ "project": empty_dir.to_string_lossy() }).to_string();
+    let back_res = crate::http::handle_project(State(engine.clone()), axum::body::Bytes::from(back_body)).await;
+    assert_eq!(back_res.status(), axum::http::StatusCode::OK);
+    assert!(snap_rx.await.is_err(), "switching project must cancel pending snapshots immediately");
+    assert!(solve_flag.load(Ordering::Relaxed), "switching project must cancel active solve jobs");
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.recent.len(), 0, "switching project must release cached recent scenes");
+        assert!(g.shown.is_none());
+    }
+    let back_dto = engine.inner.lock().unwrap().snapshot_dto();
+    assert!(back_dto.catalog.is_empty());
+    assert!(back_dto.file.is_none(), "switching to an empty project must clear the previous project's open model");
+    assert!(matches!(back_dto.build, BuildStatus::Empty));
+
+    // Invalid JSON and missing project directory return specific diagnostic error messages.
+    let bad_json = crate::http::handle_open(State(engine.clone()), axum::body::Bytes::from_static(b"{}")).await;
+    assert_eq!(bad_json.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bad_json_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(bad_json.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(bad_json_body["error"].as_str().is_some_and(|e| e.starts_with("invalid JSON:") && e.contains("file")), "{bad_json_body}");
+
+    let missing_dir = root.join("does-not-exist");
+    let bad_proj = crate::http::handle_project(State(engine.clone()), axum::body::Bytes::from(serde_json::json!({ "project": missing_dir.to_string_lossy() }).to_string())).await;
+    assert_eq!(bad_proj.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bad_proj_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(bad_proj.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(bad_proj_body["error"].as_str().is_some_and(|e| e.contains("does-not-exist")), "{bad_proj_body}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn state_json(engine: &Engine) -> serde_json::Value {
+    let res = crate::http::handle_state(State(engine.clone())).await;
+    serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_picked_part_follows_live_edits_but_its_old_surface_hit_does_not() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-pick-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("slider.ink");
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let edit = |x: i32, material: &str, name: &str| {
+        let model = format!(r#"(import "std") (body knob (shape (box 8 8 8)) (attr material "{material}")) (assembly slider (instance {name} knob (at (move {x} 0 0))))"#);
+        std::fs::write(&file, model).unwrap();
+        engine.open_sync(file.clone(), None);
+    };
+    edit(-32, "pla", "marker");
+    let before = state_json(&engine).await;
+    let pick = json!({"part":"slider/marker", "point":[-32, 0, 4], "normal":[0, 0, 1]});
+    assert!(crate::http::handle_select(State(engine.clone()), pick.to_string().into()).await.status().is_success());
+    engine.open_sync(file.clone(), None);
+    let initial = engine.inner.lock().unwrap().viewer_state().selection.unwrap();
+    assert_eq!(initial.point, Some([-32.0, 0.0, 4.0]));
+    assert_eq!(initial.normal, Some([0.0, 0.0, 1.0]));
+    assert_eq!(initial.material.as_deref(), Some("pla"));
+
+    edit(32, "brass", "marker");
+    // A delayed click is about the picture that was still on screen, even if
+    // the engine has since published another one with the same part path.
+    let select = async |body: serde_json::Value| crate::http::handle_select(State(engine.clone()), body.to_string().into()).await.status();
+    let mut delayed = pick.clone();
+    delayed["instanceId"] = before["instanceId"].clone();
+    delayed["bundleRevision"] = before["bundleRevision"].clone();
+    assert!(select(json!({"part":null})).await.is_success());
+    assert!(select(delayed.clone()).await.is_success());
+    let mut restarted = delayed.clone();
+    restarted["instanceId"] = json!("previous-engine");
+    restarted["bundleRevision"] = state_json(&engine).await["bundleRevision"].clone();
+    assert_eq!(select(restarted).await, axum::http::StatusCode::CONFLICT);
+    let selected = engine.inner.lock().unwrap().viewer_state().selection.unwrap();
+    assert_eq!(selected.part, "slider/marker");
+    assert_eq!((selected.point, selected.normal), (None, None));
+    assert_eq!(selected.material.as_deref(), Some("brass"));
+    assert_eq!(selected.density_kg_m3, Some(8530.0));
+    assert_eq!(state_json(&engine).await["selection"], json!(selected));
+    let mass = ink_app_core::state::PartMass { mass_g: 4.4, center_mm: None, rough: false };
+    engine.inner.lock().unwrap().part_masses.insert(selected.part, mass);
+    assert_eq!(state_json(&engine).await["selection"]["mass_g"], 4.4);
+
+    edit(32, "brass", "replacement");
+    assert!(engine.inner.lock().unwrap().viewer_state().selection.is_none());
+    assert!(state_json(&engine).await["selection"].is_null());
+    assert!(select(delayed.clone()).await.is_success());
+    assert!(state_json(&engine).await["selection"].is_null());
+
+    // After a click on the new picture, neither an older pick nor an older clear wins.
+    let revision = state_json(&engine).await["bundleRevision"].clone();
+    let current = json!({"part":"slider/replacement", "point":[32,0,4], "bundleRevision":revision});
+    assert!(select(current).await.is_success());
+    let clear = json!({"part":null, "bundleRevision":before["bundleRevision"]});
+    assert_eq!(select(clear).await, axum::http::StatusCode::CONFLICT);
+    assert_eq!(select(delayed.clone()).await, axum::http::StatusCode::CONFLICT);
+    assert_eq!(state_json(&engine).await["selection"]["point"], json!([32.0, 0.0, 4.0]));
+    assert!(select(json!({"part":null,"bundleRevision":revision})).await.is_success());
+    assert!(state_json(&engine).await["selection"].is_null());
+
+    // A different file can reuse the same path. A late click cannot select it.
+    let other = dir.join("other.ink");
+    std::fs::write(&other, std::fs::read_to_string(&file).unwrap().replace("replacement", "marker")).unwrap();
+    engine.open_sync(other, None);
+    assert_eq!(select(delayed.clone()).await, axum::http::StatusCode::CONFLICT);
+    delayed["bundleRevision"] = revision;
+    assert_eq!(select(delayed).await, axum::http::StatusCode::CONFLICT);
+    assert!(state_json(&engine).await["selection"].is_null());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn moving_slider() -> (Engine, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ink-engine-scrub-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("slide.ink");
+    let model = r#"(import "std") (t-span 0 1s)
+        (body knob (shape (box 8 8 8)) (attr material "brass"))
+        (assembly slider (instance carriage knob (at (move (- (* 64 (/ t 1s)) 32) 0 0))))"#;
+    std::fs::write(&file, model).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    (engine, dir, file)
+}
+
+#[tokio::test]
+async fn playback_dispatches_only_to_a_connected_motion_view_and_preserves_the_last_reported_time() {
+    use ink_agent::viewer_mcp::PlaybackAction::{Pause, Play, Restart};
+    let (engine, dir, file) = moving_slider();
+    assert!(engine.playback(Play, None).await.unwrap_err().to_string().contains("no model"));
+    engine.open_sync(file, None);
+    engine.inspect(serde_json::from_value(json!({"t":0.25})).unwrap()).await.unwrap();
+    let before = state_json(&engine).await;
+    let pick = json!({"part":"slider/carriage", "point":[-32,0,4], "normal":[0,0,1], "instanceId":before["instanceId"], "bundleRevision":before["bundleRevision"]});
+    assert!(crate::http::handle_select(State(engine.clone()), pick.to_string().into()).await.status().is_success());
+    assert!(engine.playback(Play, None).await.unwrap_err().to_string().contains("connected"));
+    let mut events = engine.events.subscribe();
+    let state = engine.state().await.unwrap();
+    assert_eq!(state.time_span, Some([0.0, 1.0]));
+    assert!(state.selection.unwrap().point.is_some());
+    for (action, verb) in [(Pause, "pause"), (Play, "play"), (Restart, "restart")] {
+        let origin = (action == Play).then(|| "thread-b".to_string());
+        let mut call = engine.playback(action, origin);
+        assert!(futures::poll!(&mut call).is_pending());
+        let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+        assert!(event["request_id"].is_string());
+        let mut expected = json!({"type":"playback_command", "action":verb, "bundle_revision":before["bundleRevision"]});
+        if action == Play {
+            expected["origin"] = json!("thread-b");
+        }
+        expected["request_id"] = event["request_id"].clone();
+        assert_eq!(event, expected);
+        let reply = json!({"kind":"playback", "playing":action != Pause, "t":0.5});
+        assert!(command_reply(&engine, &event, reply).await.is_success());
+        assert_eq!(call.await.unwrap(), Some(0.5));
+        let state = engine.state().await.unwrap();
+        assert_eq!(state.t, 0.25);
+        let selected = state.selection.unwrap();
+        assert_eq!(selected.part, "slider/carriage");
+        assert_eq!(selected.point.is_some(), action == Pause);
+        assert_eq!(selected.normal.is_some(), action == Pause);
+        if action == Play {
+            assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. })));
+        }
+    }
+    let still = dir.join("still.ink");
+    std::fs::write(&still, r#"(import "std") (body knob (shape (box 8 8 8)))"#).unwrap();
+    engine.open_sync(still, None);
+    assert_eq!(engine.state().await.unwrap().time_span, None);
+    assert!(engine.playback(Play, None).await.unwrap_err().to_string().contains("no motion"));
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, EngineEvent::PlaybackCommand { .. }));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pending_playback_cannot_be_redirected_to_another_motion_study() {
+    use ink_agent::viewer_mcp::PlaybackAction;
+    let (engine, dir, file) = moving_slider();
+    let other = dir.join("other.ink");
+    std::fs::copy(&file, &other).unwrap();
+    let mut events = engine.events.subscribe();
+    let (release, wait) = std::sync::mpsc::channel();
+    let loader = engine.start_open_with_hook(
+        file,
+        None,
+        Some(Box::new(move || {
+            let _ = wait.recv();
+        })),
+    );
+    let mut pending = engine.playback(PlaybackAction::Play, None);
+    assert!(futures::poll!(&mut pending).is_pending());
+    engine.open_sync(other, None);
+    release.send(()).unwrap();
+    loader.join().unwrap();
+    assert!(pending.await.unwrap_err().to_string().contains("model changed"));
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, EngineEvent::PlaybackCommand { .. }));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn motion_keeps_the_part_but_only_the_same_time_keeps_its_surface_hit() {
+    let (engine, dir, file) = moving_slider();
+    engine.open_sync(file, None);
+    let before = state_json(&engine).await;
+    assert_eq!(before["timeSpan"], json!([0.0, 1.0]));
+    let pick = json!({"part":"slider/carriage", "point":[-32,0,4], "normal":[0,0,1], "instanceId":before["instanceId"], "bundleRevision":before["bundleRevision"]});
+    assert!(crate::http::handle_select(State(engine.clone()), pick.to_string().into()).await.status().is_success());
+    let inspect = |args| engine.inspect(serde_json::from_value(args).unwrap());
+    let mut events = engine.events.subscribe();
+    let mut seek = ink_agent::viewer_mcp::InspectRequest { t: Some(0.0), ..Default::default() };
+    seek.origin = Some("thread-b".into());
+    let same = engine.inspect(seek).await.unwrap().selection.unwrap();
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(event, json!({"type":"playback_command","action":"seek","t":0.0,"bundle_revision":before["bundleRevision"],"origin":"thread-b"}));
+    assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. })));
+    let report = json!({"t":0,"origin":"thread-b"});
+    assert!(crate::http::handle_inspect(State(engine.clone()), report.to_string().into()).await.status().is_success());
+    assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. })));
+    assert!(events.try_recv().is_err());
+    assert_eq!((same.point, same.normal), (Some([-32.0, 0.0, 4.0]), Some([0.0, 0.0, 1.0])));
+    assert_eq!(inspect(json!({"ghost":true})).await.unwrap().selection.as_ref(), Some(&same));
+    assert!(inspect(json!({"t":1,"part_colors":{"slider/carriage":[2,0,0]}})).await.is_err());
+    assert_eq!(engine.state().await.unwrap().selection.as_ref(), Some(&same));
+
+    assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. }))); // ghost
+    assert!(events.try_recv().is_err(), "a rejected inspection must not seek");
+    let moved = inspect(json!({"t":1})).await.unwrap();
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(event, json!({"type":"playback_command","action":"seek","t":1.0,"bundle_revision":before["bundleRevision"]}));
+    assert_eq!(moved.t, 1.0);
+    let selected = moved.selection.unwrap();
+    assert_eq!(selected.part, "slider/carriage");
+    assert_eq!(selected.material.as_deref(), Some("brass"));
+    assert_eq!((selected.point, selected.normal), (None, None));
+    let EngineEvent::State { state } = events.try_recv().unwrap() else { panic!("missing state") };
+    assert_eq!(state.t, 1.0);
+    assert_eq!(state.selection.as_ref(), Some(&selected));
+    assert_eq!(state_json(&engine).await["selection"], json!(selected));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn mixed_inspect_commits_only_after_the_overlay_and_colors_are_valid() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-inspect-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("part.ink");
+    std::fs::write(&file, r#"(import "std") (body bar (shape (box 4 4 10))) (assembly root (instance bar bar))"#).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file, None);
+    let inspect = |req: serde_json::Value| crate::http::handle_inspect(State(engine.clone()), req.to_string().into());
+    let mut overlay = witness_overlay();
+    std::fs::write(dir.join("good.inkv"), ink_viewport::overlay::encode_inkv(&overlay).unwrap()).unwrap();
+    std::fs::write(dir.join("bad.inkv"), b"INKV").unwrap();
+    let initial = json!({
+        "overlay_path": "good.inkv", "focus_witness": "verify:clashes/clash-0", "part_colors": {"root/bar":[1,0,0]},
+        "ghost": true, "keep": ["root/bar"], "slice": {"origin":[0,0,0], "normal":[0,0,1]}
+    });
+    assert!(inspect(initial).await.status().is_success());
+    let before = state_json(&engine).await;
+    let mut events = engine.events.subscribe();
+    let mut mixed = json!({"t": 2.0, "clear_slice": true, "ghost": false, "keep": [], "clear_overlays": true});
+    for (path, clear) in [("missing.inkv", true), ("bad.inkv", false)] {
+        mixed["overlay_path"] = json!(path);
+        mixed["clear_colors"] = json!(clear);
+        mixed["part_colors"] = if clear { json!(null) } else { json!({"root/bar":[0,0,1]}) };
+        assert!(!inspect(mixed.clone()).await.status().is_success());
+        assert_eq!(state_json(&engine).await, before);
+        assert!(engine.inner.lock().unwrap().focused_witness.is_some());
+    }
+    overlay.id = "new".into();
+    std::fs::write(dir.join("good.inkv"), serde_json::to_vec(&overlay).unwrap()).unwrap();
+    mixed["overlay_path"] = json!("good.inkv");
+    mixed["part_colors"] = json!({"root/bar":[0,0,2]});
+    assert!(!inspect(mixed.clone()).await.status().is_success());
+    assert_eq!(state_json(&engine).await, before);
+    assert!(events.try_recv().is_err());
+
+    mixed["part_colors"] = json!({"root/bar":[0,0,1]});
+    mixed["focus_witness"] = json!("new/clash-0");
+    assert!(inspect(mixed).await.status().is_success());
+    let after = state_json(&engine).await;
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after["partColors"], json!({"root/bar":[0.0,0.0,1.0]}));
+    assert_eq!(after["keepParts"], json!([]));
+    assert_eq!(after["ghosting"], false);
+    assert_eq!(after["t"], 2.0);
+    assert!(after["slice"].is_null());
+    assert_eq!(after["overlays"].as_array().unwrap().len(), 1);
+    assert_eq!(after["overlays"][0]["id"], "new");
+    assert!(matches!(events.try_recv(), Ok(EngineEvent::CameraCommand { .. })));
+    assert!(matches!(events.try_recv(), Ok(EngineEvent::State { .. })));
+    assert!(events.try_recv().is_err());
+
+    // Replace the model inside the read, reusing the same part paths.
+    let other = dir.join("other.ink");
+    std::fs::copy(dir.join("part.ink"), &other).unwrap();
+    let snapshot = || serde_json::to_value(engine.inner.lock().unwrap().snapshot_dto()).unwrap();
+    let mut switched = None;
+    let stale = json!({"overlay_path":"good.inkv", "part_colors":{"root/bar":[0,1,0]}, "ghost":true, "keep":["root/bar"]});
+    let result = engine.inspect_with_read(serde_json::from_value(stale).unwrap(), true, |path| {
+        assert!(engine.inner.try_lock().is_ok(), "overlay I/O must not hold the state lock");
+        engine.open_sync(other, None);
+        switched = Some(snapshot());
+        std::fs::read(path)
+    });
+    assert!(result.unwrap_err().to_string().contains("model changed"));
+    assert_eq!(snapshot(), switched.unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn state_lists_own_and_imported_studies_and_flows_across_reopens() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-studies-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let top = dir.join("top.ink");
+    let mid = dir.join("mid.ink");
+    let lib = dir.join("lib.ink");
+    let bar = r#"(import "std") (body bar (shape (box 10 2 2)))"#;
+    let flow = "(flow feed (shape (shape-of bar)) (fluid oil) (inlet in (region (+ x 4.5)) (flow-rate 2000mm3/s)) (outlet out (region (- 4.5 x))) (res 0.25))";
+    let stress = "(study bend (shape (shape-of bar)) (elastic (E 1000MPa) (nu 0.3)) (fix wall (- x -4.5)) (load tip (force 0 0 -1N) (region (- 4.5 x))))";
+    let heat = "(study warm (shape (shape-of bar)) (heat (k 1W/m/K)) (temperature cold (- x -4.5) 25degC) (source tip (power 2W) (region (- 4.5 x))))";
+    let entry = r#"(import "mid.ink" as y) (body bar (shape (shape-of y.bar)))"#;
+    let middle = r#"(import "lib.ink" as x) (body bar (shape (shape-of x.bar)))"#;
+    std::fs::write(&top, entry).unwrap();
+    std::fs::write(&mid, middle).unwrap();
+    std::fs::write(&lib, bar).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(top.clone(), None);
+    assert_eq!(state_json(&engine).await["studies"], json!([]));
+
+    std::fs::write(&lib, format!("{bar} {flow}")).unwrap();
+    engine.open_sync(top.clone(), None);
+    let state = state_json(&engine).await;
+    assert_eq!(state["engineProtocol"], 1);
+    assert_eq!(state["studies"], json!([{"name": "y.x.feed", "kind": "flow"}]), "{state}");
+
+    std::fs::write(&lib, format!("{bar} {stress} {flow}")).unwrap();
+    std::fs::write(&mid, format!("{middle} {heat}")).unwrap();
+    engine.open_sync(top.clone(), None);
+    let imported = json!([
+        {"name": "y.x.bend", "kind": "stress"},
+        {"name": "y.x.feed", "kind": "flow"},
+        {"name": "y.warm", "kind": "thermal"}
+    ]);
+    assert_eq!(state_json(&engine).await["studies"], imported);
+    let kept = engine.inner.lock().unwrap().studies.clone();
+    engine.open_sync(lib, None);
+    engine.open_sync(top.clone(), None);
+    assert_eq!(state_json(&engine).await["studies"], imported);
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.reopened, 1);
+        assert!(Arc::ptr_eq(&kept, &g.studies));
+    }
+
+    std::fs::write(&top, format!("{entry} {flow} {heat}")).unwrap();
+    engine.open_sync(top.clone(), None);
+    let state = state_json(&engine).await;
+    let all = state["studies"].as_array().unwrap();
+    assert_eq!(all[0], json!({"name": "feed", "kind": "flow"}));
+    assert_eq!(all[1], json!({"name": "warm", "kind": "thermal"}));
+    assert_eq!(&all[2..], imported.as_array().unwrap());
+
+    let mut events = engine.events.subscribe();
+    std::fs::write(&top, "(broken").unwrap();
+    engine.open_sync(top, None);
+    let EngineEvent::State { state } = events.try_recv().unwrap() else { panic!("expected loading state") };
+    assert!(matches!(state.build, BuildStatus::Building) && state.studies.is_empty());
+    assert_eq!(state_json(&engine).await["studies"], json!([]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn state_lists_imported_flows_from_non_ink_and_uppercase_extensions() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-flow-ext-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let top = dir.join("top.ink");
+    let inc = dir.join("lib.inc");
+    let upper = dir.join("LIB2.INK");
+    let bar = r#"(import "std") (body bar (shape (box 10 2 2)))"#;
+    let flow =
+        |name: &str| format!("(flow {name} (shape (shape-of bar)) (fluid oil) (inlet in (region (+ x 4.5)) (flow-rate 2000mm3/s)) (outlet out (region (- 4.5 x))) (res 0.25))");
+    std::fs::write(&inc, format!("{bar} {}", flow("feed"))).unwrap();
+    std::fs::write(&upper, format!("{bar} {}", flow("return"))).unwrap();
+    std::fs::write(&top, r#"(import "lib.inc" as x) (import "LIB2.INK" as z) (body bar (shape (shape-of x.bar)))"#).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(top, None);
+    assert_eq!(
+        state_json(&engine).await["studies"],
+        json!([
+            {"name": "x.feed", "kind": "flow"},
+            {"name": "z.return", "kind": "flow"}
+        ])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn mock_analysis(engine: &Engine, fingerprint: Option<&str>) {
+    mock_report(
+        engine,
+        json!({
+            "ok": true, "warnings": [], "sources": fingerprint,
+            "assemblies": [{"name": "frame", "mass": {"met": true}}]
+        }),
+    );
+}
+
+fn mock_report(engine: &Engine, mut report: serde_json::Value) {
+    use ink_app_core::{model_checks::ModelChecks, model_mass::ModelMass};
+
+    let mut g = engine.inner.lock().unwrap();
+    report["targets"] = json!([{"target": g.assembly.parts[0].path, "mass": 42.0}]);
+    let output = report.to_string();
+    let checks = ink_agent::checks::parse_ink_check_output(&output, "", true);
+    let mass = ink_agent::mass::parse_ink_mass_output(&output, "", true).unwrap();
+    g.model_checks = ModelChecks::with_job("test-checks", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(checks.clone()))))));
+    g.model_mass = ModelMass::with_job("test-mass", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(mass.clone()))))));
+}
+
+fn settle_analysis(engine: &Engine, expected: EvidenceState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        engine.poll_background();
+        let g = engine.inner.lock().unwrap();
+        let mass = EvidenceState::from(&g.mass_status);
+        if g.checks_state != EvidenceState::Pending && mass != EvidenceState::Pending {
+            assert_eq!((g.checks_state, mass), (expected, expected));
+            return;
+        }
+        assert!(Instant::now() < deadline, "analysis never settled");
+        drop(g);
+        std::thread::yield_now();
+    }
+}
+
+#[tokio::test]
+async fn rigid_seeks_keep_the_measurement_and_move_its_center() {
+    let (engine, dir, file) = moving_slider();
+    std::fs::write(
+        &file,
+        r#"(import "std") (t-span 0 1s)
+        (body knob (shape (move (box 8 8 8) 6 0 0)) (attr material "brass") (attr color (vec (/ t 1s) 0 0)))
+        (assembly slider (instance carriage knob (at (move (- (* 64 (/ t 1s)) 32) 0 0)) (turn z (* 180deg/s t))))"#,
+    )
+    .unwrap();
+    engine.open_sync(file.clone(), None);
+    let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+    engine.report_inspection(serde_json::from_value(json!({"t":0.123})).unwrap()).unwrap();
+    mock_analysis(&engine, fingerprint.as_str());
+    engine.open_sync(file, None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let measured = {
+        let mut g = engine.inner.lock().unwrap();
+        assert_eq!(g.mass_status, ink_app_core::state::MassStatus::Done(Some(0.0)));
+        g.part_masses.get_mut("slider/carriage").unwrap().center_mm = Some([-26.0, 0.0, 0.0]);
+        g.part_masses.clone()
+    };
+    for (t, x, y) in [(1.0, 26.0, 0.0), (0.5, 0.0, 6.0), (2.0, 26.0, 0.0), (0.0, -26.0, 0.0)] {
+        let state = engine.report_inspection(serde_json::from_value(json!({"t":t})).unwrap()).unwrap();
+        let mass = state.mass.unwrap();
+        assert_eq!((mass.status.as_str(), mass.total_g), ("done", Some(42.0)));
+        let [cx, cy, cz] = mass.center_of_mass_mm.unwrap();
+        assert!((cx - x).abs() < 1e-5 && (cy - y).abs() < 1e-5 && cz == 0.0, "{mass:?}");
+        let dto = state_json(&engine).await;
+        assert_eq!(dto["massState"], "ready");
+        assert_eq!(dto["parts"][0]["massG"], 42.0);
+        assert_eq!(dto["mass"]["total_g"], 42.0);
+        assert_eq!(dto["mass"]["weighed_parts"], 1);
+        assert_eq!(dto["mass"], serde_json::to_value(engine.state().await.unwrap().mass).unwrap());
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.part_masses, measured);
+        assert_eq!(g.model_mass.finished(), 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn changing_shapes_refresh_the_display_without_giving_queries_stale_mass() {
+    use ink_agent::mass::{MassRun, TargetMass};
+    use ink_app_core::model_mass::ModelMass;
+
+    let (engine, dir, file) = moving_slider();
+    std::fs::write(
+        &file,
+        r#"(import "std") (t-span 0 1s)
+        (body knob (shape (box (+ 8 (/ t 1s)) 8 8)) (attr material "brass"))
+        (assembly slider (instance carriage knob (at (move (- (* 64 (/ t 1s)) 32) 0 0))))"#,
+    )
+    .unwrap();
+    engine.open_sync(file.clone(), None);
+    let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+    mock_analysis(&engine, fingerprint.as_str());
+    let sources = engine.inner.lock().unwrap().assembly.sources;
+    let weigh = move |asked: ink_app_core::model_mass::MassAsk| -> ink_app_core::runs::Running<MassRun> {
+        let center_mm = Some([64.0 * asked.time.unwrap() - 32.0, 0.0, 0.0]);
+        let target = TargetMass { target: "slider/carriage".into(), mass_g: Some(4.36736 * (1.0 + asked.time.unwrap() / 8.0)), center_mm, rough: false, unbounded: false };
+        Box::pin(std::future::ready(Ok(MassRun { targets: vec![target], sources })))
+    };
+    engine.inner.lock().unwrap().model_mass = ModelMass::with_job("test-mass", Some(Arc::new(weigh)));
+    engine.open_sync(file, None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let inspect = |t| engine.inspect(ink_agent::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() });
+    let loaded = inspect(0.0).await.unwrap().mass.unwrap();
+    assert_eq!(loaded.status, "done");
+    assert_eq!(loaded.center_of_mass_mm, Some([-32.0, 0.0, 0.0]));
+    let changed = inspect(1.0).await.unwrap().mass.unwrap();
+    assert_eq!((changed.status.as_str(), changed.center_of_mass_mm, changed.total_g), ("weighing", None, None));
+    let pending = state_json(&engine).await;
+    assert_eq!(pending["massState"], "ready");
+    assert_eq!(pending["parts"][0]["massG"], 4.36736);
+    assert_eq!(pending["mass"]["total_g"], 4.36736);
+    assert!(pending["mass"]["center_of_mass_mm"].is_null());
+    assert_eq!(pending["checksState"], "ready");
+    inspect(0.5).await.unwrap();
+    settle_analysis(&engine, EvidenceState::Ready);
+    let latest = engine.state().await.unwrap().mass.unwrap();
+    assert_eq!(latest.center_of_mass_mm, Some([0.0, 0.0, 0.0]));
+    assert_eq!(latest.total_g, Some(loaded.total_g.unwrap() * 1.0625));
+    assert_eq!(engine.inner.lock().unwrap().model_mass.finished(), 2);
+    // Past the motion's end the parts are weighed at its end, and the note says that time.
+    assert_eq!(inspect(2.0).await.unwrap().t, 2.0);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let late = engine.state().await.unwrap();
+    assert_eq!(late.mass.unwrap().center_of_mass_mm, Some([32.0, 0.0, 0.0]));
+    assert!(late.notes.iter().any(|n| n.starts_with("Masses and centre of mass are in grams and mm at t = 1 s,")), "{:?}", late.notes);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The engine weighs as the desktop does: a body weighed without a centre leaves the centre
+/// of mass unknown, and a product with a body the view does not draw has no whole mass.
+#[tokio::test]
+async fn the_engine_weighs_products_and_centre_of_mass_as_the_desktop_does() {
+    use ink_agent::mass::{MassRun, TargetMass};
+    use ink_app_core::{model_mass::ModelMass, state::AppState, state::MassStatus};
+
+    let dir = std::env::temp_dir().join(format!("ink-engine-weigh-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let motor = |spec: &str| {
+        format!(
+            "(import \"std\") (def spec (read-json \"{spec}.json\")) (body housing (shape (box 9 9 9)) (attr density 1g/cm3)) (body rotor (shape (box 5 5 5)) (attr density 1g/cm3))"
+        )
+    };
+    for spec in ["motor", "hidden"] {
+        std::fs::write(dir.join(format!("{spec}.json")), r#"{"mpn": "MOTOR"}"#).unwrap();
+    }
+    std::fs::write(dir.join("motor.ink"), format!("{} (assembly root (instance housing housing) (instance rotor rotor))", motor("motor"))).unwrap();
+    std::fs::write(dir.join("centre.ink"), "(import \"std\") (import \"motor.ink\" as m) (body block (shape (box 5 5 5)) (attr density 1g/cm3))\n(assembly root (instance housing m.housing) (instance rotor m.rotor) (instance block block))").unwrap();
+    std::fs::write(dir.join("hidden.ink"), format!("{} (body hidden (shape (max (box 4 4 4) (neg (box 20 20 20)))) (attr mass 7g))\n(assembly root (instance housing housing) (instance rotor rotor) (instance hidden hidden))", motor("hidden"))).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    // The rotor is weighed without a centre. In hidden.ink the motor has a body that is not drawn.
+    let not_drawn = "1 of 3 parts in focus are not drawn by the view, so their masses are not counted and mass.total_g is null and mass.weighed_g is the other 2 alone.";
+    let weighed = "Masses are in grams, integrated by ink mass from each body's density.";
+    for (design, total_g, undrawn, motor_g, note) in [("centre.ink", Some(4.0), &[][..], Some(3.0), weighed), ("hidden.ink", None, &["root/hidden"][..], None, not_drawn)] {
+        let file = dir.join(design);
+        engine.open_sync(file.clone(), None);
+        let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+        mock_analysis(&engine, fingerprint.as_str());
+        let sources = engine.inner.lock().unwrap().assembly.sources;
+        let weigh = move |_| -> ink_app_core::runs::Running<MassRun> {
+            let t = |target: &str, mass_g, center_mm| TargetMass { target: target.into(), mass_g: Some(mass_g), center_mm, rough: false, unbounded: false };
+            let targets = vec![t("root/housing", 2.0, Some([0.0; 3])), t("root/rotor", 1.0, None), t("root/block", 1.0, Some([100.0, 0.0, 0.0]))];
+            Box::pin(std::future::ready(Ok(MassRun { targets, sources })))
+        };
+        engine.inner.lock().unwrap().model_mass = ModelMass::with_job("test-mass", Some(Arc::new(weigh)));
+        engine.open_sync(file, None);
+        settle_analysis(&engine, EvidenceState::Ready);
+        let st = engine.state().await.unwrap();
+        let mass = st.mass.clone().unwrap();
+        let mut desktop = AppState::new((*engine.inner.lock().unwrap().assembly).clone());
+        desktop.set_masses(MassStatus::Done(None), engine.inner.lock().unwrap().part_masses.clone(), Default::default());
+        let sum = desktop.mass_summary();
+        assert_eq!((mass.parts, mass.weighed_parts, mass.total_g, mass.center_of_mass_mm), (sum.parts, sum.weighed, sum.total_g(), sum.center_mm), "{design}");
+        assert_eq!((mass.parts, mass.total_g, mass.center_of_mass_mm), (3, total_g, None), "{design}");
+        let products: Vec<_> = st.products.iter().map(|p| (p.parts.join(" "), p.undrawn.clone(), p.mass_g, desktop.mass_of(&p.parts))).collect();
+        assert_eq!(products, [("root/housing root/rotor".into(), undrawn.iter().map(|u| u.to_string()).collect(), motor_g, motor_g)], "{design}");
+        assert_eq!(st.notes.last().map(String::as_str), Some(note), "{design}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A focus weighs each product in it whole, as the desktop does: BOX-1's cover sits outside
+/// `internals` but is a body of the same product. The engine once counted 4 bodies and 10 g.
+#[tokio::test]
+async fn a_focus_weighs_each_product_in_it_whole() {
+    use ink_agent::mass::{MassRun, TargetMass};
+    use ink_app_core::model_mass::ModelMass;
+
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../viewport/tests/ink/products/BOX-1.ink");
+    let engine = Engine::with_cache(file.parent().unwrap().to_path_buf(), None, Arc::new(BodyCache::new()));
+    for (cover_g, weighed, total_g) in [(None, 4, None), (Some(2.5), 5, Some(12.5))] {
+        engine.open_sync(file.clone(), None);
+        let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
+        mock_analysis(&engine, fingerprint.as_str());
+        let (sources, paths) = {
+            let g = engine.inner.lock().unwrap();
+            (g.assembly.sources, g.assembly.parts.iter().map(|p| p.path.clone()).collect::<Vec<_>>())
+        };
+        let weigh = move |_| -> ink_app_core::runs::Running<MassRun> {
+            let mass = |p: &String| if p == "root/cover" { cover_g } else { Some(2.5) };
+            let targets = paths.iter().map(|p| TargetMass { target: p.clone(), mass_g: mass(p), center_mm: Some([0.0; 3]), rough: false, unbounded: false }).collect();
+            Box::pin(std::future::ready(Ok(MassRun { targets, sources })))
+        };
+        engine.inner.lock().unwrap().model_mass = ModelMass::with_job("test-mass", Some(Arc::new(weigh)));
+        engine.open_sync(file.clone(), None);
+        settle_analysis(&engine, EvidenceState::Ready);
+        engine.inner.lock().unwrap().focus = Some("internals".into());
+        let st = engine.state().await.unwrap();
+        let mass = st.mass.unwrap();
+        assert_eq!((mass.parts, mass.weighed_parts, mass.total_g), (5, weighed, total_g));
+        assert_eq!(st.products.iter().map(|p| (p.parts.len(), p.mass_g)).collect::<Vec<_>>(), [(5, total_g)]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checks_publish_the_kernel_failure_between_poses_and_discard_a_late_revision() {
+    use ink_app_core::model_checks::Requirements;
+
+    let (engine, dir, file) = moving_slider();
+    let model = r#"(import "std") (t-span 0 1s)
+        (body bead (shape (sphere 1)))
+        (def lift (max 0 (- 2 (* 10000 (abs (- (/ t 1s) 0.453125))))))
+        (assembly root (instance post bead) (instance tip bead (at (move (- 4 lift) 0 0))))
+        (require gap (clearance (shape-of root/post) (shape-of root/tip) 0.25) (accuracy 0.05))"#;
+    std::fs::write(&file, model).unwrap();
+    engine.open_sync(file.clone(), None);
+    let sources = state_json(&engine).await["sourceFingerprint"].clone();
+    let mut report = json!({"ok":true,"sources":sources,"warnings":["example warning"],"t_span":[0,1],"requirements":[
+        {"name":"gap","claim":"(clearance (shape-of root/post) (shape-of root/tip) 0.25)","kind":"pair","own":true},
+        {"name":"imported","claim":"(value y <= 4)","kind":"value","own":false},
+        {"name":"load","claim":"(within-ratings root)","own":true}
+    ]});
+    report["coverage_line"] = json!("not run: sourcing");
+    report["has_cases"] = json!(true);
+    mock_report(&engine, report.clone());
+    let detail = "root/post and root/tip at 0.453125 s, separation at most 0.198845 mm, accuracy 0.05 mm";
+    let claim = &report["requirements"][0]["claim"];
+    let alternative = dir.join("alternative.ink");
+    let answer = json!({"ok":true,"sources":sources,"case_sources":{(alternative.to_str().unwrap()):null},"requirements":[{"name":"gap","verdict":"no","detail":detail,"claim":claim,
+        "t":0.453125,"witness_on_inputs":true,"at_witness":[["root/post"],["root/tip"]]}]});
+    let ink = dir.join("ink");
+    let script = format!("#!/bin/sh\n[ \"$*\" = \"require --timeout=2 --name=gap -- {}\" ] || exit 1\necho '{answer}'\nexit 3\n", file.display());
+    assert!(std::process::Command::new("sh").args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#]).arg(&ink).arg(script).status().unwrap().success());
+    engine.inner.lock().unwrap().requirements = Requirements::new(Some(ink));
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let state = state_json(&engine).await;
+    assert_eq!(state["checks"][0]["detail"], "example warning");
+    assert_eq!(state["checksMeta"]["coverageLine"], report["coverage_line"]);
+    assert_eq!(state["checksMeta"]["hasCases"], true);
+    let failed = &state["checks"][1];
+    assert_eq!(failed["id"], "require:gap");
+    assert_eq!(failed["status"], "fail");
+    assert_eq!(failed["detail"], format!("{detail}\n{}", claim.as_str().unwrap()));
+    assert_eq!(failed["witnessPair"], json!(["root/post", "root/tip"]));
+    assert_eq!(failed["witnessT"], 0.453125);
+    assert_eq!(state["t"], 0.0, "a finding must not move the viewer or colour the current frame");
+    assert!(state["partColors"].as_object().unwrap().is_empty());
+    assert_eq!(state["checks"].as_array().unwrap().len(), 2);
+    let mut events = engine.events.subscribe();
+    engine.inspect(serde_json::from_value(json!({"t":failed["witnessT"]})).unwrap()).await.unwrap();
+    let seek = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(seek["action"], "seek");
+    assert_eq!(seek["t"], 0.453125);
+    assert_eq!(seek["bundle_revision"], state["bundleRevision"]);
+
+    // An unavailable second process leaves load diagnostics intact.
+    std::fs::rename(dir.join("ink"), dir.join("offline")).unwrap();
+    // An import candidate appeared in another case. Retire both answers,
+    // without rebuilding the open scene or waiting for its inputs to change.
+    std::fs::write(&alternative, "").unwrap();
+    engine.poll_background();
+    let edited = state_json(&engine).await;
+    assert_ne!(edited["caseRevision"], state["caseRevision"]);
+    assert_eq!(edited["bundleRevision"], state["bundleRevision"]);
+    assert!(edited["checks"].as_array().unwrap().iter().all(|row| row["witnessT"].is_null()));
+    settle_analysis(&engine, EvidenceState::Ready);
+    let incomplete = state_json(&engine).await;
+    assert_eq!(incomplete["checks"][0]["detail"], "example warning");
+    assert_eq!(incomplete["checks"][1]["status"], "warn");
+    assert_eq!(incomplete["checks"][1]["id"], "require:gap");
+    assert!(incomplete["checks"][1].get("witnessT").is_none());
+    std::fs::rename(dir.join("offline"), dir.join("ink")).unwrap();
+    std::fs::remove_file(&alternative).unwrap();
+
+    std::fs::write(&file, model.replace("(- 4 lift)", "(- 5 lift)")).unwrap();
+    engine.open_sync(file.clone(), None);
+    report["sources"] = state_json(&engine).await["sourceFingerprint"].clone();
+    assert_ne!(report["sources"], sources);
+    mock_report(&engine, report);
+    engine.open_sync(file, None);
+    let end = Instant::now() + Duration::from_secs(5);
+    while engine.inner.lock().unwrap().checks_state == EvidenceState::Pending {
+        engine.poll_background();
+        assert!(Instant::now() < end);
+    }
+    let edited = state_json(&engine).await;
+    assert_eq!(edited["checksState"], "failed");
+    assert!(edited["checks"].as_array().unwrap().iter().all(|c| c.get("witnessT").is_none() && c["status"] != "fail"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn state_keeps_declarations_separate_from_results_and_retires_check_scope() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-requirements-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("build-order.ink");
+    std::fs::write(&file, r#"(import "std") (body block (shape (box 10 4 4)))"#).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    let sources = state_json(&engine).await["sourceFingerprint"].clone();
+    let requirements = json!([
+        {"name":"block", "claim":"(disjoint path-1 (shape-of built (except (for q (build-left-out order 1) built/$q))))", "source":"build-order.ink:38", "own":true},
+        {"name":"short-screw", "claim":"(disjoint path-2 (shape-of built (except (for q (build-left-out order 2) built/$q))))", "source":"build-order.ink:38", "own":true},
+        {"name":"short-screw-into-block", "claim":"(disjoint path-2 (max (shape-of built/block) (neg (place (apply thread-band (attr-of built/short-screw thread)) (frame-of built/short-screw drive)))))", "source":"build-order.ink:40", "own":true},
+        {"name":"long-screw", "claim":"(disjoint path-3 (shape-of built (except (for q (build-left-out order 3) built/$q))))", "source":"build-order.ink:38", "own":true},
+        {"name":"long-screw-into-block", "claim":"(disjoint path-3 (max (shape-of built/block) (neg (place (apply thread-band (attr-of built/long-screw thread)) (frame-of built/long-screw drive)))))", "source":"build-order.ink:40", "own":true}
+    ]);
+    let mut report = json!({"ok":true, "warnings":[], "sources":sources, "requirements":requirements, "t_span":null});
+    mock_report(&engine, report.clone());
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let clean = state_json(&engine).await;
+    assert_eq!(clean["declaredRequirements"], requirements);
+    assert_eq!(clean["checks"], json!([]));
+    assert_eq!(clean["checksMeta"], json!({"stopped":false, "notChecked":[]}));
+
+    // An unverified repeat of the same check must retire previously verified metadata.
+    mock_analysis(&engine, None);
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Failed);
+    let failed = state_json(&engine).await;
+    assert_eq!(failed["declaredRequirements"], json!([]));
+    assert!(failed["checksMeta"].is_null());
+
+    report["requirements"][0] = json!({"name":"part.block", "claim":"(empty bead)", "own":false});
+    let partial_requirements = report["requirements"].clone();
+    report["stopped"] = json!(true);
+    report["not_checked"] = json!(["long-screw", "long-screw-into-block"]);
+    report["not_checked_note"] = json!("out of scope");
+    report["t_span"] = json!([0.0, 2.5]);
+    mock_report(&engine, report);
+    engine.open_sync(file.clone(), None);
+    settle_analysis(&engine, EvidenceState::Ready);
+    let partial = state_json(&engine).await;
+    assert_eq!(partial["declaredRequirements"], partial_requirements);
+    assert_eq!(partial["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        partial["checksMeta"],
+        json!({
+            "stopped":true, "notChecked":["long-screw", "long-screw-into-block"], "notCheckedNote":"out of scope", "tSpan":[0.0, 2.5]
+        })
+    );
+
+    let mut events = engine.events.subscribe();
+    std::fs::write(&file, r#"(import "std") (body block (shape (box 11 4 4)))"#).unwrap();
+    engine.open_sync(file, None);
+    let EngineEvent::State { state } = events.try_recv().unwrap() else { panic!("expected loading state") };
+    assert!(matches!(state.build, BuildStatus::Building));
+    assert!(state.declared_requirements.is_empty() && state.checks_meta.is_none());
+    let edited = state_json(&engine).await;
+    assert_ne!(edited["sourceFingerprint"], sources);
+    assert_eq!(edited["checksState"], "pending");
+    assert_eq!(edited["declaredRequirements"], json!([]));
+    assert!(edited["checksMeta"].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn edits_to_model_import_and_record_retire_evidence_and_cancel_delayed_solves() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-edit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let part = dir.join("peg.ink");
+    let record = dir.join("size.json");
+    let model = |x| format!(r#"(import "std") (import "peg.ink" as p) (assembly frame (instance peg p.peg (at (move {x} 0 0))))"#);
+    let peg = |w| format!(r#"(import "std") (def spec (read-json "size.json")) (body peg (shape (box {w} 4 (get spec "height"))))"#);
+    std::fs::write(&file, model(0)).unwrap();
+    std::fs::write(&part, peg(4)).unwrap();
+    std::fs::write(&record, r#"{"height":10}"#).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    for (path, edit) in [(&file, model(7)), (&part, peg(8)), (&record, r#"{"height":14}"#.into())] {
+        let before = state_json(&engine).await;
+        assert_eq!(before["target"], "frame", "{before}");
+        let sources = before["sourceFingerprint"].as_str().unwrap();
+        assert_eq!(sources.len(), 32);
+        mock_analysis(&engine, Some(sources));
+        engine.open_sync(file.clone(), None);
+        settle_analysis(&engine, EvidenceState::Ready);
+        let (_, current) = crate::http::start_solve(engine.clone(), "current", |_| Ok(vec![witness_overlay()])).unwrap();
+        current.await.unwrap();
+        assert!(engine.focus_witness("verify:clashes", "clash-0").is_some());
+        let ready = state_json(&engine).await;
+        assert_eq!(ready["checks"][0]["status"], "pass");
+        assert_eq!(ready["parts"][0]["massG"], 42.0);
+        assert_eq!(ready["checksState"], "ready");
+        assert_eq!(ready["massState"], "ready");
+
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut events = engine.events.subscribe();
+        let (id, task) = crate::http::start_solve(engine.clone(), "delayed", move |_| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(vec![witness_overlay()])
+        })
+        .unwrap();
+        started.await.unwrap();
+        let flag = engine.inner.lock().unwrap().solve_jobs[&id].clone();
+        std::fs::write(path, edit).unwrap();
+        engine.open_sync(file.clone(), None);
+        let after = state_json(&engine).await;
+        assert_ne!(after["sourceFingerprint"], sources);
+        assert_eq!(after["checksState"], "pending");
+        assert_eq!(after["massState"], "pending");
+        assert_eq!(after["checks"], serde_json::json!([]));
+        assert_eq!(after["overlays"], serde_json::json!([]));
+        assert!(after["parts"][0]["massG"].is_null());
+        {
+            let g = engine.inner.lock().unwrap();
+            assert!(matches!(g.viewer_state().build, BuildStatus::Ok { checks_passed: 0, checks_failed: 0 }));
+            assert_eq!(g.viewer_state().mass.unwrap().weighed_parts, 0);
+            assert!(g.focused_witness.is_none() && g.solve_jobs.is_empty());
+            assert!(flag.load(Ordering::Relaxed));
+        }
+        release.send(()).unwrap();
+        task.await.unwrap();
+        let mut cancelled = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::State { state } => {
+                    assert!(state.checks.is_empty() && state.overlays.is_empty());
+                    assert!(state.parts.iter().all(|part| part.mass_g.is_none()));
+                    if matches!(state.build, BuildStatus::Building) {
+                        assert!(state.source_fingerprint.is_none());
+                    }
+                }
+                EngineEvent::OverlayReady { .. } => panic!("stale solve was published"),
+                EngineEvent::OverlayFailed { job_id, cancelled: true, .. } if job_id == id => cancelled += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(cancelled, 1);
+        assert!(engine.inner.lock().unwrap().overlays.is_empty());
+        settle_analysis(&engine, EvidenceState::Failed);
+    }
+    // A CLI that never returns a fingerprint gets one retry, never an unverified pass.
+    mock_analysis(&engine, None);
+    engine.open_sync(file, None);
+    settle_analysis(&engine, EvidenceState::Failed);
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!((g.model_checks.finished(), g.model_mass.finished()), (2, 2));
+        assert!(g.part_masses.is_empty());
+        assert!(g.checks.iter().all(|c| c.status == ink_app_core::state::CheckStatus::Warn));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn solve_rejects_disk_edits_even_before_the_watcher_reloads() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-dirty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    std::fs::write(&file, r#"(import "std") (body peg (shape (box 4 4 10)))"#).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    let mut events = engine.events.subscribe();
+    let (_, task) = crate::http::start_solve(engine.clone(), "racing", |file| {
+        std::fs::write(file, r#"(import "std") (body peg (shape (box 4 4 100)))"#).unwrap();
+        Ok(vec![witness_overlay()])
+    })
+    .unwrap();
+    task.await.unwrap();
+    let (_, task) = crate::http::start_solve(engine.clone(), "already dirty", |_| panic!("must not solve the changed file")).unwrap();
+    task.await.unwrap();
+    let errors: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            EngineEvent::OverlayFailed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, ["model changed during solve", "model changed before solve"]);
+    assert!(engine.inner.lock().unwrap().overlays.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn posted_reports_are_guarded_across_projects_restarts_and_target_changes() {
+    let root = std::env::temp_dir().join(format!("ink-engine-reports-{}", uuid::Uuid::new_v4()));
+    let a = root.join("a");
+    let b = root.join("b");
+    for (dir, width) in [(&a, 10), (&b, 20)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("part.ink"), format!(r#"(import "std") (body bar (shape (box {width} 4 5))) (assembly root (instance bar bar))"#)).unwrap();
+    }
+    let engine = Engine::with_cache(a.clone(), None, Arc::new(BodyCache::new()));
+    let restarted = Engine::with_cache(a.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(a.join("part.ink"), None);
+    restarted.open_sync(a.join("part.ink"), None);
+    let first = state_json(&engine).await;
+    let other = state_json(&restarted).await;
+    assert_ne!(first["instanceId"], other["instanceId"]);
+    assert_eq!(first["sourceFingerprint"], other["sourceFingerprint"]);
+    assert_eq!(first["bundleRevision"], other["bundleRevision"]);
+    let switch = serde_json::json!({"project": b, "autoOpen": false});
+    let res = crate::http::handle_project(State(engine.clone()), switch.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    assert!(state_json(&engine).await["sourceFingerprint"].is_null());
+    engine.open_sync(b.join("part.ink"), None);
+    let second = state_json(&engine).await;
+    for (dir, state) in [(&a, &first), (&b, &second)] {
+        assert_eq!(state["file"], "part.ink");
+        assert_eq!(state["project"], dir.to_string_lossy().as_ref());
+        assert_eq!(state["fileAbs"], dir.join("part.ink").to_string_lossy().as_ref());
+        assert_eq!(state["target"], "root");
+        assert!(state["sourceFingerprint"].is_string());
+    }
+    assert_ne!(first["sourceFingerprint"], second["sourceFingerprint"]);
+    assert_ne!(first["bundleRevision"], second["bundleRevision"]);
+    let mut report = serde_json::to_value(witness_overlay()).unwrap();
+    for key in ["instanceId", "sourceFingerprint", "bundleRevision"] {
+        report[key] = second[key].clone();
+    }
+    for (key, stale) in
+        [("instanceId", other["instanceId"].clone()), ("sourceFingerprint", first["sourceFingerprint"].clone()), ("bundleRevision", first["bundleRevision"].clone())]
+    {
+        let mut bad = report.clone();
+        bad[key] = stale;
+        let res = crate::http::handle_post_overlay(State(engine.clone()), bad.to_string().into()).await;
+        assert_eq!(res.status(), axum::http::StatusCode::CONFLICT, "{key}");
+        assert!(engine.inner.lock().unwrap().overlays.is_empty());
+    }
+    let res = crate::http::handle_post_overlay(State(engine.clone()), report.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    assert_eq!(engine.inner.lock().unwrap().overlays.len(), 1);
+    engine.open_sync(b.join("part.ink"), Some("bar".into()));
+    let changed = state_json(&engine).await;
+    assert_eq!(changed["target"], "bar");
+    assert_eq!(changed["sourceFingerprint"], second["sourceFingerprint"]);
+    assert_eq!(changed["overlays"], serde_json::json!([]));
+    let res = crate::http::handle_post_overlay(State(engine.clone()), report.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
+    // A report guarded only by `sourceFingerprint` (no `target` or `bundleRevision`) is also
+    // rejected after the target switch, as is a report naming the previous `root` target.
+    let mut fp_only = serde_json::to_value(witness_overlay()).unwrap();
+    fp_only["sourceFingerprint"] = second["sourceFingerprint"].clone();
+    let res = crate::http::handle_post_overlay(State(engine.clone()), fp_only.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
+    let mut stale_target = fp_only.clone();
+    stale_target["target"] = second["target"].clone();
+    let res = crate::http::handle_post_overlay(State(engine.clone()), stale_target.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
+    assert!(engine.inner.lock().unwrap().overlays.is_empty());
+    let mut current_target = fp_only;
+    current_target["target"] = changed["target"].clone();
+    let res = crate::http::handle_post_overlay(State(engine.clone()), current_target.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    assert_eq!(engine.inner.lock().unwrap().overlays.len(), 1);
+    // An on-disk edit before the watcher reloads must reject a fingerprint-guarded report with 409.
+    std::fs::write(b.join("part.ink"), r#"(import "std") (body bar (shape (box 25 4 5))) (assembly root (instance bar bar))"#).unwrap();
+    let res = crate::http::handle_post_overlay(State(engine.clone()), current_target.to_string().into()).await;
+    assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_waits_for_in_flight_build_and_returns_building_status_on_budget_expiry() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-snap-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wait.ink");
+    std::fs::write(&file, "(import \"std\")\n(body a (shape (box 20 20 10)))\n(body b (shape (sphere 8)))\n(assembly root (instance a a) (instance b b (at (move 30 0 0))))\n")
+        .unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let mut rx = engine.events.subscribe();
+
+    // Hold the cold open in flight (Building broadcast, model not yet read) so snapshot arrives mid-build.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (b_enter, b_release) = (entered.clone(), release.clone());
+    let h = engine.start_open_with_hook(
+        file.clone(),
+        None,
+        Some(Box::new(move || {
+            b_enter.wait();
+            b_release.wait();
+        })),
+    );
+
+    tokio::task::spawn_blocking(move || entered.wait()).await.unwrap();
+    {
+        let g = engine.inner.lock().unwrap();
+        assert!(g.loading && matches!(g.build, BuildStatus::Building), "build must be in flight");
+        assert_eq!(g.bundle_revision, 0, "nothing is shown while building");
+    }
+
+    // 1) With a tiny build_wait_budget, snapshot returns structured ViewerBuildingError instead of a generic timeout.
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.build_wait_budget = Duration::from_millis(60);
+    }
+    let err = engine.snapshot(SnapshotRequest::default()).await.expect_err("should report still building");
+    let building = err.downcast_ref::<ViewerBuildingError>().expect("must return ViewerBuildingError");
+    assert_eq!(building.status, "building");
+    assert!(!building.refining);
+    assert!(building.elapsed_s >= 1);
+    assert!(building.hint.contains("building"), "unexpected hint: {}", building.hint);
+
+    // 2) With normal build_wait_budget, snapshot waits cleanly for the build to finish, then dispatches and completes.
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.build_wait_budget = Duration::from_secs(30);
+    }
+    let snap_engine = engine.clone();
+    let snap_task = tokio::spawn(async move { snap_engine.snapshot(SnapshotRequest { view: Some(ink_agent::viewer_mcp::ViewPreset::Iso), ..Default::default() }).await });
+
+    // Drain any state events and confirm SnapshotRequest has NOT fired yet while building.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, EngineEvent::SnapshotRequest { .. }), "must not fire SnapshotRequest while the build is in flight");
+    }
+
+    // Release the build and join the loader thread.
+    release.wait();
+    tokio::task::spawn_blocking(move || h.join().unwrap()).await.unwrap();
+    let settled_rev = engine.inner.lock().unwrap().bundle_revision;
+
+    // Now receive SnapshotRequest on the viewport event stream and reply with a valid PNG.
+    let req_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                EngineEvent::SnapshotRequest { request_id, min_bundle_revision, bundle_url, .. } => {
+                    assert_eq!(min_bundle_revision, Some(settled_rev));
+                    assert!(bundle_url.is_none());
+                    break request_id;
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("expected SnapshotRequest once build settled");
+
+    // A native-size PNG can exceed Axum's default 2 MiB once encoded.
+    // Exercise the same method route and body extractor as the live viewport.
+    let mut png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG".to_vec();
+    png_bytes.resize(2 * 1024 * 1024, 0);
+    let reply = serde_json::json!({
+        "requestId": req_id,
+        "pngBase64": base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        "width": 640,
+        "height": 480,
+    });
+    let request = axum::http::Request::post("/snapshot-reply").body(axum::body::Body::from(reply.to_string())).unwrap();
+    let resp = axum::handler::Handler::call(crate::snapshot_reply(), request, engine.clone()).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+    let snap = snap_task.await.unwrap().expect("snapshot should succeed once build finishes");
+    assert_eq!(snap.png, png_bytes);
+    assert_eq!((snap.width, snap.height), (640, 480));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn snapshot_target_and_isolation_serve_target_bundle_without_disturbing_main_scene() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-snap-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("multi.ink");
+    std::fs::write(
+        &file,
+        "(import \"std\")\n\
+         (body base (shape (box 40 40 10)))\n\
+         (body carriage (shape (box 20 20 10)))\n\
+         (body bracket (shape (box 12 8 6)))\n\
+         (assembly root (instance base base) (instance carriage carriage (at (move 0 0 20))))\n\
+         (assembly stowed (instance base base) (instance carriage carriage (at (move 0 0 11))) (instance bracket bracket (at (move 15 0 11))))\n",
+    )
+    .unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let mut rx = engine.events.subscribe();
+    engine.open_sync(file.clone(), None);
+    let main_rev = engine.inner.lock().unwrap().bundle_revision;
+    assert_eq!(engine.inner.lock().unwrap().assembly.parts.len(), 2, "root has 2 parts");
+
+    // Request snapshot of `stowed` with `only` and `hide` while main scene stays on `root`.
+    let snap_engine = engine.clone();
+    let snap_task = tokio::spawn(async move {
+        snap_engine
+            .snapshot(SnapshotRequest {
+                target: Some("stowed".into()),
+                only: Some(vec!["carriage".into(), "bracket".into()]),
+                hide: Some(vec!["base".into()]),
+                view: Some(ink_agent::viewer_mcp::ViewPreset::Front),
+                ..Default::default()
+            })
+            .await
+    });
+
+    let (req_id, bundle_url) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                EngineEvent::SnapshotRequest { request_id, target, only, hide, bundle_url, min_bundle_revision, .. } => {
+                    assert_eq!(target.as_deref(), Some("stowed"));
+                    assert_eq!(only, Some(vec!["carriage".into(), "bracket".into()]));
+                    assert_eq!(hide, Some(vec!["base".into()]));
+                    assert!(min_bundle_revision.is_none());
+                    break (request_id, bundle_url.expect("alternate target must supply bundle_url"));
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("expected SnapshotRequest for alternate target");
+
+    assert_eq!(bundle_url, format!("/snapshot-bundle/{req_id}"));
+    let bundle_resp = crate::http::handle_snapshot_bundle(State(engine.clone()), Path(req_id.clone())).await;
+    assert_eq!(bundle_resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(bundle_resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&bytes[..4], b"INKB");
+    let (_, _, manifest, _) = ink_viewport::bundle::decode(&bytes).unwrap();
+    let insts = manifest["instances"].as_array().unwrap();
+    assert_eq!(insts.len(), 3, "stowed target bundle must have 3 instances, got {insts:?}");
+
+    // Main scene must be completely undisturbed.
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.bundle_revision, main_rev);
+        assert_eq!(g.assembly.what, "root");
+        assert_eq!(g.assembly.parts.len(), 2);
+    }
+
+    // Complete the snapshot reply and verify temporary bundle cleanup.
+    let reply = serde_json::json!({
+        "requestId": req_id,
+        "pngBase64": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nTARGET"),
+        "width": 320,
+        "height": 240,
+    });
+    assert_eq!(crate::http::handle_snapshot_reply(State(engine.clone()), axum::body::Bytes::from(reply.to_string())).await.status(), axum::http::StatusCode::OK);
+    let snap = snap_task.await.unwrap().expect("target snapshot should succeed");
+    assert_eq!((snap.width, snap.height), (320, 240));
+    assert_eq!(
+        crate::http::handle_snapshot_bundle(State(engine.clone()), Path(req_id)).await.status(),
+        axum::http::StatusCode::NOT_FOUND,
+        "temporary snapshot bundle must be cleaned up after completion"
+    );
+
+    // Opening a specific target (`bracket`) directly via start_open must also load just that body.
+    engine.open_sync(file.clone(), Some("bracket".into()));
+    let g = engine.inner.lock().unwrap();
+    assert_eq!(g.assembly.parts.len(), 1);
+    assert_eq!(g.assembly.what, "body bracket");
+    drop(g);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn health_and_diagnostics_report_version_paths_catalog_and_build_error() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("catalog/parts")).unwrap();
+    std::fs::write(dir.join("catalog/parts/spacer.ink"), "(body spacer (shape (box 5 5 5)))\n").unwrap();
+    let bad_file = dir.join("broken.ink");
+    std::fs::write(&bad_file, "(body broken (shape (unclosed").unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), Some(dir.join("ink")), Arc::new(BodyCache::new()));
+    engine.set_mcp_url("http://127.0.0.1:41234/mcp".into());
+
+    // Trigger a build error so diagnostics captures lastBuildError.
+    let e_clone = engine.clone();
+    let f_clone = bad_file.clone();
+    tokio::task::spawn_blocking(move || e_clone.open_sync(f_clone, None)).await.unwrap();
+
+    let health_res = crate::http::handle_health(State(engine.clone())).await;
+    assert_eq!(health_res.status(), axum::http::StatusCode::OK);
+    let health: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(health_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(health["engineProtocol"], 1);
+    assert_eq!(health["ok"], serde_json::json!(true));
+    assert_eq!(health["version"], serde_json::json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(health["buildState"], serde_json::json!("failed"));
+    assert!(health["lastBuildError"].as_str().is_some_and(|s| !s.is_empty()), "{health}");
+
+    let diag_res = crate::http::handle_diagnostics(State(engine.clone())).await;
+    assert_eq!(diag_res.status(), axum::http::StatusCode::OK);
+    let diag: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(diag_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(diag["engineProtocol"], 1);
+    assert_eq!(diag["ok"], serde_json::json!(true));
+    assert_eq!(diag["version"], serde_json::json!(env!("CARGO_PKG_VERSION")));
+    assert!(diag["binaryPath"].is_string(), "{diag}");
+    assert_eq!(diag["projectExists"], serde_json::json!(true));
+    assert_eq!(diag["build"]["state"], serde_json::json!("failed"));
+    assert!(diag["build"]["lastBuildError"].as_str().is_some_and(|s| !s.is_empty()), "{diag}");
+    assert_eq!(diag["build"]["bundleRevision"], serde_json::json!(0));
+    assert_eq!(diag["build"]["recentCachedModels"], serde_json::json!(0));
+    assert_eq!(diag["build"]["reopenedCount"], serde_json::json!(0));
+    assert!(diag["catalog"]["catalogPartCount"].as_u64().unwrap_or(0) >= 1, "{diag}");
+    assert!(diag["plugins"]["manifests"].is_array(), "{diag}");
+    // Must never leak bearer tokens.
+    let serialized = diag.to_string();
+    assert!(!serialized.contains("apiToken") && !serialized.contains("mcpToken"), "{serialized}");
+
+    // Clean Windows verbatim path helper check.
+    assert_eq!(ink_viewport::ink_open::clean_path(std::path::Path::new(r"\\?\C:\Users\Will Smith\proj")), PathBuf::from(r"C:\Users\Will Smith\proj"));
+    assert_eq!(ink_viewport::ink_open::clean_path(std::path::Path::new(r"\\?\UNC\srv\share\proj")), PathBuf::from(r"\\srv\share\proj"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deferred_mass_starts_at_the_latest_playhead() {
+    use ink_app_core::model_mass::ModelMass;
+
+    let (engine, dir, file) = moving_slider();
+    let src = std::fs::read_to_string(&file).unwrap().replace("(box 8 8 8)", "(box (+ 8 (/ t 1s)) 8 8)");
+    std::fs::write(&file, src).unwrap();
+    let _viewer = engine.events.subscribe();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut g = engine.inner.lock().unwrap();
+        g.evidence_defer = Duration::from_secs(60);
+        g.model_mass = ModelMass::with_job(
+            "test-mass",
+            Some(Arc::new(move |ask| {
+                tx.send(ask.time).unwrap();
+                Box::pin(std::future::pending())
+            })),
+        );
+    }
+    engine.open_sync(file, None);
+    for t in [0.25, 0.75] {
+        engine.report_inspection(ink_agent::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() }).unwrap();
+    }
+    engine.inner.lock().unwrap().deferred_evidence.as_mut().unwrap().1 = Instant::now();
+    engine.poll_background();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(0.75));
+    std::fs::remove_dir_all(dir).unwrap();
+}

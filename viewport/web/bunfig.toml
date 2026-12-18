@@ -1,0 +1,3 @@
+[test]
+# (Vite's `?raw` shader imports, as text: test/raw.ts.)
+preload = ["./test/raw.ts"]

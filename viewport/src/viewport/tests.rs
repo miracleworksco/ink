@@ -1,0 +1,275 @@
+use super::*;
+use crate::frame;
+use crate::viewer::draw::InstanceMode;
+use crate::viewer::nav as nv;
+
+#[test]
+fn look_at_puts_the_eye_where_asked_and_keeps_the_target() {
+    let near = |a: [f64; 3], b: [f64; 3], tol: f64| (0..3).all(|k| (a[k] - b[k]).abs() <= tol);
+    let front = CameraPose::look_at([0.0, -50.0, 0.0], [0.0; 3], 30.0).unwrap();
+    assert_eq!((front.yaw, front.pitch, front.distance, front.fov), (-90.0, 0.0, 50.0, 30.0));
+    assert_eq!((front.yaw, front.pitch), ViewPreset::Front.angles());
+    assert!(near(front.forward(), [0.0, 1.0, 0.0], 1e-12), "{:?}", front.forward());
+    for (eye, target) in [([10.0, 20.0, 30.0], [1.0, -2.0, 3.0]), ([-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]), ([3.0, 4.0, -12.0], [0.0; 3])] {
+        let p = CameraPose::look_at(eye, target, 45.0).unwrap();
+        assert!(near(p.eye(), eye, 1e-9) && p.target == target, "{eye:?} -> {target:?}: {p:?}");
+    }
+    for (z, pitch) in [(100.0, nv::STEEPEST), (-100.0, -nv::STEEPEST)] {
+        let p = CameraPose::look_at([7.0, 8.0, z], [7.0, 8.0, 0.0], 30.0).unwrap();
+        assert_eq!((p.yaw, p.pitch, p.distance, p.target), (-90.0, pitch, 100.0, [7.0, 8.0, 0.0]), "straight {z}");
+        assert!(near(p.eye(), [7.0, 8.0, z], 1.0) && p.forward()[2].signum() == -z.signum(), "{:?}", p.eye());
+    }
+    assert_eq!(CameraPose::look_at([1.0; 3], [1.0; 3], 30.0), None);
+    assert_eq!(CameraPose::look_at([f64::NAN, 0.0, 0.0], [0.0; 3], 30.0), None);
+    assert_eq!(CameraPose::look_at([1.0, 0.0, 0.0], [0.0; 3], f64::INFINITY), None);
+    assert_eq!(CameraPose::look_at([1.0, 0.0, 0.0], [0.0; 3], 0.0), None);
+    assert_eq!(CameraPose::look_at([1.0, 0.0, 0.0], [0.0; 3], 179.5), None);
+    assert!(CameraPose::look_at([1.0, 0.0, 0.0], [0.0; 3], CameraPose::FOV_MIN).is_some());
+    assert!(CameraPose::look_at([1.0, 0.0, 0.0], [0.0; 3], CameraPose::FOV_MAX).is_some());
+}
+
+#[test]
+fn dpi_is_kept_between_a_quarter_and_sixteen() {
+    assert_eq!(dpi(f64::from_bits(1)), Some(0.25));
+    assert_eq!(dpi(f64::MIN_POSITIVE), Some(0.25));
+    assert_eq!(dpi(f64::MAX), Some(16.0));
+    assert_eq!(dpi(2.0), Some(2.0));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -1.0] {
+        assert_eq!(dpi(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn an_opens_notes_are_said_once_a_revision() {
+    let (mut said, mut out) = (Vec::new(), Vec::new());
+    let notes = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    say_once(&mut said, &mut out, notes(&["a", "b"]), true);
+    say_once(&mut said, &mut out, notes(&["a", "b", "c"]), false);
+    assert_eq!(out, notes(&["a", "b", "c"]), "the refinement says only what the open did not");
+    out.clear();
+    say_once(&mut said, &mut out, notes(&["a"]), true);
+    assert_eq!(out, notes(&["a"]), "a new revision says its own again");
+}
+
+#[test]
+fn render_scale_and_dpi_that_are_not_numbers_are_ignored() {
+    assert_eq!(render_scale(f64::NAN), None);
+    assert_eq!(render_scale(f64::INFINITY), None);
+    assert_eq!(render_scale(f64::NEG_INFINITY), None);
+    assert_eq!(render_scale(0.5), Some(0.5));
+    assert_eq!(render_scale(7.0), Some(1.0));
+    assert_eq!(render_scale(0.0), Some(1e-3));
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(gpu) = Gpu::new(&instance, None) else { return };
+    let mut vp = Viewport::new_in_memory(Arc::new(gpu), wgpu::TextureFormat::Rgba8Unorm, (64, 48), f64::NAN);
+    assert_eq!(vp.v.scale, 1.0);
+    vp.input(Input::RenderScale(0.5));
+    vp.input(Input::RenderScale(f64::NAN));
+    vp.input(Input::RenderScale(f64::INFINITY));
+    assert_eq!(vp.v.scale, 0.5);
+    vp.input(Input::Dpi(f64::NAN));
+    vp.input(Input::Dpi(-1.0));
+    vp.input(Input::Dpi(0.0));
+    vp.input(Input::Resize { width: 80, height: 60 });
+    assert_eq!(vp.size(), (80, 60));
+}
+
+#[test]
+fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(gpu) = Gpu::new(&instance, None) else { return };
+    let gpu = Arc::new(gpu);
+    let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    let (stopped, cancellations) = mpsc::channel();
+    let worker = |id| {
+        let (resume, paused) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
+        let stopped = stopped.clone();
+        let pending = Pending::spawn(false, move |stop, in_gpu| {
+            in_gpu.store(true, Ordering::SeqCst);
+            entered.send(()).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            stopped.send(id).unwrap();
+            let _ = paused.recv();
+            Err(load::Failed { error: LoadError { path: PathBuf::new(), stage: Stage::Open, message: "cancelled".into() }, files: Vec::new() })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        (pending, resume)
+    };
+    let (retired, resume_retired) = worker(0);
+    vp.pending = Some(retired);
+    vp.retire_opens();
+    assert_eq!(cancellations.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    assert_eq!(vp.retired.len(), 1, "live cancellation leaves the worker to exit off-thread");
+    let (pending, resume_open) = worker(1);
+    vp.pending = Some(pending);
+    let (refine, resume_refine) = worker(2);
+    vp.refine = Some((refine, load::Revision::empty_for_test()));
+    let (dropped, done) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(vp);
+        dropped.send(()).unwrap();
+    });
+    let limit = Duration::from_secs(5);
+    let mut active = [cancellations.recv_timeout(limit).unwrap(), cancellations.recv_timeout(limit).unwrap()];
+    active.sort_unstable();
+    assert_eq!(active, [1, 2], "both active workers are stopped before waiting for either to finish");
+    assert!(matches!(done.recv_timeout(Duration::from_millis(600)), Err(mpsc::RecvTimeoutError::Timeout)), "GPU work is joined past the CPU deadline");
+    resume_retired.send(()).unwrap();
+    resume_open.send(()).unwrap();
+    assert!(matches!(done.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout)));
+    resume_refine.send(()).unwrap();
+    done.recv_timeout(limit).unwrap();
+    dropper.join().unwrap();
+}
+
+#[test]
+fn dropping_a_viewport_detaches_an_open_stuck_in_the_kernel() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(gpu) = Gpu::new(&instance, None) else { return };
+    let gpu = Arc::new(gpu);
+    let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    let (started, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (exited, done) = mpsc::channel();
+    vp.pending = Some(Pending::spawn(false, move |stop, _| {
+        started.send(()).unwrap();
+        paused.recv().unwrap();
+        exited.send(stop.load(Ordering::SeqCst)).unwrap();
+        Err(load::Failed { error: LoadError { path: PathBuf::new(), stage: Stage::Open, message: "cancelled".into() }, files: Vec::new() })
+    }));
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (dropped, returned) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(vp);
+        dropped.send(()).unwrap();
+    });
+    let bounded = returned.recv_timeout(Duration::from_secs(5));
+    resume.send(()).unwrap();
+    assert!(done.recv_timeout(Duration::from_secs(5)).unwrap(), "drop signalled cancellation");
+    dropper.join().unwrap();
+    bounded.expect("viewport drop waited for the blocked CPU load beyond its 500 ms deadline");
+}
+
+#[test]
+fn a_veil_pick_has_its_own_certainty_and_uses_the_veil_stride() {
+    use wgpu::util::DeviceExt;
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(gpu) = Gpu::new(&instance, None) else { return };
+    let gpu = Arc::new(gpu);
+    let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (2, 1), 1.0);
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/assembly.ink");
+    vp.load_ink_with(&file, OpenOptions { fit_in_background: false, ..Default::default() }).unwrap();
+    vp.input(Input::Look(LookMode::Plain));
+    vp.set_instance_modes(&[InstanceMode::Ghost]);
+    let (_, frame) = vp.snapshot(1).unwrap();
+    let frame = frame.unwrap();
+    assert_eq!((frame.width, frame.height), (2, 1));
+
+    let model = vp.v.model.as_mut().unwrap();
+    assert_eq!(model.passes.veil.size(), 2 * 32);
+    let veil = [[0, 0, 0, 2.0f32.to_bits(), 0, 0, 0, 0x40000000], [0, 0, 0, 3.0f32.to_bits(), 0, 0, 0, 0x40000000]];
+    let make = |contents| gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage: wgpu::BufferUsages::COPY_SRC });
+    model.passes.veil = make(bytemuck::cast_slice(&veil));
+    model.passes.gbuf = make(bytemuck::cast_slice(&[frame::Seen { flags: 1, inst: -1, ..Default::default() }, frame::Seen { flags: 1, t: 5.0, inst: 1, ..Default::default() }]));
+    assert_eq!(model.pick_pixel(&gpu, 1).unwrap().veil, Some((3.0, 0, false)));
+    let sheet = vp.pick(0.5, 0.5).unwrap();
+    assert_eq!((sheet.instance, sheet.sure), (0, false));
+    let solid = vp.pick(1.5, 0.5).unwrap();
+    assert_eq!((solid.instance, solid.sure), (1, true));
+}
+
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() <= 1e-9 * (1.0 + b.abs()), "{a} against {b}");
+}
+
+#[test]
+fn a_camera_pose_is_an_eye_looking_at_its_target() {
+    let c = CameraPose { target: [10.0, -20.0, 5.0], yaw: -55.0, pitch: 30.0, distance: 400.0, fov: 30.0 };
+    let (eye, f) = (c.eye(), c.forward());
+    close(nv::len(f), 1.0);
+    close(nv::len(nv::sub(c.target, eye)), 400.0);
+    let r = c.yaw.to_radians();
+    let p = c.pitch.to_radians();
+    let dir = [p.cos() * r.cos(), p.cos() * r.sin(), p.sin()];
+    (0..3).for_each(|k| close(eye[k], c.target[k] + 400.0 * dir[k]));
+    close(c.scale(), nv::lens_scale());
+    let back = CameraPose::of(eye, c.yaw, c.pitch, c.distance, c.scale());
+    (0..3).for_each(|k| close(back.target[k], c.target[k]));
+    close(back.fov, 30.0);
+}
+
+#[test]
+fn the_presets_are_the_cad_mouses_views() {
+    use viewer::view::{Button, button};
+    for (p, b) in [
+        (ViewPreset::Top, 3),
+        (ViewPreset::Left, 4),
+        (ViewPreset::Right, 5),
+        (ViewPreset::Front, 6),
+        (ViewPreset::Bottom, 7),
+        (ViewPreset::Back, 8),
+        (ViewPreset::Iso, 11),
+        (ViewPreset::Iso, 12),
+    ] {
+        assert_eq!(button(b), Button::View(p.angles().0, p.angles().1), "{p:?}");
+    }
+    let from = |p: ViewPreset| {
+        let (yaw, pitch) = p.angles();
+        CameraPose { target: [0.0; 3], yaw, pitch, distance: 1.0, fov: 30.0 }.eye()
+    };
+    assert!(from(ViewPreset::Front)[1] < -0.99 && from(ViewPreset::Back)[1] > 0.99);
+    assert!(from(ViewPreset::Right)[0] > 0.99 && from(ViewPreset::Left)[0] < -0.99);
+    assert!(from(ViewPreset::Top)[2] > 0.99 && from(ViewPreset::Bottom)[2] < -0.99);
+    let iso = from(ViewPreset::Iso);
+    assert!(iso[0] > 0.0 && iso[1] < 0.0 && iso[2] > 0.0, "from the front, right and above: {iso:?}");
+}
+
+#[test]
+fn a_path_matches_itself_and_what_is_under_it() {
+    for (path, query, yes) in [
+        ("drive", "drive", true),
+        ("root/drive/left/motor", "root/drive", true),
+        ("root/drive/left/motor", "root/drive/left/", true),
+        ("root/drive/left/motor", "root/drive/left/motor", true),
+        ("root/drivetrain/motor", "root/drive", false),
+        ("root/drive/leftover", "root/drive/left", false),
+        ("root/arm", "root/arm/tip", false),
+        ("root/a.b/c", "root/a", false),
+        ("block", "", true),
+        ("block", "/", true),
+        ("block", "blo", false),
+    ] {
+        assert_eq!(path_matches(path, query), yes, "{path:?} under {query:?}");
+    }
+}
+
+#[test]
+fn background_refine_stops_when_budget_makes_no_progress() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(gpu) = Gpu::new(&instance, None).map(Arc::new) else { return };
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    let opts = OpenOptions { fit: true, fit_in_background: true, fit_seconds: 1e-9, grid: 40.0, fit_grid: 40.0, ..Default::default() };
+    let info = vp.load_ink_with(&file, opts).unwrap();
+    assert!(info.fit_pending > 0 && vp.refining());
+    let mut refined_events = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vp.refining() {
+        assert!(Instant::now() < deadline, "background refine looped instead of stopping on zero progress");
+        if let Some(Event::Refined(i)) = vp.poll_watch() {
+            refined_events += 1;
+            assert_eq!(i.fitted_bodies, 0);
+            assert!(!i.unfit.is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(refined_events, 1, "zero-progress budget pass must settle after one refine");
+}

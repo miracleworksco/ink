@@ -1,0 +1,621 @@
+use super::bodies::{Source, reads_t_any};
+use super::cache::{self, Keyed};
+use super::program::Program;
+use super::{IDENTITY, OpenCtx, V, corner};
+use crate::motion::Table;
+use crate::scene::Instance;
+use ink::eval::{Ctx, eval_point, eval_points_many, eval_times_many};
+use ink::tape::Tape;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const ASKED: f64 = 0.381_966_011_250_105_2;
+
+pub(super) type Xfs = Vec<[f64; 12]>;
+
+#[derive(Default)]
+pub(super) struct Unsolved {
+    pub(super) times: Vec<f64>,
+    first: Option<String>,
+}
+
+impl Unsolved {
+    pub(super) fn ctx(&mut self, doc: &ink::lang::Doc, t: f64, ctx0: &Ctx) -> Ctx {
+        doc.ctx(&[], t).unwrap_or_else(|e| {
+            self.times.push(t);
+            self.first.get_or_insert_with(|| e.to_string());
+            ctx0.clone()
+        })
+    }
+
+    pub(super) fn note(&self, what: &str) -> Option<String> {
+        let (n, first) = (self.times.len(), self.first.as_deref()?);
+        let at = self.times.iter().fold(f64::INFINITY, |a, &t| a.min(t));
+        Some(format!("{what}: the kernel's solve failed at {n} moment{} (the first at t = {at}: {first}); drawn there as at the motion's start", if n == 1 { "" } else { "s" }))
+    }
+}
+
+pub(super) fn solved_on_t(
+    doc: &mut ink::lang::Doc,
+    root: ink::graph::NodeId,
+    moments: &mut Option<Vec<(f64, Ctx)>>,
+    ctx0: &Ctx,
+    window_ends: &[f64],
+    unsolved: &mut Unsolved,
+) -> ink::graph::NodeId {
+    use ink::graph::{BinOp, Var};
+    let mut owned: Vec<usize> = doc.solves_read(&[root]).into_iter().filter(|&i| doc.solves[i].on_t).flat_map(|i| doc.solves[i].owns.clone()).collect();
+    owned.sort_unstable();
+    owned.dedup();
+    if owned.is_empty() || window_ends[1] <= window_ends[0] {
+        return root;
+    }
+    let at = moments.get_or_insert_with(|| {
+        let mut times: Vec<_> = window_ends
+            .windows(2)
+            .flat_map(|ends| {
+                let (a, b) = (ends[0], ends[1]);
+                let mid = a.midpoint(b);
+                [a, a.midpoint(mid), mid, mid.midpoint(b)]
+            })
+            .chain(window_ends.last().copied())
+            .collect();
+        times.dedup();
+        times.into_iter().map(|t| (t, if t == ctx0.t { ctx0.clone() } else { unsolved.ctx(doc, t, ctx0) })).collect()
+    });
+    let g = &mut doc.g;
+    let t = g.var(Var::T);
+    fn lines(g: &mut ink::graph::Graph, t: ink::graph::NodeId, at: &[(f64, f64)], i: usize, j: usize) -> ink::graph::NodeId {
+        if j == i + 1 {
+            let ((a, va), (b, vb)) = (at[i], at[j]);
+            let (start, end) = (g.constant(va), g.constant(vb));
+            if start == end {
+                return start;
+            }
+            let (ta, span) = (g.constant(a), g.constant(b - a));
+            let (zero, one) = (g.constant(0.0), g.constant(1.0));
+            let dt = g.bin(BinOp::Sub, t, ta);
+            let u = g.bin(BinOp::Div, dt, span);
+            let u = g.bin(BinOp::Max, u, zero);
+            let u = g.bin(BinOp::Min, u, one);
+            let from_start = g.bin(BinOp::Sub, one, u);
+            let left = g.bin(BinOp::Mul, from_start, start);
+            let right = g.bin(BinOp::Mul, u, end);
+            let blend = g.bin(BinOp::Add, left, right);
+            let (lo, hi) = (g.constant(va.min(vb)), g.constant(va.max(vb)));
+            let blend = g.bin(BinOp::Max, blend, lo);
+            return g.bin(BinOp::Min, blend, hi);
+        }
+        let m = (i + j) / 2;
+        let (lo, hi) = (lines(g, t, at, i, m), lines(g, t, at, m, j));
+        let tm = g.constant(at[m].0);
+        let cond = g.bin(BinOp::Sub, t, tm);
+        g.select(cond, lo, hi)
+    }
+    let map: Vec<(Var, ink::graph::NodeId)> = owned
+        .into_iter()
+        .map(|k| {
+            let line: Vec<(f64, f64)> = at.iter().map(|(t, c)| (*t, c.params.get(k).copied().unwrap_or(f64::NAN))).collect();
+            (Var::Param(k as u32), lines(g, t, &line, 0, line.len() - 1))
+        })
+        .collect();
+    g.subst(root, &map)
+}
+
+pub(super) fn with_span(ctx: &Ctx, a: f64, b: f64) -> Ctx {
+    let mut c = ctx.clone();
+    c.t = a.midpoint(b);
+    c.t_span = if a == b { None } else { Some((a, b)) };
+    c
+}
+
+pub(super) fn initial_times(t0: f64, t1: f64, n: usize) -> Vec<f64> {
+    (0..=n)
+        .map(|k| match k {
+            0 => t0,
+            k if k == n => t1,
+            _ => t0 + (t1 - t0) * k as f64 / n as f64,
+        })
+        .collect()
+}
+
+#[allow(clippy::type_complexity)]
+#[cfg(test)]
+pub(super) fn table_moments(
+    times: Vec<f64>,
+    within: f64,
+    seconds: f64,
+    began: Instant,
+    at: &dyn Fn(f64) -> (Xfs, bool),
+    off: &dyn Fn(&[[f64; 12]], &[[f64; 12]], f64, &[[f64; 12]]) -> f64,
+) -> (Vec<f64>, Vec<Arc<Xfs>>, (f64, usize)) {
+    let (times, xfs, err, _) = table_moments_tracked(times, within, seconds, began, at, off);
+    (times, xfs, err)
+}
+
+#[allow(clippy::type_complexity)]
+fn table_moments_tracked(
+    mut times: Vec<f64>,
+    within: f64,
+    seconds: f64,
+    began: Instant,
+    at: &dyn Fn(f64) -> (Xfs, bool),
+    off: &dyn Fn(&[[f64; 12]], &[[f64; 12]], f64, &[[f64; 12]]) -> f64,
+) -> (Vec<f64>, Vec<Arc<Xfs>>, (f64, usize), bool) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Span {
+        Ask,
+        Within(f64),
+        Unsolved,
+    }
+    let n = times.len() - 1;
+    // Even very close switch keys deserve a probe. Apply the minimum
+    // spacing to refinement, not to the first measurement of a seed span.
+    let min_span = (times[n] - times[0]) * 1e-6;
+    let mut first = true;
+    let initial: Vec<(Xfs, bool)> = times.iter().map(|&t| at(t)).collect();
+    let mut xfs: Vec<Arc<Xfs>> = initial.iter().map(|(x, _)| Arc::new(x.clone())).collect();
+    let mut measured: Vec<Span> = (0..n).map(|k| if initial[k].1 && initial[k + 1].1 { Span::Ask } else { Span::Unsolved }).collect();
+    loop {
+        let (mut nt, mut nx, mut nm) = (vec![times[0]], vec![xfs[0].clone()], Vec::new());
+        let (mut halved, mut unchecked) = (0, 0usize);
+        for k in 0..times.len() - 1 {
+            let (a, b) = (times[k], times[k + 1]);
+            if measured[k] == Span::Ask && (first || b - a > min_span) {
+                let m = a + (b - a) * ASKED;
+                if a < m && m < b {
+                    if seconds > 0.0 && began.elapsed().as_secs_f64() > seconds {
+                        unchecked += 1;
+                    } else {
+                        let (x, solved) = at(m);
+                        match solved.then(|| off(&xfs[k], &xfs[k + 1], ASKED, &x)) {
+                            None => measured[k] = Span::Unsolved,
+                            Some(e) if e > within => {
+                                nt.push(m);
+                                nx.push(Arc::new(x));
+                                nm.push(Span::Ask);
+                                halved += 1;
+                            }
+                            Some(e) => measured[k] = Span::Within(e),
+                        }
+                    }
+                }
+            }
+            nt.push(b);
+            nx.push(xfs[k + 1].clone());
+            nm.push(measured[k]);
+        }
+        first = false;
+        (times, xfs, measured) = (nt, nx, nm);
+        if halved == 0 || unchecked > 0 {
+            let left = measured.iter().enumerate().filter(|&(k, m)| times[k + 1] > times[k] && !matches!(m, Span::Within(_))).count();
+            let worst = measured.iter().fold(0f64, |w, m| if let Span::Within(e) = m { w.max(*e) } else { w });
+            return (times, xfs, (worst, left), unchecked > 0);
+        }
+    }
+}
+
+/// Parallel, SIMD-batched version of `table_moments` when `on-t` solving is absent:
+/// evaluates all `Span::Ask` midpoints in a round in 64-lane `eval_times_many` batches across rayon
+/// threads, producing bit-identical moments and sampled errors.
+#[allow(clippy::type_complexity)]
+pub(super) fn table_moments_par(
+    mut times: Vec<f64>,
+    within: f64,
+    seconds: f64,
+    began: Instant,
+    at_batch: &(dyn Fn(&[f64]) -> Vec<Xfs> + Sync),
+    off: &(dyn Fn(&[[f64; 12]], &[[f64; 12]], f64, &[[f64; 12]]) -> f64 + Sync),
+) -> (Vec<f64>, Vec<Arc<Xfs>>, (f64, usize), bool) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Span {
+        Ask,
+        Within(f64),
+    }
+    let n = times.len() - 1;
+    // Even very close switch keys deserve a probe. Apply the minimum
+    // spacing to refinement, not to the first measurement of a seed span.
+    let min_span = (times[n] - times[0]) * 1e-6;
+    let mut first = true;
+    let mut xfs: Vec<Arc<Xfs>> = at_batch(&times).into_iter().map(Arc::new).collect();
+    // Match the kernel's 4096-point work units, counting eight corners per moving group.
+    // Small rounds stay on the caller so a busy pool can't consume the motion budget.
+    let corners_per_batch = ink::eval::L * 8 * xfs[0].len().max(1);
+    let min_batches = 4096usize.div_ceil(corners_per_batch);
+    let mut measured: Vec<Span> = vec![Span::Ask; n];
+    let timed_out = AtomicBool::new(false);
+    let summarize = |times: &[f64], measured: &[Span]| {
+        let left = measured.iter().enumerate().filter(|&(k, m)| times[k + 1] > times[k] && !matches!(m, Span::Within(_))).count();
+        let worst = measured.iter().fold(0f64, |w, m| if let Span::Within(e) = m { w.max(*e) } else { w });
+        (worst, left)
+    };
+    loop {
+        let len = times.len() - 1;
+        let mut asks: Vec<(usize, f64)> = Vec::new();
+        for k in 0..len {
+            let (a, b) = (times[k], times[k + 1]);
+            if measured[k] != Span::Ask || (!first && b - a <= min_span) {
+                continue;
+            }
+            let m = a + (b - a) * ASKED;
+            if a < m && m < b {
+                asks.push((k, m));
+            }
+        }
+        if asks.is_empty() {
+            let err = summarize(&times, &measured);
+            return (times, xfs, err, false);
+        }
+        let chunk_res: Vec<Vec<(usize, f64, Option<(Arc<Xfs>, Span)>)>> = asks
+            .par_chunks(ink::eval::L)
+            .with_min_len(min_batches)
+            .map(|chunk| {
+                if seconds > 0.0 && (timed_out.load(Ordering::Relaxed) || began.elapsed().as_secs_f64() > seconds) {
+                    timed_out.store(true, Ordering::Relaxed);
+                    return chunk.iter().map(|&(k, m)| (k, m, None)).collect();
+                }
+                let ts: Vec<f64> = chunk.iter().map(|&(_, m)| m).collect();
+                let xs = at_batch(&ts);
+                chunk
+                    .iter()
+                    .zip(xs)
+                    .map(|(&(k, m), x)| {
+                        let e = off(&xfs[k], &xfs[k + 1], ASKED, &x);
+                        let span = if e > within { Span::Ask } else { Span::Within(e) };
+                        (k, m, Some((Arc::new(x), span)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut results: Vec<Option<(f64, Option<(Arc<Xfs>, Span)>)>> = vec![None; len];
+        for batch in chunk_res {
+            for (k, m, r) in batch {
+                results[k] = Some((m, r));
+            }
+        }
+        let (mut nt, mut nx, mut nm) = (Vec::with_capacity(times.len() * 2), Vec::with_capacity(xfs.len() * 2), Vec::with_capacity(len * 2));
+        nt.push(times[0]);
+        nx.push(xfs[0].clone());
+        let (mut halved, mut unchecked) = (0usize, 0usize);
+        for (k, r) in results.into_iter().enumerate() {
+            match r {
+                Some((_, None)) => {
+                    unchecked += 1;
+                    nm.push(measured[k]);
+                }
+                Some((m, Some((mx, Span::Ask)))) => {
+                    nt.push(m);
+                    nx.push(mx);
+                    nm.push(Span::Ask);
+                    nm.push(Span::Ask);
+                    halved += 1;
+                }
+                Some((_, Some((_, s)))) => nm.push(s),
+                None => nm.push(measured[k]),
+            }
+            nt.push(times[k + 1]);
+            nx.push(xfs[k + 1].clone());
+        }
+        first = false;
+        (times, xfs, measured) = (nt, nx, nm);
+        if halved == 0 || unchecked > 0 {
+            let err = summarize(&times, &measured);
+            return (times, xfs, err, unchecked > 0);
+        }
+    }
+}
+
+pub(super) struct MotionPrep {
+    group_tuples: Vec<[usize; 12]>,
+    group_members: Vec<Vec<usize>>,
+    group_bounds: Vec<(V, V)>,
+    const_vals: Vec<f64>,
+    dyn_slot: Vec<Option<usize>>,
+    n_dyn: usize,
+    merged: Tape,
+}
+
+pub(super) struct MotionInputs {
+    moving: usize,
+    pub(super) has_on_t_solve: bool,
+    pub(super) motion_key: Option<cache::Key>,
+    pub(super) kept_motion: Option<Arc<cache::Motion>>,
+    pub(super) prep: Option<MotionPrep>,
+}
+
+/// Each placement's scalars, read once (`place`): all the motion needs of the document but
+/// its bodies' bounds (`motion_inputs`), which a progressive open may settle later.
+pub(super) struct Placing {
+    slots: HashMap<ink::graph::NodeId, usize>,
+    nodes: Vec<ink::graph::NodeId>,
+    varying: Vec<bool>,
+    moving: Vec<(usize, [usize; 12])>,
+    const_vals: Vec<f64>,
+    node_keys: Vec<cache::Key>,
+    keyed: bool,
+    has_on_t_solve: bool,
+}
+
+/// Where each placed instance starts, and what its motion is read from.
+pub(super) fn place(doc: &ink::lang::Doc, placed: &[(u32, Option<ink::lang::Xf>)], cx: &OpenCtx) -> (Vec<Instance>, Placing) {
+    let (ctx0, cache) = (&cx.ctx0, cx.cache);
+    // Index each placement scalar once, in the same row order for the initial
+    // transforms and the motion tracks. Only placed instances can move.
+    let mut slots = HashMap::new();
+    let mut nodes = Vec::new();
+    let has_t_solves = doc.solves.iter().any(|s| s.on_t);
+    let mut varying = Vec::new();
+    let mut moving = Vec::new();
+    let mut tuples = Vec::with_capacity(placed.len());
+    for (i, &(_, x)) in placed.iter().enumerate() {
+        let tuple = x.map(|x| {
+            std::array::from_fn(|k| {
+                let n = if k % 4 < 3 { x.r[k / 4][k % 4] } else { x.t[k / 4] };
+                *slots.entry(n).or_insert_with(|| {
+                    nodes.push(n);
+                    varying.push(if has_t_solves { reads_t_any(doc, &[n]) } else { doc.g.depends_on_t(n) });
+                    nodes.len() - 1
+                })
+            })
+        });
+        if let Some(t) = tuple
+            && t.iter().any(|&j| varying[j])
+        {
+            moving.push((i, t));
+        }
+        tuples.push(tuple);
+    }
+    // A scalar's tape gives both its initial value and its part of the motion key.
+    // Keep just the answers so a cache hit never needs all the tapes in memory together.
+    let g = &doc.g;
+    let keyed = cache.is_some() && !moving.is_empty();
+    let (const_vals, node_keys): (Vec<_>, Vec<_>) = if keyed {
+        nodes
+            .par_iter()
+            .map(|&n| {
+                let tape = Tape::new(g, n);
+                (eval_point(&tape, ctx0, [0.; 3]), Keyed::new("placement").program(&Program::from_tape(&tape, ctx0)).done())
+            })
+            .unzip()
+    } else {
+        (nodes.iter().map(|&n| eval_point(&Tape::new(g, n), ctx0, [0.; 3])).collect(), Vec::new())
+    };
+    let instances = placed
+        .iter()
+        .zip(tuples)
+        .map(|(&(body, _), tuple)| {
+            let xf = tuple.map_or(IDENTITY, |t| t.map(|i| const_vals[i]));
+            Instance { body, xf: xf.map(|v| v as f32) }
+        })
+        .collect();
+    let has_on_t_solve = has_t_solves && doc.solves_read(&nodes).iter().any(|&i| doc.solves[i].on_t);
+    (instances, Placing { slots, nodes, varying, moving, const_vals, node_keys, keyed, has_on_t_solve })
+}
+
+/// The motion's inputs, once every body has the bounds it is drawn with (its key and group boxes read them).
+pub(super) fn motion_inputs(doc: &ink::lang::Doc, p: Placing, placed: &[(u32, Option<ink::lang::Xf>)], bodies: &[Source], sources: u128, cx: &OpenCtx) -> MotionInputs {
+    let (o, ctx0, t0, t1, cache, generation) = (cx.o, &cx.ctx0, cx.t0, cx.t1, cx.cache, cx.generation);
+    let Placing { slots, nodes, varying, moving, const_vals, node_keys, keyed, has_on_t_solve } = p;
+    let g = &doc.g;
+    let motion_key = keyed.then(|| {
+        let mut h = Keyed::new("motion-events");
+        h.f64(t0).f64(t1).f64(o.within).f64(o.motion_seconds).f64(o.windows_per_s).u64(o.most_windows as u64).u64(placed.len() as u64);
+        if has_on_t_solve {
+            h.u64(cache::build()).f64s(&ctx0.params).u64(sources as u64).u64((sources >> 64) as u64);
+        }
+        for (_, x) in placed {
+            h.u64(x.is_some() as u64);
+            for n in x.iter().flat_map(|x| x.r.iter().flatten().chain(&x.t)) {
+                h.bytes(&node_keys[slots[n]]);
+            }
+        }
+        for &(i, _) in &moving {
+            let body = &bodies[placed[i].0 as usize];
+            h.u64(i as u64).f64s(&body.lo).f64s(&body.hi);
+        }
+        h.done()
+    });
+    let kept_motion = motion_key
+        .and_then(|k| cache?.motion(&k, generation?))
+        .filter(|m| m.table.check_count(placed.len()).is_ok() && m.table.group_xf.len() == m.table.n_frames() * m.table.groups.len());
+    let prep = (!moving.is_empty() && kept_motion.is_none()).then(|| {
+        let mut group_idx: HashMap<[usize; 12], usize> = HashMap::new();
+        let mut group_tuples: Vec<[usize; 12]> = Vec::new();
+        let mut group_members: Vec<Vec<usize>> = Vec::new();
+        let mut group_bounds: Vec<(V, V)> = Vec::new();
+        for &(i, tuple) in &moving {
+            let body = &bodies[placed[i].0 as usize];
+            if let Some(&g) = group_idx.get(&tuple) {
+                group_members[g].push(i);
+                for j in 0..3 {
+                    group_bounds[g].0[j] = group_bounds[g].0[j].min(body.lo[j]);
+                    group_bounds[g].1[j] = group_bounds[g].1[j].max(body.hi[j]);
+                }
+            } else {
+                group_idx.insert(tuple, group_tuples.len());
+                group_tuples.push(tuple);
+                group_members.push(vec![i]);
+                group_bounds.push((body.lo, body.hi));
+            }
+        }
+        // Only the moving groups need a track. Compile their varying entries together
+        // so shared kinematics are visited once, just as they are evaluated once per moment.
+        let mut dyn_slot = vec![None; nodes.len()];
+        let mut dyn_ids = Vec::new();
+        for &i in group_tuples.iter().flatten() {
+            if dyn_slot[i].is_none() && (has_on_t_solve || varying[i]) {
+                dyn_slot[i] = Some(dyn_ids.len());
+                dyn_ids.push(nodes[i]);
+            }
+        }
+        let merged = Tape::from_roots(g, &dyn_ids);
+        MotionPrep { group_tuples, group_members, group_bounds, const_vals, dyn_slot, n_dyn: dyn_ids.len(), merged }
+    });
+    MotionInputs { moving: moving.len(), has_on_t_solve, motion_key, kept_motion, prep }
+}
+
+fn eval_group_row(group_tuples: &[[usize; 12]], dyn_slot: &[Option<usize>], const_vals: &[f64], row: &[f64]) -> Xfs {
+    group_tuples.iter().map(|p| p.map(|i| dyn_slot[i].map_or(const_vals[i], |k| row[k]))).collect()
+}
+
+pub(super) struct BuiltMotion {
+    pub(super) motion: Option<Table>,
+    pub(super) motion_off: (f64, usize),
+    pub(super) motion_kept: bool,
+    pub(super) motion_s: f64,
+}
+
+pub(super) fn build_motion(inputs: MotionInputs, doc: Option<&ink::lang::Doc>, instances: &[Instance], preview_motion: bool, notes: &mut Vec<String>, cx: &OpenCtx) -> BuiltMotion {
+    let (o, ctx0, cache, generation) = (cx.o, &cx.ctx0, cx.cache, cx.generation);
+    let began = Instant::now();
+    let mut motion_off = (0f64, 0usize);
+    let MotionInputs { moving, has_on_t_solve, motion_key, kept_motion, prep } = inputs;
+    let motion_kept = kept_motion.is_some();
+    let computed = prep.map(|prep| {
+        let MotionPrep { group_tuples, group_members, group_bounds, const_vals, dyn_slot, n_dyn, merged } = prep;
+        thread_local! {
+            static DYN_OUT: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let group_corners: Vec<[V; 8]> = group_bounds.into_iter().map(|(lo, hi)| std::array::from_fn(|k| corner(lo, hi, k))).collect();
+        let apply = |x: &[f64; 12], p: &V| -> V { std::array::from_fn(|j| x[j * 4] * p[0] + x[j * 4 + 1] * p[1] + x[j * 4 + 2] * p[2] + x[j * 4 + 3]) };
+        let off = |a: &[[f64; 12]], b: &[[f64; 12]], s: f64, truth: &[[f64; 12]]| -> f64 {
+            let mut worst = 0f64;
+            for (g, cs) in group_corners.iter().enumerate() {
+                let x = crate::blend::blend(&a[g].map(|v| v as f32 as f64), &b[g].map(|v| v as f32 as f64), s).0;
+                for c in cs {
+                    let (p, q) = (apply(&x, c), apply(&truth[g], c));
+                    worst = worst.max((0..3).map(|j| (p[j] - q[j]).powi(2)).sum::<f64>().sqrt());
+                }
+            }
+            worst
+        };
+        let m_within = if preview_motion { o.within.max(2.0) } else { o.within };
+        let m_seconds = if preview_motion { o.motion_seconds.min(0.25) } else { o.motion_seconds };
+        let events_stopped = AtomicBool::new(false);
+        let (knots, unchecked) = ink::motion::playback_events(&merged, &ctx0.params, (cx.t0, cx.t1), || {
+            let stop = cx.stopped() || (m_seconds > 0. && began.elapsed().as_secs_f64() > m_seconds);
+            if stop {
+                events_stopped.store(true, Ordering::Relaxed);
+            }
+            stop
+        });
+        let mut seeds = initial_times(cx.t0, cx.t1, 4);
+        let len = cx.t1 - cx.t0;
+        seeds.extend(ink::gltf::event_keys((cx.t0, cx.t1), len / ink::gltf::motion_intervals(len) as f64, &knots));
+        seeds.sort_unstable_by(f64::total_cmp);
+        seeds.dedup();
+        let (times, group_xfs, failed_note, timed_out);
+        if !has_on_t_solve {
+            let at_batch = |ts: &[f64]| -> Vec<Xfs> {
+                DYN_OUT.with(|cell| {
+                    let mut dyn_v = cell.borrow_mut();
+                    eval_times_many(&merged, ctx0, [0.; 3], ts, &mut dyn_v);
+                    (0..ts.len()).map(|mi| eval_group_row(&group_tuples, &dyn_slot, &const_vals, &dyn_v[mi * n_dyn..(mi + 1) * n_dyn])).collect()
+                })
+            };
+            (times, group_xfs, motion_off, timed_out) = table_moments_par(seeds, m_within, m_seconds, began, &at_batch, &off);
+            failed_note = None;
+        } else {
+            let doc = doc.unwrap();
+            let failed = std::cell::RefCell::new(Unsolved::default());
+            let at = |t: f64| -> (Xfs, bool) {
+                let before = failed.borrow().times.len();
+                let ctx = failed.borrow_mut().ctx(doc, t, ctx0);
+                let solved = failed.borrow().times.len() == before;
+                let row = DYN_OUT.with(|cell| {
+                    let mut dyn_v = cell.borrow_mut();
+                    eval_points_many(&merged, &ctx, &[[0.; 3]], &mut dyn_v);
+                    eval_group_row(&group_tuples, &dyn_slot, &const_vals, &dyn_v)
+                });
+                (row, solved)
+            };
+            (times, group_xfs, motion_off, timed_out) = table_moments_tracked(seeds, m_within, m_seconds, began, &at, &off);
+            failed_note = failed.into_inner().note("the motion table");
+        }
+        motion_off.1 += unchecked;
+        let base_xf: Vec<[f32; 12]> = instances.iter().map(|i| i.xf).collect();
+        // (Each placement tuple's track, column by column: never a dense moments x instances table.)
+        let tracks: Vec<(Vec<usize>, Vec<[f32; 12]>)> =
+            group_members.into_iter().enumerate().map(|(g, members)| (members, group_xfs.iter().map(|gx| gx[g].map(|v| v as f32)).collect())).collect();
+        drop(group_xfs);
+        let table = Table::from_tracks(times, base_xf, tracks);
+        match failed_note {
+            Some(note) => notes.push(note),
+            None if !preview_motion && !timed_out && !events_stopped.load(Ordering::Relaxed) && !cx.stopped() => {
+                if let (Some(c), Some(g), Some(k)) = (cache, generation, motion_key) {
+                    c.keep_motion(k, g, Arc::new(cache::Motion { table: table.clone(), off: motion_off }));
+                }
+            }
+            None => {}
+        }
+        table
+    });
+    let motion = match kept_motion {
+        Some(m) => {
+            motion_off = m.off;
+            Some(m.table.clone())
+        }
+        None => computed,
+    };
+    let motion_s = began.elapsed().as_secs_f64();
+    cx.phase.note(|| {
+        format!(
+            "motion detail: moving={} kept={} moments={} sampled_off=({:.4},{}) in {:.3} s",
+            moving,
+            motion_kept,
+            motion.as_ref().map_or(0, |m| m.times.len()),
+            motion_off.0,
+            motion_off.1,
+            motion_s
+        )
+    });
+    cx.phase.mark("motion");
+    BuiltMotion { motion, motion_off, motion_kept, motion_s }
+}
+
+pub(super) fn expand_motion_bounds(motion: &Table, placed: &[(u32, Option<ink::lang::Xf>)], bodies: &[Source], scene_lo: &mut V, scene_hi: &mut V) {
+    // Each rigid group's members' boxes, in its leader's frame, boxed again: one swept box per
+    // group and moment rather than one per moving instance.
+    let ng = motion.groups.len();
+    let group_corners: Vec<[V; 8]> = motion
+        .groups
+        .iter()
+        .map(|g| {
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for (&i, rel) in g.members.iter().zip(&g.rel) {
+                let b = &bodies[placed[i].0 as usize];
+                let rel = rel.map(|v| v as f64);
+                for c in 0..8 {
+                    let p = corner(b.lo, b.hi, c);
+                    for j in 0..3 {
+                        let q = rel[j * 4] * p[0] + rel[j * 4 + 1] * p[1] + rel[j * 4 + 2] * p[2] + rel[j * 4 + 3];
+                        (lo[j], hi[j]) = (lo[j].min(q), hi[j].max(q));
+                    }
+                }
+            }
+            std::array::from_fn(|c| corner(lo, hi, c))
+        })
+        .collect();
+    let nf = motion.n_frames();
+    let (mlo, mhi) = (0..if ng == 0 { 0 } else { nf })
+        .into_par_iter()
+        .fold(
+            || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |(mut lo, mut hi), k| {
+                let k1 = (k + 1).min(nf - 1);
+                for (g, corners) in group_corners.iter().enumerate() {
+                    let (xa, xb) = (motion.group_xf[k * ng + g].map(|v| v as f64), motion.group_xf[k1 * ng + g].map(|v| v as f64));
+                    crate::blend::expand_sweep(&xa, &xb, corners, &mut lo, &mut hi);
+                }
+                (lo, hi)
+            },
+        )
+        .reduce(|| ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(a0, a1), (b0, b1)| (std::array::from_fn(|j| a0[j].min(b0[j])), std::array::from_fn(|j| a1[j].max(b1[j]))));
+    for j in 0..3 {
+        scene_lo[j] = scene_lo[j].min(mlo[j]);
+        scene_hi[j] = scene_hi[j].max(mhi[j]);
+    }
+}

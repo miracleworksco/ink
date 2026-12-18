@@ -5,8 +5,11 @@
 # on Linux, runs the slow validation `cargo test` leaves out:
 # kernel/benchmarks/run.sh. One more checks the simulation packages (sim/, a
 # workspace of their own on the kernel): formatting, clippy and their tests
-# (sim/cpu-test.sh). No GPU, no network past crates.io and Ubuntu's
-# packages.
+# (sim/cpu-test.sh). The viewer job checks the 3D viewer (viewport/) and
+# the live engine with the `ink` that carries it (engine/), on Linux and
+# macOS, on stable and the rust-version; the web job tests and builds the
+# WebGPU player (viewport/web/) with Bun. No GPU, no network past crates.io,
+# Ubuntu's packages and Bun's installer and registry.
 name: ci
 
 on:
@@ -108,3 +111,73 @@ jobs:
             exit 1
           fi
       - run: ./cpu-test.sh --quick
+
+  viewer:
+    name: viewer and engine, ${{ matrix.os }}, Rust ${{ matrix.rust }}
+    timeout-minutes: 90
+    runs-on: >-
+      ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push'
+      && (matrix.os == 'ubuntu-latest' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-6vcpu-macos-27')
+      || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # 1.95 is both workspaces' rust-version (viewport/Cargo.toml, engine/Cargo.toml).
+        rust: ["1.95", stable]
+    defaults:
+      run:
+        working-directory: viewport
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt,clippy
+          rustup override set ${{ matrix.rust }}
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            viewport
+            engine
+          key: viewer-${{ matrix.rust }}
+      - run: cargo fmt --all --check
+      - run: cargo fmt --all --check
+        working-directory: engine
+      # The library alone, without the standalone window, as a host app builds it.
+      - run: cargo check --locked --no-default-features --lib
+      # Warnings fail on 1.95. On stable a new lint only warns.
+      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
+      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
+        working-directory: engine
+      - run: cargo build --locked --release
+      - run: cargo build --locked --release
+        working-directory: engine
+      # Tests that need a GPU say they skipped where the runner has none.
+      - run: cargo test --locked
+      - run: cargo test --locked
+        working-directory: engine
+
+  web:
+    name: web (the WebGPU player)
+    timeout-minutes: 30
+    runs-on: ${{ github.repository_owner == 'miracleworksco' && github.event_name == 'push' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    defaults:
+      run:
+        working-directory: viewport/web
+    steps:
+      - uses: actions/checkout@v5
+      - name: Bun
+        run: |
+          if ! command -v bun >/dev/null; then
+            if [ ! -x "$HOME/.bun/bin/bun" ]; then
+              curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5
+            fi
+            echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          fi
+      - run: bun --version
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - run: bun run typecheck
+      - run: bun run build
+      - run: bun run build:lib

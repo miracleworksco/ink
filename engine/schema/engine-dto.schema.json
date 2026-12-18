@@ -1,0 +1,1777 @@
+{
+  "$defs": {
+    "BoundsDto": {
+      "properties": {
+        "hi": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "lo": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "lo",
+        "hi"
+      ],
+      "type": "object"
+    },
+    "BuildProgressDto": {
+      "properties": {
+        "done": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elapsedMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phase",
+        "done",
+        "total",
+        "elapsedMs"
+      ],
+      "type": "object"
+    },
+    "BuildStatus": {
+      "oneOf": [
+        {
+          "description": "Nothing loaded.",
+          "properties": {
+            "state": {
+              "const": "empty",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "building",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "checks_failed": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checks_passed": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "checks_passed",
+            "checks_failed"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "state": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CameraPose": {
+      "description": "Where the camera is, in the model's coordinates and units.",
+      "properties": {
+        "eye": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "fov_deg": {
+          "default": null,
+          "description": "Vertical field of view in degrees (perspective only).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "projection": {
+          "$ref": "#/$defs/Projection",
+          "default": "perspective"
+        },
+        "target": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "up": {
+          "default": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "eye",
+        "target",
+        "up",
+        "projection",
+        "fov_deg"
+      ],
+      "type": "object"
+    },
+    "CatalogEntryDto": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "CheckDto": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "part": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatusDto"
+        },
+        "subsystem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "witnessPair": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "witnessT": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "detail",
+        "subsystem",
+        "part"
+      ],
+      "type": "object"
+    },
+    "CheckStatusDto": {
+      "enum": [
+        "pass",
+        "warn",
+        "fail",
+        "running"
+      ],
+      "type": "string"
+    },
+    "ChecksMetaDto": {
+      "properties": {
+        "coverageLine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hasCases": {
+          "type": "boolean"
+        },
+        "notChecked": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notCheckedNote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stopped": {
+          "type": "boolean"
+        },
+        "tSpan": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "stopped",
+        "notChecked"
+      ],
+      "type": "object"
+    },
+    "Colormap": {
+      "description": "Scientific colormap palette for scalar fields and colored polylines.",
+      "oneOf": [
+        {
+          "const": "viridis",
+          "description": "Default sequential: perceptually uniform, colorblind-safe (stress, displacement, speed).",
+          "type": "string"
+        },
+        {
+          "const": "inferno",
+          "description": "Perceptually uniform thermal / heat ramp.",
+          "type": "string"
+        },
+        {
+          "const": "coolwarm",
+          "description": "Diverging blue-neutral-red around `center` (signed pressure, clearance, delta-T).",
+          "type": "string"
+        },
+        {
+          "const": "turbo",
+          "description": "High-contrast engineering diagnostic ramp (non-uniform; opt-in).",
+          "type": "string"
+        }
+      ]
+    },
+    "DeclaredRequirementDto": {
+      "properties": {
+        "claim": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "own": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "claim",
+        "own"
+      ],
+      "type": "object"
+    },
+    "EngineEvent": {
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "$ref": "#/$defs/EngineStateDto"
+            },
+            "type": {
+              "const": "state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bundle_revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "focus": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "origin": {
+              "description": "The bot thread whose `viewer_camera` call this is, when its client named one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pose": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CameraPose"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "camera_command",
+              "type": "string"
+            },
+            "view": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ViewPreset"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "focus",
+            "view",
+            "pose"
+          ],
+          "type": "object"
+        },
+        {
+          "anyOf": [
+            {
+              "properties": {
+                "action": {
+                  "const": "seek",
+                  "type": "string"
+                },
+                "t": {
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "action",
+                "t"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "action": {
+                  "$ref": "#/$defs/PlaybackAction"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            }
+          ],
+          "description": "Transient intent for this exact model. Never replay on reconnect or after a reload.",
+          "properties": {
+            "bundle_revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "playback_command",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "bundle_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bundle_revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "playhead_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "bundle_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bundle_url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "camera": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CameraPose"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "focus": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "height": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "hide": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "min_bundle_revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "only": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "slice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SlicePlane"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "t": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "snapshot_request",
+              "type": "string"
+            },
+            "view": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ViewPreset"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "view",
+            "camera",
+            "focus",
+            "slice",
+            "t",
+            "width",
+            "height"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fraction": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "jobId": {
+              "type": "string"
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stage": {
+              "type": "string"
+            },
+            "type": {
+              "const": "overlay_progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "jobId",
+            "stage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "jobId": {
+              "type": "string"
+            },
+            "overlay": {
+              "$ref": "#/$defs/OverlaySummary"
+            },
+            "type": {
+              "const": "overlay_ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "jobId",
+            "overlay"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": "string"
+            },
+            "jobId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "overlay_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "jobId",
+            "error",
+            "cancelled"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EngineStateDto": {
+      "properties": {
+        "bounds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoundsDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "boxes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build": {
+          "$ref": "#/$defs/BuildStatus"
+        },
+        "buildProgress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildProgressDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bundleRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "camera": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CameraPose"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "caseRevision": {
+          "description": "Changes when an input used only in an alternate case changes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "catalog": {
+          "items": {
+            "$ref": "#/$defs/CatalogEntryDto"
+          },
+          "type": "array"
+        },
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/CheckDto"
+          },
+          "type": "array"
+        },
+        "checksMeta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChecksMetaDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checksState": {
+          "$ref": "#/$defs/EvidenceState"
+        },
+        "declaredRequirements": {
+          "items": {
+            "$ref": "#/$defs/DeclaredRequirementDto"
+          },
+          "type": "array"
+        },
+        "engineProtocol": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "examples": {
+          "items": {
+            "$ref": "#/$defs/CatalogEntryDto"
+          },
+          "type": "array"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fileAbs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "focus": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ghosting": {
+          "type": "boolean"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "keepParts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "loadMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mass": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MassSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "massState": {
+          "$ref": "#/$defs/EvidenceState"
+        },
+        "mcpUrl": {
+          "type": "string"
+        },
+        "modelName": {
+          "type": "string"
+        },
+        "overlays": {
+          "items": {
+            "$ref": "#/$defs/OverlaySummary"
+          },
+          "type": "array"
+        },
+        "partColors": {
+          "additionalProperties": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/PartDto"
+          },
+          "type": "array"
+        },
+        "project": {
+          "type": "string"
+        },
+        "refining": {
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Selection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlicePlane"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceFingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "studies": {
+          "items": {
+            "$ref": "#/$defs/StudyDto"
+          },
+          "type": "array"
+        },
+        "subsystems": {
+          "items": {
+            "$ref": "#/$defs/SubsystemDto"
+          },
+          "type": "array"
+        },
+        "t": {
+          "format": "double",
+          "type": "number"
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeSpan": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ViewPreset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "engineProtocol",
+        "instanceId",
+        "revision",
+        "project",
+        "file",
+        "fileAbs",
+        "sourceFingerprint",
+        "caseRevision",
+        "target",
+        "modelName",
+        "build",
+        "bounds",
+        "timeSpan",
+        "t",
+        "focus",
+        "subsystems",
+        "parts",
+        "studies",
+        "declaredRequirements",
+        "checksMeta",
+        "checksState",
+        "checks",
+        "massState",
+        "mass",
+        "camera",
+        "view",
+        "slice",
+        "ghosting",
+        "keepParts",
+        "partColors",
+        "overlays",
+        "selection",
+        "catalog",
+        "examples",
+        "loadMs",
+        "boxes",
+        "bundleRevision",
+        "refining",
+        "mcpUrl"
+      ],
+      "type": "object"
+    },
+    "EvidenceState": {
+      "enum": [
+        "unavailable",
+        "pending",
+        "ready",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "FocusTarget": {
+      "description": "Camera focus target for flying cleanly to a witness or check region.",
+      "properties": {
+        "direction": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "radius_mm": {
+          "format": "float",
+          "type": "number"
+        },
+        "target_mm": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "target_mm",
+        "radius_mm"
+      ],
+      "type": "object"
+    },
+    "MassSummary": {
+      "description": "The mass of the parts in focus (the whole model unless a subsystem is),\neach integrated by `ink mass` from its density. A total is given only\nwhen every part has one: a sum of some would read as the whole's.",
+      "properties": {
+        "center_of_mass_mm": {
+          "default": null,
+          "description": "The centre of mass of the parts in focus, mm, where the total is known\n(for a moving model, at the current paused time).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "parts": {
+          "description": "Parts in focus, and of them those with a mass.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "description": "`weighing` (under way), `moving` (paused during playback), `done`, or `failed` (the notes say why).",
+          "type": "string"
+        },
+        "total_g": {
+          "default": null,
+          "description": "Grams: every part's, where each has one; else null.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weighed_g": {
+          "description": "Grams: the weighed parts' alone, where some are not.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weighed_parts": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "parts",
+        "weighed_parts",
+        "total_g",
+        "center_of_mass_mm"
+      ],
+      "type": "object"
+    },
+    "MotionVerdict": {
+      "description": "Motion report status from ink-verify/src/poses/pair.rs (Verdict::judge).\nThis is a verify result, separate from the checks and build status in /state.",
+      "enum": [
+        "certified",
+        "sampled",
+        "clash",
+        "failed",
+        "uncertified"
+      ],
+      "type": "string"
+    },
+    "OverlaySummary": {
+      "description": "Lightweight overlay metadata carried over SSE / state JSON without bulky grids.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "polylineCount": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scalar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScalarSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "vectorCount": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "witnesses": {
+          "items": {
+            "$ref": "#/$defs/WitnessOverlay"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "visible",
+        "vectorCount",
+        "polylineCount"
+      ],
+      "type": "object"
+    },
+    "PartDto": {
+      "properties": {
+        "catalogName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "color": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "densityKgM3": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "frames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "group": {
+          "type": "string"
+        },
+        "hi": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lo": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "massG": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mpn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "placedOn": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sizeMm": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sku": {
+          "type": "string"
+        },
+        "subsystem": {
+          "type": "string"
+        },
+        "supplierPart": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "name",
+        "subsystem",
+        "group",
+        "sku",
+        "material",
+        "densityKgM3",
+        "massG",
+        "color",
+        "lo",
+        "hi",
+        "sizeMm",
+        "frames",
+        "placedOn",
+        "mpn",
+        "manufacturer",
+        "catalogName",
+        "supplierPart"
+      ],
+      "type": "object"
+    },
+    "PlaybackAction": {
+      "enum": [
+        "play",
+        "pause",
+        "restart"
+      ],
+      "type": "string"
+    },
+    "Product": {
+      "description": "A catalog product placed: one bought part, whatever number of bodies\nit is drawn as (a stepper: a housing and a rotor), counted once.",
+      "properties": {
+        "catalog_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Which placement: the instance path of the catalog assembly that\nplaces it (`root/xy/motorA`), or, for bodies of one catalog file\nplaced one by one, `product:`, their parent's path and names in\nparentheses (`product:root/front-wheel/(hex pin)`). Never a part's\nid nor any body's path (a `#2` after it where it would be).\n`viewer_inspect`'s `part_colors` takes it.",
+          "type": "string"
+        },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mass_g": {
+          "description": "Grams: its bodies' together, where every one is weighed; else\nabsent (never the sum of some).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mpn": {
+          "description": "What its catalog record says it is (as `Selection`'s).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parts": {
+          "description": "Its bodies: their part ids (instance paths).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "supplier_part": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "undrawn": {
+          "description": "Its bodies the view could not draw (nothing of them in the kernel's\nwindow), by instance path: no part is one, and its mass is unknown.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "parts"
+      ],
+      "type": "object"
+    },
+    "Projection": {
+      "enum": [
+        "perspective",
+        "orthographic"
+      ],
+      "type": "string"
+    },
+    "ScalarSummary": {
+      "properties": {
+        "center": {
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "colormap": {
+          "$ref": "#/$defs/Colormap"
+        },
+        "max": {
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "format": "float",
+          "type": "number"
+        },
+        "opacity": {
+          "format": "float",
+          "type": "number"
+        },
+        "units": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "units",
+        "min",
+        "max",
+        "colormap",
+        "opacity"
+      ],
+      "type": "object"
+    },
+    "Selection": {
+      "description": "What the user picked in 3D: a part, and the point on it they clicked.",
+      "properties": {
+        "catalog_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "density_kg_m3": {
+          "description": "The selected body's static density in kg/m³, if constant and declared.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "frames": {
+          "description": "The selected body's declared frames (`mount`, `shaft`, `tap-0`): where\nother parts are placed on it (`frame-of PART NAME`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mass_g": {
+          "description": "The selected body's mass in grams, integrated by `ink mass`, once weighed.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "material": {
+          "description": "The selected body's declared material name (e.g. `\"aluminum-6061\"`), if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mpn": {
+          "description": "The catalog part the selected body is, from the record its definition\nreads: the manufacturer's part number (`mpn`), its manufacturer, what\nthe catalog calls it, and where it has no mpn its supplier's number\n(`McMaster-Carr 2415T21`). Absent for a body of the design's own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "normal": {
+          "default": null,
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "part": {
+          "type": "string"
+        },
+        "placed_on": {
+          "description": "The instance paths the selected part is placed on (its placement\nreads their frames): what it is mounted on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "point": {
+          "default": null,
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "product": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Product"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The catalog product the selected body is one body of (a stepper's\nhousing, of the motor placed with its rotor), where it is one."
+        },
+        "subsystem": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supplier_part": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "part",
+        "subsystem",
+        "point",
+        "normal"
+      ],
+      "type": "object"
+    },
+    "SlicePlane": {
+      "description": "A cut through the model: everything on the `normal` side of the plane\nthrough `origin` (`dot(p - origin, normal) >= 0`) is kept, and the other\nhalf is cut away showing solid cross-section caps.",
+      "properties": {
+        "normal": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "origin": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "origin",
+        "normal"
+      ],
+      "type": "object"
+    },
+    "StudyDto": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "SubsystemDto": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ViewPreset": {
+      "description": "A standard view direction.",
+      "enum": [
+        "front",
+        "back",
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "iso"
+      ],
+      "type": "string"
+    },
+    "WitnessGeometry": {
+      "description": "Exact witness geometry: single point or paired caliper segment.",
+      "oneOf": [
+        {
+          "properties": {
+            "at_mm": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "point",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at_mm"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "a_mm": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "b_mm": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "segment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "a_mm",
+            "b_mm"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WitnessOverlay": {
+      "description": "Primitive 3: exact verification / simulation witness highlight + camera focus.",
+      "properties": {
+        "camera_focus": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FocusTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "default": "",
+          "type": "string"
+        },
+        "geometry": {
+          "$ref": "#/$defs/WitnessGeometry"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "parts": {
+          "description": "Involved part prefixes; when non-empty, surface tinting stays scoped to these parts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "radius_mm": {
+          "format": "float",
+          "type": "number"
+        },
+        "severity": {
+          "$ref": "#/$defs/WitnessSeverity",
+          "default": "error"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "detail",
+        "severity",
+        "geometry",
+        "radius_mm"
+      ],
+      "type": "object"
+    },
+    "WitnessSeverity": {
+      "description": "Witness severity — encoded by both color and ring dash pattern for colorblind clarity.",
+      "oneOf": [
+        {
+          "const": "error",
+          "description": "Clash, gouge, failing requirement — crimson `#C92A2A`, solid ring.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Near clearance, thin wall, overhang — ochre `#C47B14`, dashed ring.",
+          "type": "string"
+        },
+        {
+          "const": "info",
+          "description": "Measurement witness, peak probe — steel-cyan `#26A6C8`, dotted ring.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/EngineStateDto"
+    },
+    {
+      "$ref": "#/$defs/EngineEvent"
+    }
+  ],
+  "description": "An HTTP /state response or an /events message.",
+  "title": "EngineDto"
+}

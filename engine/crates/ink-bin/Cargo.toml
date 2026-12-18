@@ -1,0 +1,21 @@
+[package]
+name = "ink-bin"
+version = "0.3.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "An `ink` binary with the live engine built in: the kernel's and the simulation packages' ink (ink-ext), plus `ink engine`, the daemon behind the viewer."
+
+[[bin]]
+name = "ink"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+ink-cli = { path = "../../../kernel/crates/ink-cli" }
+ink-ext = { path = "../../../sim/ink-ext" }
+ink-engine = { path = "../ink-engine" }
+
+[dev-dependencies]
+serde_json = "1"

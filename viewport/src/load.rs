@@ -1,0 +1,323 @@
+use crate::ink_open;
+use crate::shapes::March;
+use crate::viewer::draw::{Gpu, Model};
+use crate::viewer::watch;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadError {
+    pub path: PathBuf,
+    pub stage: Stage,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    NoFile,
+    Open,
+    Gpu,
+}
+
+impl LoadError {
+    pub fn summary(&self) -> &str {
+        self.message.lines().next().unwrap_or("")
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub what: String,
+    pub bodies: usize,
+    pub boxes: usize,
+    pub box_mm: f64,
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub time_span: Option<(f64, f64)>,
+    pub left_out: Vec<String>,
+    pub undrawn: Vec<String>,
+    pub windowed: Vec<String>,
+    pub load_s: f64,
+    pub boxes_s: f64,
+    pub motion_s: f64,
+    pub open_s: f64,
+    pub gpu_s: f64,
+    pub model_bytes: u64,
+    pub fitted_bodies: usize,
+    pub fitted_boxes: usize,
+    pub refused_boxes: usize,
+    pub fit_mm: f64,
+    pub fit_s: f64,
+    pub unfit: Vec<String>,
+    pub fit_pending: usize,
+    pub reused_bodies: usize,
+    pub made_bodies: usize,
+    pub shaders_made: u32,
+    pub interpreted: bool,
+    pub watched: usize,
+    pub sources: u128,
+    pub parts: Vec<PartInfo>,
+    /// `ink_open::studies`: what forces can be drawn from.
+    pub studies: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartInfo {
+    pub path: String,
+    pub instance: u32,
+    pub body: u32,
+    pub body_name: String,
+    pub def_key: String,
+    pub local_size: [f32; 3],
+    pub material: Option<String>,
+    pub density_kg_m3: Option<f64>,
+    pub catalog: Option<crate::ink_open::CatalogPart>,
+    pub frames: Vec<String>,
+    pub placed_on: Vec<String>,
+    pub product: Option<crate::ink_open::Product>,
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub color: [f32; 3],
+    pub transmission: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Revision {
+    pub files: Vec<watch::Entry>,
+    sources: u128,
+    pub notes: Vec<String>,
+}
+
+impl PartialEq for Revision {
+    fn eq(&self, o: &Revision) -> bool {
+        self.sources == o.sources
+            && self.files.len() == o.files.len()
+            && self.files.iter().zip(&o.files).all(|((pa, sa, ca), (pb, sb, cb))| pa == pb && ca == cb && (*ca != watch::Content::Any || sa == sb))
+    }
+}
+
+impl Eq for Revision {}
+
+impl Revision {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { files: Vec::new(), sources: 0, notes: Vec::new() }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.files.iter().all(|(path, read, content)| watch::is_unchanged(path, *read, content))
+    }
+}
+
+pub(crate) type Loaded = (Model, Revision, ModelInfo);
+
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub error: LoadError,
+    pub files: Vec<watch::Entry>,
+}
+
+pub(crate) type OpenResult = Result<Loaded, Failed>;
+
+pub(crate) fn open(gpu: &Arc<Gpu>, path: &Path, options: &ink_open::Options, cache: &ink_open::BodyCache, now: ink_open::FitNow, march: March, pixels: u64) -> OpenResult {
+    open_with(None, || Some(gpu.clone()), path, options, cache, now, march, pixels)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_unless(
+    cancel: &AtomicBool,
+    in_gpu: &AtomicBool,
+    gpu: &Weak<Gpu>,
+    path: &Path,
+    options: &ink_open::Options,
+    cache: &ink_open::BodyCache,
+    now: ink_open::FitNow,
+    march: March,
+    pixels: u64,
+) -> OpenResult {
+    let enter_gpu = || {
+        in_gpu.store(true, Ordering::SeqCst);
+        if cancel.load(Ordering::SeqCst) { None } else { gpu.upgrade() }
+    };
+    open_with(Some(cancel), enter_gpu, path, options, cache, now, march, pixels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with(
+    cancel: Option<&AtomicBool>,
+    enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
+    path: &Path,
+    options: &ink_open::Options,
+    cache: &ink_open::BodyCache,
+    now: ink_open::FitNow,
+    march: March,
+    pixels: u64,
+) -> OpenResult {
+    let mut files = Vec::new();
+    let opened = open_model(cancel, enter_gpu, path, options, cache, now, march, pixels, &mut files);
+    release_freed();
+    opened.map_err(|error| Failed { error, files })
+}
+
+pub(crate) fn release_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's malloc_trim only returns free pages of its own
+        // arenas to the system; it is safe from any thread at any time.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_model(
+    cancel: Option<&AtomicBool>,
+    enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
+    path: &Path,
+    options: &ink_open::Options,
+    cache: &ink_open::BodyCache,
+    now: ink_open::FitNow,
+    march: March,
+    pixels: u64,
+    read_files: &mut Vec<watch::Entry>,
+) -> Result<Loaded, LoadError> {
+    let err = |stage, message: String| LoadError { path: path.to_path_buf(), stage, message };
+    let t = Instant::now();
+    let entry_target = path.canonicalize().ok();
+    let mut opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
+        *read_files = e.files;
+        err(Stage::Open, e.message)
+    })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(err(Stage::Open, "cancelled".into()));
+    }
+    *read_files = watch::of(path, std::mem::take(&mut opened.files), &opened.file_keys, entry_target.as_deref());
+    read_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let sources = opened.sources;
+    let studies = std::mem::take(&mut opened.studies);
+    let names = std::mem::take(&mut opened.labels);
+    let mut placed_on = std::mem::take(&mut opened.placed_on);
+    let mut products = std::mem::take(&mut opened.products);
+    let (what, boxes, box_mm, bodies) = (opened.what.clone(), opened.boxes(), opened.box_mm, opened.dump.bodies.len());
+    let (load_s, boxes_s, motion_s) = (opened.load_s, opened.boxes_s, opened.motion_s);
+    let (left_out, windowed) = (std::mem::take(&mut opened.left_out), std::mem::take(&mut opened.windowed));
+    let undrawn = std::mem::take(&mut opened.undrawn);
+    let inst_body: Vec<u32> = opened.dump.instances.iter().map(|i| i.body).collect();
+    let body_sizes: Vec<[f32; 3]> = opened.dump.bodies.iter().map(|b| [b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]]).collect();
+    let body_looks = opened.looks.clone();
+    let body_info = std::mem::take(&mut opened.body_info);
+    let fit = std::mem::take(&mut opened.fit);
+    let open_notes = std::mem::take(&mut opened.notes);
+    let scene_t = Instant::now();
+    let (mut scene, tables, motion) = opened.scene().map_err(|e| err(Stage::Open, e))?;
+    let scene_s = scene_t.elapsed().as_secs_f64();
+    let open_s = t.elapsed().as_secs_f64();
+    let gpu = enter_gpu().ok_or_else(|| err(Stage::Open, "cancelled".into()))?;
+    let notes: Vec<String> = open_notes.into_iter().chain(std::mem::take(&mut scene.notes)).collect();
+    if std::env::var("WFH_OPEN_TIMES").is_ok() {
+        gpu.notice(format!("ink_open: the scene built in {scene_s:.3} s"));
+    }
+    gpu.check_alive().map_err(|e| err(Stage::Gpu, e))?;
+    gpu.check_limits().map_err(|e| err(Stage::Gpu, e))?;
+    let refused = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let short = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let model = Model::new(&gpu, scene, tables, pixels, motion, march).map(|mut model| {
+        if let Some((t0, ..)) = model.span() {
+            model.at_time(&gpu, t0);
+        }
+        model
+    });
+    let (short, refused) = (pollster::block_on(short.pop()), pollster::block_on(refused.pop()));
+    if let Some(e) = short.or(refused) {
+        return Err(err(Stage::Gpu, format!("{}: {e}", gpu.name())));
+    }
+    let mut model = model.map_err(|e| err(Stage::Gpu, e))?;
+    let (bounds, origins) = (model.instance_bounds(), model.instance_origins());
+    let parts = inst_body
+        .iter()
+        .enumerate()
+        .map(|(i, &body)| {
+            let look = body_looks.get(body as usize).copied().unwrap_or([0.5, 0.5, 0.5, 0.0, 0.5, 0.0]);
+            let at = origins.get(i).copied().unwrap_or_default();
+            let (lo, hi) = bounds.get(i).copied().flatten().unwrap_or((at, at));
+            let info = body_info.get(body as usize);
+            PartInfo {
+                path: names.get(i).cloned().unwrap_or_else(|| format!("part {i}")),
+                instance: i as u32,
+                body,
+                body_name: info.map_or_else(String::new, |b| b.name.clone()),
+                def_key: info.map_or_else(String::new, |b| b.def_key.clone()),
+                local_size: body_sizes.get(body as usize).copied().unwrap_or([0.0; 3]),
+                material: info.and_then(|b| b.material.clone()),
+                density_kg_m3: info.and_then(|b| b.density_kg_m3),
+                catalog: info.and_then(|b| b.catalog.clone()),
+                frames: info.map(|b| b.frames.clone()).unwrap_or_default(),
+                placed_on: placed_on.get_mut(i).map(std::mem::take).unwrap_or_default(),
+                product: products.get_mut(i).and_then(Option::take),
+                lo,
+                hi,
+                color: [look[0], look[1], look[2]],
+                transmission: look[5],
+            }
+        })
+        .collect();
+    model.names = names;
+    let (lo, hi) = model.bounds();
+    let revision = Revision { files: std::mem::take(read_files), sources, notes };
+    let info = ModelInfo {
+        path: path.to_path_buf(),
+        name: name_of(path),
+        what,
+        bodies,
+        boxes,
+        box_mm,
+        lo,
+        hi,
+        time_span: model.span().map(|(t0, t1, _)| (t0, t1)),
+        left_out,
+        undrawn,
+        windowed,
+        load_s,
+        boxes_s,
+        motion_s,
+        open_s,
+        gpu_s: model.ready_s,
+        model_bytes: model.passes.robot_bytes,
+        fitted_bodies: fit.bodies,
+        fitted_boxes: fit.boxes,
+        refused_boxes: fit.refused,
+        fit_mm: fit.mm,
+        fit_s: fit.seconds,
+        unfit: fit.unfit,
+        fit_pending: fit.pending,
+        reused_bodies: fit.cache.reused,
+        made_bodies: fit.cache.made,
+        shaders_made: model.shaders_made,
+        interpreted: model.passes.interpreted(),
+        watched: revision.files.len(),
+        sources,
+        parts,
+        studies,
+    };
+    Ok((model, revision, info))
+}
+
+pub fn name_of(path: &Path) -> String {
+    path.file_stem().map_or_else(|| path.to_string_lossy().into_owned(), |s| s.to_string_lossy().into_owned())
+}

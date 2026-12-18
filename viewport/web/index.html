@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ink Viewport</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%23181a1f'/><circle cx='8' cy='8' r='4' fill='%23ff6b2b'/></svg>" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <div id="error" hidden></div>
+    <div id="open" hidden>
+      <p><strong>Open a scene</strong></p>
+      <p>Drop a <code>.inkb</code> scene bundle here, or <label>choose one<input id="file" type="file" accept=".inkb" hidden /></label>.</p>
+      <p>Make one from any <code>.ink</code> model:<br /><code>cargo run --release --example export_scene -- MODEL.ink web/public/scene.inkb</code><br />then open <code>/?scene=/scene.inkb</code>.</p>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

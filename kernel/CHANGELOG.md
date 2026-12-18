@@ -1,5 +1,11 @@
 # Changes
 
+## 0.3.2
+
+- **Open-source 3D viewer and live engine (MIT).** The repository now includes `viewport/`, the wgpu 3D viewer with its WebGPU web player, and `engine/`, the live engine that serves it over HTTP, server-sent events and MCP, with its app core, agent side and schema. Building `engine/` gives you an `ink` binary with `ink engine` built in.
+- **Deterministic raymarching and faster heavy-body frames.** Snapshots are now byte-identical from run to run on native and WebGPU. Box subdivision no longer depends on how the frame is split into bands, concurrent hits no longer shorten a ray's step span, and shader swaps wait until a snapshot finishes. Background refits now fit clear and heavy bodies first, which cuts the first resting frame of a full robot from 31.2 s to under 0.1 s on an NVIDIA L4.
+- **Reliability.** `ink engine` now exits within about 2 seconds when its parent closes, even with open event streams or model loads still running.
+
 ## 0.3.1
 
 - **Meshing and simulation.** Meshing and rendering the filleted benchmark parts uses 9 to 18% fewer CPU instructions with byte-identical output. FEA solves with pins and rollers run up to 17% faster. Convection films now need about a third of the peak memory on the heat sink example (0.45 GB, down from 1.25 GB). The everyday CPU simulation tests run 15% faster.

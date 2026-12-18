@@ -1,0 +1,219 @@
+// The player's camera: fitting the scene or its parts, flights to views and poses, orbit, pan,
+// zoom and the SpaceMouse (mirrors viewport/src/viewer/nav.rs).
+
+import {
+  fitPose,
+  growByCorners,
+  getLensScale,
+  orbitPose,
+  panPose,
+  poseAxes,
+  turnedPose,
+  viewPoseAt,
+  zoomFactorPose,
+  type FitInsets,
+  type Framing,
+  type V3,
+} from '../nav';
+import { CAP, VIEW_PRESETS, capSpeeds, type SpaceMouseAction, type ViewPresetName } from '../spacemouse';
+import { Renderer } from '../renderer';
+
+function sameFraming(a: Framing, b: Framing): boolean {
+  return a.yaw === b.yaw && a.pitch === b.pitch && a.radius === b.radius &&
+    a.eye.every((v, i) => v === b.eye[i] && a.center[i] === b.center[i]);
+}
+
+/** The camera the user drives (`Renderer` glides it each frame: `glide`). */
+export abstract class PlayerCamera extends Renderer {
+  private capRotate = true;
+  private lastView: Framing | null = null;
+  protected fitInsets: FitInsets = {};
+
+  getFitInsets(): FitInsets {
+    return this.fitInsets;
+  }
+
+  setFitInsets(insets: FitInsets): void {
+    this.fitInsets = { ...insets };
+  }
+
+  resetHome(animate = true): void {
+    this.fitView(true, animate);
+  }
+
+  /** The camera's glides (a wheel zoom, a flight) stopped. */
+  protected stopGlide(): void {
+    this.fly = null;
+    this.zoomLeft = 0;
+  }
+
+  /** The camera to `to`: flown there (`animate`), else at once. */
+  private flyTo(to: Framing, animate: boolean): void {
+    this.zoomLeft = 0;
+    // Repeating a destination must neither restart the flight nor discard a settled picture.
+    if (animate && this.fly && sameFraming(this.fly.to, to)) return;
+    const from = this.getCameraState();
+    if (sameFraming(from, to)) {
+      this.fly = null;
+      return;
+    }
+    if (animate) {
+      this.fly = { from, to, t: 0 };
+    } else {
+      this.fly = null;
+      this.applyFraming(to);
+    }
+    this.markDirty(false);
+  }
+
+  fitView(home = false, animate = true, view?: ViewPresetName): void {
+    if (!this.state) return;
+    const [yaw, pitch] = view ? VIEW_PRESETS[view] : home ? VIEW_PRESETS.iso : [this.pose.yaw, this.pose.pitch];
+    const [lo, hi] = this.state.sweptBounds();
+    const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
+    this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
+  }
+
+  setView(preset: ViewPresetName | { yaw: number; pitch: number }, animate = true): void {
+    const [yaw, pitch] = typeof preset === 'string' ? VIEW_PRESETS[preset] : [preset.yaw, preset.pitch];
+    // Measuring the distance again from a rotated eye can change its last bit.
+    const view = viewPoseAt(this.pose, this.center, yaw, pitch);
+    const last = this.lastView;
+    const repeated = last && last.yaw === view.yaw && last.pitch === view.pitch &&
+      (this.fly ? this.fly.to === last : sameFraming(last, this.getCameraState()));
+    const target = repeated ? last : { ...view, center: this.center, radius: this.radius };
+    this.flyTo(target, animate);
+    this.lastView = this.fly?.to ?? target;
+  }
+
+  getCameraState(): { eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number } {
+    return {
+      eye: [...this.pose.eye] as V3,
+      center: [...this.center] as V3,
+      yaw: this.pose.yaw,
+      pitch: this.pose.pitch,
+      radius: this.radius,
+      time: this.time,
+    };
+  }
+
+  restoreCameraState(saved: { eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number }): void {
+    this.stopGlide();
+    this.center = [...saved.center] as V3;
+    this.radius = saved.radius;
+    this.pose = { eye: [...saved.eye] as V3, yaw: saved.yaw, pitch: saved.pitch };
+    if (saved.time !== this.time) {
+      this.setTime(saved.time);
+    }
+    this.markDirty(false);
+  }
+
+  setCameraPose(eye: V3, target: V3, animate = true): void {
+    const dx = target[0] - eye[0];
+    const dy = target[1] - eye[1];
+    const dz = target[2] - eye[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-6) return;
+    const fx = dx / len;
+    const fy = dy / len;
+    const fz = dz / len;
+    const pitch = Math.max(-89.5, Math.min(89.5, (Math.asin(Math.max(-1, Math.min(1, -fz))) * 180) / Math.PI));
+    const yaw = Math.hypot(fx, fy) > 1e-6 ? (Math.atan2(-fy, -fx) * 180) / Math.PI : this.pose.yaw;
+    this.flyTo({ eye: [...eye], yaw, pitch, center: [...target], radius: this.radius }, animate);
+  }
+
+  focusInstances(indices: readonly number[], animate = true, view?: ViewPresetName): boolean {
+    if (!this.state || indices.length === 0) return false;
+    const m = this.state.bundle.manifest;
+    const xf = this.state.xf;
+    const lo: V3 = [Infinity, Infinity, Infinity];
+    const hi: V3 = [-Infinity, -Infinity, -Infinity];
+    for (const idx of indices) {
+      const inst = m.instances[idx];
+      if (inst) growByCorners(xf, idx * 12, m.bodies[this.state.shown[inst.body]], lo, hi);
+    }
+    if (!Number.isFinite(lo[0]) || !Number.isFinite(hi[0])) return false;
+    // Fit in the destination view. A rod seen end-on needs more room side-on.
+    const [yaw, pitch] = view ? VIEW_PRESETS[view] : [this.pose.yaw, this.pose.pitch];
+    const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
+    this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
+    return true;
+  }
+
+  orbit(dx: number, dy: number, pivot?: V3): void {
+    this.stopGlide();
+    this.pose = orbitPose(this.pose, pivot ?? this.center, dx, dy);
+    this.markDirty('drag');
+  }
+
+  pan(dx: number, dy: number): void {
+    this.stopGlide();
+    const d = Math.hypot(
+      this.pose.eye[0] - this.center[0],
+      this.pose.eye[1] - this.center[1],
+      this.pose.eye[2] - this.center[2],
+    );
+    const before = this.pose.eye;
+    this.pose = panPose(this.pose, d, Math.max(this.canvas.clientHeight, 1), dx, dy);
+    this.center = [
+      this.center[0] + (this.pose.eye[0] - before[0]),
+      this.center[1] + (this.pose.eye[1] - before[1]),
+      this.center[2] + (this.pose.eye[2] - before[2]),
+    ];
+    this.markDirty('drag');
+  }
+
+  zoom(notches: number): void {
+    this.fly = null;
+    this.zoomLeft += notches * Math.log(1 - 0.2);
+    this.markDirty(true);
+  }
+
+  /** Apply 3Dconnexion SpaceMouse 6-DOF axes & button actions (mirrors nav.rs `cap_step`). */
+  applySpaceMouse(axes: readonly number[], actions: readonly SpaceMouseAction[], dtSec: number): boolean {
+    let moved = false;
+    for (const act of actions) {
+      if (act.kind === 'fit') {
+        this.fitView(false, true);
+        moved = true;
+      } else if (act.kind === 'view') {
+        this.setView({ yaw: act.yaw, pitch: act.pitch }, true);
+        moved = true;
+      } else if (act.kind === 'lockRotation') {
+        this.capRotate = !this.capRotate;
+      }
+    }
+    const s = capSpeeds(axes, this.capRotate);
+    if (s[0] !== 0 || s[1] !== 0 || s[2] !== 0 || s[3] !== 0 || s[5] !== 0) {
+      const dt = Math.min(Math.max(dtSec, 1 / 240), CAP.maxDt);
+      this.stopGlide();
+      const [r, u] = poseAxes(this.pose);
+      const d = Math.hypot(
+        this.center[0] - this.pose.eye[0],
+        this.center[1] - this.pose.eye[1],
+        this.center[2] - this.pose.eye[2],
+      );
+      const h = 2 * d * getLensScale();
+      const k = -CAP.slide * h * dt;
+      const sx = (r[0] * s[0] - u[0] * s[1]) * k;
+      const sy = (r[1] * s[0] - u[1] * s[1]) * k;
+      const sz = (r[2] * s[0] - u[2] * s[1]) * k;
+      this.center = [this.center[0] + sx, this.center[1] + sy, this.center[2] + sz];
+      this.pose = {
+        ...this.pose,
+        eye: [this.pose.eye[0] + sx, this.pose.eye[1] + sy, this.pose.eye[2] + sz],
+      };
+      this.pose = zoomFactorPose(this.pose, this.center, Math.exp(CAP.zoom * s[2] * dt), this.radius);
+      const radToDeg = 180 / Math.PI;
+      this.pose = turnedPose(
+        this.pose,
+        this.center,
+        CAP.turn * s[5] * dt * radToDeg,
+        CAP.turn * s[3] * dt * radToDeg,
+      );
+      this.markDirty(true);
+      moved = true;
+    }
+    return moved;
+  }
+}
