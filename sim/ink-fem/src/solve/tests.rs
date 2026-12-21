@@ -591,3 +591,198 @@ fn a_patch_sweep_in_parallel_is_the_serial_one_to_the_bit_and_solves_each_block(
     let denom = ubu.abs().max(vbv.abs()).max(1e-30);
     assert!((ubv - vbu).abs() <= 1e-11 * denom, "V-cycle not symmetric: u·Bv={ubv:e}, v·Bu={vbu:e}");
 }
+
+#[test]
+fn sparse_lowrank_keeps_untouched_sliver_patches_and_symmetric_vcycle() {
+    let setup = lip_block();
+    let ctx = Ctx::new(0.0, vec![]);
+    let st = Study::new(&setup, &ctx).unwrap();
+    let (classified, said, missed_at, missed) = classify(&st);
+    let (split, short, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
+    let cells = settle(&st, split, short, said, &missed.taken, &missed.apart).unwrap();
+    let mut surf = Surfaces::new(&st, &cells);
+    let mut holds = hold_fixes(&st, &cells, &mut surf).unwrap();
+    let mut held = held_cells(&st, &cells, &mut holds).unwrap();
+    let joined = connect(&st, &cells, &holds, &held, missed_at);
+    let (mut sys, _, _, mesh) = assemble(&st, &cells, &holds, &mut held, &joined.keep, true).unwrap();
+    let n = sys.ndofs;
+    // Add a sparse positive low-rank term touching only the first 2 nodes (leaving almost all sliver cells untouched).
+    let mut g = vec![0.0; n];
+    for i in 0..6.min(n) {
+        g[i] = 1.0 + 0.1 * i as f64;
+    }
+    sys.lowrank.push(1e3, g);
+    let mg = Multigrid::build(&sys, &mesh.final_idx);
+    let patches = mg.fine_patches().expect("untouched sliver cells still get patches");
+    for c in patches.colours() {
+        for nodes in c {
+            assert!(nodes.iter().all(|&nd| nd >= 2), "patch touched a low-rank node: {nodes:?}");
+        }
+    }
+    let wave = |k: f64| -> Vec<f64> { (0..n).map(|i| (i as f64 * k).sin()).collect() };
+    let (u, v) = (wave(0.731), wave(1.37));
+    let (mut bu, mut bv) = (vec![0.0; n], vec![0.0; n]);
+    let mut scratch = mg.scratch::<1>(&sys);
+    mg.vcycle_into(&sys, &u, &mut bu, &mut scratch);
+    mg.vcycle_into(&sys, &v, &mut bv, &mut scratch);
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+    let (ubv, vbu, ubu, vbv) = (dot(&u, &bv), dot(&v, &bu), dot(&u, &bu), dot(&v, &bv));
+    assert!(ubu > 0.0 && vbv > 0.0, "V-cycle not positive: u·Bu={ubu:e}, v·Bv={vbv:e}");
+    let denom = ubu.abs().max(vbv.abs()).max(1e-30);
+    assert!((ubv - vbu).abs() <= 1e-11 * denom, "V-cycle not symmetric: u·Bv={ubv:e}, v·Bu={vbu:e}");
+}
+
+#[test]
+fn warm_started_multigrid_solve_matches_cold_solve_in_fewer_iterations() {
+    let make = |h: f64| {
+        box_study(
+            h,
+            |g, [x, _, _]| {
+                let c = g.constant(-1.9);
+                g.bin(BinOp::Sub, x, c)
+            },
+            "end",
+            |g, [x, _, _]| {
+                let c = g.constant(1.9);
+                g.bin(BinOp::Sub, c, x)
+            },
+        )
+    };
+    let ctx = Ctx::new(0.0, vec![]);
+    let fine = solve_checked(&make(0.2), &ctx).unwrap();
+    let cold = solve_checked(&make(0.25), &ctx).unwrap();
+    let (warm, _) = solve_from_with_hints((&make(0.25)).into(), &ctx, None, None, None, Some(&fine)).unwrap();
+    assert!(warm.report.converged && cold.report.converged);
+    assert!(warm.report.iterations < cold.report.iterations, "warm={} cold={}", warm.report.iterations, cold.report.iterations);
+    let max_diff = warm.u.iter().zip(&cold.u).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    let scale = cold.u.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+    assert!(max_diff <= 1e-8 * scale, "warm vs cold diff = {:e}", max_diff / scale);
+}
+
+#[test]
+fn uniform_timed_holds_matches_full_reassembly_path() {
+    let make = |spatial_dummy: bool| {
+        let mut g = Graph::new();
+        let (x, y, z, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z), g.var(Var::T));
+        let (ax, ay, az) = (g.un(UnOp::Abs, x), g.un(UnOp::Abs, y), g.un(UnOp::Abs, z));
+        let (c2, c1) = (g.constant(2.0), g.constant(1.0));
+        let (dx, dy, dz) = (g.bin(BinOp::Sub, ax, c2), g.bin(BinOp::Sub, ay, c1), g.bin(BinOp::Sub, az, c1));
+        let dxy = g.bin(BinOp::Max, dx, dy);
+        let root = g.bin(BinOp::Max, dxy, dz);
+        let shape = Arc::new(Tape::new(&g, root));
+        let cond = Arc::new(Tape::new(&g, c1));
+        let rho_c = g.constant(2700.0);
+        let density = Arc::new(Tape::new(&g, rho_c));
+        let c_neg = g.constant(-1.9);
+        let fix_node = g.bin(BinOp::Sub, x, c_neg);
+        let fix_reg = Arc::new(Tape::new(&g, fix_node));
+        let c10 = g.constant(10.0);
+        let mut val_node = g.bin(BinOp::Mul, t, c10);
+        if spatial_dummy {
+            let eps = g.constant(1e-15);
+            let dummy = g.bin(BinOp::Mul, x, eps);
+            val_node = g.bin(BinOp::Add, val_node, dummy);
+        }
+        let val_tape = Arc::new(Tape::new(&g, val_node));
+        let mut s = Setup::heat(shape, cond, Some(1.0), [-2.0, -1.0, -1.0], [2.0, 1.0, 1.0], 1.0);
+        s.density = Some(density);
+        s.transient = Some(crate::Transient { duration: 4.0, steps: 8, initial: 0.0, capacity: 900.0 });
+        s.fixes.push(Fix {
+            boundary: Boundary::Unspecified,
+            name: "end".into(),
+            region: RegionSel::Field(fix_reg),
+            dofs: [true, false, false],
+            value: [Held::Field(val_tape), Held::Number(0.0), Held::Number(0.0)],
+            film: None,
+            normal: false,
+            free: vec![],
+            rigid: false,
+        });
+        s
+    };
+    let ctx = Ctx::new(0.0, vec![]);
+    let fast = solve_checked(&make(false), &ctx).unwrap();
+    let slow = solve_checked(&make(true), &ctx).unwrap();
+    assert!(fast.report.converged && slow.report.converged);
+    let max_diff = fast.u.iter().zip(&slow.u).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    let scale = slow.u.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+    assert!(max_diff <= 1e-5 * scale, "uniform vs slow timed holds diff = {:e}", max_diff / scale);
+}
+
+#[test]
+fn warm_key_for_ignores_resolution_dependent_clip_padding() {
+    let mut g = Graph::new();
+    let v = [g.var(Var::X), g.var(Var::Y), g.var(Var::Z)];
+    let mk_box = |g: &mut Graph, lo: [f64; 3], hi: [f64; 3]| {
+        let mut acc = None;
+        for a in 0..3 {
+            let l = g.constant(lo[a]);
+            let h = g.constant(hi[a]);
+            let under = g.bin(BinOp::Sub, l, v[a]);
+            let over = g.bin(BinOp::Sub, v[a], h);
+            let slab = g.bin(BinOp::Max, under, over);
+            acc = Some(match acc {
+                Some(prev) => g.bin(BinOp::Max, prev, slab),
+                None => slab,
+            });
+        }
+        acc.unwrap()
+    };
+    let raw_box = mk_box(&mut g, [-2.0, -1.0, -1.0], [2.0, 1.0, 1.0]);
+    let raw_shape = Arc::new(Tape::new(&g, raw_box));
+    let c_one = g.constant(1.0);
+    let one = Arc::new(Tape::new(&g, c_one));
+    let fix_node = {
+        let c1 = g.constant(1.0);
+        g.bin(BinOp::Add, v[0], c1)
+    };
+    let fix_reg = Arc::new(Tape::new(&g, fix_node));
+    let mut make = |h: f64| {
+        let clip = mk_box(&mut g, [-2.0 - 2.0 * h, -1.0 - 2.0 * h, -1.0 - 2.0 * h], [2.0 + 2.0 * h, 1.0 + 2.0 * h, 1.0 + 2.0 * h]);
+        let clipped = g.bin(BinOp::Max, raw_box, clip);
+        let shape = Arc::new(Tape::new(&g, clipped));
+        let mut s = Setup::heat(shape, one.clone(), Some(1.0), [-2.0, -1.0, -1.0], [2.0, 1.0, 1.0], h);
+        s.fixes.push(Fix {
+            boundary: Boundary::Unspecified,
+            name: "end".into(),
+            region: RegionSel::Field(fix_reg.clone()),
+            dofs: [true, false, false],
+            value: [Held::Number(0.0), Held::Number(0.0), Held::Number(0.0)],
+            film: None,
+            normal: false,
+            free: vec![],
+            rigid: false,
+        });
+        s
+    };
+    let ctx = Ctx::new(0.0, vec![]);
+    let s1 = make(0.5);
+    let s2 = make(1.0);
+    // Without the unclipped shape override, different 2*h clip boxes produce different keys.
+    assert_ne!(SetupRef::from(&s1).warm_key(&ctx), SetupRef::from(&s2).warm_key(&ctx));
+    // With `warm_key_for(&ctx, Some(&raw_shape))`, both resolutions share the exact same warm key.
+    assert_eq!(SetupRef::from(&s1).warm_key_for(&ctx, Some(&raw_shape)), SetupRef::from(&s2).warm_key_for(&ctx, Some(&raw_shape)));
+}
+
+#[test]
+fn field_holds_block_prescreening_matches_exact_bar_solution() {
+    // 4 x 2 x 2 box at h = 0.25 -> 16 x 8 x 8 = 1024 cells (>= 512 threshold for 8x8x8 block prescreening).
+    // Fix x <= -1.0 is strictly inside blocks at x < -1, crossing at x = -1, and outside at x > -1.
+    let fix_fn = |g: &mut Graph, [x, ..]: [NodeId; 3]| {
+        let c1 = g.constant(1.0);
+        g.bin(BinOp::Add, x, c1)
+    };
+    let load_fn = |g: &mut Graph, [x, ..]: [NodeId; 3]| {
+        let c1 = g.constant(1.0);
+        g.bin(BinOp::Sub, c1, x)
+    };
+    let ctx = Ctx::new(0.0, vec![]);
+    let fine = solve_checked(&box_study(0.25, fix_fn, "hot", load_fn), &ctx).unwrap();
+    let coarse = solve_checked(&box_study(0.5, fix_fn, "hot", load_fn), &ctx).unwrap();
+    assert!(fine.report.converged && coarse.report.converged);
+    // Total heat reaction on the fixed end must conserve the unit load to machine precision.
+    let rx_fine = fine.report.reactions[0].1[0];
+    let rx_coarse = coarse.report.reactions[0].1[0];
+    assert!((rx_fine + 1.0).abs() < 1e-6, "fine reaction = {rx_fine}");
+    assert!((rx_fine - rx_coarse).abs() < 1e-4, "fine={rx_fine} vs coarse={rx_coarse}");
+}

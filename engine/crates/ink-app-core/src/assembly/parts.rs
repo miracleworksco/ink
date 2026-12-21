@@ -1,11 +1,15 @@
 //! Grouping placed parts into BOM sections, lines and names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{Assembly, CatalogPart, FASTENERS, PlacedPart, Product, from_labels, same_density, title_case};
 
 pub fn from_parts(file: &Path, placed: &[PlacedPart], time_span: Option<(f64, f64)>) -> Assembly {
+    from_placed_parts(file, placed.to_vec(), time_span)
+}
+
+pub fn from_placed_parts(file: &Path, mut placed: Vec<PlacedPart>, time_span: Option<(f64, f64)>) -> Assembly {
     let paths: Vec<String> = placed.iter().map(|p| p.path.clone()).collect();
     let mut a = from_labels(file, &paths, time_span);
     let words: Vec<Vec<String>> = placed.iter().map(|p| human_words(p.path.rsplit(['/', '.']).next().unwrap_or(&p.path))).collect();
@@ -179,40 +183,50 @@ pub fn from_parts(file: &Path, placed: &[PlacedPart], time_span: Option<(f64, f6
             if alike_same_meta > 1 || differs_in_length { format!("{} · {:.0} mm", g.name, g.dims[2]) } else { g.name.clone() }
         })
         .collect();
-    for (k, g) in lines.iter().enumerate() {
-        for &i in &g.members {
-            let (part, p) = (&mut a.parts[i], &placed[i]);
-            part.name = shown[k].clone();
-            part.body_name = p.body_name.clone();
-            part.material = clean_mat(p);
-            part.density_kg_m3 = clean_dens(p);
-            part.sku = format!("{}/{k}", g.sec);
-            part.group = g.sec.clone();
-            part.color = p.color;
-            part.catalog = p.catalog.clone();
-            part.frames = p.frames.clone();
-            part.placed_on = p.placed_on.clone();
-            part.product = p.product.clone();
-            let s = size(p);
-            part.size_mm = s.iter().any(|v| *v > 0.0).then_some(s);
-        }
-    }
     let mut bounds: Option<([f32; 3], [f32; 3])> = None;
-    for p in placed {
+    let mut undrawn: Vec<String> = Vec::new();
+    let mut undrawn_seen: HashSet<String> = HashSet::new();
+    for p in &placed {
         if p.lo.iter().chain(&p.hi).all(|v| v.is_finite()) && (0..3).all(|k| p.lo[k] <= p.hi[k]) {
             bounds = Some(match bounds {
                 None => (p.lo, p.hi),
                 Some((lo, hi)) => (std::array::from_fn(|k| lo[k].min(p.lo[k])), std::array::from_fn(|k| hi[k].max(p.hi[k]))),
             });
         }
-    }
-    a.bounds = bounds;
-    let mut undrawn: Vec<String> = Vec::new();
-    for u in placed.iter().filter_map(|p| p.product.as_ref()).flat_map(|pr| &pr.undrawn) {
-        if !undrawn.contains(u) {
-            undrawn.push(u.clone());
+        if let Some(pr) = &p.product {
+            for u in &pr.undrawn {
+                if undrawn_seen.insert(u.clone()) {
+                    undrawn.push(u.clone());
+                }
+            }
         }
     }
+    let mut product_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (k, g) in lines.iter().enumerate() {
+        let sku = format!("{}/{k}", g.sec);
+        for &i in &g.members {
+            let (part, p) = (&mut a.parts[i], &mut placed[i]);
+            part.name = shown[k].clone();
+            part.body_name = p.body_name.take();
+            part.material = clean_mat(p);
+            part.density_kg_m3 = clean_dens(p);
+            part.sku = sku.clone();
+            part.group = g.sec.clone();
+            part.color = p.color;
+            part.catalog = p.catalog.take();
+            part.frames = std::mem::take(&mut p.frames);
+            part.placed_on = std::mem::take(&mut p.placed_on);
+            part.product = p.product.take();
+            if let Some(pr) = &part.product {
+                product_index.entry(pr.id.clone()).or_default().push(i);
+            }
+            let s = size(p);
+            part.size_mm = s.iter().any(|v| *v > 0.0).then_some(s);
+        }
+    }
+    a.product_index = product_index;
+    a.product_indexed_len = a.parts.len();
+    a.bounds = bounds;
     a.set_undrawn(&undrawn);
     a
 }

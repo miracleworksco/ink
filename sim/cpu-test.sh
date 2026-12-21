@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Every test here (none needs a GPU): the area's test, and the public CI's
-# simulation job. Built once, then the test programs run two at a time,
-# the cores shared, each printed as it ends (scripts/cpu_test.py).
+# simulation job. Built once, the test programs share the cores
+# and each prints as it ends (scripts/cpu_test.py).
 #
 # usage: cpu-test.sh [--quick] [--all] [--contract] [--slow]
 #   (none), --quick  the everyday tests; with SIM_TEST_SINCE set, only those the

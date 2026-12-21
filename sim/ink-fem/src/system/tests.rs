@@ -74,7 +74,7 @@ fn interior_stencil_matches_ebe() {
     for (with_cut, with_slit) in [(false, false), (true, false), (false, true), (true, true)] {
         let sys = make_grid_system(6, 6, 6, with_cut, with_slit);
         assert!(sys.fast.is_some(), "expected fast_op on 6x6x6 grid");
-        assert!(sys.fast.as_ref().unwrap().stencil.is_some(), "expected interior stencil on 6x6x6 grid");
+        assert!(matches!(sys.fast.as_ref(), Some(FastOp::Dof3 { stencil: Some(_), .. })), "expected interior stencil on 6x6x6 grid");
         let n = sys.ndofs;
         let x0: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin() + 0.25 * (i as f64 * 1.13).cos()).collect();
         let x1: Vec<f64> = (0..n).map(|i| (i as f64 * 0.71).cos() - 0.5 * (i as f64 * 0.19).sin()).collect();
@@ -219,4 +219,105 @@ fn terms_applied_where_they_are_not_zero_or_together_are_as_each_alone() {
         }
         assert!(fast.iter().zip(&bare).all(|(a, b)| a.to_bits() == b.to_bits()), "{dims:?}: the preconditioner's product");
     }
+}
+
+#[test]
+fn thermal_fast_op_runs_and_csr1_match_ebe_apply() {
+    let basis = element_basis(Physics::Heat);
+    let k_full = basis.matrix(Physics::Heat, &full_moments(), 0.5);
+    let (nx, ny, nz) = (10i64, 6i64, 6i64);
+    let nn = ((nx + 1) * (ny + 1) * (nz + 1)) as usize;
+    let nid = |x: i64, y: i64, z: i64| (x + (nx + 1) * (y + (ny + 1) * z)) as u32;
+    let mut k_cut = Vec::new();
+    let mut cells = Vec::new();
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let mut nodes = [0u32; 8];
+                for k in 0..8usize {
+                    nodes[k] = nid(x + (k & 1) as i64, y + ((k >> 1) & 1) as i64, z + ((k >> 2) & 1) as i64);
+                }
+                let is_cut = x == 3 && y == 2 && z == 2;
+                let cut = if is_cut {
+                    let id = (k_cut.len() / 64) as u32;
+                    k_cut.extend(k_full.iter().map(|v| v * 0.42));
+                    id
+                } else {
+                    u32::MAX
+                };
+                cells.push(SimCell {
+                    idx: [x, y, z],
+                    nodes,
+                    frac: if is_cut { 0.42 } else { 1.0 },
+                    coef: 25.0,
+                    cut,
+                    tape: None,
+                    mult: 1.0,
+                    nu: 0.0,
+                    mat: 0,
+                    material: None,
+                    mask: ALL,
+                    level: 0,
+                    sub: [0; 3],
+                    lam: None,
+                });
+            }
+        }
+    }
+    let mut sys = System::new(1, cells, vec![k_full], k_cut, nn, &[], &[], 1, true);
+    assert!(sys.has_fast_op());
+    let x: Vec<f64> = (0..nn).map(|i| (i as f64 * 0.37).sin() + 0.5 * (i as f64 * 0.13).cos()).collect();
+    let mut y_fast = vec![99.0; nn];
+    sys.apply(&x, &mut y_fast);
+    sys.fast = None;
+    let mut y_ebe = vec![0.0; nn];
+    sys.apply(&x, &mut y_ebe);
+    let norm = y_ebe.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let diff = y_fast.iter().zip(&y_ebe).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+    assert!(diff <= 1e-13 * norm, "thermal fast_op rel diff = {}", diff / norm);
+
+    // Also verify fused diagonal shift in `apply_stencil1` + `apply_csr1` against EBE `apply`.
+    sys.rebuild_fast_op();
+    sys.shift = (0..nn).map(|i| 1.5 + 0.1 * (i % 7) as f64).collect();
+    let mut y_fast_sh = vec![-77.0; nn];
+    sys.apply(&x, &mut y_fast_sh);
+    sys.fast = None;
+    let mut y_ebe_sh = vec![0.0; nn];
+    sys.apply(&x, &mut y_ebe_sh);
+    let norm_sh = y_ebe_sh.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let diff_sh = y_fast_sh.iter().zip(&y_ebe_sh).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+    assert!(diff_sh <= 1e-13 * norm_sh, "shifted thermal fast_op rel diff = {}", diff_sh / norm_sh);
+
+    // The element path (also used below 32 nodes) must omit C/dt even when adding it
+    // and subtracting it again would erase the entire conductive product.
+    sys.shift.fill(1e25);
+    sys.apply_unshifted(&x, &mut y_ebe_sh);
+    assert!(y_ebe_sh == y_ebe, "large shift changed the unshifted element product");
+}
+
+#[test]
+fn add_cut_cell_delta_matches_rebuild_fast_op() {
+    let mut sys = make_grid_system(6, 5, 5, true, false);
+    assert!(sys.has_fast_op());
+    let cut_ci = sys.cells.iter().position(|c| c.cut != u32::MAX).expect("cut cell");
+    let mut delta = [0.0; 576];
+    for i in 0..8 {
+        for j in 0..8 {
+            let v = if i == j { 12.5 } else { -1.25 };
+            for d in 0..3 {
+                delta[(j * 3 + d) * 24 + i * 3 + d] = v * (d as f64 + 1.0);
+            }
+        }
+    }
+    assert!(sys.add_cut_cell_delta(cut_ci, &delta));
+    let n = sys.ndofs;
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.29).sin()).collect();
+    let mut y_inc = vec![0.0; n];
+    sys.applies_precond([&x], [&mut y_inc]);
+    sys.rebuild_fast_op();
+    let mut y_ref = vec![0.0; n];
+    sys.applies_precond([&x], [&mut y_ref]);
+    let norm = y_ref.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let diff = y_inc.iter().zip(&y_ref).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+    assert!(diff <= 1e-13 * norm, "incremental cut delta rel diff = {}", diff / norm);
 }

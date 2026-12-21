@@ -25,7 +25,7 @@ mod planes;
 #[cfg(test)]
 mod tests;
 
-pub use deviation::{Deviation, deviation};
+pub use deviation::{Deviation, deviation, deviation_local};
 
 use ink_core::V3;
 use ink_core::sign::inside;
@@ -67,6 +67,10 @@ pub type Field<'a> = &'a (dyn Fn(&[V3]) -> Vec<f64> + Sync);
 /// `along_x` caps every edge's x extent (a strip bent along x later); `keep`
 /// vertices (where a body's colour changes) neither move nor are collapsed onto.
 pub fn simplify(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, keep: &[bool], seams: Option<&Seams>) -> Simplified {
+    simplify_in(m, tol, field, along_x, keep, seams, None)
+}
+
+fn simplify_in(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, keep: &[bool], seams: Option<&Seams>, cache: Option<&mut Option<blocks::RetryCache>>) -> Simplified {
     if !(tol > 0.0) {
         let (verts_from, tris_from) = ((0..m.verts.len() as u32).collect(), (0..m.tris.len() as u32).collect());
         return Simplified { mesh: m.clone(), moved: vec![0.0; m.verts.len()], verts_from, tris_from };
@@ -80,8 +84,42 @@ pub fn simplify(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, 
     s.snap_planar_rims(tol, field);
     s.init_quadrics();
     let grid = s.grid();
-    for shift in [0.0, 0.5] {
-        s.by_blocks(tol, field, grid, shift);
+    if let Some(slot) = cache {
+        // Reuse the Pass-1 spatial grid on retries so a tiny snapped-vertex shift does not
+        // perturb block boundaries, and check planes per-vertex (matching plane equations).
+        let same_planes = slot.as_ref().is_some_and(|c| c.planes.as_ref() == s.planes.as_ref());
+        if slot.is_none() || !same_planes {
+            let use_grid = slot.as_ref().map_or(grid, |c| c.grid);
+            *slot = Some(blocks::RetryCache {
+                planes: Arc::clone(&s.planes),
+                grid: use_grid,
+                pos: s.pos.clone(),
+                fixed: s.fixed.clone(),
+                quad: s.quad.clone(),
+                vert_planes: s.vert_planes.clone(),
+                pass0: Default::default(),
+                tris_after0: Vec::new(),
+                pass1: Default::default(),
+            });
+        }
+        let c = slot.as_mut().unwrap();
+        let use_grid = c.grid;
+        let mut dirty_v: Vec<bool> = (0..s.pos.len())
+            .into_par_iter()
+            .map(|v| c.fixed[v] != s.fixed[v] || c.pos[v] != s.pos[v] || c.quad[v].0 != s.quad[v].0 || c.vert_planes[v] != s.vert_planes[v])
+            .collect();
+        c.pos.clone_from(&s.pos);
+        c.fixed.clone_from(&s.fixed);
+        c.quad.clone_from(&s.quad);
+        c.vert_planes.clone_from(&s.vert_planes);
+        s.by_blocks(tol, field, use_grid, 0.0, Some((&mut c.pass0, None, &mut dirty_v)));
+        let after0_now = s.tris.clone();
+        let prev_after0 = if c.tris_after0.is_empty() { None } else { Some(c.tris_after0.as_slice()) };
+        s.by_blocks(tol, field, use_grid, 0.5, Some((&mut c.pass1, prev_after0, &mut dirty_v)));
+        c.tris_after0 = after0_now;
+    } else {
+        s.by_blocks(tol, field, grid, 0.0, None);
+        s.by_blocks(tol, field, grid, 0.5, None);
     }
     s.grain = GRAIN;
     s.run(tol, field);
@@ -92,7 +130,8 @@ pub fn simplify(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, 
 /// self-crossings, which volume meshers refuse. The input must not cross itself.
 pub fn simplify_uncrossed(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, keep: &[bool], seams: Option<&Seams>) -> Simplified {
     let mut keep: Vec<bool> = (0..m.verts.len()).map(|v| keep.get(v).copied().unwrap_or(false)).collect();
-    let mut out = simplify(m, tol, field, along_x, &keep, seams);
+    let mut cache: Option<blocks::RetryCache> = None;
+    let mut out = simplify_in(m, tol, field, along_x, &keep, seams, Some(&mut cache));
     for _ in 0..3 {
         let o = &out.mesh;
         let side = 2.0 * (2.0 * o.area() / o.tris.len().max(1) as f64).sqrt();
@@ -115,13 +154,24 @@ pub fn simplify_uncrossed(m: &Mesh, tol: f64, field: Option<Field>, along_x: Opt
                 (std::array::from_fn(|a| p[0][a].min(p[1][a]).min(p[2][a]) - tol), std::array::from_fn(|a| p[0][a].max(p[1][a]).max(p[2][a]) + tol))
             })
             .collect();
-        keep.par_iter_mut().zip(&m.verts).for_each(|(k, v)| *k |= boxes.iter().any(|(lo, hi)| (0..3).all(|a| (lo[a]..=hi[a]).contains(&v[a]))));
-        out = simplify(m, tol, field, along_x, &keep, seams);
+        let added = std::sync::atomic::AtomicBool::new(false);
+        keep.par_iter_mut().zip(&m.verts).for_each(|(k, v)| {
+            if !*k && boxes.iter().any(|(lo, hi)| (0..3).all(|a| (lo[a]..=hi[a]).contains(&v[a]))) {
+                *k = true;
+                added.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        // If every vertex near the crossings is already fixed, re-running simplify
+        // would produce the exact same mesh.
+        if !added.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        out = simplify_in(m, tol, field, along_x, &keep, seams, Some(&mut cache));
     }
     out
 }
 
-const GRAIN: usize = 1024;
+const GRAIN: usize = 128;
 
 /// p^T A p + 2 b.p + c, as [a00 a01 a02 a11 a12 a22 b0 b1 b2 c].
 #[derive(Clone, Copy, Default)]
@@ -308,7 +358,13 @@ impl<'a> State<'a> {
 
     fn new_in(orig: &'a [V3], pos: Vec<V3>, tris: Vec<[u32; 3]>, parallel: bool) -> State<'a> {
         let nv = pos.len();
-        let mut vt = vec![Vec::new(); nv];
+        let mut deg = vec![0u32; nv];
+        for t in &tris {
+            for &i in t {
+                deg[i as usize] += 1;
+            }
+        }
+        let mut vt: Vec<Vec<u32>> = deg.into_iter().map(|d| Vec::with_capacity(d as usize)).collect();
         for (ti, t) in tris.iter().enumerate() {
             for &i in t {
                 vt[i as usize].push(ti as u32);

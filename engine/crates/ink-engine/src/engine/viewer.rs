@@ -46,6 +46,19 @@ impl Drop for SnapshotCleanup {
     }
 }
 
+struct PlayheadCleanup {
+    inner: Arc<Mutex<EngineInner>>,
+    id: String,
+}
+
+impl Drop for PlayheadCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.playhead_reads.retain(|read| read.id != self.id);
+        }
+    }
+}
+
 #[async_trait]
 impl ViewerController for Engine {
     async fn state(&self) -> anyhow::Result<ViewerState> {
@@ -72,9 +85,10 @@ impl ViewerController for Engine {
             g.playhead_reads.push(pending);
             (revision, id, reply)
         };
+        let _cleanup = PlayheadCleanup { inner: self.inner.clone(), id: id.clone() };
         let sample = tokio::time::timeout(std::time::Duration::from_secs(1), reply).await;
-        let mut g = self.inner.lock().unwrap();
-        g.playhead_reads.retain(|read| read.id != id);
+        drop(_cleanup);
+        let g = self.inner.lock().unwrap();
         let mut state = g.viewer_state();
         if let Ok(Ok(Ok((playing, t)))) = sample
             && revision == g.bundle_revision
@@ -90,6 +104,7 @@ impl ViewerController for Engine {
 
     async fn snapshot(&self, req: SnapshotRequest) -> anyhow::Result<Snapshot> {
         anyhow::ensure!(req.markup_id.is_none(), "The browser viewer cannot retrieve annotated snapshots by markup_id. Omit markup_id to capture the live view.");
+        let generation = self.inner.lock().unwrap().load_gen;
         let settled_rev = self.wait_for_build().await?;
         if self.events.receiver_count() == 0 {
             anyhow::bail!("no browser viewer client is connected to capture a snapshot");
@@ -102,53 +117,58 @@ impl ViewerController for Engine {
         let request_id = uuid::Uuid::new_v4().simple().to_string();
         let _cleanup = SnapshotCleanup { inner: self.inner.clone(), request_id: request_id.clone() };
 
-        let (bundle_url, min_bundle_revision, capture_timeout) = {
-            let (need_alt_file, capture_timeout) = {
-                let g = self.inner.lock().unwrap();
-                let need_alt = req_target.as_deref().filter(|t| !current_target_matches(&g, t)).map(|t| (g.file.clone(), t.to_string()));
-                (need_alt, g.snapshot_capture_timeout)
-            };
-            if let Some((file, target_name)) = need_alt_file {
-                let path = file.ok_or_else(|| anyhow::anyhow!("no model file is open in the Ink viewer to capture target '{target_name}'"))?;
-                let engine = self.clone();
-                let target_for_build = target_name.clone();
-                let bytes = tokio::task::spawn_blocking(move || engine.target_bundle(&path, &target_for_build))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("building snapshot target '{target_name}': {e}"))?
-                    .map_err(|msg| anyhow::anyhow!("cannot build snapshot target '{target_name}': {msg}"))?;
-                self.inner.lock().unwrap().snapshot_bundles.insert(request_id.clone(), bytes);
-                (Some(format!("/snapshot-bundle/{request_id}")), None, capture_timeout)
-            } else {
-                (None, (settled_rev > 0).then_some(settled_rev), capture_timeout)
-            }
+        let (need_alt_file, capture_timeout) = {
+            let g = self.inner.lock().unwrap();
+            anyhow::ensure!(g.load_gen == generation, "model changed before snapshot");
+            let need_alt = req_target.as_deref().filter(|t| !current_target_matches(&g, t)).map(|t| (g.file.clone(), t.to_string()));
+            (need_alt, g.snapshot_capture_timeout)
+        };
+        let bundle = if let Some((file, target_name)) = need_alt_file {
+            let path = file.ok_or_else(|| anyhow::anyhow!("no model file is open in the Ink viewer to capture target '{target_name}'"))?;
+            let engine = self.clone();
+            let target_for_build = target_name.clone();
+            let bytes = tokio::task::spawn_blocking(move || engine.target_bundle(&path, &target_for_build))
+                .await
+                .map_err(|e| anyhow::anyhow!("building snapshot target '{target_name}': {e}"))?
+                .map_err(|msg| anyhow::anyhow!("cannot build snapshot target '{target_name}': {msg}"))?;
+            Some(bytes)
+        } else {
+            None
         };
 
         let (tx, rx) = oneshot::channel();
-        self.inner.lock().unwrap().pending_snapshots.insert(request_id.clone(), tx);
-        let receivers = self.events.send(EngineEvent::SnapshotRequest {
-            request_id: request_id.clone(),
-            view: req.view,
-            camera: req.camera,
-            focus: req.focus,
-            slice: req.slice,
-            t: req.t,
-            target: req_target,
-            only: req_only,
-            hide: req_hide,
-            bundle_url,
-            min_bundle_revision,
-            width: req.width,
-            height: req.height,
-        });
+        let receivers = {
+            let mut g = self.inner.lock().unwrap();
+            anyhow::ensure!(g.load_gen == generation, "model changed before snapshot");
+            let min_bundle_revision = bundle.is_none().then_some(settled_rev);
+            let bundle_url = bundle.map(|bytes| {
+                g.snapshot_bundles.insert(request_id.clone(), bytes);
+                format!("/snapshot-bundle/{request_id}")
+            });
+            g.pending_snapshots.insert(request_id.clone(), tx);
+            self.events.send(EngineEvent::SnapshotRequest {
+                request_id: request_id.clone(),
+                view: req.view,
+                camera: req.camera,
+                focus: req.focus,
+                slice: req.slice,
+                t: req.t,
+                target: req_target,
+                only: req_only,
+                hide: req_hide,
+                bundle_url,
+                min_bundle_revision,
+                width: req.width,
+                height: req.height,
+            })
+        };
         if receivers.is_err() {
             anyhow::bail!("no browser viewer client is connected to capture a snapshot");
         }
         match tokio::time::timeout(capture_timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => anyhow::bail!("snapshot request cancelled"),
-            Err(_) => {
-                anyhow::bail!("The browser viewer did not answer snapshot within {}s", capture_timeout.as_secs());
-            }
+            Err(_) => anyhow::bail!("The browser viewer did not answer snapshot within {}s", capture_timeout.as_secs()),
         }
     }
 
@@ -228,6 +248,13 @@ impl Engine {
             req.forces.is_none() && req.force_study.is_none(),
             "The browser viewer cannot show force arrows through viewer_inspect. Omit forces and force_study, or use the desktop viewer."
         );
+        anyhow::ensure!(!(req.slice.is_some() && req.clear_slice == Some(true)), "cannot set slice and clear_slice in the same viewer_inspect call");
+        if let Some(s) = &req.slice {
+            anyhow::ensure!(s.origin.iter().chain(&s.normal).all(|v| v.is_finite()), "slice plane requires a finite origin and a finite non-zero normal");
+            anyhow::ensure!(s.origin.iter().all(|v| v.abs() <= 1e20), "slice plane origin is too large to represent accurately");
+            let max_abs = s.normal.map(f64::abs).into_iter().fold(0.0, f64::max);
+            anyhow::ensure!(max_abs > 0.0, "slice plane requires a finite origin and a finite non-zero normal");
+        }
         // Reading and decoding can fail or outlive the scene. Prepare without holding
         // the state lock, then validate and publish the whole inspection together.
         let prepared = if let Some(raw_path) = &req.overlay_path {
@@ -235,16 +262,20 @@ impl Engine {
                 let g = self.inner.lock().unwrap();
                 (g.project.clone(), g.bundle_revision)
             };
-            let path = project.join(raw_path);
+            // Overlay inputs belong to this project. Resolve parent components
+            // and symlinks before checking containment and reading the file.
+            let path = project.join(raw_path).canonicalize()?;
+            anyhow::ensure!(path.starts_with(project.canonicalize()?) && path.is_file(), "expected an overlay file inside the project");
             let bytes = read(&path).map_err(|e| anyhow::anyhow!("reading overlay {}: {e}", path.display()))?;
+            let pre_encoded = bytes.starts_with(&ink_viewport::overlay::INKV_MAGIC).then(|| axum::body::Bytes::from(bytes.clone()));
             let overlay = ink_viewport::overlay::decode_overlay(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-            Some((project, revision, overlay))
+            Some((project, revision, overlay, pre_encoded))
         } else {
             None
         };
 
         let mut g = self.inner.lock().unwrap();
-        if let Some((project, revision, _)) = &prepared {
+        if let Some((project, revision, _, _)) = &prepared {
             anyhow::ensure!(g.current_sources().is_some() && g.bundle_revision == *revision && g.project == *project, "model changed while reading overlay");
         }
         let shown = matches!(g.build, BuildStatus::Ok { .. }).then_some(g.assembly.as_ref());
@@ -297,8 +328,8 @@ impl Engine {
             g.overlays.clear();
             g.focused_witness = None;
         }
-        if let Some((_, _, overlay)) = prepared {
-            g.upsert_overlay(overlay);
+        if let Some((_, _, overlay, pre_encoded)) = prepared {
+            g.upsert_overlay(overlay, pre_encoded);
         }
         if let Some(spec) = req.focus_witness {
             let (oid, wid) = spec.split_once('/').unwrap_or(("", spec.as_str()));

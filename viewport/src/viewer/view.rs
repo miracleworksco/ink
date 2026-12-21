@@ -14,11 +14,8 @@ mod flight;
 mod input;
 mod pace;
 mod render;
-pub use input::{Button, CLICK_PX, Input, Picked, button};
-pub use pace::{
-    AGAIN, BESIDE_MS, Ceiling, EASY, LEAST, LOOK_EVERY, LOOK_SPREAD, MOST_MS, MOVING_MS, REST_S, Remembered, SAMPLES, SPARE, STEPS, STILL_MS, WAIT_FIRST, WAIT_MOST, at_this_place,
-    measured_step, share_within, stepped,
-};
+pub use input::{Button, Input, Picked, button};
+use pace::{Ceiling, MOVING_MS, REST_S, SAMPLES, STILL_MS};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Look {
@@ -569,7 +566,10 @@ impl Viewer {
     }
 
     pub fn wants_corner(&self) -> bool {
-        self.gpu.loss().is_none() && self.can_show_again() && !self.wants_draw() && (self.reshow || (self.overlay && self.preparing().map(|(_, n, of)| (n, of)) != self.said_prep))
+        self.gpu.loss().is_none()
+            && self.can_show_again()
+            && !self.wants_draw()
+            && (self.reshow || self.sim_overlays.wants_animation() || (self.overlay && self.preparing().map(|(_, n, of)| (n, of)) != self.said_prep))
     }
 
     fn can_show_again(&self) -> bool {

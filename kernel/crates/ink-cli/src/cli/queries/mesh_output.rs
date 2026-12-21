@@ -450,39 +450,50 @@ impl Report {
 
 // An STL has neither vertex indices nor instance boundaries. Audit each placement
 // at file precision, and count edges across placements when they share corners.
-fn stl_bytes(meshed: &[Meshed], total: usize, header: &str, reports: &mut Reports) -> Result<Vec<u8>, InkError> {
-    let mut ids = HashMap::new();
-    let mut tris = Vec::new();
-    let mut shared = false;
+fn stl_bytes(meshed: &[Meshed], _total: usize, header: &str, reports: &mut Reports) -> Result<Vec<u8>, InkError> {
+    use rayon::prelude::*;
     // Disjoint placements need no file-wide vertex table. Use the actual
     // rounded vertices, since field bounds need not enclose every mesh corner.
-    let mut boxes = Vec::with_capacity(meshed.len());
-    for m in meshed {
-        let mut bounds = EMPTY_BOX;
-        for &v in &m.mesh.verts {
-            let p = PrintFormat::Stl.placed(m.world_point(v));
-            if !p.iter().all(|x| x.is_finite()) {
-                return Err(InkError::msg("STL coordinates exceed float32 range. Move the part closer to the origin or export 3MF."));
+    let mut boxes: Vec<(V3, V3)> = meshed
+        .par_iter()
+        .map(|m| {
+            let mut bounds = EMPTY_BOX;
+            for &v in &m.mesh.verts {
+                let p = PrintFormat::Stl.placed(m.world_point(v));
+                if !p.iter().all(|x| x.is_finite()) {
+                    return Err(InkError::msg("STL coordinates exceed float32 range. Move the part closer to the origin or export 3MF."));
+                }
+                bounds = box_union(bounds, (p, p));
             }
-            bounds = box_union(bounds, (p, p));
-        }
-        boxes.push(bounds);
-    }
+            Ok(bounds)
+        })
+        .collect::<Result<_, _>>()?;
     boxes.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
     let overlap =
         boxes.iter().enumerate().any(|(i, (lo, hi))| boxes[i + 1..].iter().take_while(|(a, _)| a[0] <= hi[0]).any(|(a, b)| (1..3).all(|k| a[k] <= hi[k] && b[k] >= lo[k])));
+    let prepared: Vec<(Option<mesh::Mesh>, Report, Vec<u8>)> = meshed
+        .par_iter()
+        .map(|m| {
+            let mesh = PrintFormat::Stl.mesh(m);
+            let mut report = Report::new(&mesh);
+            report.placed = true;
+            report.collapsed = stl_collapse(m, &mesh);
+            let facets = export::stl_facets(&mesh);
+            (overlap.then_some(mesh), report, facets)
+        })
+        .collect();
+    let mut ids: HashMap<[u32; 3], u32, ink::hash::MixHash> = HashMap::default();
+    let mut tris = Vec::new();
+    let mut shared = false;
     let mut separate = (0, 0);
     let mut points = Vec::new();
     let mut owners = Vec::new();
-    let meshes = meshed.iter().enumerate().map(|(k, m)| {
-        let mesh = PrintFormat::Stl.mesh(m);
-        let mut report = Report::new(&mesh);
-        report.placed = true;
-        report.collapsed = stl_collapse(m, &mesh);
+    let mut chunks = Vec::with_capacity(prepared.len());
+    for (k, (m, (mesh, report, facets))) in meshed.iter().zip(prepared).enumerate() {
         separate.0 += report.analysis.boundary_edges;
         separate.1 += report.analysis.nonmanifold_edges;
         reports.objects.insert(std::ptr::from_ref(m) as usize, report);
-        if overlap {
+        if let Some(mesh) = mesh {
             let first = ids.len();
             let map: Vec<_> = mesh
                 .verts
@@ -499,9 +510,9 @@ fn stl_bytes(meshed: &[Meshed], total: usize, header: &str, reports: &mut Report
             tris.extend(mesh.tris.iter().map(|t| t.map(|i| map[i as usize])));
             owners.resize(tris.len(), k);
         }
-        mesh
-    });
-    let bytes = export::stl_meshes(meshes, total, header);
+        chunks.push(facets);
+    }
+    let bytes = export::stl_from_chunks(&chunks, header);
     if shared {
         let counts = mesh::edge_counts(&tris);
         reports.file_edges = (counts != separate).then_some(counts);
@@ -799,13 +810,13 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let t0 = Instant::now();
     let items = s.items(a)?;
     let paint = pair || !out.ends_with(".stl");
-    let how = if out.ends_with(".glb") { SEEN } else { MeshHow { measure: true, paint, ..MeshHow::PRINT } };
+    let how = if out.ends_with(".glb") { SEEN } else { MeshHow { measure: true, paint, paint_color_only: paint, ..MeshHow::PRINT } };
     let mut plan = plan_meshes(s, a, &items, &how)?;
     let playback = std::mem::take(&mut plan.playback);
     let n_targets = plan.targets.len();
     let staged = if pair || strict { stage(paths)? } else { vec![] };
     if pair {
-        plan.add_stl(s);
+        plan.add_stl(s, how.paint_color_only);
     }
     let (meshed, budget) = make_meshes(s, a, plan, &how)?;
     let mesh_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -894,6 +905,15 @@ fn encode(s: &mut Session, items: &[Item], playback: &Playback, out: &str, meshe
         }
         let objs: Vec<export::Object> = uniques.iter().map(|m| export::Object { name: &m.label, mesh: &m.mesh, colors: &m.colors, paint: &m.paint }).collect();
         let description = format!("mm; {}", uniques.iter().map(|m| note(m)).collect::<Vec<_>>().join("; "));
+        // Prepare 3MF repair/topology reports for distinct meshes in parallel before encoding.
+        let missing: Vec<&Meshed> = uniques.iter().copied().filter(|m| !cache.objects.contains_key(&(Arc::as_ptr(&m.mesh) as usize))).collect();
+        if missing.len() > 1 {
+            use rayon::prelude::*;
+            let built: Vec<(usize, Report)> = missing.par_iter().map(|m| (Arc::as_ptr(&m.mesh) as usize, Report::three_mf(m))).collect();
+            for (k, r) in built {
+                cache.objects.insert(k, r);
+            }
+        }
         // The report and the file hold one answer: what `Report::three_mf` prepared is what is written.
         let files: Vec<export::ThreeMfMesh> = uniques.iter().map(|m| report_for(m, cache, Some(PrintFormat::ThreeMf)).file.take().expect("3MF prepared once")).collect();
         let bytes = export::three_mf_prepared(&objs, &files, &placed, &description);

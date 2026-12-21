@@ -12,7 +12,7 @@ import {
 } from '../nav';
 import { STUDIO_PRESETS } from '../studio';
 import { hiResTileOf, planHiResTiles, type HiResTile } from '../display';
-import { FrameEncoder, MAX_INTERNAL_PIXELS, REST_SEED_INSTANCES } from '../frame';
+import { FrameEncoder, REST_SEED_INSTANCES } from '../frame';
 import {
   AO_FLAG,
   CLEAR_FLAG,
@@ -140,7 +140,13 @@ export abstract class RendererPlan extends RendererPasses {
       (state.bundle.manifest.motion || placedByOverrides) && state.deformingInstances() ? state.xf.slice() : null;
     const frameXfVersion = this.overrideTransformVersion;
     const [r, u, f0] = poseAxes(framePose);
-    const useTaa = isMoving && !this.bgUpgrading && !tile;
+    // Zoom changes the scale at the pivot. Move the parallel ray plane
+    // behind the scene so zooming in never cuts through the model.
+    const orthoDistance = this.orthographic ? Math.hypot(...frameEye.map((v, i) => v - this.center[i])) : 0;
+    if (orthoDistance) {
+      for (let i = 0; i < 3; i++) frameEye[i] -= f0[i] * this.radius;
+    }
+    const useTaa = !orthoDistance && isMoving && !this.bgUpgrading && !tile;
     if (useTaa) {
       this.movingFrame = (this.movingFrame + 1) & 0x7fffffff;
     } else if (!isMoving) {
@@ -152,6 +158,7 @@ export abstract class RendererPlan extends RendererPasses {
     if (!tile) {
       this.lastJitter = [jx, jy];
       this.lastRenderPose = framePose;
+      this.lastOrthoDistance = orthoDistance;
       this.lastRenderAspect = fullAspect;
     }
     let lensScale = baseLensScale;
@@ -182,7 +189,7 @@ export abstract class RendererPlan extends RendererPasses {
     // the guessed hit and blocker first). Skips large teleports (> ~20 deg) and a native tile's capture.
     const maxDim = this.device.limits.maxTextureDimension2D;
     const seedFrom = this.seedFrom;
-    const canSeed =
+    const canSeed = !orthoDistance &&
       (useTaa || (!isMoving && !tile && !this.bgUpgrading && m.instances.length >= REST_SEED_INSTANCES)) &&
       w <= maxDim &&
       h <= maxDim &&
@@ -204,7 +211,7 @@ export abstract class RendererPlan extends RendererPasses {
     const keepSeeds = canSeed && !seedsMade && !isMoving && sample >= 2 && this.seedsLive;
     this.seedsLive = canSeed;
 
-    const camBuf = packCam(frameEye, r, u, f, lensScale, aspect, w, h);
+    const camBuf = packCam(frameEye, r, u, f, lensScale, aspect, w, h, orthoDistance);
     const camF = new Float32Array(camBuf);
     // (The camera as kept for the next picture's guesses: without what this one draws with.)
     const shownCam = camBuf.slice(0);
@@ -365,7 +372,7 @@ export abstract class RendererPlan extends RendererPasses {
               : nInst >= 128
                 ? (lowPowerMoving || stepMovingScale <= 0.65 ? 1.5 : 1.0)
                 : 0;
-    const lodRad = lodPx > 0 ? (lodPx * 2 * lensScale) / Math.max(h, 1) : 0;
+    const lodRad = !orthoDistance && lodPx > 0 ? (lodPx * 2 * lensScale) / Math.max(h, 1) : 0;
     this.lastLodRad = lodRad;
     const roundSpare = (sample === 0 ? ROUND_FAST_CROSS : 0) | (tierSpec.oneLayerGlass ? ROUND_ONE_LAYER : 0);
     return {

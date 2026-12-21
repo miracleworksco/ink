@@ -35,9 +35,12 @@ impl Doc {
         out
     }
 
+    pub fn param_unit_at(&self, k: usize) -> Option<&'static units::Unit> {
+        self.param_said.get(&k).map(|s| s.unit).or_else(|| self.params.get(k).and_then(|p| self.param_requirements.get(&p.name)?.bound_unit))
+    }
+
     pub fn param_unit(&self, name: &str) -> Option<&'static units::Unit> {
-        let k = self.param_index(name)?;
-        self.param_said.get(&k).map(|s| s.unit).or_else(|| self.param_requirements.get(&self.params[k].name)?.bound_unit)
+        self.param_unit_at(self.param_index(name)?)
     }
 
     pub fn param_index(&self, name: &str) -> Option<usize> {
@@ -178,7 +181,7 @@ impl Doc {
         let v = self.eval(e, &mut Vec::new())?;
         let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
         let f = self.as_field(v, e)?;
-        let x = self.g.as_const(f).ok_or_else(|| self.err(e, none))?;
+        let x = self.g.as_const(f).filter(|x| x.is_finite()).ok_or_else(|| self.err(e, none))?;
         Ok((x, said, self.g.real_value(f).and_then(|r| r.ratio)))
     }
 
@@ -232,6 +235,9 @@ impl Doc {
                 let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
                 let f = self.as_field(v, value)?;
                 let x = self.const_of(value, f)?;
+                if !x.is_finite() {
+                    return Err(self.err(value, "a param value must be a finite number"));
+                }
                 let requirement = units::UnitRequirement::of(value, x, said.as_deref());
                 let (tol, ends) = match tol.first() {
                     Some(t) => self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, u)| (Some(b), u))?,

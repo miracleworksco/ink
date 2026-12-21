@@ -309,21 +309,31 @@ pub(crate) fn polygon_points(poly: &[V3]) -> Vec<(V3, f64)> {
     out
 }
 
+/// A cell borrowing traction needs the bound first, then the terms with the
+/// lenders' constants. Independent cells can compute both in a single pass.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Nitsche {
+    Bound,
+    Terms,
+    Both,
+}
+
 /// Each hold's Nitsche terms, and the traces' traction Gram matrix: a cell's gamma is twice its `largest`,
 /// so the system stays positive definite however the hold's edge cuts the cell.
-pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64]) -> (Vec<Option<Terms>>, Vec<f64>) {
+pub(crate) fn nitsche(ndof: usize, traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64], pass: Nitsche) -> (Vec<Option<Terms>>, Vec<f64>) {
     match ndof {
-        1 => nitsche_of::<1>(traces, flux, holds, gammas),
-        3 => nitsche_of::<3>(traces, flux, holds, gammas),
+        1 => nitsche_of::<1>(traces, flux, holds, gammas, pass),
+        3 => nitsche_of::<3>(traces, flux, holds, gammas, pass),
         _ => unreachable!("a field of 1 or 3 dofs"),
     }
 }
 
 /// `nitsche` with the dofs known when compiled, so its loops unroll: the same operations in the same order.
-fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64]) -> (Vec<Option<Terms>>, Vec<f64>) {
+fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<f64>, holds: usize, gammas: &[f64], pass: Nitsche) -> (Vec<Option<Terms>>, Vec<f64>) {
     let ndof = NDOF;
     let ne = 8 * ndof;
-    let mut s = vec![0.0; ne * ne];
+    let holds = if pass == Nitsche::Bound { 0 } else { holds };
+    let mut s = if pass == Nitsche::Terms { Vec::new() } else { vec![0.0; ne * ne] };
     let mut c = vec![vec![0.0; ne * ne]; holds];
     let mut m = vec![vec![0.0; ne * ne]; holds];
     let mut mv = vec![vec![0.0; ne]; holds];
@@ -333,11 +343,22 @@ fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<
     let mut mass = vec![[0.0; 64]; holds];
     let mut seen = vec![false; holds];
     for (t, gamma) in traces.iter().zip(gammas) {
+        let f = flux(t);
+        let pf: Vec<f64> = (0..ndof * ne).map(|r| (0..ndof).map(|b| t.p[r / ne][b] * f[b * ne + r % ne]).sum()).collect();
+        if pass != Nitsche::Terms {
+            // Upper triangle only: each entry's products and sum are its mirror's, to the bit (mirrored below).
+            for i in 0..ne {
+                for j in i..ne {
+                    s[i * ne + j] += t.wt * (0..ndof).map(|a| pf[a * ne + i] * pf[a * ne + j]).sum::<f64>();
+                }
+            }
+        }
+        if pass == Nitsche::Bound {
+            continue;
+        }
         let k = t.hold;
         seen[k] = true;
         let nn: [f64; 8] = std::array::from_fn(|i| shape_n(i, t.xi));
-        let f = flux(t);
-        let pf: Vec<f64> = (0..ndof * ne).map(|r| (0..ndof).map(|b| t.p[r / ne][b] * f[b * ne + r % ne]).sum()).collect();
         let pv: Vec<f64> = (0..ndof).map(|a| (0..ndof).map(|b| t.p[a][b] * t.v[b]).sum()).collect();
         let pv_abs: Vec<f64> = (0..ndof)
             .map(|a| {
@@ -349,12 +370,6 @@ fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<
                 max_nonfinite(sum_abs, pv[a].abs())
             })
             .collect();
-        // Upper triangle only: each entry's products and sum are its mirror's, to the bit (mirrored below).
-        for i in 0..ne {
-            for j in i..ne {
-                s[i * ne + j] += t.wt * (0..ndof).map(|a| pf[a * ne + i] * pf[a * ne + j]).sum::<f64>();
-            }
-        }
         // gamma w N_i N_j, multiplied in the order each term below always was.
         let gnn: [[f64; 8]; 8] = std::array::from_fn(|i| std::array::from_fn(|j| gamma * t.w * nn[i] * nn[j]));
         for i in 0..8 {
@@ -395,9 +410,11 @@ fn nitsche_of<const NDOF: usize>(traces: &[Trace], flux: &dyn Fn(&Trace) -> Vec<
             fv_abs[k][col] = max_nonfinite(add_dir(fv_abs[k][col], fv_abs_term, true), fv[k][col].abs());
         }
     }
-    for i in 0..ne {
-        for j in 0..i {
-            s[i * ne + j] = s[j * ne + i];
+    if pass != Nitsche::Terms {
+        for i in 0..ne {
+            for j in 0..i {
+                s[i * ne + j] = s[j * ne + i];
+            }
         }
     }
     let terms = (0..holds)
@@ -645,8 +662,8 @@ mod tests {
         for (p, w) in polygon_points(&[[1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, -1.0, 1.0]]) {
             traces.push(Trace { hold: 0, xi: p, w: w / 4.0, wt: w / 4.0, n: [1.0, 0.0, 0.0], v: [1.0, 0.0, 0.0], p: [[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]] });
         }
-        let gamma = 2.0 * largest(1, &k, &nitsche(1, &traces, &flux, 1, &vec![0.0; traces.len()]).1);
-        let t = nitsche(1, &traces, &flux, 1, &vec![gamma; traces.len()]).0.pop().flatten().unwrap();
+        let gamma = 2.0 * largest(1, &k, &nitsche(1, &traces, &flux, 1, &vec![0.0; traces.len()], Nitsche::Both).1);
+        let t = nitsche(1, &traces, &flux, 1, &vec![gamma; traces.len()], Nitsche::Both).0.pop().flatten().unwrap();
         let total: Vec<f64> = (0..64).map(|ij| k[ij] + t.kh[ij]).collect();
         assert!(cholesky(&total, ne).is_some());
         for i in 0..8 {
@@ -684,6 +701,28 @@ mod tests {
     }
 
     #[test]
+    fn separate_bound_and_terms_match_one_pass_to_the_bit() {
+        let t = Trace { hold: 0, xi: [0.1, -0.5, 0.75], w: 0.4, wt: 0.2, n: [1.0, 0.0, 0.0], v: [0.8, -0.6, 0.4], p: [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]] };
+        let traces = [t, Trace { wt: 0.0, hold: 1, ..t }, Trace { xi: [-0.2; 3], ..t }];
+        let bits = |a: &[f64]| a.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for ndof in [1, 3] {
+            let flux = |t: &Trace| (0..8 * ndof * ndof).map(|i| (i as f64 - 11.0) * t.xi[0]).collect();
+            let run = |pass| nitsche(ndof, &traces, &flux, 2, &[2.1, 1.7, 0.3], pass);
+            let (both, gram) = run(Nitsche::Both);
+            let (empty, bound) = run(Nitsche::Bound);
+            let (terms, skipped) = run(Nitsche::Terms);
+            assert!(empty.is_empty() && skipped.is_empty());
+            assert_eq!(bits(&gram), bits(&bound));
+            for i in 0..2 {
+                let fields = |t: &Terms| [&t.kh, &t.kuw, &t.kww, &t.gu, &t.gu_abs, &t.gw, &t.gw_abs, &t.lift, &t.lift_abs].map(|a| bits(a));
+                let (a, b) = (both[i].as_ref().unwrap(), terms[i].as_ref().unwrap());
+                assert_eq!(fields(a), fields(b));
+                assert_eq!(bits(&a.mass), bits(&b.mass));
+            }
+        }
+    }
+
+    #[test]
     fn nitsche_tracks_intermediate_overflow_and_projection_cancellation_in_gu_abs() {
         // wt = 1/4, flux = 2^500, disp = 2^524: `f * pv` overflows to +inf before `* wt`,
         // so `gu_abs` must match with +inf rather than staying finite via left-to-right scaling.
@@ -693,7 +732,7 @@ mod tests {
             f[0] = 2.0f64.powi(500);
             f
         };
-        let t = nitsche(3, &[trace], &flux, 1, &[1.0]).0.pop().flatten().unwrap();
+        let t = nitsche(3, &[trace], &flux, 1, &[1.0], Nitsche::Both).0.pop().flatten().unwrap();
         assert!(!t.gu[0].is_finite(), "expected overflow in gu[0], got {}", t.gu[0]);
         assert!(t.gu_abs[0].is_infinite(), "gu_abs[0] must record +inf on intermediate overflow, got {}", t.gu_abs[0]);
 
@@ -702,7 +741,7 @@ mod tests {
         let h = 2.0f64.powi(54);
         let cancel_trace = Trace { hold: 0, xi: [0.0; 3], w: 1.0, wt: 1.0, n: [1.0, 0.0, 0.0], v: [h, -h, 0.0], p: [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.0; 3]] };
         let unit_flux = |_: &Trace| -> Vec<f64> { vec![1.0; 3 * 24] };
-        let tc = nitsche(3, &[cancel_trace], &unit_flux, 1, &[1.0]).0.pop().flatten().unwrap();
+        let tc = nitsche(3, &[cancel_trace], &unit_flux, 1, &[1.0], Nitsche::Both).0.pop().flatten().unwrap();
         assert_eq!(tc.gu[0], 0.0);
         assert!(tc.gu_abs[0] >= h, "gu_abs must catch cancellation inside P * v, got {}", tc.gu_abs[0]);
     }

@@ -52,6 +52,26 @@ fn viewer_camera_moves_the_eye_and_says_where() {
     assert!((flown.distance - 100.0).abs() < 1e-9 && flown.yaw.abs() < 1e-9 && flown.pitch.abs() < 1e-9 && flown.fov == 40.0, "{flown:?}");
 }
 
+/// A pose is aimed as the viewport aims one: straight down reads like the top view, and an eye on
+/// its target or a lens no viewer draws is refused rather than flown to.
+#[test]
+fn viewer_camera_aims_a_pose_as_the_viewport_does_and_refuses_impossible_ones() {
+    let (mut c, seen) = core("camera-pose");
+    open(&mut c, "a.ink").unwrap();
+    let pose = |eye, fov_deg| ink_agent::viewer_mcp::CameraPose { eye, target: [0.0; 3], up: [0.0, 0.0, 1.0], projection: ink_agent::viewer_mcp::Projection::Perspective, fov_deg };
+    let fly = |c: &mut AppCore, p| ask(c, |tx| ViewerCall::Camera(CameraRequest { pose: Some(p), ..Default::default() }, tx));
+    fly(&mut c, pose([0.0, 0.0, 100.0], Some(40.0))).unwrap();
+    let down = seen.borrow().camera.unwrap();
+    assert_eq!(down.yaw, VpViewPreset::Top.angles().0, "screen-up is the model's back, as in the top view: {down:?}");
+    assert!(down.pitch <= 89.5 && down.target == [0.0; 3] && (down.distance - 100.0).abs() < 1e-9, "{down:?}");
+    for bad in [pose([0.0; 3], Some(40.0)), pose([100.0, 0.0, 0.0], Some(0.0)), pose([100.0, 0.0, 0.0], Some(-30.0)), pose([100.0, 0.0, 0.0], Some(500.0))] {
+        assert!(fly(&mut c, bad.clone()).is_err(), "{bad:?}");
+        assert_eq!(seen.borrow().camera, Some(down), "{bad:?} moved the eye");
+    }
+    fly(&mut c, pose([100.0, 0.0, 0.0], None)).unwrap();
+    assert_eq!(seen.borrow().camera.unwrap().fov, 40.0, "no fov keeps the lens");
+}
+
 #[test]
 fn playback_controls_the_same_clock_as_the_user_without_toggling_on_retries() {
     use ink_agent::viewer_mcp::PlaybackAction::{Pause, Play, Restart};

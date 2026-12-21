@@ -207,10 +207,10 @@ struct Ids {
 impl Ids {
     fn new(items: &[ink::lang::Item]) -> Ids {
         let mut used = HashSet::new();
-        let mut twice = Vec::new();
+        let mut twice = HashSet::new();
         for it in items {
             if !used.insert(it.label.clone()) {
-                twice.push(it.label.clone());
+                twice.insert(it.label.clone());
             }
         }
         for l in twice {

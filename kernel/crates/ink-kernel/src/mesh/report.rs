@@ -1,6 +1,7 @@
 use super::brick::{B, N};
 use crate::octree::Grid;
 use ink_core::V3;
+use ink_core::hash::MixHash;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,7 +68,7 @@ pub struct Region {
 pub const MAX_REGIONS: usize = 16;
 
 #[derive(Default)]
-pub(super) struct Regions(HashMap<[i64; 3], Region>);
+pub(super) struct Regions(HashMap<[i64; 3], Region, MixHash>);
 
 impl Regions {
     pub(super) fn add(&mut self, grid: &Grid, c: [i64; 3], f: impl FnOnce(&mut Region)) {
@@ -85,7 +86,10 @@ impl Regions {
             k.sort();
             k
         };
-        let index: HashMap<[i64; 3], usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let mut index: HashMap<[i64; 3], usize, MixHash> = HashMap::with_capacity_and_hasher(keys.len(), MixHash::default());
+        for (i, &k) in keys.iter().enumerate() {
+            index.insert(k, i);
+        }
         let mut parent: Vec<usize> = (0..keys.len()).collect();
         fn root(p: &mut [usize], mut i: usize) -> usize {
             while p[i] != i {

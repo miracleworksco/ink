@@ -182,6 +182,7 @@ fn held_free_at_uses_exact_sign_for_flat_scaled_plateaus() {
         field: vec![0, 1],
         shared_free: vec![0, 0],
         tables: std::collections::HashMap::new(),
+        surface_gathers: vec![],
         notes: vec![],
     };
     assert_eq!(holds.held_free_at(&st, 0, 0, [0.5, 0.0, 0.0]), Some(0), "positive flat plateau 1e-91 must be free");

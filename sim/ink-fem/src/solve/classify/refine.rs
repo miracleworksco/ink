@@ -70,13 +70,26 @@ pub(in crate::solve) fn refine(
     let budget = classified.iter().filter(|c| c.frac >= MIN_FRACTION).count().max(1 << 18);
     // A held slab thinner than THIN cells is split like a thin feature: else the free material
     // on both its sides shares the nodes across it and is held as one. Still parted at the floor: refused.
-    let regions: Vec<(usize, &Arc<Tape>)> = s
-        .fixes
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.film.is_none() && !f.normal && !matches!(f.boundary, Boundary::Mirror { .. }))
-        .filter_map(|(fi, f)| if let RegionSel::Field(t) = &f.region { Some((fi, t)) } else { None })
-        .collect();
+    // Deduplicate fixes sharing an identical region tape (e.g. separate x/y/z fixes on the same slab).
+    let mut regions: Vec<(usize, &Arc<Tape>)> = Vec::new();
+    let mut seen_region_keys: Vec<u128> = Vec::new();
+    for (fi, f) in s.fixes.iter().enumerate() {
+        if f.film.is_none()
+            && !f.normal
+            && !matches!(f.boundary, Boundary::Mirror { .. })
+            && let RegionSel::Field(t) = &f.region
+        {
+            let mut fp = ink_core::graph::Fingerprint::default();
+            let key = ink_kernel::cache::question(&mut fp, &[t.as_ref()], ctx).map(|_| fp.value());
+            if key.is_none_or(|k| !seen_region_keys.contains(&k)) {
+                if let Some(k) = key {
+                    seen_region_keys.push(k);
+                }
+                regions.push((fi, t));
+            }
+        }
+    }
+    let parted_cache: std::sync::RwLock<ink_core::hash::FxMap<(usize, [u64; 3], u64), bool>> = std::sync::RwLock::new(ink_core::hash::FxMap::default());
     let sample_at = sample_xi(K);
     // Whether `rt < 0` occurs anywhere on segment `[a, b]` (interval-pruned 1D search).
     let region_hits_segment = |rt: &Tape, a: V3, b: V3, tol: f64| -> bool {
@@ -265,7 +278,16 @@ pub(in crate::solve) fn refine(
                     eval_points(&s.shape, ctx, &mid, &mut at);
                     at.iter().all(|m| *m < 0.0)
                 });
-            ((thin && parted(fi, check_ctr, sub, 2 * K, sliver_floor)) || within).then_some(fi)
+            let parted_cached = || {
+                let key = (fi, check_ctr.map(f64::to_bits), sub.to_bits());
+                if let Some(&hit) = parted_cache.read().unwrap().get(&key) {
+                    return hit;
+                }
+                let ans = parted(fi, check_ctr, sub, 2 * K, sliver_floor);
+                parted_cache.write().unwrap().insert(key, ans);
+                ans
+            };
+            (within || (thin && parted_cached())).then_some(fi)
         })
     };
     let thin_hold = |c: &Classified| -> Option<usize> { thin_hold_at(c, place(grid, c).1) };

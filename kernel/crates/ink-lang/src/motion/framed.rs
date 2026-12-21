@@ -102,12 +102,23 @@ impl Frame {
                 }
                 Verdict::Disproven { witness: w, t: self.t_of(&params), value: ink_core::eval::eval_point(&tape, &c, w), params }
             }
-            Verdict::Unknown { cells, volume, ended, attained, hunt, .. } => {
-                Verdict::Unknown { cells, volume, ended, cell: None, attained: attained.map(|a| if self.charge > 0.0 { interval::add_up(a, self.charge) } else { a }), hunt }
+            Verdict::Unknown { cells, volume, ended, cell, attained, hunt } => {
+                let attained = attained.map(|a| if self.charge > 0.0 { interval::add_up(a, self.charge) } else { a });
+                Verdict::Unknown { cells, volume, ended, cell: self.cell(v, cell), attained, hunt }
             }
             o => o,
         };
         Some(Proof { verdict, ..p })
+    }
+
+    /// A cell of this frame that a search left undecided, as a box of the world: everywhere the frame carries
+    /// the cell over the span, so along a slide the box is as long as the slide. A cell is never shown in the
+    /// frame's own coordinates, which read as the world's. None where the world's are not finite.
+    fn cell(&self, v: &ModelView, cell: Option<[V3; 2]>) -> Option<[V3; 2]> {
+        let [lo, hi] = cell?;
+        let b: [interval::I; 3] = std::array::from_fn(|i| interval::I::new(lo[i], hi[i]));
+        let w = self.world.map(|n| ink_core::eval::eval_interval_scope(&Tape::new(&v.doc.g, n), &self.scope, b, None));
+        w.iter().all(|x| x.lo.is_finite() && x.hi.is_finite()).then(|| [w.map(|x| x.lo), w.map(|x| x.hi)])
     }
 
     pub(super) fn held(&self, v: &ModelView, h: claims::Held) -> claims::Held {
@@ -142,9 +153,9 @@ impl Frame {
                         }
                         (Verdict::Disproven { witness: p, t: self.t_of(&params), value, params }, Some((p, q)))
                     }
-                    Verdict::Unknown { cells, volume, ended, attained, hunt, .. } => {
+                    Verdict::Unknown { cells, volume, ended, cell, attained, hunt } => {
                         let attained = attained.map(|a| if self.charge > 0.0 { -interval::add_up(-a, self.charge) } else { a });
-                        (Verdict::Unknown { cells, volume, ended, cell: None, attained, hunt }, None)
+                        (Verdict::Unknown { cells, volume, ended, cell: self.cell(v, cell), attained, hunt }, None)
                     }
                     verdict => (verdict, pair),
                 };

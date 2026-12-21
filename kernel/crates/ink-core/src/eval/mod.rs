@@ -50,7 +50,8 @@ pub use point::{
 };
 pub use promise::promise_valid;
 pub use range::{
-    SpatialIntervals, eval_interval, eval_interval_clamped, eval_interval_clamped_while, eval_interval_in, eval_interval_plain_in, eval_interval_rounded_while, eval_interval_sign,
+    SpatialIntervals, eval_interval, eval_interval_clamped, eval_interval_clamped_ssa, eval_interval_clamped_while, eval_interval_in, eval_interval_plain_in,
+    eval_interval_rounded_while, eval_interval_sign, rotation_tights,
 };
 pub use scope::{
     Scoped, continuous_in_time, eval_interval_rates, eval_interval_rates_across, eval_interval_rates_jump, eval_interval_scope, eval_interval_scope_blur,

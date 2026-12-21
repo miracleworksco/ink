@@ -32,13 +32,12 @@ fn is_ignored_dir(name: &str) -> bool {
     name.starts_with('.') || IGNORED_PROJECT_DIRS.iter().any(|ignored| ignored.eq_ignore_ascii_case(name))
 }
 
-fn readme_title(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("README.md")).ok().and_then(|r| r.lines().next().and_then(|l| l.strip_prefix("# ")).map(|t| t.trim().to_string())).filter(|t| !t.is_empty())
+fn readme_title(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().and_then(|r| r.lines().next().and_then(|l| l.strip_prefix("# ")).map(|t| t.trim().to_string())).filter(|t| !t.is_empty())
 }
 
-fn folder_entry_file(dir: &Path, folder: &str) -> Option<PathBuf> {
-    let names = ["demo".to_string(), folder.to_string(), "main".to_string()].into_iter().chain(folder.split('-').map(str::to_string));
-    names.map(|n| dir.join(format!("{n}.ink"))).find(|p| p.is_file())
+fn folder_entries<'a>(dir: &'a Path, folder: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    ["demo", folder, "main"].into_iter().chain(folder.split('-')).map(|n| dir.join(format!("{n}.ink")))
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -54,13 +53,22 @@ fn is_primary_stem(stem: &str, folder_name: Option<&str>) -> bool {
 }
 
 fn file_looks_like_assembly(path: &Path) -> bool {
-    std::fs::read_to_string(path).ok().is_some_and(|text| text.contains("(assembly ") || text.contains("(assembly\n"))
-}
-
-/// Finds a `catalog/assemblies` directory strictly above one of the `near` paths.
-/// Never falls back to compile-time repo paths so unrelated user projects stay isolated.
-pub fn assemblies_dir(near: &[&Path]) -> Option<PathBuf> {
-    near.iter().flat_map(|p| p.ancestors()).map(|a| a.join("catalog/assemblies")).find(|d| d.is_dir())
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return false,
+            Ok(_) => {
+                if line.contains("(assembly ") || line.contains("(assembly\n") {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Lists built-in assembly folders inside a single examples directory (one entry file per subfolder).
@@ -75,8 +83,8 @@ pub fn list(dir: &Path) -> Vec<CatalogModel> {
             if folder.starts_with('.') {
                 return None;
             }
-            let path = folder_entry_file(&f, &folder)?;
-            let name = readme_title(&f).unwrap_or(folder);
+            let path = folder_entries(&f, &folder).find(|p| p.is_file())?;
+            let name = readme_title(&f.join("README.md")).unwrap_or(folder);
             Some(CatalogModel { name, path })
         })
         .collect()
@@ -86,27 +94,36 @@ pub fn list(dir: &Path) -> Vec<CatalogModel> {
 /// subfolder entry files, skipping hidden/build/vendor/generated directories).
 /// Never walks upward to parent directories or falls back to repo-level examples.
 pub fn list_project_models(project_dir: &Path) -> Vec<CatalogModel> {
-    if !project_dir.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(project_dir) else { return Vec::new() };
-    let mut top_files: Vec<PathBuf> = Vec::new();
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
+    try_list_project_models(project_dir).unwrap_or_default()
+}
+
+/// Like `list_project_models`, but report failure to open the project to callers switching projects.
+pub fn try_list_project_models(project_dir: &Path) -> std::io::Result<Vec<CatalogModel>> {
+    let root = project_dir.canonicalize()?;
+    // Resolve before choosing entry files or reading content. Keep the visible path for the
+    // catalog (including .ink aliases), and use the target for reads and deduplication.
+    let resolve = |path: &Path| path.canonicalize().ok().filter(|p| p != &root && p.starts_with(&root));
+    let file_target = |path: &Path| resolve(path).filter(|p| p.is_file());
+    let title = |dir: &Path| readme_title(&file_target(&dir.join("README.md"))?);
+    let mut top_files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let path = project_dir.join(entry.file_name());
         let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
-        if name.starts_with('.') {
+        if is_ignored_dir(name) {
             continue;
         }
-        if path.is_file() && path.extension().and_then(OsStr::to_str) == Some("ink") {
-            top_files.push(path);
-        } else if path.is_dir() && !is_ignored_dir(name) {
-            subdirs.push(path);
+        let Some(target) = resolve(&entry.path()) else { continue };
+        if path.extension().and_then(OsStr::to_str) == Some("ink") && target.is_file() {
+            top_files.push((path, target));
+        } else if target.is_dir() {
+            subdirs.push((path, target));
         }
     }
 
     let project_folder = project_dir.file_name().and_then(OsStr::to_str);
-    top_files.sort_by(|a, b| {
+    top_files.sort_by(|(a, _), (b, _)| {
         let sa = a.file_stem().and_then(OsStr::to_str).unwrap_or_default();
         let sb = b.file_stem().and_then(OsStr::to_str).unwrap_or_default();
         let pa = !is_primary_stem(sa, project_folder);
@@ -117,45 +134,45 @@ pub fn list_project_models(project_dir: &Path) -> Vec<CatalogModel> {
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut models: Vec<CatalogModel> = Vec::new();
-    let mut push_unique = |name: String, path: PathBuf| {
-        if seen.insert(canonical_or_self(&path)) {
+    let mut push_unique = |name: String, path: PathBuf, target: PathBuf| {
+        if seen.insert(target) {
             models.push(CatalogModel { name, path });
         }
     };
 
-    let project_title = readme_title(project_dir);
-    for (idx, file) in top_files.iter().enumerate() {
+    let only_file = top_files.len() == 1;
+    for (idx, (file, target)) in top_files.into_iter().enumerate() {
         let stem = file.file_stem().and_then(OsStr::to_str).unwrap_or("model");
-        let name =
-            if idx == 0 && (top_files.len() == 1 || is_primary_stem(stem, project_folder)) { project_title.clone().unwrap_or_else(|| stem.to_string()) } else { stem.to_string() };
-        push_unique(name, file.clone());
+        let name = if idx == 0 && (only_file || is_primary_stem(stem, project_folder)) { title(&root) } else { None };
+        push_unique(name.unwrap_or_else(|| stem.to_string()), file, target);
     }
 
-    for sub in subdirs {
+    for (sub, dir) in subdirs {
         let Some(folder) = sub.file_name().and_then(OsStr::to_str) else { continue };
-        if let Some(entry) = folder_entry_file(&sub, folder) {
-            let name = readme_title(&sub).unwrap_or_else(|| folder.to_string());
-            push_unique(name, entry);
+        if let Some((entry, target)) = folder_entries(&sub, folder).find_map(|path| file_target(&path).map(|target| (path, target))) {
+            let name = title(&dir).unwrap_or_else(|| folder.to_string());
+            push_unique(name, entry, target);
             continue;
         }
-        let Ok(sub_entries) = std::fs::read_dir(&sub) else { continue };
-        let mut sub_files: Vec<PathBuf> = sub_entries
-            .filter_map(|e| e.ok())
+        let Ok(sub_entries) = std::fs::read_dir(&dir) else { continue };
+        let mut sub_files: Vec<_> = sub_entries
+            .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.file_name().and_then(OsStr::to_str).is_some_and(|n| !n.starts_with('.')) && p.extension().and_then(OsStr::to_str) == Some("ink"))
+            .filter(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|n| !n.starts_with('.')) && p.extension().and_then(OsStr::to_str) == Some("ink"))
+            .filter_map(|p| Some((sub.join(p.file_name()?), file_target(&p)?)))
             .collect();
         sub_files.sort();
         // Large subfolders without a folder-entry file (e.g. a parts library) only expose assemblies.
         if sub_files.len() > 12 {
-            sub_files.retain(|p| file_looks_like_assembly(p));
+            sub_files.retain(|(_, target)| file_looks_like_assembly(target));
         }
-        for file in sub_files {
+        for (file, target) in sub_files {
             let stem = file.file_stem().and_then(OsStr::to_str).unwrap_or("model");
-            push_unique(format!("{folder}/{stem}"), file);
+            push_unique(format!("{folder}/{stem}"), file, target);
         }
     }
 
-    models
+    Ok(models)
 }
 
 /// Resolves built-in starter example directories separately from user project models.
@@ -230,9 +247,52 @@ mod tests {
         let paths: Vec<_> = models.iter().map(|m| m.path.strip_prefix(&dir).unwrap().to_path_buf()).collect();
         assert_eq!(paths, [PathBuf::from("corexy/demo.ink"), PathBuf::from("robot-arm/arm.ink")], "demo first; a word of the folder; none: left out");
         assert_eq!((models[0].name.as_str(), models[1].name.as_str()), ("CoreXY gantry", "robot-arm"));
-        assert_eq!(assemblies_dir(&[&dir.join("corexy/demo.ink")]), Some(dir.clone()), "found above the model");
-        assert_eq!(assemblies_dir(&[Path::new("/"), &dir.join("robot-arm")]), Some(dir.clone()), "found above the second place");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn project_models_follow_only_links_inside_the_project() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("ink-app-model-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("bot");
+        let alias = root.join("workspace");
+        let outside = root.join("bot-other");
+        for dir in [project.join(".sources"), project.join("arm"), project.join("wrist"), outside.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&project, &alias).unwrap();
+        for file in ["demo.ink", "top.ink", "arm.ink", "bolt.ink"] {
+            fs::write(outside.join(file), "").unwrap();
+        }
+        fs::write(outside.join("README.md"), "# Other").unwrap();
+        fs::write(project.join(".sources/main.ink"), "").unwrap();
+        fs::write(project.join("design.txt"), "").unwrap();
+        fs::write(project.join("arm/main.ink"), "").unwrap();
+        fs::write(project.join("wrist/pin.ink"), "").unwrap();
+        symlink("design.txt", project.join(".source")).unwrap();
+        symlink(".source", project.join("robot.ink")).unwrap();
+        symlink("design.txt", project.join("duplicate.ink")).unwrap();
+        symlink("missing", project.join("broken.ink")).unwrap();
+        symlink("loop.ink", project.join("loop.ink")).unwrap();
+        symlink(".sources", project.join("links")).unwrap();
+        symlink(&outside, project.join("other")).unwrap();
+        symlink("other", project.join("chain")).unwrap();
+        symlink("chain/top.ink", project.join("demo.ink")).unwrap();
+        symlink(outside.join("README.md"), project.join("README.md")).unwrap();
+        symlink(outside.join("arm.ink"), project.join("arm/demo.ink")).unwrap();
+        symlink(outside.join("bolt.ink"), project.join("wrist/bolt.ink")).unwrap();
+
+        let models = list_project_models(&alias);
+        let entries: Vec<_> = models.iter().map(|m| (m.name.as_str(), m.path.strip_prefix(&alias).unwrap())).collect();
+        assert_eq!(
+            entries,
+            [("robot", Path::new("robot.ink")), ("arm", Path::new("arm/main.ink")), ("links", Path::new("links/main.ink")), ("wrist/pin", Path::new("wrist/pin.ink"))]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -243,7 +303,6 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
 
         assert!(list_project_models(&empty).is_empty(), "empty project must never leak repo demo catalog");
-        assert_eq!(assemblies_dir(&[&empty]), None, "unrelated directory must not fall back to CARGO_MANIFEST_DIR");
 
         let proj = root.join("frc-bot");
         let write = |rel: &str, text: &str| {

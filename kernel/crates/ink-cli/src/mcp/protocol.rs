@@ -46,7 +46,7 @@ pub fn server_info() -> J {
         "title": "Ink",
         "version": env!("CARGO_PKG_VERSION"),
         "description": "An implicit geometry kernel: exact answers about .ink models (requirements, mass, bounds, interference, renders, meshes).",
-        "websiteUrl": "https://ink.build",
+        "websiteUrl": "https://inkbuild.com",
     })
 }
 

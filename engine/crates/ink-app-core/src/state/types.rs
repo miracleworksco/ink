@@ -23,7 +23,6 @@ pub struct Bot {
 pub struct Helper {
     pub id: u64,
     pub label: String,
-    pub subsystem: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -2,31 +2,32 @@
 
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::clean_path;
 use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderName, StatusCode, Uri};
+use axum::http::header::{ACCEPT, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use futures::stream::Stream;
-use ink_agent::viewer_mcp::{CameraPose, InspectRequest, OpenRequest, Snapshot, Vec3, ViewPreset};
+use futures::stream::{Stream, StreamExt};
+use ink_agent::viewer_mcp::{BuildStatus, CameraPose, InspectRequest, OpenRequest, Snapshot, Vec3, ViewPreset};
 use ink_app_core::catalog;
 use ink_viewport::SimOverlay;
+use ink_viewport::ink_open::{count_ink_files_bounded, import_dirs_for};
 use ink_viewport::viewer::watch;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::dto::{CatalogEntryDto, ENGINE_PROTOCOL_VERSION, EngineEvent};
+use crate::dto::{ENGINE_PROTOCOL_VERSION, EngineEvent};
 use crate::engine::Engine;
-use crate::inner::{NO_VIEWER, PendingCommand, Pick};
-use crate::load::{BundleResult, Reads};
-use ink_viewport::ink_open::{clean_path, count_ink_files_bounded, import_dirs_for};
+use crate::inner::{EngineInner, NO_VIEWER, PendingCommand, Pick};
+use crate::load::{BundleResult, Reads, all_unchanged};
 
 fn json_ok<T: Serialize>(value: &T) -> Response {
     match serde_json::to_vec(value) {
@@ -40,12 +41,28 @@ pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response()
 }
 
-fn build_state_name(build: &ink_agent::viewer_mcp::BuildStatus) -> &'static str {
+/// RFC 9110 weak ETag comparison for `If-None-Match`.
+fn etag_matches(headers: &HeaderMap, current: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        let trimmed = s.trim();
+        trimmed.strip_prefix("W/").unwrap_or(trimmed)
+    }
+    let Some(raw) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let target = strip_weak(current);
+    raw.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || strip_weak(c) == target
+    })
+}
+
+fn build_state_name(build: &BuildStatus) -> &'static str {
     match build {
-        ink_agent::viewer_mcp::BuildStatus::Empty => "empty",
-        ink_agent::viewer_mcp::BuildStatus::Building => "building",
-        ink_agent::viewer_mcp::BuildStatus::Ok { .. } => "ok",
-        ink_agent::viewer_mcp::BuildStatus::Failed { .. } => "failed",
+        BuildStatus::Empty => "empty",
+        BuildStatus::Building => "building",
+        BuildStatus::Ok { .. } => "ok",
+        BuildStatus::Failed { .. } => "failed",
     }
 }
 
@@ -102,7 +119,23 @@ pub(crate) async fn handle_health(State(engine): State<Engine>) -> Response {
 }
 
 pub(crate) async fn handle_diagnostics(State(engine): State<Engine>) -> Response {
-    let snapshot = {
+    let (
+        instance_id,
+        uptime_ms,
+        binary_path,
+        ink_cli_path,
+        project,
+        file,
+        build_state,
+        load_ms,
+        last_build_error,
+        bundle_revision,
+        recent_cached_models,
+        reopened_count,
+        project_model_count,
+        example_count,
+        mcp_url,
+    ) = {
         let g = engine.inner.lock().unwrap();
         (
             g.instance_id.clone(),
@@ -122,23 +155,6 @@ pub(crate) async fn handle_diagnostics(State(engine): State<Engine>) -> Response
             g.mcp_url.clone(),
         )
     };
-    let (
-        instance_id,
-        uptime_ms,
-        binary_path,
-        ink_cli_path,
-        project,
-        file,
-        build_state,
-        load_ms,
-        last_build_error,
-        bundle_revision,
-        recent_cached_models,
-        reopened_count,
-        project_model_count,
-        example_count,
-        mcp_url,
-    ) = snapshot;
     let project_for_scan = project.clone();
     let binary_for_scan = binary_path.clone();
     let (catalog_path, catalog_part_count, plugins) = tokio::task::spawn_blocking(move || {
@@ -185,9 +201,29 @@ pub(crate) async fn handle_diagnostics(State(engine): State<Engine>) -> Response
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_state(State(engine): State<Engine>) -> Response {
-    let dto = engine.inner.lock().unwrap().snapshot_dto();
-    json_ok(&dto)
+    handle_state_with_headers(State(engine), HeaderMap::new()).await
+}
+
+pub(crate) async fn handle_state_with_headers(State(engine): State<Engine>, headers: HeaderMap) -> Response {
+    let mut g = engine.inner.lock().unwrap();
+    let Some(etag) = g.state_etag() else { return state_response(&mut g) };
+    if etag_matches(&headers, &etag) {
+        return (StatusCode::NOT_MODIFIED, [(ETAG, etag), (CACHE_CONTROL, "no-cache".to_string())]).into_response();
+    }
+    match g.state_json_bytes() {
+        Ok(bytes) => (StatusCode::OK, [(CONTENT_TYPE, "application/json".to_string()), (ETAG, etag), (CACHE_CONTROL, "no-cache".to_string())], bytes).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
+}
+
+/// `GET /state`'s body, without its cache headers.
+fn state_response(g: &mut EngineInner) -> Response {
+    match g.state_json_bytes() {
+        Ok(bytes) => (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -203,7 +239,7 @@ struct CheckScene {
 pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) -> Response {
     use ink_agent::checks::{case_sources, run_ink, sources_of};
     let Ok(scene) = serde_json::from_slice::<CheckScene>(&body) else { return json_err(StatusCode::BAD_REQUEST, "expected the current scene") };
-    let sources_for_scene = |g: &crate::inner::EngineInner| {
+    let sources_for_scene = |g: &EngineInner| {
         g.current_sources().filter(|_| !g.loading && g.instance_id == scene.instance_id && g.bundle_revision == scene.bundle_revision && g.case_revision == scene.case_revision)
     };
     let stale = || json_err(StatusCode::CONFLICT, "the files changed during analysis");
@@ -221,8 +257,14 @@ pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) ->
     tokio::pin!(check);
     let result = loop {
         let changed = engine.build_notify.notified();
-        if sources_for_scene(&engine.inner.lock().unwrap()) != Some(sources) {
-            return stale();
+        tokio::pin!(changed);
+        // Register before inspecting locked state so a build/case change between lock drop and await cannot be lost.
+        changed.as_mut().enable();
+        {
+            let g = engine.inner.lock().unwrap();
+            if g.ink_cli_path.is_none() || sources_for_scene(&g) != Some(sources) {
+                return stale();
+            }
         }
         tokio::select! {
             result = &mut check => break result,
@@ -234,40 +276,56 @@ pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) ->
         Err(e) => return json_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     let report = matches!(status.code(), Some(0 | 3));
-    if !report && stdout.is_empty() {
-        return json_err(StatusCode::UNPROCESSABLE_ENTITY, stderr);
+    if !report && stdout.trim().is_empty() {
+        let reason = if stderr.trim().is_empty() { "ink require failed without a diagnostic".into() } else { stderr };
+        return json_err(StatusCode::UNPROCESSABLE_ENTITY, reason);
     }
     let verified = tokio::task::spawn_blocking(move || {
-        let files = serde_json::from_str::<serde_json::Value>(&stdout)
-            .ok()
-            .filter(|doc| sources_of(&doc["sources"]) == Some(sources))
-            .and_then(|doc| case_sources(&doc).ok())
-            .map(|files| files.into_iter().map(|f| watch::as_read(f, !report)).collect::<Vec<_>>());
-        (stdout, files)
+        let doc = serde_json::from_str::<serde_json::Value>(&stdout).ok()?;
+        if report && (doc["ok"] != true || !doc["requirements"].is_array()) {
+            return None;
+        }
+        let files =
+            if sources_of(&doc["sources"]) == Some(sources) { Some(case_sources(&doc).ok()?.into_iter().map(|f| watch::as_read(f, !report)).collect::<Vec<_>>()) } else { None };
+        Some((stdout, files))
     })
     .await;
-    let Ok((stdout, files)) = verified else { return stale() };
-    let mut g = engine.inner.lock().unwrap();
-    if sources_for_scene(&g) != Some(sources) {
-        return stale();
-    }
-    if let Some(files) = files {
-        if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) {
+    let Ok(Some((stdout, files))) = verified else {
+        return json_err(StatusCode::BAD_GATEWAY, "ink require returned an unreadable report");
+    };
+    let mut added_case_files = false;
+    {
+        let mut g = engine.inner.lock().unwrap();
+        if sources_for_scene(&g) != Some(sources) {
             return stale();
         }
-        g.watch_cases(files);
-    } else if report {
-        return stale();
+        if let Some(files) = files {
+            if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) {
+                return stale();
+            }
+            added_case_files = !files.is_empty();
+            g.watch_cases(files);
+        } else if report {
+            return stale();
+        }
+    }
+    if added_case_files {
+        engine.watch_notify.notify_one();
     }
     let status = if report { StatusCode::OK } else { StatusCode::UNPROCESSABLE_ENTITY };
     (status, [(CONTENT_TYPE, "application/json")], stdout).into_response()
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_bundle(State(engine): State<Engine>, uri: Uri) -> Response {
+    handle_bundle_with_headers(State(engine), uri, HeaderMap::new()).await
 }
 
 /// The bundle now shown (`INKB`); with `?base=<revision>`, the delta from that revision (`INKD`)
 /// where the one shown patched it, else the bundle. Its revision in `x-ink-bundle-revision`.
 /// With `plain=1`, its frame plain (a reader on this machine); with `keep_motion=1`, a delta that
 /// leaves the motion's tables as they were says `motion_kept` and carries none (`load::Reads`).
-pub(crate) async fn handle_bundle(State(engine): State<Engine>, uri: Uri) -> Response {
+pub(crate) async fn handle_bundle_with_headers(State(engine): State<Engine>, uri: Uri, headers: HeaderMap) -> Response {
     let query: Vec<&str> = uri.query().into_iter().flat_map(|q| q.split('&')).collect();
     let base = query.iter().find_map(|kv| kv.strip_prefix("base=")?.parse::<u64>().ok());
     let reads = Reads { plain: query.contains(&"plain=1"), keeps_motion: query.contains(&"keep_motion=1") };
@@ -275,16 +333,28 @@ pub(crate) async fn handle_bundle(State(engine): State<Engine>, uri: Uri) -> Res
         let notified = engine.build_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let shown = {
+        let (shown, instance_id) = {
             let mut g = engine.inner.lock().unwrap();
-            // (What the next build warms: `Shown::warm`.)
-            g.reads = reads;
-            g.shown.clone()
+            // Whole `/bundle` requests never carry `keep_motion=1` (that flag only applies to
+            // `?base=` deltas); preserve `keeps_motion` across whole fetches so the first live
+            // edit's pre-warmed INKD delta still matches delta clients.
+            g.reads.plain = reads.plain;
+            if base.is_some() {
+                g.reads.keeps_motion = reads.keeps_motion;
+            }
+            (g.shown.clone(), g.instance_id.clone())
         };
         let Some(shown) = shown else {
             return json_err(StatusCode::NOT_FOUND, "no scene bundle loaded");
         };
         let rev = shown.revision;
+        let bundle_headers = |etag: String| {
+            [(CACHE_CONTROL, "no-store".to_string()), (ETAG, etag), (BUNDLE_REVISION, rev.to_string()), (ACCESS_CONTROL_EXPOSE_HEADERS, BUNDLE_REVISION.as_str().to_string())]
+        };
+        let whole_etag = format!("\"{instance_id}-b{rev}-p{}\"", usize::from(reads.plain));
+        if base.is_none() && etag_matches(&headers, &whole_etag) {
+            return (StatusCode::NOT_MODIFIED, bundle_headers(whole_etag)).into_response();
+        }
         // (Encoding a whole bundle takes tens of milliseconds: off the async workers.)
         let outcome = tokio::task::spawn_blocking(move || match base.and_then(|b| shown.delta_from(b, reads)) {
             Some(res) => res,
@@ -306,17 +376,17 @@ pub(crate) async fn handle_bundle(State(engine): State<Engine>, uri: Uri) -> Res
                         }
                     }
                 }
-                return (
-                    StatusCode::OK,
-                    [
-                        (CONTENT_TYPE, "application/octet-stream".to_string()),
-                        (CACHE_CONTROL, "no-store".to_string()),
-                        (BUNDLE_REVISION, rev.to_string()),
-                        (ACCESS_CONTROL_EXPOSE_HEADERS, BUNDLE_REVISION.as_str().to_string()),
-                    ],
-                    bytes,
-                )
-                    .into_response();
+                let etag = if bytes.starts_with(b"INKD")
+                    && let Some(b) = base
+                {
+                    format!("\"{instance_id}-d{b}-{rev}-p{}-m{}\"", usize::from(reads.plain), usize::from(reads.keeps_motion))
+                } else {
+                    whole_etag
+                };
+                if etag_matches(&headers, &etag) {
+                    return (StatusCode::NOT_MODIFIED, bundle_headers(etag)).into_response();
+                }
+                return (StatusCode::OK, [(CONTENT_TYPE, "application/octet-stream")], bundle_headers(etag), bytes).into_response();
             }
             Ok(BundleResult::Ready(Err(e))) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
             Ok(BundleResult::Superseded) => {
@@ -342,7 +412,13 @@ const BUNDLE_REVISION: HeaderName = HeaderName::from_static("x-ink-bundle-revisi
 pub(crate) async fn handle_events(State(engine): State<Engine>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (initial, rx) = {
         let g = engine.inner.lock().unwrap();
-        (EngineEvent::State { state: Box::new(g.snapshot_dto()) }, engine.events.subscribe())
+        let dto = Arc::new(g.snapshot_dto());
+        if let Some(bytes) = g.cached_state()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            dto.seed_sse_json(text);
+        }
+        (EngineEvent::State { state: dto }, engine.events.subscribe())
     };
     let stream = futures::stream::unfold((Some(initial), rx, engine.inner), |(first, mut rx, inner)| async move {
         let ev = match first {
@@ -350,7 +426,9 @@ pub(crate) async fn handle_events(State(engine): State<Engine>) -> Sse<impl Stre
             None => loop {
                 let mut ev = match rx.recv().await {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    // A slow tab that fell behind the broadcast ring buffer must immediately
+                    // resynchronize to the latest state rather than silently dropping updates.
+                    Err(broadcast::error::RecvError::Lagged(_)) => break EngineEvent::State { state: Arc::new(inner.lock().unwrap().snapshot_dto()) },
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
                 // One reply ID per delivery. A slow stream must skip requests
@@ -366,17 +444,27 @@ pub(crate) async fn handle_events(State(engine): State<Engine>) -> Sse<impl Stre
                 }
             },
         };
-        let payload = serde_json::to_string(&ev).unwrap_or_default();
-        Some((Ok(Event::default().event("ink").data(payload)), (None, rx, inner)))
+        let event = match &ev {
+            EngineEvent::State { state } => {
+                let shared = state.sse_event_json();
+                Event::default().event("ink").data(shared.as_str())
+            }
+            _ => {
+                let payload = serde_json::to_string(&ev).unwrap_or_default();
+                Event::default().event("ink").data(payload)
+            }
+        };
+        Some((Ok(event), (None, rx, inner)))
+    });
+    let mut shutdown = engine.shutdown.subscribe();
+    let stream = stream.take_until(async move {
+        let _ = shutdown.wait_for(|stopping| *stopping).await;
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 pub(crate) async fn handle_examples(State(engine): State<Engine>) -> Response {
-    let examples: Vec<CatalogEntryDto> = {
-        let g = engine.inner.lock().unwrap();
-        g.examples.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect()
-    };
+    let examples = engine.inner.lock().unwrap().examples_dto.clone();
     json_ok(&serde_json::json!({ "examples": examples }))
 }
 
@@ -394,33 +482,66 @@ fn path_is_inside_dir(dir: &std::path::Path, file: &std::path::Path) -> bool {
     canonical_clean(file).starts_with(canonical_clean(dir))
 }
 
+fn project_model(project: &std::path::Path, model: &str) -> Result<PathBuf, String> {
+    let path = clean_path(std::path::Path::new(model));
+    let resolved = project.join(&path);
+    if !ink_agent::acp::is_inside(project, &path) {
+        return Err(format!("model is outside the project or unresolved: {}", resolved.display()));
+    }
+    match resolved.metadata() {
+        Ok(meta) if meta.is_file() => Ok(resolved),
+        Ok(_) => Err(format!("project model is not a file: {}", resolved.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("project model not found: {}", resolved.display())),
+        Err(e) => Err(format!("cannot read project model {}: {e}", resolved.display())),
+    }
+}
+
 pub(crate) async fn handle_project(State(engine): State<Engine>, body: Bytes) -> Response {
     let req = match serde_json::from_slice::<ProjectBody>(&body) {
         Ok(req) => req,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
-    let dir = PathBuf::from(&req.project);
-    if !dir.is_dir() {
-        return json_err(StatusCode::BAD_REQUEST, format!("project directory not found: {}", dir.display()));
-    }
+    let dir = clean_path(&PathBuf::from(&req.project));
+    let (prev_project, prev_file, need_examples) = {
+        let g = engine.inner.lock().unwrap();
+        (g.project.clone(), g.file.clone(), g.examples.is_empty())
+    };
+    let explicit_model = req.model;
+    let scan_dir = dir.clone();
+    let scan = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let fresh_catalog = catalog::try_list_project_models(&scan_dir).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("project directory not found: {}", scan_dir.display()),
+            std::io::ErrorKind::NotADirectory => format!("project path is not a directory: {}", scan_dir.display()),
+            _ => format!("cannot read project directory {}: {error}", scan_dir.display()),
+        })?;
+        let explicit_resolved = explicit_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|model| project_model(&scan_dir, model)).transpose()?;
+        let project_changed = canonical_clean(&prev_project) != canonical_clean(&scan_dir);
+        let fresh_examples = need_examples.then(|| catalog::list_examples(&[scan_dir.as_path()]));
+        let file_in_project = prev_file.as_deref().is_some_and(|f| path_is_inside_dir(&scan_dir, f));
+        Ok((project_changed, fresh_catalog, fresh_examples, file_in_project, explicit_resolved))
+    })
+    .await;
+    let (project_changed, fresh_catalog, fresh_examples, file_in_project, explicit_resolved) = match scan {
+        Ok(Ok(result)) => result,
+        Ok(Err(message)) => return json_err(StatusCode::BAD_REQUEST, message),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("scanning project {} failed: {e}", dir.display())),
+    };
     let auto_open_path = {
         let mut g = engine.inner.lock().unwrap();
-        let project_changed = canonical_clean(&g.project) != canonical_clean(&dir);
         g.project = dir.clone();
-        g.catalog = catalog::list_project_models(&dir);
-        if g.examples.is_empty() {
-            g.examples = catalog::list_examples(&[dir.as_path()]);
+        g.catalog = fresh_catalog;
+        g.sync_catalog_dto();
+        if let Some(examples) = fresh_examples
+            && g.examples.is_empty()
+        {
+            g.examples = examples;
+            g.sync_examples_dto();
         }
-        if project_changed {
-            let file_in_project = g.file.as_deref().is_some_and(|f| path_is_inside_dir(&dir, f));
-            if !file_in_project {
-                g.clear_loaded_model(&engine.events);
-            }
+        if project_changed && !file_in_project {
+            g.clear_loaded_model(&engine.events);
         }
-        if let Some(explicit) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(explicit);
-            let resolved = if p.is_absolute() { p } else { dir.join(p) };
-            resolved.is_file().then_some(resolved)
+        if let Some(resolved) = explicit_resolved {
+            Some(resolved)
         } else if project_changed && req.auto_open.unwrap_or(true) && g.file.is_none() {
             g.catalog.first().map(|m| m.path.clone())
         } else {
@@ -432,9 +553,9 @@ pub(crate) async fn handle_project(State(engine): State<Engine>, body: Bytes) ->
     } else {
         engine.broadcast_state();
         engine.build_notify.notify_waiters();
+        engine.watch_notify.notify_one();
     }
-    let dto = engine.inner.lock().unwrap().snapshot_dto();
-    json_ok(&dto)
+    state_response(&mut engine.inner.lock().unwrap())
 }
 
 pub(crate) async fn handle_open(State(engine): State<Engine>, body: Bytes) -> Response {
@@ -442,13 +563,15 @@ pub(crate) async fn handle_open(State(engine): State<Engine>, body: Bytes) -> Re
         Ok(req) => req,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
+    if req.file.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "file path must not be empty");
+    }
     let path = engine.resolve_path(&req.file);
     if !path.is_file() {
         return json_err(StatusCode::NOT_FOUND, format!("file not found: {}", path.display()));
     }
     engine.start_open(path, req.target);
-    let dto = engine.inner.lock().unwrap().snapshot_dto();
-    json_ok(&dto)
+    state_response(&mut engine.inner.lock().unwrap())
 }
 
 #[derive(Deserialize)]
@@ -532,6 +655,11 @@ pub(crate) async fn handle_command_reply(State(engine): State<Engine>, body: Byt
             }
         }
         result => {
+            if let CommandResult::Camera { camera, .. } = &result
+                && let Err(error) = validate_camera(camera)
+            {
+                return json_err(StatusCode::BAD_REQUEST, error);
+            }
             let Some(p) = g.pending_camera.take_if(|p| p.accepts(&req.request_id)) else { return stale() };
             if let CommandResult::Camera { camera, focus, view } = result {
                 if p.reply.send(Ok(camera.clone())).is_err() {
@@ -559,11 +687,26 @@ struct CameraUpdateBody {
     focus: Option<String>,
 }
 
+fn validate_camera(pose: &CameraPose) -> Result<(), &'static str> {
+    if !pose.eye.iter().zip(pose.target).any(|(a, b)| (a - b).abs() >= 1e-6) {
+        return Err("camera eye and target must differ");
+    }
+    if pose.fov_deg.is_some_and(|fov| !fov.is_finite() || fov <= 0.0 || fov >= 180.0) {
+        return Err("camera fov_deg must be finite and in (0, 180)");
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_camera(State(engine): State<Engine>, body: Bytes) -> Response {
     let req = match serde_json::from_slice::<CameraUpdateBody>(&body) {
         Ok(req) => req,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
+    if let Some(pose) = &req.camera
+        && let Err(error) = validate_camera(pose)
+    {
+        return json_err(StatusCode::BAD_REQUEST, error);
+    }
     {
         let mut g = engine.inner.lock().unwrap();
         if req.camera.is_some() {
@@ -575,6 +718,7 @@ pub(crate) async fn handle_camera(State(engine): State<Engine>, body: Bytes) -> 
         if req.focus.is_some() {
             g.focus = req.focus;
         }
+        g.invalidate_state_cache();
     }
     json_ok(&serde_json::json!({ "ok": true }))
 }
@@ -614,9 +758,21 @@ pub(crate) async fn handle_inspect(State(engine): State<Engine>, body: Bytes) ->
         Ok(req) => req,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
-    match engine.report_inspection(req) {
+    let result = if req.overlay_path.is_some() {
+        match tokio::task::spawn_blocking(move || engine.report_inspection(req)).await {
+            Ok(res) => res,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        }
+    } else {
+        engine.report_inspection(req)
+    };
+    match result {
         Ok(state) => json_ok(&state),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let status = if msg.contains("model changed") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+            json_err(status, msg)
+        }
     }
 }
 
@@ -663,20 +819,50 @@ pub(crate) async fn handle_snapshot_reply(State(engine): State<Engine>, body: By
 }
 
 /// Fetch one simulation/verification overlay payload by ID (`.inkv` binary by default, or JSON if requested).
-pub(crate) async fn handle_get_overlay(State(engine): State<Engine>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {
-    let overlay = {
+pub(crate) async fn handle_get_overlay(State(engine): State<Engine>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    enum Found {
+        NotModified,
+        Json(SimOverlay),
+        Inkv(Result<Bytes, String>),
+        Encode(SimOverlay, Arc<OnceLock<Result<Bytes, String>>>),
+    }
+    let wants_json = headers.get(ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("application/json"));
+    let found = {
         let g = engine.inner.lock().unwrap();
-        g.visible_overlays().iter().find(|o| o.id == id).cloned()
+        let instance_id = &g.instance_id;
+        g.visible_overlays().iter().find(|o| o.overlay.id == id).map(|o| {
+            let etag = format!("\"{instance_id}-ov-{}-{}\"", o.version, if wants_json { "json" } else { "inkv" });
+            let found = if etag_matches(&headers, &etag) {
+                Found::NotModified
+            } else if wants_json {
+                Found::Json(o.overlay.clone())
+            } else if let Some(cached) = o.inkv.get() {
+                Found::Inkv(cached.clone())
+            } else {
+                Found::Encode(o.overlay.clone(), o.inkv.clone())
+            };
+            (etag, found)
+        })
     };
-    let Some(overlay) = overlay else {
+    let Some((etag, found)) = found else {
         return json_err(StatusCode::NOT_FOUND, format!("overlay not found: {id}"));
     };
-    let wants_json = headers.get(ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("application/json"));
-    if wants_json {
-        return json_ok(&overlay);
-    }
-    match ink_viewport::overlay::encode_inkv(&overlay) {
-        Ok(bytes) => (StatusCode::OK, [(CONTENT_TYPE, "application/octet-stream"), (CACHE_CONTROL, "no-store")], bytes).into_response(),
+    let encoded = match found {
+        Found::NotModified => return (StatusCode::NOT_MODIFIED, [(ETAG, etag), (CACHE_CONTROL, "no-store".to_string())]).into_response(),
+        Found::Json(overlay) => {
+            return match serde_json::to_vec(&overlay) {
+                Ok(bytes) => (StatusCode::OK, [(CONTENT_TYPE, "application/json".to_string()), (ETAG, etag), (CACHE_CONTROL, "no-store".to_string())], bytes).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+            };
+        }
+        Found::Inkv(cached) => cached,
+        Found::Encode(overlay, cell) => {
+            let encode = move || cell.get_or_init(|| ink_viewport::overlay::encode_inkv(&overlay).map(Bytes::from)).clone();
+            tokio::task::spawn_blocking(encode).await.unwrap_or_else(|e| Err(format!("{e}")))
+        }
+    };
+    match encoded {
+        Ok(bytes) => (StatusCode::OK, [(CONTENT_TYPE, "application/octet-stream".to_string()), (ETAG, etag), (CACHE_CONTROL, "no-store".to_string())], bytes).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -693,17 +879,44 @@ struct PostedOverlay {
 }
 
 /// JSON reports can carry the scene guards alongside the existing SimOverlay fields.
-pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, body: Bytes) -> Response {
-    let report = if body.starts_with(&ink_viewport::overlay::INKV_MAGIC) {
-        match ink_viewport::overlay::decode_inkv(&body) {
-            Ok(overlay) => PostedOverlay { source_fingerprint: None, target: None, bundle_revision: None, instance_id: None, overlay },
-            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, request: axum::extract::Request) -> Response {
+    use axum::extract::FromRequest;
+    // Binary overlays carry no scene guards. Pin the scene before reading even
+    // the first chunk, and keep Axum's normal body limit and rejection response.
+    let generation = {
+        let g = engine.inner.lock().unwrap();
+        if g.loading {
+            return json_err(StatusCode::CONFLICT, "overlay does not match the current model");
         }
+        g.load_gen
+    };
+    let body = match Bytes::from_request(request, &engine).await {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
+    let decoded = tokio::task::spawn_blocking(move || {
+        if body.starts_with(&ink_viewport::overlay::INKV_MAGIC) {
+            ink_viewport::overlay::decode_inkv(&body)
+                .map(|overlay| (PostedOverlay { source_fingerprint: None, target: None, bundle_revision: None, instance_id: None, overlay }, Some(body)))
+        } else {
+            serde_json::from_slice::<PostedOverlay>(&body).map(|report| (report, None)).map_err(|e| format!("invalid overlay: {e}"))
+        }
+    })
+    .await;
+    let (report, pre_encoded) = match decoded {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(e)) => return json_err(StatusCode::BAD_REQUEST, e),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+    };
+    // External tools (like `ink-verify`) read directly from disk; check watched files off the
+    // engine mutex before rejecting/committing guarded reports.
+    let watched_check = if report.source_fingerprint.is_some() {
+        let watched = engine.inner.lock().unwrap().watched.clone();
+        let w = watched.clone();
+        let unchanged = tokio::task::spawn_blocking(move || all_unchanged(&w)).await.unwrap_or(false);
+        Some((watched, unchanged))
     } else {
-        match serde_json::from_slice::<PostedOverlay>(&body) {
-            Ok(report) => report,
-            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid overlay: {e}")),
-        }
+        None
     };
     let summary = report.overlay.summary();
     {
@@ -711,11 +924,9 @@ pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, body: Byte
         // A source fingerprint covers files, not which target was built, so a fingerprint-only
         // guard cannot safely authorize an overlay unless paired with `target` or `bundleRevision`.
         let partial_fingerprint_guard = report.source_fingerprint.is_some() && report.target.is_none() && report.bundle_revision.is_none();
-        // External tools (like `ink-verify`) read directly from disk; reject guarded reports if any
-        // watched file has already changed on disk before the file watcher reloads the scene.
-        let disk_changed =
-            report.source_fingerprint.is_some() && (g.watched.is_empty() || !g.watched.iter().all(|(path, loaded, content)| watch::is_unchanged(path, *loaded, content)));
-        if g.loading
+        let disk_changed = watched_check.is_some_and(|(watched, unchanged)| !unchanged || !Arc::ptr_eq(&watched, &g.watched));
+        if g.load_gen != generation
+            || g.loading
             || partial_fingerprint_guard
             || disk_changed
             || report.source_fingerprint.is_some_and(|s| Some(s) != g.source_fingerprint())
@@ -725,7 +936,7 @@ pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, body: Byte
         {
             return json_err(StatusCode::CONFLICT, "overlay does not match the current model");
         }
-        g.upsert_overlay(report.overlay);
+        g.upsert_overlay(report.overlay, pre_encoded);
         engine.broadcast_locked(&mut g);
     }
     json_ok(&summary)
@@ -733,8 +944,7 @@ pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, body: Byte
 
 /// Remove a single overlay by ID.
 pub(crate) async fn handle_delete_overlay(State(engine): State<Engine>, Path(id): Path<String>) -> Response {
-    let removed = engine.remove_overlay(&id);
-    if !removed {
+    if !engine.remove_overlay(&id) {
         return json_err(StatusCode::NOT_FOUND, format!("overlay not found: {id}"));
     }
     json_ok(&serde_json::json!({ "ok": true }))
@@ -790,7 +1000,13 @@ pub(crate) async fn handle_solve_overlay(State(engine): State<Engine>, body: Byt
         },
         None => None,
     };
+    if req.study.is_some() && req.flow.is_some() {
+        return json_err(StatusCode::BAD_REQUEST, "choose either a study or a flow");
+    }
     let target = req.study.or(req.flow);
+    if target.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        return json_err(StatusCode::BAD_REQUEST, "the study or flow name cannot be blank");
+    }
     let label = target.as_deref().unwrap_or("overlay").to_owned();
     let (job_id, _) = match start_solve(engine, &label, move |file| ink_viewport::sim_bridge::solve_overlays_for_file(file, target.as_deref(), field, colormap)) {
         Ok(job) => job,
@@ -830,7 +1046,7 @@ pub(crate) fn start_solve(
             // The viewport solver reopens the path and returns no Doc. Check the fitted
             // document's inputs before it opens, then reject any stamp change during the solve.
             let stamps: Vec<_> = watched.iter().map(|(path, ..)| watch::stamp(path)).collect();
-            if watched.is_empty() || !watched.iter().all(|(path, loaded, content)| watch::is_unchanged(path, *loaded, content)) {
+            if !all_unchanged(&watched) {
                 return Err("model changed before solve".into());
             }
             let overlays = solve(&input)?;
@@ -860,7 +1076,7 @@ pub(crate) fn start_solve(
             };
             let overlay = overlays.iter().find(|o| o.visible).unwrap_or(&overlays[0]).summary();
             for ov in overlays {
-                g.upsert_overlay(ov);
+                g.upsert_overlay(ov, None);
             }
             engine.broadcast_locked(&mut g);
             let _ = engine.events.send(EngineEvent::OverlayReady { job_id: id, overlay });

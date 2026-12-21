@@ -1,9 +1,15 @@
 use super::{GpuInst, Scene, TLAS_DEPTH, TNode};
 use bytemuck::Zeroable;
 
-fn inverse(xf: &[f32; 12]) -> [f64; 12] {
+fn inverse(xf: &[f32; 12]) -> Option<[f64; 12]> {
+    if !xf.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let m = |r: usize, c: usize| xf[r * 4 + c] as f64;
     let det = m(0, 0) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) - m(0, 1) * (m(1, 0) * m(2, 2) - m(1, 2) * m(2, 0)) + m(0, 2) * (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0));
+    if !(det.is_finite() && det != 0.0) {
+        return None;
+    }
     let mut inv = [0f64; 12];
     for r in 0..3 {
         for c in 0..3 {
@@ -15,7 +21,7 @@ fn inverse(xf: &[f32; 12]) -> [f64; 12] {
     for r in 0..3 {
         inv[r * 4 + 3] = -(inv[r * 4] * m(0, 3) + inv[r * 4 + 1] * m(1, 3) + inv[r * 4 + 2] * m(2, 3));
     }
-    inv
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
 pub(super) fn tlas(boxes: &[([f32; 3], [f32; 3])]) -> Vec<TNode> {
@@ -185,13 +191,23 @@ pub(super) fn tlas(boxes: &[([f32; 3], [f32; 3])]) -> Vec<TNode> {
 impl Scene {
     pub fn place(&mut self, xf: &[[f32; 12]]) {
         assert_eq!(xf.len(), self.inst_body.len(), "a placement for every placed body");
-        self.xf = xf.to_vec();
+        self.xf.clear();
+        self.xf.extend_from_slice(xf);
+        self.place_current();
+    }
+
+    pub(super) fn place_current(&mut self) {
+        const IDENTITY: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let count = self.xf.len();
         self.inst.clear();
+        self.inst.reserve(count);
         self.to_body.clear();
-        let mut world = Vec::new();
-        for (i, (x, &body)) in xf.iter().zip(&self.inst_body).enumerate() {
+        self.to_body.reserve(count);
+        let mut world = Vec::with_capacity(count);
+        for (i, (x, &body)) in self.xf.iter().zip(&self.inst_body).enumerate() {
             let b = &self.placing[self.shown[body as usize] as usize];
-            let inv = inverse(x);
+            let valid_xf = inverse(x);
+            let inv = valid_xf.unwrap_or(IDENTITY);
             let mut m = [[0f32; 4]; 3];
             let mut s = [[0f32; 4]; 3];
             for r in 0..3 {
@@ -214,7 +230,7 @@ impl Scene {
                 body,
             });
             self.to_body.push((inv, b.lo, b.unit));
-            if b.empty {
+            if b.empty || valid_xf.is_none() {
                 continue;
             }
             let mut lo = [f32::MAX; 3];
@@ -227,7 +243,9 @@ impl Scene {
                     hi[r] = hi[r].max((v + 1e-3) as f32);
                 }
             }
-            world.push((i as u32, lo, hi));
+            if lo.iter().chain(&hi).all(|v| v.is_finite()) && (0..3).all(|k| lo[k] <= hi[k]) {
+                world.push((i as u32, lo, hi));
+            }
         }
         let boxes: Vec<_> = world.iter().map(|w| (w.1, w.2)).collect();
         self.tlas = tlas(&boxes);

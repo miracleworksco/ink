@@ -1,7 +1,7 @@
 //! The tangent planes and regions read about a lattice sample, and what lies near a cell.
 
 use super::walk::{anchors, beyond, clear_past, clear_past_with_grad, on_seam, plane_at_on, region_at_on, tape_for, touched};
-use super::{FxHashMap, Lattice};
+use super::{FxMap, Lattice};
 use crate::eval::{Ctx, eval_interval_sign, eval_points};
 use crate::occupancy::unit_normal;
 use crate::tape::Tape;
@@ -30,11 +30,11 @@ impl Planes {
     }
 }
 
-struct Shards<T>(Vec<RwLock<FxHashMap<[i64; 3], T>>>);
+struct Shards<T>(Vec<RwLock<FxMap<[i64; 3], T>>>);
 
 impl<T: Clone> Shards<T> {
     fn new() -> Shards<T> {
-        Shards((0..64).map(|_| RwLock::new(FxHashMap::default())).collect())
+        Shards((0..64).map(|_| RwLock::new(FxMap::default())).collect())
     }
     fn get_cached(&self, k: [i64; 3]) -> Option<T> {
         let h = (k[0].wrapping_mul(73_856_093) ^ k[1].wrapping_mul(19_349_663) ^ k[2].wrapping_mul(83_492_791)) as u64;
@@ -256,14 +256,15 @@ pub(super) struct Near<'t> {
     bits: [u64; 27],
     pub(super) monotone: bool,
     pub(super) mono_dir: [i8; 3],
-    planes: RefCell<FxHashMap<usize, Option<SampleTangent>>>,
-    regions: RefCell<FxHashMap<usize, Option<Arc<Region>>>>,
+    pub(super) can_flush_mouth: bool,
+    planes: RefCell<FxMap<usize, Option<SampleTangent>>>,
+    regions: RefCell<FxMap<usize, Option<Arc<Region>>>>,
     whole: RefCell<[Option<Option<bool>>; 64]>,
     past: RefCell<[Option<Option<Rc<Own>>>; 64]>,
-    anchors: RefCell<FxHashMap<usize, Rc<Vec<V3>>>>,
-    regions_beside: RefCell<FxHashMap<usize, Option<Rc<Vec<Arc<Region>>>>>>,
-    anchors_beside: RefCell<FxHashMap<usize, Rc<Vec<V3>>>>,
-    placing: RefCell<FxHashMap<usize, Rc<Placing>>>,
+    anchors: RefCell<FxMap<usize, Rc<Vec<V3>>>>,
+    regions_beside: RefCell<FxMap<usize, Option<Rc<Vec<Arc<Region>>>>>>,
+    anchors_beside: RefCell<FxMap<usize, Rc<Vec<V3>>>>,
+    placing: RefCell<FxMap<usize, Rc<Placing>>>,
     unplaced: Cell<Option<bool>>,
     pub(super) joined: RefCell<Vec<V3>>,
     pub(super) found: RefCell<Vec<V3>>,
@@ -272,7 +273,7 @@ pub(super) struct Near<'t> {
 }
 
 impl<'t> Near<'t> {
-    pub(super) fn of(lat: &Lattice, i: [i64; 3], cell: [interval::I; 3], cell_tape: &'t Arc<Tape>, on: bool, monotone: bool, mono_dir: [i8; 3]) -> Near<'t> {
+    pub(super) fn of(lat: &Lattice, i: [i64; 3], cell: [interval::I; 3], cell_tape: &'t Arc<Tape>, on: bool, monotone: bool, mono_dir: [i8; 3], can_flush_mouth: bool) -> Near<'t> {
         let mut bits = [0u64; 27];
         for n in 0..27 {
             let d = [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1];
@@ -309,14 +310,15 @@ impl<'t> Near<'t> {
             bits,
             monotone,
             mono_dir,
-            planes: RefCell::new(FxHashMap::default()),
-            regions: RefCell::new(FxHashMap::default()),
+            can_flush_mouth,
+            planes: RefCell::new(FxMap::default()),
+            regions: RefCell::new(FxMap::default()),
             whole: RefCell::new([None; 64]),
             past: RefCell::new([const { None }; 64]),
-            anchors: RefCell::new(FxHashMap::default()),
-            regions_beside: RefCell::new(FxHashMap::default()),
-            anchors_beside: RefCell::new(FxHashMap::default()),
-            placing: RefCell::new(FxHashMap::default()),
+            anchors: RefCell::new(FxMap::default()),
+            regions_beside: RefCell::new(FxMap::default()),
+            anchors_beside: RefCell::new(FxMap::default()),
+            placing: RefCell::new(FxMap::default()),
             unplaced: Cell::new(None),
             joined: RefCell::new(Vec::new()),
             found: RefCell::new(Vec::new()),

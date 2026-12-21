@@ -119,7 +119,7 @@ fn mock_acp_bin() -> PathBuf {
     mock
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn dropping_the_bridge_stops_an_agent_that_hangs() {
     let dir = std::env::temp_dir().join(format!("ink-app-core-hang-{}", std::process::id()));
@@ -137,18 +137,13 @@ fn dropping_the_bridge_stops_an_agent_that_hangs() {
         assert!(t.elapsed() < Duration::from_secs(10), "the agent never started");
         std::thread::sleep(Duration::from_millis(5));
     };
-    let proc = std::path::Path::new("/proc").join(pid.to_string());
-    assert!(proc.exists());
+    assert!(crate::tests::process_state(pid).is_some());
     let ended = bridge.ended.clone();
     let t = std::time::Instant::now();
     drop(bridge);
     assert!(t.elapsed() < STOP_WAIT, "closed in {:?}", t.elapsed());
     assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "the agent's thread ended");
-    let reap = std::time::Instant::now();
-    while proc.exists() && reap.elapsed() < Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!proc.exists(), "the agent's process {pid} was killed and reaped");
+    assert!(crate::tests::reaped(pid), "the agent's process {pid} was killed and reaped");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -276,7 +271,7 @@ fn live_agent_cancel_stops_turn_releases_markup_and_keeps_session_usable() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn live_agent_cancel_interrupts_pending_prompt_during_launch() {
     let (viewer, _calls) = AppViewer::new();
@@ -383,6 +378,20 @@ fn find_ink_for_solve_skips_kernel_only_and_prefers_solve_capable_builds() {
     assert_eq!(find_ink_from(None, &dir), Some(sim.clone()));
     assert_eq!(find_ink_for_solve_from(Some(cli_kernel_only.into_os_string()), None, &dir), Some(sim));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `ink` with the engine in it builds under app/, or engine/ in Ink's released source.
+#[cfg(unix)]
+#[test]
+fn find_ink_for_solve_finds_the_engine_build_in_either_repository() {
+    let dir = std::env::temp_dir().join(format!("ink-app-core-solve-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_script(&dir.join("kernel/target/release/ink"), "#!/bin/sh\nexit 1\n");
+    let app = dir.join("app/target/release/ink");
+    write_test_script(&app, "#!/bin/sh\nexit 0\n");
+    assert_eq!(find_ink_for_solve_from(None, None, &dir), Some(app.clone()));
+    assert_eq!(find_ink_from(None, &dir), Some(app));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

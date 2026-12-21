@@ -506,3 +506,28 @@ fn a_kept_sweep_gives_way_to_each_change_that_brings_a_clash() {
         assert!(back["all_pairs_proven_clear"] == true, "{}", pretty(&back));
     }
 }
+
+/// A search asked in the frame of the part that moves stops at a cell of that frame. Shown beside the answer
+/// (`motion.t_ranged`), the cell is a box of the world like the answer's own: the slider sits 52.5 up and
+/// slides 6 either way, so the box is at the same height and as long as the slide, not 52.5 lower.
+#[test]
+fn an_undecided_cell_of_a_moving_frame_is_given_in_the_world() {
+    let s = Scratch::new("motion-undecided-cell");
+    let m = s.model(
+        "slider.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body wall (shape (box-bounds -20 20 23.0 25.5 50.0 58.0)))\n\
+         (def base (extrude-z (move (rounded-rect-2d 30.5 20.0 2.5) 6.75 12.5 0) 0 6.0))\n\
+         (def riser (extrude-z (move (rounded-rect-2d 12.2 18.4 2.0) 15.1 12.5 0) 6.0 14.0))\n\
+         (body slider (shape (fillet-union base riser 2.0 90)))\n\
+         (assembly root (instance w wall) (instance s slider (at (move 0 0 52.5)) (slide x (* 6 (sin (* 2 pi (/ t 1s)))))))\n\
+         (require clears (clearance (shape-of root/s) (shape-of root/w) 0.3))\n",
+    );
+    let d = s.ink(["require", &m]).any();
+    let a = &rows(&d)[0];
+    let (own, ranged) = (&a["undecided_cell"], &a["motion"]["t_ranged"]["undecided_cell"]);
+    assert!(verdict(a) == "unknown" && has(own, "centre") && has(ranged, "centre"), "{}", pretty(a));
+    let (at, c, size) = (nums(&own["centre"]), nums(&ranged["centre"]), nums(&ranged["size"]));
+    assert!((57.5..58.5).contains(&at[2]), "the answer's own cell is where the riser passes the wall's top: {}", pretty(a));
+    assert!((0..3).all(|i| (c[i] - at[i]).abs() < 0.1), "the two cells are one place in the world: {}", pretty(a));
+    assert!((12.0..12.1).contains(&size[0]) && size[1] < 0.1 && size[2] < 0.1, "carried the length of the slide: {}", pretty(a));
+}

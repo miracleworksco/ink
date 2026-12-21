@@ -39,6 +39,7 @@ pub use self::supports::{sits_on, supports_floating, supports_near};
 pub use ink_core::eval::Ctx;
 use ink_core::graph::NodeId;
 pub use ink_core::interval::{add_up, sum_up};
+pub use ink_core::v3;
 use ink_lang::InkError;
 
 type R<T> = Result<T, InkError>;

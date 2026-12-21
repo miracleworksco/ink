@@ -16,6 +16,6 @@ The pieces, each documented in its code:
 | `ink-cli` | `ink require`: plugs the tools in and answers |
 | `ink-effort`, `ink-study` (sim) | the motion and structural solvers as tools |
 
-What each may depend on is checked: `crates/ink-core/tests/layers.rs`. A
+What each may depend on is checked: `crates/ink-core/tests/core/layers.rs`. A
 solver tool depends on the core and its solver, never on another tool or
 on the reader.

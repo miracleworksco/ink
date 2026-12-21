@@ -2,7 +2,7 @@ use super::bodies::{Source, window_ends};
 use super::cache::{self, Fitted, Keyed};
 use super::cells::{
     FinalizeTiming, FrontierCell, GradPlanState, Leaf, LocalSets, Made, TapeMemo, Whole, bounded_lipschitz, cells_frontier, choose_windows, finalize_cell, finalize_cell_with,
-    formula_tape_axes, is_heavy_cell, marks_fast, split_checked, subdivide_cell, subdivide_cell_par, subdivide_with_mask,
+    formula_tape_axes, is_heavy_cell, marks_fast, split_checked, subdivide_cell, subdivide_cell_par, subdivide_with_mask, window_specialize_tape,
 };
 use super::fit_pass::{kept_all, proxy_fitted};
 use super::motion::with_span;
@@ -20,6 +20,9 @@ use std::time::Instant;
 struct BodyWork {
     k: usize,
     ctxs: Vec<Ctx>,
+    /// Optional per-window specialized spatial-only root tapes (built when `!far_body`,
+    /// `b.timed`, and `bisect_dt == 0.0`, i.e., `ctxs.len() >= cx.windows`).
+    win_roots: Vec<Option<Arc<Tape>>>,
     far_body: bool,
     frontiers: Vec<Vec<FrontierCell>>,
     s: f64,
@@ -27,16 +30,45 @@ struct BodyWork {
     memo: TapeMemo,
 }
 
-fn formula_key(b: &Source, cx: &OpenCtx) -> cache::Key {
-    let mut h = Keyed::new("formula-v4");
-    h.program(&Program::from_tape(&b.tape, &cx.all)).grids(&b.tape.grids).f64s(&b.lo).f64s(&b.hi);
-    h.u64(b.timed as u64).u64(cx.o.own as u64).f64(cx.o.grid);
+impl BodyWork {
+    /// The time slices a leaf's slope is bisected in: a timed body's whose windows are wider than the finest.
+    fn bisect_dt(&self, bodies: &[Source], min_dt: f64, cx: &OpenCtx) -> f64 {
+        if bodies[self.k].timed && self.ctxs.len() < cx.windows { min_dt } else { 0.0 }
+    }
+
+    fn root_of<'a>(&'a self, wi: usize, fallback: &'a Arc<Tape>) -> &'a Arc<Tape> {
+        self.win_roots.get(wi).and_then(Option::as_ref).unwrap_or(fallback)
+    }
+}
+
+/// Up to 4 cells from each of up to 4 windows, spread evenly over both: what `estimate_finalize_per_box` times.
+fn sample_cells<'a>(windows: impl ExactSizeIterator<Item = (&'a Ctx, &'a [FrontierCell])>) -> impl Iterator<Item = (&'a Ctx, &'a FrontierCell)> {
+    let step = (windows.len() / 4).max(1);
+    windows.step_by(step).take(4).flat_map(|(ctx, front)| {
+        let take = front.len().min(4);
+        front.iter().step_by((front.len() / take.max(1)).max(1)).take(take).map(move |c| (ctx, c))
+    })
+}
+
+/// The boxes and seconds the next level down will take, grown as the last two levels grew (else
+/// 4x the boxes and 1.5x the seconds).
+fn next_level(levels: &[(f64, f64)]) -> (f64, f64) {
+    let n = levels.len();
+    let growth = |f: fn(&(f64, f64)) -> f64| if n >= 2 { (f(&levels[n - 1]) / f(&levels[n - 2]).max(1e-9)).max(1.0) } else { 4.0 };
+    let (boxes, seconds) = levels[n - 1];
+    (boxes * growth(|l| l.0), seconds * if n >= 2 { growth(|l| l.1) } else { 1.5 })
+}
+
+pub(super) fn formula_key(b: &Source, cx: &OpenCtx) -> cache::Key {
+    let mut h = Keyed::new("formula-v6");
+    h.program(&Program::from_tape(&b.tape, &cx.all)).promises(&b.tape, &cx.all).grids(&b.tape.grids).f64s(&b.lo).f64s(&b.hi);
+    h.u64(b.timed as u64).u64(cx.o.own as u64).f64(cx.o.grid).u64(cx.o.boxes as u64);
     if b.timed {
         h.u64(cx.windows as u64).f64(cx.t0).f64(cx.t1);
     }
     h.u64(b.paint.len() as u64);
     for (k, t) in &b.paint {
-        h.u64(*k as u64).program(&Program::from_tape(t, &cx.all)).grids(&t.grids);
+        h.u64(*k as u64).program(&Program::from_tape(t, &cx.all)).promises(t, &cx.all).grids(&t.grids);
     }
     h.done()
 }
@@ -95,29 +127,65 @@ fn refine_body_frontiers(w: &mut BodyWork, bodies: &[Source], s: f64, first: boo
         }
     } else {
         let memo = &w.memo;
-        w.frontiers.par_iter_mut().zip(&w.ctxs).try_for_each(|(front, ctx)| -> Result<(), String> {
-            cx.check()?;
-            let prev = std::mem::take(front);
-            let mut out = Vec::with_capacity(prev.len() * 2);
-            if first {
-                for c in prev {
-                    if stop_open() {
-                        return cx.check();
-                    }
-                    subdivide_cell(&b.tape, c, ctx, s, memo, &stop_open, &mut out);
+        let can_spec = first && b.timed && w.ctxs.len() >= cx.windows;
+        if can_spec && w.win_roots.is_empty() {
+            w.win_roots.resize_with(w.ctxs.len(), || None);
+        }
+        if !w.win_roots.is_empty() {
+            w.frontiers.par_iter_mut().zip(&w.ctxs).zip(&mut w.win_roots).try_for_each(|((front, ctx), wr)| -> Result<(), String> {
+                cx.check()?;
+                if first && wr.is_none() {
+                    *wr = window_specialize_tape(&b.tape, ctx);
                 }
-            } else {
-                for c in prev {
-                    if stop_open() {
-                        return cx.check();
+                let root = wr.as_ref().unwrap_or(&b.tape);
+                let local_memo = wr.is_some().then(TapeMemo::new_local);
+                let m = local_memo.as_ref().unwrap_or(memo);
+                let prev = std::mem::take(front);
+                let mut out = Vec::with_capacity(prev.len() * 2);
+                if first {
+                    for c in prev {
+                        if stop_open() {
+                            return cx.check();
+                        }
+                        subdivide_cell(root, c, ctx, s, m, &stop_open, &mut out);
                     }
-                    split_checked(&b.tape, c, ctx, s, memo, &stop_open, &mut out);
+                } else {
+                    for c in prev {
+                        if stop_open() {
+                            return cx.check();
+                        }
+                        split_checked(root, c, ctx, s, m, &stop_open, &mut out);
+                    }
                 }
-            }
-            cx.check()?;
-            *front = out;
-            Ok(())
-        })?;
+                cx.check()?;
+                *front = out;
+                Ok(())
+            })?;
+        } else {
+            w.frontiers.par_iter_mut().zip(&w.ctxs).try_for_each(|(front, ctx)| -> Result<(), String> {
+                cx.check()?;
+                let prev = std::mem::take(front);
+                let mut out = Vec::with_capacity(prev.len() * 2);
+                if first {
+                    for c in prev {
+                        if stop_open() {
+                            return cx.check();
+                        }
+                        subdivide_cell(&b.tape, c, ctx, s, memo, &stop_open, &mut out);
+                    }
+                } else {
+                    for c in prev {
+                        if stop_open() {
+                            return cx.check();
+                        }
+                        split_checked(&b.tape, c, ctx, s, memo, &stop_open, &mut out);
+                    }
+                }
+                cx.check()?;
+                *front = out;
+                Ok(())
+            })?;
+        }
     }
     w.s = s;
     Ok(w.frontiers.iter().map(Vec::len).sum::<usize>())
@@ -130,31 +198,37 @@ fn refine_body_frontiers(w: &mut BodyWork, bodies: &[Source], s: f64, first: boo
 fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target: f64, level: i32, min_dt: f64, began_boxes: Instant, cx: &OpenCtx) -> Result<(), String> {
     let stop_open = || cx.stopped();
     let t_probe = Instant::now();
-    let mut probe_fronts: Vec<Vec<(usize, Vec<FrontierCell>)>> = work
+    type ProbeWin = (usize, Option<Arc<Tape>>, Vec<FrontierCell>);
+    let mut probe_fronts: Vec<Vec<ProbeWin>> = work
         .par_iter()
         .map(|w| {
             let b = &bodies[w.k];
             let nw = w.ctxs.len();
             let take = 16usize.min(nw);
+            let can_spec = b.timed && nw >= cx.windows;
             let memo = TapeMemo::new();
             let s0 = target * (level as f64).exp2();
             (0..take)
                 .into_par_iter()
                 .map(|i| {
                     let wi = (i * nw) / take;
+                    let wr = can_spec.then(|| window_specialize_tape(&b.tape, &w.ctxs[wi])).flatten();
+                    let root = wr.as_ref().unwrap_or(&b.tape);
+                    let local_memo = wr.is_some().then(TapeMemo::new_local);
+                    let m = local_memo.as_ref().unwrap_or(&memo);
                     let mut out = Vec::new();
-                    subdivide_cell(&b.tape, FrontierCell { lo: b.lo, hi: b.hi, tape: None, depth: 0 }, &w.ctxs[wi], s0, &memo, &stop_open, &mut out);
-                    (wi, out)
+                    subdivide_cell(root, FrontierCell { lo: b.lo, hi: b.hi, tape: None, depth: 0 }, &w.ctxs[wi], s0, m, &stop_open, &mut out);
+                    (wi, wr, out)
                 })
                 .collect()
         })
         .collect();
     cx.check()?;
-    let proj_boxes = |pf: &[Vec<(usize, Vec<FrontierCell>)>]| -> usize {
+    let proj_boxes = |pf: &[Vec<ProbeWin>]| -> usize {
         pf.iter()
             .zip(work.iter())
             .map(|(ws, w)| {
-                let sum: usize = ws.iter().map(|(_, f)| f.len()).sum();
+                let sum: usize = ws.iter().map(|(_, _, f)| f.len()).sum();
                 ((sum as f64) * (w.ctxs.len() as f64) / (ws.len().max(1) as f64)).ceil() as usize
             })
             .sum()
@@ -162,32 +236,16 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
     let mut p_level = level;
     let mut p_boxes = proj_boxes(&probe_fronts);
     let mut p_levels = vec![(p_boxes as f64, t_probe.elapsed().as_secs_f64() * 16.0)];
-    let probe_fin_per_box = |pf: &[Vec<(usize, Vec<FrontierCell>)>]| -> f64 {
+    let probe_fin_per_box = |pf: &[Vec<ProbeWin>]| -> f64 {
         let mut probes: Vec<(&Source, &Ctx, &FrontierCell, f64)> = Vec::new();
         for (ws, w) in pf.iter().zip(work.iter()) {
-            let b = &bodies[w.k];
-            let bisect_dt = if b.timed && w.ctxs.len() < cx.windows { min_dt } else { 0.0 };
-            for (wi, front) in ws.iter().step_by((ws.len() / 4).max(1)).take(4) {
-                if front.is_empty() {
-                    continue;
-                }
-                let take = front.len().min(4);
-                let c_step = (front.len() / take).max(1);
-                for c in front.iter().step_by(c_step).take(take) {
-                    probes.push((b, &w.ctxs[*wi], c, bisect_dt));
-                }
-            }
+            let (b, bisect_dt) = (&bodies[w.k], w.bisect_dt(bodies, min_dt, cx));
+            probes.extend(sample_cells(ws.iter().map(|(wi, _, front)| (&w.ctxs[*wi], front.as_slice()))).map(|(ctx, c)| (b, ctx, c, bisect_dt)));
         }
         estimate_finalize_per_box(&probes, &cx.ctx0)
     };
     while p_level > 0 {
-        let n = p_levels.len();
-        let growth = |f: fn(&(f64, f64)) -> f64| {
-            if n >= 2 { (f(&p_levels[n - 1]) / f(&p_levels[n - 2]).max(1e-9)).max(1.0) } else { 4.0 }
-        };
-        let (boxes, seconds) = p_levels[n - 1];
-        let est_next_boxes = boxes * growth(|l| l.0);
-        let est_next_s = seconds * if n >= 2 { growth(|l| l.1) } else { 1.5 };
+        let (est_next_boxes, est_next_s) = next_level(&p_levels);
         let est_fin_s = if cx.o.seconds > 0.0 { probe_fin_per_box(&probe_fronts) * est_next_boxes } else { 0.0 };
         if est_next_boxes > cx.o.boxes as f64 || (cx.o.seconds > 0.0 && began_boxes.elapsed().as_secs_f64() + est_next_s + est_fin_s > cx.o.seconds) {
             break;
@@ -198,11 +256,14 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
         for (ws, w) in probe_fronts.iter_mut().zip(work.iter()) {
             let b = &bodies[w.k];
             let memo = TapeMemo::new();
-            ws.par_iter_mut().for_each(|(wi, front)| {
+            ws.par_iter_mut().for_each(|(wi, wr, front)| {
+                let root = wr.as_ref().unwrap_or(&b.tape);
+                let local_memo = wr.is_some().then(TapeMemo::new_local);
+                let m = local_memo.as_ref().unwrap_or(&memo);
                 let prev = std::mem::take(front);
                 let mut out = Vec::with_capacity(prev.len() * 2);
                 for c in prev {
-                    split_checked(&b.tape, c, &w.ctxs[*wi], s_next, &memo, &stop_open, &mut out);
+                    split_checked(root, c, &w.ctxs[*wi], s_next, m, &stop_open, &mut out);
                 }
                 *front = out;
             });
@@ -224,13 +285,13 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
                 .zip(work.iter())
                 .map(|(ws, w)| {
                     let b = &bodies[w.k];
-                    ws.iter().flat_map(|(_, f)| f).any(|c| is_heavy_cell(c.tape.as_deref().unwrap_or(&b.tape)))
+                    ws.iter().flat_map(|(_, wr, f)| f.iter().map(move |c| c.tape.as_deref().unwrap_or(wr.as_deref().unwrap_or(&b.tape)))).any(is_heavy_cell)
                 })
                 .collect();
             if !eligible.iter().any(|&e| e) {
                 break;
             }
-            let next_pf: Vec<Vec<(usize, Vec<FrontierCell>)>> = probe_fronts
+            let next_pf: Vec<Vec<ProbeWin>> = probe_fronts
                 .iter()
                 .zip(work.iter())
                 .zip(&eligible)
@@ -241,12 +302,15 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
                     let b = &bodies[w.k];
                     let memo = TapeMemo::new();
                     ws.par_iter()
-                        .map(|(wi, front)| {
+                        .map(|(wi, wr, front)| {
+                            let root = wr.as_ref().unwrap_or(&b.tape);
+                            let local_memo = wr.is_some().then(TapeMemo::new_local);
+                            let m = local_memo.as_ref().unwrap_or(&memo);
                             let mut out = Vec::with_capacity(front.len() * 2);
                             for c in front {
-                                split_checked(&b.tape, c.clone(), &w.ctxs[*wi], next_s, &memo, &stop_open, &mut out);
+                                split_checked(root, c.clone(), &w.ctxs[*wi], next_s, m, &stop_open, &mut out);
                             }
-                            (*wi, out)
+                            (*wi, wr.clone(), out)
                         })
                         .collect()
                 })
@@ -265,10 +329,20 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
             s_sel = next_s;
         }
     }
-    drop(probe_fronts);
-    for (w, &bs) in work.iter_mut().zip(&body_s) {
+    // Seed the already-subdivided probe windows directly into `w.frontiers[wi]` so `finalize`
+    // reuses them instead of recomputing those 16 windows per body from scratch.
+    for ((w, &bs), ws) in work.iter_mut().zip(&body_s).zip(probe_fronts) {
         w.s = bs;
         w.final_s = Some(bs);
+        if ws.iter().any(|(_, wr, _)| wr.is_some()) {
+            w.win_roots.resize_with(w.ctxs.len(), || None);
+        }
+        for (wi, wr, front) in ws {
+            w.frontiers[wi] = front;
+            if let Some(wr) = wr {
+                w.win_roots[wi] = Some(wr);
+            }
+        }
     }
     cx.phase.note(|| format!("streamed multi-window refine (est boxes={p_boxes}, s={:?}) probed in {:.3} s", body_s, t_probe.elapsed().as_secs_f64()));
     Ok(())
@@ -293,7 +367,7 @@ fn refine_heavy_bodies(work: &mut [BodyWork], bodies: &[Source], target: f64, le
             .iter()
             .map(|w| {
                 let b = &bodies[w.k];
-                !w.far_body && w.frontiers.iter().flatten().any(|c| is_heavy_cell(c.tape.as_deref().unwrap_or(&b.tape)))
+                !w.far_body && w.frontiers.iter().enumerate().any(|(wi, f)| f.iter().any(|c| is_heavy_cell(c.tape.as_deref().unwrap_or(w.root_of(wi, &b.tape)))))
             })
             .collect();
         if !eligible.iter().any(|&e| e) {
@@ -310,18 +384,21 @@ fn refine_heavy_bodies(work: &mut [BodyWork], bodies: &[Source], target: f64, le
                 let body_boxes: usize = w.frontiers.iter().map(Vec::len).sum();
                 let nw = w.frontiers.len();
                 let w_step = (nw / 16).max(1);
+                // (64 cells however many windows: an untimed body's one window gives them all.)
+                let per_window = 64 / nw.div_ceil(w_step).clamp(1, 16);
                 let (mut sin, mut sout) = (0usize, 0usize);
                 let no_stop = || false;
                 let mut local = Vec::new();
-                for (front, ctx) in w.frontiers.iter().zip(&w.ctxs).step_by(w_step).take(16) {
+                for (wi, (front, ctx)) in w.frontiers.iter().zip(&w.ctxs).enumerate().step_by(w_step).take(16) {
                     if front.is_empty() {
                         continue;
                     }
-                    let take = front.len().min(4);
+                    let root = w.root_of(wi, &b.tape);
+                    let take = front.len().min(per_window);
                     let c_step = (front.len() / take).max(1);
                     for c in front.iter().step_by(c_step).take(take) {
                         local.clear();
-                        split_checked(&b.tape, c.clone(), ctx, s_target, &w.memo, &no_stop, &mut local);
+                        split_checked(root, c.clone(), ctx, s_target, &w.memo, &no_stop, &mut local);
                         sin += 1;
                         sout += local.len();
                     }
@@ -336,9 +413,9 @@ fn refine_heavy_bodies(work: &mut [BodyWork], bodies: &[Source], target: f64, le
                 if !is_heavy {
                     continue;
                 }
-                let (_, est, sin) = probe_growth(w, next_s);
+                let (body_boxes, est, sin) = probe_growth(w, next_s);
                 proj_total = proj_total.saturating_add(est);
-                if sin < 16 {
+                if sin < 16.min(body_boxes) {
                     all_sampled = false;
                 }
                 if w.ctxs.len() < 8 {
@@ -424,14 +501,18 @@ fn refine_heavy_bodies(work: &mut [BodyWork], bodies: &[Source], target: f64, le
                     w.frontiers
                         .par_iter()
                         .zip(&w.ctxs)
-                        .map(|(front, ctx)| {
+                        .enumerate()
+                        .map(|(wi, (front, ctx))| {
+                            let root = w.root_of(wi, &b.tape);
+                            let local_memo = w.win_roots.get(wi).and_then(Option::as_ref).map(|_| TapeMemo::new_local());
+                            let m = local_memo.as_ref().unwrap_or(memo);
                             let mut out = Vec::with_capacity(front.len() * 2);
                             for c in front {
                                 if stop_heavy() {
                                     return None;
                                 }
                                 let before = out.len();
-                                split_checked(&b.tape, c.clone(), ctx, next_s, memo, &stop_heavy, &mut out);
+                                split_checked(root, c.clone(), ctx, next_s, m, &stop_heavy, &mut out);
                                 account(out.len() - before);
                             }
                             (!stop_heavy()).then_some(out)
@@ -473,7 +554,7 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
     let b = &bodies[w.k];
     let p = Program::from_tape(&b.tape, &cx.all);
     let whole = Whole::new(p, b.tape.grids.clone(), !b.timed && cx.o.own > 0, cx.o.own);
-    let bisect_dt = if b.timed && w.ctxs.len() < cx.windows { min_dt } else { 0.0 };
+    let bisect_dt = w.bisect_dt(bodies, min_dt, cx);
     let fin_one = |c: FrontierCell, ctx: &Ctx, scratch: &mut [I], local_sets: &mut LocalSets| -> Leaf {
         finalize_cell(&b.tape, &cx.ctx0, c, ctx, &whole, scratch, local_sets, bisect_dt, timing)
     };
@@ -500,18 +581,34 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
     } else {
         let memo = &w.memo;
         let frontiers = std::mem::take(&mut w.frontiers);
+        let mut win_roots = std::mem::take(&mut w.win_roots);
+        let can_spec = !whole.has_own() && b.timed && bisect_dt == 0.0;
+        if win_roots.len() < frontiers.len() {
+            win_roots.resize_with(frontiers.len(), || None);
+        }
         let res = frontiers
             .into_par_iter()
             .zip(&w.ctxs)
-            .map(|(front, ctx)| -> Result<Vec<Leaf>, String> {
+            .zip(win_roots)
+            .map(|((front, ctx), wr)| -> Result<Vec<Leaf>, String> {
                 cx.check()?;
+                // For streamed windows starting at depth 0, build the specialized spatial-only
+                // tape once for this window and run with a window-local uncontended `TapeMemo`.
+                let wr = match wr {
+                    Some(t) => Some(t),
+                    None if can_spec && front.len() == 1 && front[0].depth == 0 && front[0].tape.is_none() => window_specialize_tape(&b.tape, ctx),
+                    None => None,
+                };
+                let win_root = wr.as_ref().unwrap_or(&b.tape);
+                let local_memo = wr.is_some().then(TapeMemo::new_local);
+                let win_memo = local_memo.as_ref().unwrap_or(memo);
                 let tw = ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b));
                 let mut scratch = whole.base_ranges(tw);
                 let mut local_sets = LocalSets::default();
-                let mut tape_cache: HashMap<usize, TapeWinCache, crate::scene::Fast> = HashMap::default();
-                let mut slope_memo: HashMap<(usize, [u64; 3], [u64; 3]), f64, crate::scene::Fast> = HashMap::default();
+                let mut tape_cache: HashMap<usize, TapeWinCache, ink_core::hash::MixHash> = HashMap::default();
+                let mut slope_memo: HashMap<(usize, [u64; 3], [u64; 3]), f64, ink_core::hash::MixHash> = HashMap::default();
                 let mut fin_cell = |c: FrontierCell, active_mask: Option<u32>, scratch: &mut [I]| -> Leaf {
-                    let t = c.tape.as_deref().unwrap_or(&b.tape);
+                    let t = c.tape.as_deref().unwrap_or(win_root);
                     let ptr = t as *const Tape as usize;
                     let entry = tape_cache.entry(ptr).or_insert_with(|| TapeWinCache {
                         _keep: c.tape.clone(),
@@ -519,41 +616,26 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
                         skip_repeat_slope: None,
                         grad: GradPlanState::Unseen,
                     });
+                    // A tape that reads only some axes has one slope in every box alike on those axes: memoized by them alone.
                     let axes = entry.axes;
-                    if axes != 0b111 && axes != 0 {
+                    let key = (axes != 0b111 && axes != 0).then(|| {
                         let alo = std::array::from_fn(|a| if (axes & (1 << a)) != 0 { c.lo[a].to_bits() } else { 0 });
                         let ahi = std::array::from_fn(|a| if (axes & (1 << a)) != 0 { c.hi[a].to_bits() } else { 0 });
-                        let key = (ptr, alo, ahi);
-                        if let Some(&slope) = slope_memo.get(&key) {
-                            let t2 = timing.map(|_| Instant::now());
-                            let (hash, mask) = match active_mask {
-                                Some(active) if !whole.has_own() => (None, whole.prune_active_mask(active, c.lo, c.hi, scratch).0),
-                                _ => marks_fast(t, ctx, None, &whole, c.lo, c.hi, scratch, &mut local_sets),
-                            };
-                            if let (Some(tm), Some(t2)) = (timing, t2) {
-                                tm.mrk_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            }
-                            return Leaf { lo: c.lo, hi: c.hi, hash, slope, mask };
+                        (ptr, alo, ahi)
+                    });
+                    if let Some(&slope) = key.as_ref().and_then(|k| slope_memo.get(k)) {
+                        let t2 = timing.map(|_| Instant::now());
+                        let (hash, mask) = match active_mask {
+                            Some(active) if !whole.has_own() => (None, whole.prune_active_mask(active, c.lo, c.hi, scratch).0),
+                            _ => marks_fast(t, ctx, None, &whole, c.lo, c.hi, scratch, &mut local_sets),
+                        };
+                        if let (Some(tm), Some(t2)) = (timing, t2) {
+                            tm.mrk_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
-                        let leaf = finalize_cell_with(
-                            &b.tape,
-                            &cx.ctx0,
-                            c,
-                            ctx,
-                            &whole,
-                            scratch,
-                            &mut local_sets,
-                            bisect_dt,
-                            timing,
-                            Some(&mut entry.grad),
-                            active_mask,
-                            &mut entry.skip_repeat_slope,
-                        );
-                        slope_memo.insert(key, leaf.slope);
-                        return leaf;
+                        return Leaf { lo: c.lo, hi: c.hi, hash, slope, mask };
                     }
-                    finalize_cell_with(
-                        &b.tape,
+                    let leaf = finalize_cell_with(
+                        win_root,
                         &cx.ctx0,
                         c,
                         ctx,
@@ -565,7 +647,11 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
                         Some(&mut entry.grad),
                         active_mask,
                         &mut entry.skip_repeat_slope,
-                    )
+                    );
+                    if let Some(key) = key {
+                        slope_memo.insert(key, leaf.slope);
+                    }
+                    leaf
                 };
                 let out: Vec<Leaf> = if let Some(target_s) = final_s {
                     let mut out = Vec::with_capacity(front.len() * 4);
@@ -575,7 +661,7 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
                                 return Err("cancelled".to_string());
                             }
                             let checked_entry = !(c.depth == 0 && c.tape.is_none());
-                            subdivide_with_mask(&b.tape, c, ctx, target_s, memo, &stop_open, &whole, all_pieces_mask, &mut scratch, checked_entry, &mut |sub, active, sc| {
+                            subdivide_with_mask(win_root, c, ctx, target_s, win_memo, &stop_open, &whole, all_pieces_mask, &mut scratch, checked_entry, &mut |sub, active, sc| {
                                 out.push(fin_cell(sub, Some(active), sc));
                             });
                         }
@@ -587,9 +673,9 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
                             }
                             local.clear();
                             if c.depth == 0 && c.tape.is_none() {
-                                subdivide_cell(&b.tape, c, ctx, target_s, memo, &stop_open, &mut local);
+                                subdivide_cell(win_root, c, ctx, target_s, win_memo, &stop_open, &mut local);
                             } else {
-                                split_checked(&b.tape, c, ctx, target_s, memo, &stop_open, &mut local);
+                                split_checked(win_root, c, ctx, target_s, win_memo, &stop_open, &mut local);
                             }
                             for sub in local.drain(..) {
                                 out.push(fin_cell(sub, None, &mut scratch));
@@ -720,7 +806,7 @@ pub(super) fn build_formula_boxes(
                     vec![cx.all.clone()]
                 };
                 let frontiers = if far_body { Vec::new() } else { ctxs.iter().map(|_| vec![FrontierCell { lo: b.lo, hi: b.hi, tape: None, depth: 0 }]).collect() };
-                Ok(BodyWork { k, ctxs, far_body, frontiers, s: init_s, final_s: None, memo: TapeMemo::new() })
+                Ok(BodyWork { k, ctxs, win_roots: Vec::new(), far_body, frontiers, s: init_s, final_s: None, memo: TapeMemo::new() })
             })
             .collect::<Result<Vec<_>, String>>()?;
         let t_win_s = t_win.elapsed().as_secs_f64();
@@ -745,30 +831,13 @@ pub(super) fn build_formula_boxes(
             let sample_finalize_per_box = |work: &[BodyWork]| -> f64 {
                 let mut probes: Vec<(&Source, &Ctx, &FrontierCell, f64)> = Vec::new();
                 for w in work {
-                    let b = &bodies[w.k];
-                    let bisect_dt = if b.timed && w.ctxs.len() < cx.windows { min_dt } else { 0.0 };
-                    let w_step = (w.frontiers.len() / 4).max(1);
-                    for (front, ctx) in w.frontiers.iter().zip(&w.ctxs).step_by(w_step).take(4) {
-                        if front.is_empty() {
-                            continue;
-                        }
-                        let take = front.len().min(4);
-                        let c_step = (front.len() / take).max(1);
-                        for c in front.iter().step_by(c_step).take(take) {
-                            probes.push((b, ctx, c, bisect_dt));
-                        }
-                    }
+                    let (b, bisect_dt) = (&bodies[w.k], w.bisect_dt(bodies, min_dt, cx));
+                    probes.extend(sample_cells(w.frontiers.iter().zip(&w.ctxs).map(|(front, ctx)| (ctx, front.as_slice()))).map(|(ctx, c)| (b, ctx, c, bisect_dt)));
                 }
                 estimate_finalize_per_box(&probes, &cx.ctx0)
             };
             while level > 0 {
-                let n = levels.len();
-                let growth = |f: fn(&(f64, f64)) -> f64| {
-                    if n >= 2 { (f(&levels[n - 1]) / f(&levels[n - 2]).max(1e-9)).max(1.0) } else { 4.0 }
-                };
-                let (boxes, seconds) = levels[n - 1];
-                let est_next_boxes = boxes * growth(|l| l.0);
-                let est_next_s = seconds * if n >= 2 { growth(|l| l.1) } else { 1.5 };
+                let (est_next_boxes, est_next_s) = next_level(&levels);
                 let est_fin_s = if cx.o.seconds > 0.0 { sample_finalize_per_box(&work) * est_next_boxes } else { 0.0 };
                 if (cx.o.boxes > 0 && est_next_boxes > cx.o.boxes as f64) || (cx.o.seconds > 0.0 && began_boxes.elapsed().as_secs_f64() + est_next_s + est_fin_s > cx.o.seconds) {
                     break;

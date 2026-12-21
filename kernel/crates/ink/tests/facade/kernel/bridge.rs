@@ -532,6 +532,76 @@ fn a_polygon_built_within_its_allowance_carries_it() {
 }
 
 #[test]
+fn drafted_and_rounded_polygons_settle_range_touches_and_overlaps_soundly() {
+    use ink::claims::{ClaimOptions, Status, run_asserts};
+    let d = doc(r#"
+        (def w (polygon (vec (vec -2 0) (vec 2 0) (vec 1.5 4) (vec -1.5 4)) 1 0 10))
+        (def wc (max w (slab-z 0 10)))
+        (def y5 (* -5 (tan (/ pi 180))))
+        (def d-touch-z0 (move (box 1 1 2) 0 2 -1))
+        (def d-touch-side (move (box 1 2 0.01) 0 (- y5 1) 5))
+        (def d-over (move (box 2 2 2) 0 2 5))
+        (def d-far (move (box 2 2 2) 20 20 5))
+        (def d-barely-over (move (box 2 2 0.01) 0 (- y5 0.9999999) 5))
+
+        (require drafted-slope-holds (range (diff w z) -1 -0.0087 (max (- (abs w) 0.02) (slab-z 1 9))))
+        (require drafted-slope-fails (range (diff w z) 0.01 1 (max (- (abs w) 0.02) (slab-z 1 9))))
+        (require drafted-touches-z0 (touches wc d-touch-z0))
+        (require drafted-touches-side (touches wc d-touch-side))
+        (require drafted-touches-apart (touches wc d-far))
+        (require drafted-touches-overlaps (touches wc d-over))
+        (require drafted-overlaps-holds (overlaps wc d-over))
+        (require drafted-overlaps-fails (overlaps wc d-far))
+        (require drafted-overlaps-straddles (overlaps wc d-barely-over))
+
+        (def slot (max (polygon (vec (vec 0 0 0) (vec 100 0 1) (vec 100 40 0) (vec 0 40 1))) (- (abs z) 5)))
+        (def r-touch-arc (move (box 10 10 4) 125 20 0))
+        (def r-over-arc (move (box 10 10 4) 124 20 0))
+        (def r-barely-over-arc (move (box 10 10 4) 124.9999999 20 0))
+        (def r-clear-arc (move (box 10 10 4) 126 20 0))
+
+        (require rounded-range-holds (range (diff slot z) -1.1 1.1 (max (- (abs slot) 0.02) (slab-z -4 4))))
+        (require rounded-range-fails (range (diff slot z) 0.5 1.5 (max (- (abs slot) 0.02) (slab-z -4 4))))
+        (require rounded-touches-arc (touches slot r-touch-arc))
+        (require rounded-touches-tight-straddles (touches slot r-touch-arc) (accuracy 1e-7))
+        (require rounded-touches-apart (touches slot r-clear-arc))
+        (require rounded-touches-overlaps (touches slot r-over-arc))
+        (require rounded-overlaps-holds (overlaps slot r-over-arc))
+        (require rounded-overlaps-fails (overlaps slot r-clear-arc))
+        (require rounded-overlaps-straddles (overlaps slot r-barely-over-arc))
+    "#);
+    assert!(!d.allowances.is_empty(), "expected polygon allowances to be present");
+    let mut v = default_view(d);
+    let result = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let got: Vec<(&str, Status)> = result.asserts.iter().map(|a| (a.name.as_str(), a.check.status)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("drafted-slope-holds", Status::Holds),
+            ("drafted-slope-fails", Status::Fails),
+            ("drafted-touches-z0", Status::Holds),
+            ("drafted-touches-side", Status::Holds),
+            ("drafted-touches-apart", Status::Fails),
+            ("drafted-touches-overlaps", Status::Fails),
+            ("drafted-overlaps-holds", Status::Holds),
+            ("drafted-overlaps-fails", Status::Fails),
+            ("drafted-overlaps-straddles", Status::Unknown),
+            ("rounded-range-holds", Status::Holds),
+            ("rounded-range-fails", Status::Fails),
+            ("rounded-touches-arc", Status::Holds),
+            ("rounded-touches-tight-straddles", Status::Unknown),
+            ("rounded-touches-apart", Status::Fails),
+            ("rounded-touches-overlaps", Status::Fails),
+            ("rounded-overlaps-holds", Status::Holds),
+            ("rounded-overlaps-fails", Status::Fails),
+            ("rounded-overlaps-straddles", Status::Unknown),
+        ],
+        "{:?}",
+        result.asserts.iter().map(|a| (&a.name, &a.check)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn unbridged_bounds_are_only_read_by_empty() {
     for (source, message) in [
         ("(require forged (empty (print-overhang (box 1 1 1) 0 1 1)))", "unknown function 'print-overhang'"),

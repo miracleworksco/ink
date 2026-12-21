@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { getLensScale, poseAxes } from '../src/nav';
+import { getLensScale, pixelHit, poseAxes } from '../src/nav';
 import { recordingPlayer } from './recording_gpu';
 
 test('a half turn orbits the subject at constant distance with no jump at the yaw seam', () => {
@@ -86,4 +86,54 @@ test('retargeting starts from the displayed frame and taking over cancels the fl
   const taken = p.getCameraState();
   expect(p.glide(1)).toBe(false);
   expect(p.getCameraState()).toEqual(taken);
+});
+
+test('parallel picks keep their lateral position at any depth and cube faces are square on', () => {
+  const { p } = recordingPlayer();
+  p.setCameraPose([100, 0, 0], [0, 0, 0], false);
+  const before = p.getCameraState();
+  p.setOrthographic(true);
+  expect(p.getCameraState()).toEqual({ ...before, orthographic: true });
+  const at = (depth: number, distance: number) => pixelHit(before, 300, 50, 400, 200, 2, depth, distance);
+  expect(at(10, 100).slice(1)).toEqual(at(90, 100).slice(1));
+  expect(at(10, 100)[1]).toBeCloseTo(100 * getLensScale());
+  expect(at(10, 0)[1]).toBeLessThan(at(90, 0)[1]);
+  p.setView('top', false);
+  expect(p.getCameraState().pitch).toBe(90);
+  p.setView('bottom', false);
+  expect(p.getCameraState().pitch).toBe(-90);
+});
+
+test('a pose, view or zoom made of a non-number is refused, never kept as the camera', () => {
+  const { p } = recordingPlayer();
+  p.setCameraPose([0, -100, 0], [0, 0, 0], false);
+  const start = p.getCameraState();
+  p.setCameraPose([Infinity, 0, 0], [0, 0, 0], false);
+  p.setCameraPose([NaN, 0, 0], [0, 0, 0], false);
+  p.setCameraPose([1e308, 0, 0], [-1e308, 0, 0], false);
+  p.setView({ yaw: NaN, pitch: 0 }, false);
+  p.setView({ yaw: 0, pitch: Infinity }, true);
+  p.zoom(NaN);
+  p.glide(1);
+  expect(p.getCameraState()).toEqual(start);
+  // (Still driven after: the camera was never poisoned.)
+  p.orbit(10, 0);
+  expect(p.getCameraState().eye.every(Number.isFinite)).toBe(true);
+});
+
+test('a studio index that is a fraction or no number names a preset, never none', () => {
+  const { p } = recordingPlayer();
+  for (const [asked, shown] of [[1.4, 1], [2.6, 0], [-1, 2], [NaN, 0], [Infinity, 0], [4, 1]]) {
+    p.setStudio(asked);
+    expect(p.presetIndex).toBe(shown);
+  }
+});
+
+test('destroy lets the device and the canvas go at once', () => {
+  const { p } = recordingPlayer();
+  const gone: string[] = [];
+  p.device.destroy = () => gone.push('device');
+  p.context = { unconfigure: () => gone.push('canvas') };
+  p.destroy();
+  expect(gone.sort()).toEqual(['canvas', 'device']);
 });

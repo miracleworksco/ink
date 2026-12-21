@@ -24,8 +24,10 @@ pub fn strip_verbatim_str(raw: &str) -> String {
     };
     for (prefix, unc, out_unc) in [(r"\\?\", r"UNC\", r"\\"), ("//?/", "UNC/", "//")] {
         if let Some(rest) = raw.strip_prefix(prefix) {
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(unc) {
-                return format!("{out_unc}{}", &rest[4..]);
+            if rest.as_bytes().get(..4).is_some_and(|head| head.eq_ignore_ascii_case(unc.as_bytes()))
+                && let Some(tail) = rest.get(4..)
+            {
+                return format!("{out_unc}{tail}");
             }
             if is_drive(rest) {
                 return rest.to_string();
@@ -212,12 +214,15 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
 
 /// `path` below an import directory, the first holding it, written with `/`.
 fn under_import_dirs(path: &Path) -> Option<String> {
+    let cleaned = clean_path(path);
     with_import_dirs(|dirs| {
-        dirs.iter().find_map(|d| path.strip_prefix(d).ok().filter(|r| !r.as_os_str().is_empty())).map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+        dirs.iter()
+            .find_map(|d| path.strip_prefix(d).ok().or_else(|| cleaned.strip_prefix(clean_path(d)).ok()).filter(|r| !r.as_os_str().is_empty()))
+            .map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
     })
 }
 
-pub(super) fn source_name(path: &Path) -> String {
+pub(crate) fn source_name(path: &Path) -> String {
     let resolved = canonical(path);
     match under_import_dirs(&resolved) {
         Some(r) => format!("imp:{r}"),
@@ -235,7 +240,7 @@ pub fn shown(path: &Path) -> String {
         })
         .unwrap_or_else(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     // Backslashes start escapes in a model.
-    under_import_dirs(&real).unwrap_or_else(|| path.display().to_string())
+    under_import_dirs(&real).unwrap_or_else(|| clean_path(path).display().to_string())
 }
 
 pub(crate) fn not_read(path: &Path, e: &std::io::Error) -> String {
@@ -281,4 +286,31 @@ pub(crate) fn sibling(path: &Path, written: &str) -> Option<String> {
     let found = near(name, names.iter().map(String::as_str).filter(|n| *n != name)).into_iter().next()?;
     let dir = label.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
     Some(format!("did you mean \"{dir}{found}\"?"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_handles_drive_unc_and_multibyte_utf8_without_panicking() {
+        assert_eq!(strip_verbatim_str(r"\\?\C:\Users\Alice\part.ink"), r"C:\Users\Alice\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\C:\Users\日本語\part.ink"), r"C:\Users\日本語\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\UNC\server\share\part.ink"), r"\\server\share\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\unc\server\share\日本語\part.ink"), r"\\server\share\日本語\part.ink");
+        assert_eq!(strip_verbatim_str("//?/C:/Users/日本語/part.ink"), "C:/Users/日本語/part.ink");
+        assert_eq!(strip_verbatim_str("//?/UNC/server/share/日本語/part.ink"), "//server/share/日本語/part.ink");
+
+        // Multi-byte UTF-8 where byte index 4 after `\\?\` or `//?/` falls inside a code point.
+        assert_eq!(strip_verbatim_str(r"\\?\日本語\part.ink"), r"\\?\日本語\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\a😀\part.ink"), r"\\?\a😀\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\aéé\part.ink"), r"\\?\aéé\part.ink");
+        assert_eq!(strip_verbatim_str("//?/日本語/part.ink"), "//?/日本語/part.ink");
+        assert_eq!(strip_verbatim_str("//?/a😀/part.ink"), "//?/a😀/part.ink");
+
+        // `shown` strips verbatim prefixes and never panics on non-ASCII verbatim paths.
+        assert_eq!(shown(Path::new(r"\\?\C:\Users\日本語\missing.ink")), r"C:\Users\日本語\missing.ink");
+        assert_eq!(shown(Path::new(r"\\?\UNC\server\share\missing.ink")), r"\\server\share\missing.ink");
+        assert_eq!(shown(Path::new(r"\\?\日本語\missing.ink")), r"\\?\日本語\missing.ink");
+    }
 }

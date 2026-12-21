@@ -2,7 +2,7 @@
 // it (camera.ts, parts.ts, quality, overlays) and draws it a frame at a time (`step`, renderer/).
 // Drives our shared WGSL shaders with <= 8 storage buffers per stage and 0 fragment storage writes.
 
-import { getLensScale, pixelRay, poseAxes, type PartOverride, type Pose, type V3 } from '../nav';
+import { getLensScale, pixelHit, poseAxes, type Pose, type V3 } from '../nav';
 import { CLEAR_WGSL, REPROJ_SEED_WGSL, liveWgsl } from '../shaders';
 import { STUDIO_PRESETS, StudioEnv } from '../studio';
 import { openDevice, probeFma } from '../device';
@@ -185,6 +185,24 @@ export class WebGpuPlayer extends PlayerScene {
     this.onQualityChange = cb;
   }
 
+  /** Re-present the retained picture and copy it before WebGPU releases the
+   * canvas texture. This includes the final sharpening at full device size,
+   * without stopping playback or changing the camera for an inspection. */
+  async captureCanvasPng(): Promise<Blob> {
+    if (this.inFlight) await this.notInFlight();
+    // A queued inspection may just have restored the live camera. Never
+    // export its temporary texture while that redraw is still due.
+    if (this.dirty && !(await this.step(0))) throw new Error('Picture is not ready.');
+    const d = this.display;
+    if (this.destroyed || !this.state || !d.shownTex) throw new Error('No displayed picture.');
+    const enc = this.device.createCommandEncoder({ label: 'snapshot-present' });
+    d.present(enc, d.blitGroupOf(d.shownTex.createView()));
+    this.device.queue.submit([enc.finish()]);
+    return new Promise((resolve, reject) => {
+      this.canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed.')), 'image/png');
+    });
+  }
+
   async capturePng(options?: { width?: number; height?: number }): Promise<{ pngBase64: string; width: number; height: number }> {
     if (this.destroyed || !this.state) throw new Error('No scene is currently loaded in the viewport.');
     const prevAutoLoop = this.autoLoop;
@@ -247,7 +265,10 @@ export class WebGpuPlayer extends PlayerScene {
   }
 
   setStudio(index: number): string {
-    this.presetIndex = ((index % STUDIO_PRESETS.length) + STUDIO_PRESETS.length) % STUDIO_PRESETS.length;
+    const n = STUDIO_PRESETS.length;
+    // (A fraction or a non-number names no preset: the nearest whole one, or the first.)
+    const i = Number.isFinite(index) ? Math.round(index) : 0;
+    this.presetIndex = ((i % n) + n) % n;
     this.studio.rebuild(this.device, this.presetIndex);
     // Studio presets change light directions, so previous shadow blocker seeds are stale.
     this.seedFrom = null;
@@ -278,6 +299,10 @@ export class WebGpuPlayer extends PlayerScene {
     for (const b of [this.aoFilters, this.display, this.simOverlay]) b.destroy();
     for (const b of [this.geoBuf, this.geoHiTex, this.tablesBuf, this.instBuf, this.gbuf, this.veilBuf, this.imageBuf, this.todoBuf, this.leftBuf, this.fmemBuf, this.fatomBuf]) b?.destroy();
     for (const b of [this.selectedBuf, this.motionBuf, this.arrows, this.seedTex?.tex, this.seedCamBuf, this.studio.texture, this.ground, this.timer]) b?.destroy();
+    // (The device is this player's alone: its memory goes now, not when it is collected, and the
+    // canvas lets it go for another context.)
+    this.context.unconfigure();
+    this.device.destroy();
   }
 
   /** Never mistake a refining picture for empty space, or wait across a move or reload. */
@@ -385,7 +410,7 @@ export class WebGpuPlayer extends PlayerScene {
     const sx = (2 * jx / w) * aspect * lens;
     const sy = (-2 * jy / h) * lens;
     const f: V3 = [f0[0] + r[0] * sx + u[0] * sy, f0[1] + r[1] * sx + u[1] * sy, f0[2] + r[2] * sx + u[2] * sy];
-    this.device.queue.writeBuffer(this.camBuf, 0, packCam(pose.eye, r, u, f, lens, aspect, w, h));
+    this.device.queue.writeBuffer(this.camBuf, 0, packCam(pose.eye, r, u, f, lens, aspect, w, h, this.lastOrthoDistance));
   }
 
   /** Room for one row of `w` pixels' `gbuf` and `veil` entries (`retraceRow`). */
@@ -475,8 +500,7 @@ export class WebGpuPlayer extends PlayerScene {
         this.selectInstances([]);
         return null;
       }
-      const dir = pixelRay(pickPose, px + 0.5 + jx, py + 0.5 + jy, pickW, pickH, pickAspect);
-      const point: V3 = [pickPose.eye[0] + dir[0] * hit.t, pickPose.eye[1] + dir[1] * hit.t, pickPose.eye[2] + dir[2] * hit.t];
+      const point = pixelHit(pickPose, px + 0.5 + jx, py + 0.5 + jy, pickW, pickH, pickAspect, hit.t, this.lastOrthoDistance);
       const hitInstMeta = pickState.bundle.manifest.instances[hit.inst];
       if (this.state !== pickState) {
         const hitPath = hitInstMeta?.path;

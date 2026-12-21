@@ -16,7 +16,7 @@ mod tests;
 mod tree;
 
 pub use boxes::Part;
-pub use input::{Late, body_until, fittable, guess_cells, lowered};
+pub use input::{Late, body_until, body_until_lowered, fittable, guess_cells, lowered};
 pub use narrow::Memo;
 pub use stream::{Stored, fit_stream, fit_stream_with_progress};
 pub use tree::Built;

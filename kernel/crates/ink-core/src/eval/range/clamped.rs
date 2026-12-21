@@ -12,6 +12,56 @@ pub fn eval_interval_clamped(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize
     eval_interval_clamped_while(tape, ctx, b, clamps, vals, || Ok::<_, std::convert::Infallible>(())).unwrap()
 }
 
+/// Evaluate `tape.ssa[start..]` with `clamps` and precomputed `rot_tight`, reusing `vals[..start]`
+/// from an earlier evaluation on the same box `b` (valid when `b` is unchanged and all clamps in
+/// `clamps` that differ from the base evaluation have index `>= start`).
+/// When `live` is `Some(mask)`, instructions with `!mask[i]` are skipped, leaving their existing
+/// sound parent-box enclosures in `vals[i]` untouched; callers must ensure `mask` includes every
+/// instruction that can affect the root or any entry of `clamps`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_interval_clamped_ssa(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)], rot_tight: &[I], start: usize, live: Option<&[bool]>, vals: &mut Vec<I>) -> Option<I> {
+    let n = tape.ssa.len();
+    if vals.len() < n {
+        vals.resize(n, I::point(0.0));
+    } else {
+        vals.truncate(n);
+    }
+    if clamps.is_empty() && rot_tight.is_empty() {
+        for i in start..n {
+            if live.is_some_and(|l| !l[i]) {
+                continue;
+            }
+            vals[i] = interval_ins(tape, ctx, i, &tape.ssa, vals, b, None, None, false);
+        }
+        return Some(vals[n - 1]);
+    }
+    let mut rot_cur = if rot_tight.is_empty() { 0 } else { tape.rotations.partition_point(|r| (r.lca as usize) < start) };
+    let mut by = Clamps::of(clamps);
+    for i in start..n {
+        if live.is_some_and(|l| !l[i]) {
+            continue;
+        }
+        let mut v = interval_ins(tape, ctx, i, &tape.ssa, vals, b, None, None, false);
+        if !rot_tight.is_empty() {
+            while rot_cur < tape.rotations.len() && (tape.rotations[rot_cur].lca as usize) < i {
+                rot_cur += 1;
+            }
+            if rot_cur < tape.rotations.len() && tape.rotations[rot_cur].lca as usize == i {
+                v = interval::meet(v, rot_tight[rot_cur]);
+                rot_cur += 1;
+            }
+        }
+        for &(_, c) in by.at(i) {
+            v = I { lo: v.lo.max(c.lo), hi: v.hi.min(c.hi) };
+            if !(v.lo <= v.hi) {
+                return None;
+            }
+        }
+        vals[i] = v;
+    }
+    Some(vals[n - 1])
+}
+
 /// As `eval_interval_clamped`, with a cooperative stop during long tape walks.
 pub fn eval_interval_clamped_while<E>(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)], vals: &mut Vec<I>, check: impl Fn() -> Result<(), E>) -> Result<Option<I>, E> {
     check()?;

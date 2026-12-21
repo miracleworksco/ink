@@ -40,12 +40,18 @@ pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Ve
             let mut own_by_mask: [Option<([f64; 27], f64)>; 8] = [None; 8];
             // Lenders must be free of every hold: free of this hold's axes alone, a guide-held cell lent a
             // constant 850,000 times a cell's.
-            let home = classified[p.cell].idx;
+            // A refined cell can meet a different parent only through a parent face
+            // it reaches. Keep the original z/y/x order for equidistant lenders.
+            let parents = |a: usize| {
+                let low = c.idx[a] - i64::from(c.sub[a] == 0);
+                let high = c.idx[a] + i64::from(c.sub[a] + 1 == 1 << c.level);
+                low..=high
+            };
             let free = |k: usize| reads.share(k, [true; 3]);
             // Only a touching cell sharing its material, not a held laminate: across a gap or into another
             // material, the lent traction moved with the wrong body.
-            let beside: Vec<(usize, V3, f64, f64)> = (0..27)
-                .flat_map(|o| classified_at(std::array::from_fn(|a| home[a] + [o % 3, (o / 3) % 3, o / 9][a] as i64 - 1)))
+            let beside: Vec<(usize, V3, f64, f64)> = parents(2)
+                .flat_map(|z| parents(1).flat_map(move |y| parents(0).flat_map(move |x| classified_at([x, y, z]))))
                 .filter(|&k| k != p.cell && touching(c, &classified[k]))
                 .map(|k| {
                     let (kc, sk) = place(grid, &classified[k]);

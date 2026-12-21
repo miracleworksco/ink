@@ -5,7 +5,7 @@ use crate::cells::{AIR, K, MATERIAL, PROPERTY, THIN, pieces, sample_chords, samp
 use crate::eval::{Ctx, eval_points};
 use crate::occupancy::{Classified, Cov, at_xi, occupied_spread, occupied_spread_with_raw, spread_moments};
 use crate::octree::Cell;
-use crate::surface::{Facet, part_surface, surface_samples};
+use crate::surface::{Facet, part_surface, part_surface_filtered, surface_samples};
 use crate::tape::Tape;
 use crate::{Fix, Held, RegionSel};
 use ink_core::{V3, interval, v3};
@@ -360,6 +360,11 @@ impl<'a> Study<'a> {
         part_surface(&s.shape, Some(local), ctx, grid, s.lo, s.hi, split)
     }
 
+    pub(in crate::solve) fn whole_surface_near(&self, split: &[([i64; 3], u8)], regions: &[&Tape]) -> Vec<Facet> {
+        let Study { s, ctx, ref grid, ref local, .. } = *self;
+        part_surface_filtered(&s.shape, Some(local), ctx, grid, s.lo, s.hi, split, Some(regions))
+    }
+
     pub(in crate::solve) fn cut_face(&self, fc: &Facet) -> Option<(usize, f64)> {
         let Study { h, ref mirrors, .. } = *self;
         mirrors.iter().copied().find(|&(axis, at)| fc.normal[axis].abs() > 1.0 - 1e-8 && fc.corners.iter().all(|p| (p[axis] - at).abs() <= 1e-8 * h))
@@ -377,6 +382,30 @@ impl<'a> Study<'a> {
             }
         }
         points
+    }
+
+    /// Projects only facets with `active[i] == true` onto the surface; inactive facets keep their
+    /// flat barycentric points (strictly inside the facet's own box, which interval bounds already
+    /// proved outside every fix region).
+    pub(in crate::solve) fn sample_faces_where(&self, facets: &[Facet], active: &[bool]) -> Vec<V3> {
+        const W: [[f64; 3]; 4] = [[4.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 4.0 / 6.0], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]];
+        let selected: Vec<(usize, Facet)> = facets.iter().enumerate().filter(|&(i, _)| active[i]).map(|(i, f)| (i, *f)).collect();
+        let mut out = vec![[0.0; 3]; facets.len() * 4];
+        for (i, (f, dst)) in facets.iter().zip(out.as_chunks_mut::<4>().0).enumerate() {
+            if !active[i] {
+                for (q, w) in W.iter().enumerate() {
+                    dst[q] = std::array::from_fn(|k| w[0] * f.corners[0][k] + w[1] * f.corners[1][k] + w[2] * f.corners[2][k]);
+                }
+            }
+        }
+        if !selected.is_empty() {
+            let sub: Vec<Facet> = selected.iter().map(|&(_, f)| f).collect();
+            let proj = self.sample_faces(&sub);
+            for ((i, _), ps) in selected.into_iter().zip(proj.as_chunks::<4>().0) {
+                out[4 * i..4 * i + 4].copy_from_slice(ps);
+            }
+        }
+        out
     }
 }
 

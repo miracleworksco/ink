@@ -1,6 +1,4 @@
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 /// The larger of two bounds, NaN read as unbounded (`f64::max` would drop it).
 #[inline]
@@ -26,34 +24,7 @@ pub fn ordered_sum(values: impl IndexedParallelIterator<Item = f64>) -> f64 {
     parts.iter().sum()
 }
 
-pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    debug_assert_eq!(a.len(), b.len());
-    if a.len() <= 16_384 {
-        return a
-            .chunks(8192)
-            .zip(b.chunks(8192))
-            .map(|(ac, bc)| {
-                let mut s = -0.0;
-                for (&p, &q) in ac.iter().zip(bc) {
-                    s += p * q;
-                }
-                s
-            })
-            .sum();
-    }
-    let parts: Vec<f64> = a
-        .par_chunks(8192)
-        .zip(b.par_chunks(8192))
-        .map(|(ac, bc)| {
-            let mut s = -0.0;
-            for (&p, &q) in ac.iter().zip(bc) {
-                s += p * q;
-            }
-            s
-        })
-        .collect();
-    parts.iter().sum()
-}
+pub(crate) use ink_core::sum::dot;
 
 /// How many vectors `dots` takes at once.
 pub(crate) const DOTS: usize = 8;
@@ -420,42 +391,3 @@ mod tests {
         }
     }
 }
-
-/// FxHash (rustc's): a fast hash for maps keyed by small integers and
-/// cell coordinates, only ever looked up, never iterated in order.
-#[derive(Default)]
-pub(crate) struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &c in chunks {
-            let v = u64::from_ne_bytes(c);
-            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
-        }
-        for &b in rem {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-        }
-        self.0 = h;
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;

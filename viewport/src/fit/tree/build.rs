@@ -204,7 +204,6 @@ impl TreeBuilder<'_> {
         let ei = self.ei;
         self.pt_ei = [self.c[0] + ((ei % 3) as f64 - 1.0) * self.h[0], self.c[1] + ((ei / 3 % 3) as f64 - 1.0) * self.h[1], self.c[2] + ((ei / 9) as f64 - 1.0) * self.h[2]];
         t.pp.pieces.clear();
-        t.grown.clear();
         if t.pp.spans.len() < n {
             t.pp.spans.resize(n, (0, 0));
         }
@@ -413,10 +412,10 @@ impl TreeBuilder<'_> {
         if !self.failed {
             self.ensure_pt();
             let pt = self.l.pt.get_mut();
-            let (s, tv, tc) = (self.s, &mut self.l.truth_vals, &mut self.l.truth_const);
+            let (s, tv, ta) = (self.s, &mut self.l.truth_vals, &mut self.l.truth_axes);
             let truth = match self.truth {
-                Some(c) => *c.get_or_init(|| values_at_in(s, pt, tv, tc)),
-                None => values_at_in(s, pt, tv, tc),
+                Some(c) => *c.get_or_init(|| values_at_in(s, pt, tv, ta)),
+                None => values_at_in(s, pt, tv, ta),
             };
             if root < 2 {
                 let inside = root == 1;

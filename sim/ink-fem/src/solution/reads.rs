@@ -1,4 +1,4 @@
-use super::{Extreme, GridFields, Mixed, MixedCell, NO_FIX, NearestSupport, Readout, Solution, cell_of, cell_scalar, peaks_by_cell, top};
+use super::{Extreme, GridFields, Mixed, MixedCell, NO_FIX, NearestSupport, Readout, Solution, TOP, cell_of, cell_scalar, peaks_by_cell, top};
 use crate::Physics;
 use crate::cells::{nearest_piece, place};
 use crate::creases::Mask;
@@ -20,31 +20,97 @@ impl Solution {
     }
 
     fn max_cell(&self, readout: Readout<'_>) -> Result<Extreme, String> {
-        let peak = self.beyond(|mask| {
-            let cells = self.reliable_cells(mask)?;
-            let peaks = match readout {
-                Readout::Scalar => cells
-                    .into_iter()
+        let peak = match readout {
+            Readout::Scalar => {
+                self.valid()?;
+                let peaks = self.peaks();
+                let mut base: Vec<(f64, V3, usize)> = (0..self.cells.len())
+                    .filter(|&i| self.cells[i].frac >= 0.5 && self.near_support[i] == NO_FIX)
                     .map(|i| {
-                        let (v, at) = self.peak_beyond(mask, i);
+                        let (v, at) = peaks[i];
                         (v, at, i)
                     })
-                    .collect(),
-                Readout::Ratio(_, mixed) => {
-                    let one = self.of_one_material(&cells, mixed);
-                    if one.is_empty() {
-                        return Err(format!(
-                            "no cell of {} mm at least half material away from the supports is of one material: the factor is only bounded there (yield-between-reads); refine res",
-                            self.h
-                        ));
-                    }
-                    // Gathered in parallel, in the cells' order.
-                    let reads: Vec<(u32, f64, V3)> = one.par_iter().flat_map_iter(|&ci| self.reads_of(ci).iter().copied().filter(move |r| mask.reads(ci, r.2))).collect();
-                    peaks_by_cell(readout.values(reads.into_iter()))
+                    .collect();
+                let order_desc = |a: &(f64, V3, usize), b: &(f64, V3, usize)| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2));
+                if base.len() >= 4096 {
+                    base.par_sort_unstable_by(order_desc);
+                } else {
+                    base.sort_unstable_by(order_desc);
                 }
-            };
-            Ok(top(peaks))
-        })?;
+                // Min-heap entry whose `Ord` puts the worst candidate of the top-`TOP` set at the root.
+                #[derive(Clone, Copy)]
+                struct TopEntry(f64, V3, usize);
+                impl PartialEq for TopEntry {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.0.to_bits() == other.0.to_bits() && self.2 == other.2
+                    }
+                }
+                impl Eq for TopEntry {}
+                impl PartialOrd for TopEntry {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                impl Ord for TopEntry {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        // Reverse of `order_desc`: smaller value (or larger cell index on ties) pops first.
+                        other.0.total_cmp(&self.0).then(self.2.cmp(&other.2))
+                    }
+                }
+                self.beyond(|mask| {
+                    let mut heap = std::collections::BinaryHeap::<TopEntry>::with_capacity(TOP + 1);
+                    let mut any_reliable = false;
+                    for &(base_v, base_at, i) in &base {
+                        if heap.len() == TOP {
+                            let worst = heap.peek().expect("non-empty");
+                            // `peak_beyond(mask, i).0 <= base_v`, so once `base_v` cannot beat the
+                            // `TOP`-th entry, no remaining cell can enter the top `TOP`.
+                            if !base_v.is_nan() && base_v.total_cmp(&worst.0).then(worst.2.cmp(&i)).is_lt() {
+                                break;
+                            }
+                        }
+                        let (v, at) = if mask.count(i) == 0 {
+                            any_reliable = true;
+                            (base_v, base_at)
+                        } else {
+                            if !self.away(mask, i) {
+                                continue;
+                            }
+                            any_reliable = true;
+                            self.peak_beyond(mask, i)
+                        };
+                        if !v.is_nan() {
+                            if heap.len() < TOP {
+                                heap.push(TopEntry(v, at, i));
+                            } else if let Some(mut worst) = heap.peek_mut()
+                                && v.total_cmp(&worst.0).then(worst.2.cmp(&i)).is_gt()
+                            {
+                                *worst = TopEntry(v, at, i);
+                            }
+                        }
+                    }
+                    if !any_reliable {
+                        self.reliable_cells(mask)?;
+                    }
+                    let mut out: Vec<(f64, V3, usize)> = heap.into_iter().map(|e| (e.0, e.1, e.2)).collect();
+                    out.sort_by(order_desc);
+                    Ok(out.into_iter().map(|(value, at, ci)| (Extreme { value, at }, ci)).collect())
+                })?
+            }
+            Readout::Ratio(_, mixed) => self.beyond(|mask| {
+                let cells = self.reliable_cells(mask)?;
+                let one = self.of_one_material(&cells, mixed);
+                if one.is_empty() {
+                    return Err(format!(
+                        "no cell of {} mm at least half material away from the supports is of one material: the factor is only bounded there (yield-between-reads); refine res",
+                        self.h
+                    ));
+                }
+                // Gathered in parallel, in the cells' order.
+                let reads: Vec<(u32, f64, V3)> = one.par_iter().flat_map_iter(|&ci| self.reads_of(ci).iter().copied().filter(move |r| mask.reads(ci, r.2))).collect();
+                Ok(top(peaks_by_cell(readout.values(reads.into_iter()))))
+            })?,
+        };
         Ok(peak.unwrap_or(Extreme { value: f64::NEG_INFINITY, at: [0.0; 3] }))
     }
 
@@ -323,24 +389,6 @@ impl Solution {
     pub(super) fn interpolate(&self, ci: usize, xi: V3) -> Vec<f64> {
         let (nd, v) = (self.physics.ndof(), self.cell_values(ci));
         (0..nd).map(|d| (0..8).map(|k| shape_n(k, xi) * v[k * nd + d]).sum()).collect()
-    }
-
-    /// σ:ε (twice the strain energy density) from the element's strain at the point, not the centre.
-    pub fn energy_density(&self, p: V3) -> Option<f64> {
-        let Physics::Elastic { .. } = self.physics else { return None };
-        let (ci, xi) = self.cell_of(p)?;
-        let c = &self.cells[ci];
-        let xi = xi.map(|v| v.clamp(-1.0, 1.0));
-        let b = b_matrix(xi);
-        let dm = d_matrix(c.nu);
-        let ue = self.element_u(ci);
-        let eps: [f64; 6] = std::array::from_fn(|k| (0..24).map(|j| b[k][j] * ue[j]).sum::<f64>() * 2.0 / self.cell_size(ci));
-        if let Some(lam) = &c.lam {
-            let sigma = laminate_mean(lam, true, &eps);
-            return Some(c.mult * (0..6).map(|k| eps[k] * sigma[k]).sum::<f64>());
-        }
-        let e = c.coef * c.mult;
-        Some((0..6).map(|k| eps[k] * e * (0..6).map(|j| dm[k][j] * eps[j]).sum::<f64>()).sum())
     }
 
     pub fn field_at(&self, p: V3) -> Option<([f64; 6], f64, f64)> {

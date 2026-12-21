@@ -13,7 +13,7 @@ resolver = "3"
 # (../kernel/Cargo.toml), the oldest toolchain these build and test with, and
 # clippy lints for no method newer.
 [workspace.package]
-version = "0.3.4"
+version = "0.3.7"
 rust-version = "1.95"
 repository = "https://github.com/miracleworksco/ink"
 

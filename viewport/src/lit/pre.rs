@@ -62,7 +62,8 @@ struct Shown {
 
 pub(super) struct Pre {
     device: wgpu::Device,
-    pub(super) seeds: bool,
+    /// Whether moving pictures take guesses at all (on unless WFH_SEEDS=0).
+    seeds: bool,
     seed: wgpu::ComputePipeline,
     before: wgpu::Buffer,
     tex: Tex,

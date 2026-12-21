@@ -79,7 +79,7 @@ fn eye_pixel(id: vec3u) {
 fn eye_ray(i: u32, px: vec2u, again: bool, later: bool) {
   let d = pixel_dir(px);
   begin_work();
-  ray_from = vec3f(0.0);
+  ray_from = pixel_origin;
   seam = true;
   // (Cut: from where the ray comes into the half kept, a hit on the cut
   // where that is in a body's material; to where it leaves it.)

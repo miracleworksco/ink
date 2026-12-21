@@ -143,7 +143,7 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-fn find_bun() -> Option<PathBuf> {
+pub(crate) fn find_bun() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     dirs.extend(home().map(|h| h.join(".bun").join("bin")));
     crate::winpath::find_binary_in_dirs(&dirs, "bun", cfg!(windows))

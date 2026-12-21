@@ -10,7 +10,7 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StateUpdate,
     SystemPrompt, TextContent, ToolCallStatus, ToolKind,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -32,8 +32,8 @@ fn yes() -> bool {
     true
 }
 
-pub const CLAUDE_AGENT_ACP: &str = "@agentclientprotocol/claude-agent-acp@0.113.0";
-pub const CODEX_ACP: &str = "@agentclientprotocol/codex-acp@2.12.1";
+const CLAUDE_AGENT_ACP: &str = "@agentclientprotocol/claude-agent-acp@0.113.0";
+const CODEX_ACP: &str = "@agentclientprotocol/codex-acp@2.12.1";
 const NPX: &str = if cfg!(windows) { "npx.cmd" } else { "npx" };
 
 impl AgentProvider {
@@ -53,10 +53,6 @@ impl AgentProvider {
 
     pub fn builtin() -> Vec<Self> {
         vec![Self::claude_code(), Self::codex()]
-    }
-
-    fn launcher(&self) -> AcpAgent {
-        AcpAgent::new(AcpAgentConfig::new(&self.command).args(self.args.iter().cloned()).envs(self.env.clone()))
     }
 }
 
@@ -210,12 +206,11 @@ fn claude_tool_name(meta: &Option<agent_client_protocol::v1::schema::Meta>) -> O
 #[derive(Clone, Debug)]
 pub struct PermissionPolicy {
     pub project_root: PathBuf,
-    pub approve_outside: bool,
 }
 
 impl PermissionPolicy {
     pub fn project(root: impl Into<PathBuf>) -> Self {
-        Self { project_root: root.into(), approve_outside: false }
+        Self { project_root: root.into() }
     }
 
     pub fn decide(&self, req: &RequestPermissionRequest) -> (bool, String) {
@@ -239,7 +234,6 @@ impl PermissionPolicy {
         };
         match unverified {
             None => (true, "inside the project".into()),
-            Some(reason) if self.approve_outside => (true, format!("allowed by outside-project setting: {reason}")),
             Some(reason) => (false, reason),
         }
     }
@@ -319,10 +313,7 @@ pub struct AcpClient {
 
 impl AcpClient {
     pub async fn launch(provider: &AgentProvider, policy: PermissionPolicy) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
-        Self::connect(provider.launcher(), policy).await
-    }
-
-    pub async fn connect(transport: impl ConnectTo<Client> + 'static, policy: PermissionPolicy) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
+        let transport = AcpAgent::new(AcpAgentConfig::new(&provider.command).args(provider.args.iter().cloned()).envs(provider.env.clone()));
         let (events, rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();

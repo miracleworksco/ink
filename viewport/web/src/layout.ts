@@ -62,11 +62,11 @@ export function bindLimit(device: GPUDevice): number {
 }
 
 /** `cam` (80 bytes): the eye, its right, up and (jittered) forward, the lens, and the pixels drawn. */
-export function packCam(eye: V3, r: V3, u: V3, f: V3, lensScale: number, aspect: number, w: number, h: number): ArrayBuffer {
+export function packCam(eye: V3, r: V3, u: V3, f: V3, lensScale: number, aspect: number, w: number, h: number, orthoDistance = 0): ArrayBuffer {
   const buf = new ArrayBuffer(80);
   const camF = new Float32Array(buf);
   const camU = new Uint32Array(buf);
-  camF.set([eye[0], eye[1], eye[2], 0], 0);
+  camF.set([eye[0], eye[1], eye[2], orthoDistance], 0);
   camF.set([r[0], r[1], r[2], 0], 4);
   camF.set([u[0], u[1], u[2], 0], 8);
   camF.set([f[0], f[1], f[2], 0], 12);

@@ -173,7 +173,7 @@ impl Model {
             let source = format!("{}:{}", lim.file, lim.line);
             let command = commands.iter().find(|c| c.0 == *path).map(|c| num(c.1));
             let lo = num(lim.lo);
-            // One field is one Num: model/bounded.rs reads equal limits as a fixed effort.
+            // One field is one Num: model/bounded/ reads equal limits as a fixed effort.
             let (hi, gap) = match gap_node {
                 Some(g) => (num(lim.hi), num(g)),
                 None => (lo.clone(), Num::C(0.0)),

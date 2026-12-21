@@ -1,6 +1,7 @@
 use super::mesh::{MeshHow, Meshed, mesh_items};
 use super::mesh_output::{PrintFormat, mesh_warnings, three_digits};
 use crate::{Arc, Args, CliView, HashMap, InkError, Item, J, Mesh, Session, Tape, V3, extend, json, n};
+use ink::hash::MixHash;
 use ink::mesh::find;
 use ink::mesh::printability::{FloatingRing, OverhangCluster, PrintCheckOpts, check, is_overhang_face};
 use ink::v3::{cross, dot, norm, normal, scale, sub};
@@ -530,8 +531,8 @@ impl Welded {
 }
 
 pub(super) fn weld(m: &Mesh) -> Mesh {
-    let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(m.verts.len());
-    let mut mesh = Mesh::default();
+    let mut ids: HashMap<[u64; 3], u32, MixHash> = HashMap::with_capacity_and_hasher(m.verts.len(), MixHash::default());
+    let mut mesh = Mesh { verts: Vec::with_capacity(m.verts.len()), tris: Vec::with_capacity(m.tris.len()) };
     for t in &m.tris {
         let [Some(&a), Some(&b), Some(&c)] = t.map(|i| m.verts.get(i as usize)) else { continue };
         if a == b || b == c || c == a || ![a, b, c].iter().flatten().all(|v| v.is_finite()) {

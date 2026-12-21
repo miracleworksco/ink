@@ -73,15 +73,8 @@ fn run_flow(doc: &mut ink::lang::Doc, ctx: &ink::eval::Ctx, (picked, nodes): &Pi
     Ok((sol, port_mask))
 }
 
-/// Solve a `(study ...)` or `(flow ...)` in a `.ink` file via the simulation packages (finite-cell FEA,
-/// thermal, or 3D LBM CFD) and convert the full 3D field, vectors/streamlines, and peak
-/// witness into a `SimOverlay`.
-pub fn solve_study_overlay(path: &Path, study_name: Option<&str>) -> Result<SimOverlay, String> {
-    let overlays = solve_overlays_for_file(path, study_name, FlowOverlayField::Velocity, None)?;
-    overlays.into_iter().find(|o| o.visible).ok_or_else(|| "solve produced no visible overlay".into())
-}
-
-/// Solve a `(study ...)` or `(flow ...)` in a `.ink` file and return all produced `SimOverlay`s.
+/// Solve a `(study ...)` or `(flow ...)` in a `.ink` file via the simulation packages (finite-cell
+/// FEA, thermal, or 3D LBM CFD) and return all produced `SimOverlay`s.
 ///
 /// For `(flow ...)` models, LBM is solved once and BOTH `Flow (Velocity)` and `Flow (Pressure)`
 /// overlays are returned (with `active_field` visible and the sibling ready for instant toggle).
@@ -106,35 +99,16 @@ pub fn solve_overlays_for_file(path: &Path, target_name: Option<&str>, active_fi
     match pick_flow(&doc, target_name) {
         Ok(flow) => {
             let (sol, port_mask) = run_flow(&mut doc, &ctx, &flow)?;
-            flow_solution_to_overlays_with_mask(&flow.0, &sol, active_field, colormap_override, port_mask.as_deref())
+            flow_overlays(&flow.0, &sol, active_field, colormap_override, port_mask.as_deref())
         }
         Err(_) if target_name.is_none() => Err("no (study ...) or (flow ...) form found in model".into()),
         Err(flow_err) => Err(format!("{}; {}", study_err.message, flow_err.message)),
     }
 }
 
-/// Solve a `(flow ...)` in a `.ink` file and convert it to a single `SimOverlay` with custom options.
-pub fn solve_flow_overlay(path: &Path, flow_name: Option<&str>, opts: &FlowOverlayOptions) -> Result<SimOverlay, String> {
-    let dirs: Vec<_> = crate::ink_open::import_root(path).into_iter().collect();
-    let mut doc = ink::load_file_importing(path, &[], &dirs).map_err(|e| e.message)?;
-    let flow = pick_flow(&doc, flow_name).map_err(|e| e.message)?;
-    let ctx = doc.ctx(&[], doc.t_span.map_or(0.0, |s| s.0))?;
-    let (sol, port_mask) = run_flow(&mut doc, &ctx, &flow)?;
-    flow_solution_to_overlay_with_mask(&flow.0, &sol, opts, port_mask.as_deref())
-}
-
-/// Convert a converged `ink::flow::Solution` into BOTH `Flow (Velocity)` (`m/s`) and
-/// `Flow (Pressure)` (`Pa`) overlays in one pass so switching fields needs zero re-solving.
-pub fn flow_solution_to_overlays(
-    flow_name: &str,
-    sol: &ink::flow::Solution,
-    active_field: FlowOverlayField,
-    colormap_override: Option<Colormap>,
-) -> Result<Vec<SimOverlay>, String> {
-    flow_solution_to_overlays_with_mask(flow_name, sol, active_field, colormap_override, None)
-}
-
-fn flow_solution_to_overlays_with_mask(
+/// A converged `ink::flow::Solution` as BOTH `Flow (Velocity)` (`m/s`) and `Flow (Pressure)`
+/// (`Pa`) overlays in one pass so switching fields needs zero re-solving.
+fn flow_overlays(
     flow_name: &str,
     sol: &ink::flow::Solution,
     active_field: FlowOverlayField,
@@ -143,21 +117,17 @@ fn flow_solution_to_overlays_with_mask(
 ) -> Result<Vec<SimOverlay>, String> {
     let overlay = |field| -> Result<SimOverlay, String> {
         let opts = FlowOverlayOptions { field, colormap: colormap_override.filter(|_| active_field == field), ..FlowOverlayOptions::default() };
-        let ov = flow_solution_to_overlay_with_mask(flow_name, sol, &opts, port_mask)?;
+        let ov = flow_overlay(flow_name, sol, &opts, port_mask)?;
         Ok(SimOverlay { visible: active_field == field, ..ov })
     };
     Ok(vec![overlay(FlowOverlayField::Velocity)?, overlay(FlowOverlayField::Pressure)?])
 }
 
-/// Convert a converged `ink::flow::Solution` into a `SimOverlay` containing:
+/// A converged `ink::flow::Solution` as a `SimOverlay` containing:
 /// - A 3D cell-centered scalar volume (`m/s` velocity magnitude or `Pa` static pressure),
 /// - Smooth RK4-integrated 3D velocity streamlines color-mapped to the active scalar field, and
 /// - An optional peak-probe witness reticle + camera focus target.
-pub fn flow_solution_to_overlay(flow_name: &str, sol: &ink::flow::Solution, opts: &FlowOverlayOptions) -> Result<SimOverlay, String> {
-    flow_solution_to_overlay_with_mask(flow_name, sol, opts, None)
-}
-
-fn flow_solution_to_overlay_with_mask(flow_name: &str, sol: &ink::flow::Solution, opts: &FlowOverlayOptions, port_mask: Option<&[bool]>) -> Result<SimOverlay, String> {
+fn flow_overlay(flow_name: &str, sol: &ink::flow::Solution, opts: &FlowOverlayOptions, port_mask: Option<&[bool]>) -> Result<SimOverlay, String> {
     let dims = sol.dims.map(|d| d as u32);
     let n = sol.dims[0].checked_mul(sol.dims[1]).and_then(|v| v.checked_mul(sol.dims[2])).ok_or("flow grid dimensions overflow")?;
     if n == 0 || sol.velocity.len() != n || sol.pressure.len() != n {
@@ -381,7 +351,7 @@ fn cell_center(origin: [f64; 3], h: f64, i: [usize; 3]) -> [f64; 3] {
     std::array::from_fn(|k| origin[k] + (i[k] as f64 + 0.5) * h)
 }
 
-/// Zero-conflict helper for CFD / `research/flow` (or any 3D velocity/pressure field producer)
+/// Zero-conflict helper for `ink-flow` / CFD (or any 3D velocity/pressure field producer)
 /// to package a scalar grid + optional streamlines into a portable `SimOverlay` / `.inkv`.
 pub fn flow_field_to_overlay(
     id: impl Into<String>,

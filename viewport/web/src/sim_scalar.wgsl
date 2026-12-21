@@ -372,12 +372,15 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     let is_fluid = (ov_flags & FLAG_FLUID) != 0u;
     let fx = (2.0 * (f32(id.x) + 0.5) / f32(cam.width) - 1.0) * cam.aspect * cam.scale;
     let fy = (1.0 - 2.0 * (f32(id.y) + 0.5) / f32(cam.height)) * cam.scale;
-    let d = normalize(cam.fwd.xyz + cam.right.xyz * fx + cam.up.xyz * fy);
+    let lateral = cam.right.xyz * fx + cam.up.xyz * fy;
+    let forward = normalize(cross(cam.up.xyz, cam.right.xyz));
+    let d = select(normalize(cam.fwd.xyz + lateral), forward, cam.eye.w > 0.0);
+    let origin = (lateral + cam.fwd.xyz - forward) * cam.eye.w;
     let has_slice = any(lit.slice.xyz != vec3f(0.0));
 
     // Open fluid section cut-plane (internal pipe/manifold cavities or external wakes).
     if has_slice && (ov_flags & FLAG_VOLUME) != 0u {
-      let h0 = lit.slice.w;
+      let h0 = lit.slice.w + dot(origin, lit.slice.xyz);
       let dn = dot(d, lit.slice.xyz);
       if h0 < 0.0 && dn > 1e-5 {
         let t_slice = -h0 / dn;
@@ -403,7 +406,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
           }
         }
         if !hit_on_cap && t_slice > 0.0 && t_slice <= t_solid + 0.04 {
-          let slice_p = cam.eye.xyz + d * t_slice;
+          let slice_p = cam.eye.xyz + origin + d * t_slice;
           let s_cut = sample_volume(slice_p, !backed);
           if s_cut.y > 0.5 && (backed || s_cut.z >= 0.42) {
             let tn = normalize_val(s_cut.x);
@@ -426,7 +429,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
         let allowed = (ov_flags & FLAG_SCALAR_FILTER) == 0u || mask_has(0u, u32(inst));
         if allowed {
           let t_hit = bitcast<f32>(seen[8u * i]);
-          let rel_hit = d * t_hit;
+          let rel_hit = origin + d * t_hit;
           let world_p = cam.eye.xyz + rel_hit;
           var n = vec3f(
             bitcast<f32>(seen[8u * i + 1u]),

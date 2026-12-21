@@ -27,6 +27,24 @@ pub fn cross(a: V3, b: V3) -> V3 {
 pub fn norm(a: V3) -> f64 {
     dot(a, a).sqrt()
 }
+/// By the first row's cofactors.
+#[inline]
+pub fn det3(a: &[V3; 3]) -> f64 {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+/// `m x = b` by Cramer's rule: for an `m` well away from singular only, as it
+/// loses the digits `det3(m)` cancels.
+#[inline]
+pub fn solve3(m: &[V3; 3], b: V3) -> V3 {
+    let d = det3(m);
+    std::array::from_fn(|c| {
+        let mut mc = *m;
+        for r in 0..3 {
+            mc[r][c] = b[r];
+        }
+        det3(&mc) / d
+    })
+}
 #[inline]
 pub fn mid(a: V3, b: V3) -> V3 {
     std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
@@ -67,6 +85,14 @@ pub fn unit(a: V3) -> V3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn solve3_undoes_the_matrix() {
+        // Not symmetric: its transpose's answer is another.
+        let m = [[2.0, 1.0, 0.0], [0.0, 3.0, 1.0], [1.0, 0.0, 4.0]];
+        assert_eq!(super::det3(&m), 25.0);
+        assert_eq!(super::solve3(&m, [4.0, 9.0, 13.0]), [1.0, 2.0, 3.0]);
+    }
+
     #[test]
     fn unit_has_length_one_at_any_length() {
         assert_eq!(super::unit([1e-170, 0.0, 0.0]), [1.0, 0.0, 0.0]);

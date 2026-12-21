@@ -2,7 +2,7 @@ use crate::MAX_ITER;
 use crate::cells::{ALPHA, place};
 use crate::element::shape_n;
 use crate::mechanisms::rigid_mode;
-use crate::multigrid::{Multigrid, pcg};
+use crate::multigrid::{RedesignMg, pcg};
 use crate::numerics::dot;
 use crate::occupancy::at_xi;
 use crate::system::{System, cells_at};
@@ -20,6 +20,7 @@ struct Asm<'a, 'm> {
     sys: &'a mut System,
     x: &'a mut [f64],
     freed: Option<Vec<Freed>>,
+    mg: Option<RedesignMg>,
     iters: usize,
     res: f64,
     f: &'a [f64],
@@ -53,15 +54,17 @@ impl Assembly for Asm<'_, '_> {
         for (c, m) in self.sys.cells.iter_mut().zip(mult) {
             c.mult = *m;
         }
-        self.sys.rebuild_fast_op();
         self.sys.across = self.model.across_of(self.sys);
         let (fr, lr) = self.model.freeing(self.sys).map_err(|e| e.to_string())?;
         self.sys.lowrank = self.sys.folded(lr).into();
         self.sys.hold(self.holds);
+        match &mut self.mg {
+            Some(rmg) => rmg.update(self.sys),
+            slot => *slot = Some(RedesignMg::build(self.sys, &self.model.mesh.final_idx)),
+        }
         let sys = &*self.sys;
-        let mg = Multigrid::build(sys, &self.model.mesh.final_idx);
-        let mut scratch = mg.scratch::<1>(sys);
-        let mut pre = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch);
+        let rmg = self.mg.as_mut().expect("redesign multigrid");
+        let mut pre = |r: &[f64], z: &mut [f64]| rmg.vcycle_into(sys, r, z);
         let (its, res) = pcg(sys, &[], &mut pre, self.f, self.x, tol, MAX_ITER);
         // Broken off at the call's time limit: the redesign ends here, and `run_redesign` stops.
         super::halt().map_err(|e| e.to_string())?;
@@ -213,7 +216,7 @@ pub(super) fn run_redesign(
     if s.modes > 0 || s.transient.is_some() || ndof != 3 {
         return Err("a redesign applies to static elastic studies".into());
     }
-    let mut a = Asm { model, sys, x: &mut run.x, freed: None, iters: 0, res: 0.0, f: &rhs.f, f_loads: &rhs.f_loads, holds };
+    let mut a = Asm { model, sys, x: &mut run.x, freed: None, mg: None, iters: 0, res: 0.0, f: &rhs.f, f_loads: &rhs.f_loads, holds };
     let done = redesign(&mut a);
     super::halt()?;
     done?;

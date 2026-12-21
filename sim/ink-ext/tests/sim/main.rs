@@ -21,6 +21,7 @@ mod missed_material;
 mod skins;
 mod slivers;
 mod studies;
+mod topology;
 mod yield_and_split_cells;
 
 fn load(src: &str) -> Result<Doc, ink::InkError> {

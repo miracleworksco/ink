@@ -70,10 +70,11 @@ impl AppCore {
         if let Some(done) = self.model_checks.poll()
             && done.asked == self.state.assembly.file
         {
-            self.check_sources = done.result.as_ref().ok().and_then(|r| r.sources);
-            let mut checks = model_checks::results(&done.result, &self.state.assembly);
+            let result = done.result.and_then(|run| model_checks::verify(run, self.state.assembly.sources));
+            self.check_sources = result.as_ref().ok().and_then(|r| r.sources);
+            let mut checks = model_checks::results(&result, &self.state.assembly);
             if self.checks_match_model()
-                && let Ok(run) = &done.result
+                && let Ok(run) = &result
             {
                 let started = self.requirements.start_for(run, &self.state.assembly);
                 checks.extend(model_checks::remaining(run, started));
@@ -196,8 +197,7 @@ impl AppCore {
                 self.model_checks.start(a.file.clone());
                 self.state.playing = false;
                 let change = self.state.set_assembly(a);
-                self.forces.shown(&self.state.assembly.file.clone(), self.force_moment(), self.state.assembly.sources, self.state.assembly.studies.clone());
-                self.forces.at(self.force_moment(), self.state.playing);
+                self.show_forces();
                 let sync_selection = change.selection.is_none();
                 self.apply_view(change);
                 self.weigh_current();
@@ -223,8 +223,7 @@ impl AppCore {
                 let time_before = self.state.time;
                 let moving_before = self.state.assembly.time_span.1 > self.state.assembly.time_span.0;
                 self.show_again(a, true);
-                self.forces.shown(&self.state.assembly.file.clone(), self.force_moment(), self.state.assembly.sources, self.state.assembly.studies.clone());
-                self.forces.at(self.force_moment(), self.state.playing);
+                self.show_forces();
                 let moving_now = self.state.assembly.time_span.1 > self.state.assembly.time_span.0;
                 if self.state.playing {
                     self.pause_masses_for_motion();
@@ -286,6 +285,13 @@ impl AppCore {
             self.scene_gen = saved_gen;
         }
         self.refresh_title();
+    }
+
+    fn show_forces(&mut self) {
+        let t = self.force_moment();
+        let a = &self.state.assembly;
+        self.forces.shown(&a.file, t, a.sources, a.studies.clone());
+        self.forces.at(t, self.state.playing);
     }
 
     pub(super) fn forget_checks(&mut self) {

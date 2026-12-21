@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::checks::{run_ink, sources_of};
+use crate::checks::{run_ink, sources_of, time_arg};
 use crate::viewer_mcp::{ForceArrowInfo, ForceKind};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,17 +42,13 @@ pub async fn run_ink_solve_importing(
     dirs: &[PathBuf],
     timeout: Duration,
 ) -> anyhow::Result<Result<Solved, String>> {
-    use std::ffi::{OsStr, OsString};
-    let mut owned: Vec<OsString> = vec!["solve".into()];
+    let mut owned = vec!["solve".to_owned()];
     if stage == Stage::Setup {
-        owned.push("--setup".into());
+        owned.push("--setup".to_owned());
     }
-    owned.extend([format!("--study={study}").into(), "--compact".into()]);
-    if let Some(t) = time.filter(|t| t.is_finite()) {
-        let t = if t == 0.0 { 0.0 } else { t };
-        owned.push(format!("--t={t}").into());
-    }
-    let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+    owned.extend([format!("--study={study}"), "--compact".to_owned()]);
+    owned.extend(time_arg(time));
+    let args: Vec<&std::ffi::OsStr> = owned.iter().map(std::ffi::OsStr::new).collect();
     let (stdout, stderr, status) = run_ink(ink_bin, &args, model, dirs, timeout).await?;
     Ok(parse_ink_solve_output(&stdout, &stderr, status.success()).and_then(|s| of_study(s, study)))
 }
@@ -68,7 +64,7 @@ pub fn setup_unknown(error: &str) -> bool {
     ["unknown option --setup", "unexpected argument '--setup'", "unrecognized option '--setup'", "unrecognized option: --setup"].iter().any(|p| e.starts_with(p))
 }
 
-pub fn of_study(solved: Solved, asked: &str) -> Result<Solved, String> {
+fn of_study(solved: Solved, asked: &str) -> Result<Solved, String> {
     if solved.study == asked { Ok(solved) } else { Err(format!("ink solve answered study '{}', not '{asked}' as asked: not drawn", solved.study)) }
 }
 
@@ -89,12 +85,18 @@ pub fn parse_ink_solve_output(stdout: &str, stderr: &str, success: bool) -> Resu
             None => msg.to_string(),
         });
     }
-    let mut solved = Solved {
-        study: doc["study"].as_str().unwrap_or_default().to_string(),
-        sources: sources_of(&doc["sources"]),
-        solved_at_t: doc["solved_at_t_s"].as_f64().filter(|t| t.is_finite()),
-        ..Solved::default()
+    if !success {
+        let reason = stderr.trim().lines().next().unwrap_or("the process failed");
+        return Err(format!("ink solve: {reason}"));
+    }
+    let Some(study) = doc["study"].as_str().filter(|s| !s.is_empty()) else {
+        return Err("ink solve did not identify the study".into());
     };
+    if doc["ok"] != true || !doc["loads"].is_array() || (doc["setup_only"] != true && !doc["reactions"].is_array()) {
+        return Err(format!("ink solve returned an incomplete force report for study '{study}'"));
+    }
+    let mut solved =
+        Solved { study: study.to_owned(), sources: sources_of(&doc["sources"]), solved_at_t: doc["solved_at_t_s"].as_f64().filter(|t| t.is_finite()), ..Solved::default() };
     // A setup ink answers with its held solve's reactions is that solve's whole force picture.
     let setup_only = doc["setup_only"] == Value::Bool(true) && !doc["reactions"].is_array();
     let loads = doc["loads"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -217,7 +219,7 @@ fn moment_text(m: Option<[f64; 3]>) -> String {
     m.map_or_else(String::new, |m| format!(" of {} N·mm", three_figures(mag(m))))
 }
 
-pub fn three_figures(v: f64) -> String {
+fn three_figures(v: f64) -> String {
     if !v.is_finite() {
         return v.to_string();
     }
@@ -259,6 +261,15 @@ mod tests {
         assert_eq!(s.arrows[0].landed_box_mm, Some([[99.0, -5.0, -5.0], [101.0, 5.0, 5.0]]));
         assert_eq!(s.arrows[1].landed_box_mm, None, "the answer gave none");
         assert!(s.notes.is_empty(), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn failed_or_incomplete_runs_cannot_supply_reactions() {
+        let error = parse_ink_solve_output(BEAM, "solver aborted\nmore", false).unwrap_err();
+        assert!(error.contains("solver aborted"), "{error}");
+        for report in [r#"{"study":"press","loads":[],"reactions":[]}"#, r#"{"ok":true,"study":"press","loads":[]}"#] {
+            assert!(parse_ink_solve_output(report, "", true).is_err(), "{report}");
+        }
     }
 
     #[test]
@@ -426,20 +437,14 @@ mod tests {
         assert!(s.notes[0].contains("finds natural modes") && s.notes[0].contains("none are drawn"), "{:?}", s.notes);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn the_runner_passes_the_study_whole_and_the_moment() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let ink = dir.path().join("ink");
-        let mut sh = std::process::Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&ink).stdin(std::process::Stdio::piped()).spawn().unwrap();
-        let script = r#"#!/bin/sh
-study="$2"; [ "$study" = --setup ] && study="$3"; study="${study#--study=}"
+        let script = r#"study="$2"; [ "$study" = --setup ] && study="$3"; study="${study#--study=}"
 case "$*" in *wrong*) study=true;; esac
-printf '{"ok":true,"study":"%s","run_with":"%s","loads":[],"reactions":[]}' "$study" "$*"
-"#;
-        sh.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-        assert!(sh.wait().unwrap().success());
+printf '{"ok":true,"study":"%s","run_with":"%s","loads":[],"reactions":[]}' "$study" "$*""#;
+        let ink = crate::checks::fake_ink(dir.path(), script);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let s = rt.block_on(run_ink_solve_importing(&ink, Path::new("m.ink"), "--res=2", Stage::Solve, Some(1.5), &[], Duration::from_secs(10))).unwrap().unwrap();
         assert_eq!(s.study, "--res=2");

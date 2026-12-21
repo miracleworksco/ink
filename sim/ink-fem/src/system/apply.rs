@@ -1,8 +1,8 @@
-use super::bsr::apply_bsr3;
+use super::bsr::{apply_bsr3, apply_csr1};
 #[cfg(target_arch = "x86_64")]
 use super::kernels::{plain_cells_3_avx2, plain_cells_3_avx512};
-use super::stencil::apply_stencil;
-use super::{PAR_CELLS, Ptr, Simd, System, simd_tier};
+use super::stencil::{apply_stencil, apply_stencil1};
+use super::{FastOp, PAR_CELLS, Ptr, Simd, System, simd_tier};
 use crate::cells::SimCell;
 use crate::numerics::{DOTS, PAR_DOFS, dot_at, dots};
 use crate::{CELL_GRAIN, GRAIN};
@@ -151,6 +151,12 @@ impl System {
         self.applies([x], [y]);
     }
 
+    /// Exact matrix-vector product `K x` omitting `self.shift` (avoids adding and cancelling
+    /// `(C / dt) * x` when forming backward-Euler transient residuals `f - K x`).
+    pub(crate) fn apply_unshifted(&self, x: &[f64], y: &mut [f64]) {
+        self.applies_impl([x], [y], false, &[]);
+    }
+
     /// Upward-rounded absolute matrix-vector product `|K| * |x|` summed term-by-term without cancellation.
     pub(crate) fn apply_abs(&self, x: &[f64], y: &mut [f64]) {
         use ink_core::interval::{add_dir, mul_dir};
@@ -212,15 +218,15 @@ impl System {
         }
     }
 
-    pub(crate) fn apply_tail(&self, x: &[f64], y: &mut [f64]) {
+    fn apply_tail(&self, x: &[f64], y: &mut [f64], shift: &[f64]) {
         if let Some(e) = &self.across {
             e.apply_add(x, y);
         }
-        if !self.shift.is_empty() {
+        if !shift.is_empty() {
             if self.ndofs >= PAR_DOFS {
-                y.par_iter_mut().with_min_len(GRAIN).zip(x).zip(&self.shift).for_each(|((y, x), s)| *y += s * x);
+                y.par_iter_mut().with_min_len(GRAIN).zip(x).zip(shift).for_each(|((y, x), s)| *y += s * x);
             } else {
-                for ((y, &x), &s) in y.iter_mut().zip(x).zip(&self.shift) {
+                for ((y, &x), &s) in y.iter_mut().zip(x).zip(shift) {
                     *y += s * x;
                 }
             }
@@ -268,39 +274,67 @@ impl System {
     /// Exact element-by-element matrix-vector product (preserves local element rigid-body cancellation on
     /// high-aspect-ratio structures in outer PCG, LOBPCG, and `stable_at`).
     pub(crate) fn applies<const M: usize>(&self, x: [&[f64]; M], y: [&mut [f64]; M]) {
-        self.applies_impl::<M>(x, y, false);
+        self.applies_impl::<M>(x, y, false, &self.shift);
     }
 
     /// Fast hybrid (`InteriorStencil` + `ExteriorBsr3`, pure `f64`) matrix-vector product for multigrid
     /// V-cycle smoothing and coarse-level residuals (~86% of all solver matvecs).
     pub(crate) fn applies_precond<const M: usize>(&self, x: [&[f64]; M], y: [&mut [f64]; M]) {
-        self.applies_impl::<M>(x, y, true);
+        self.applies_impl::<M>(x, y, true, &self.shift);
     }
 
-    fn applies_impl<const M: usize>(&self, x: [&[f64]; M], mut y: [&mut [f64]; M], use_fast: bool) {
+    fn applies_impl<const M: usize>(&self, x: [&[f64]; M], mut y: [&mut [f64]; M], use_fast: bool, shift: &[f64]) {
         let tier = simd_tier();
-        if use_fast && let Some(fast) = &self.fast {
-            if !self.hang_of.is_empty() {
-                for yv in y.iter_mut() {
-                    for (n, &h) in self.hang_of.iter().enumerate() {
-                        if h != u32::MAX {
-                            let base = n * 3;
-                            yv[base] = 0.0;
-                            yv[base + 1] = 0.0;
-                            yv[base + 2] = 0.0;
+        if let Some(fast) = &self.fast {
+            match fast {
+                FastOp::Dof3 { stencil, bsr } if use_fast => {
+                    if !self.hang_of.is_empty() {
+                        for yv in y.iter_mut() {
+                            for (n, &h) in self.hang_of.iter().enumerate() {
+                                if h != u32::MAX {
+                                    let base = n * 3;
+                                    yv[base] = 0.0;
+                                    yv[base + 1] = 0.0;
+                                    yv[base + 2] = 0.0;
+                                }
+                            }
                         }
                     }
+                    let yp: [Ptr; M] = std::array::from_fn(|v| Ptr(y[v].as_mut_ptr()));
+                    if let Some(st) = stencil {
+                        apply_stencil::<M>(st, &x, &yp);
+                    }
+                    apply_bsr3::<M>(bsr, &x, &yp, tier);
+                    for (x, y) in x.into_iter().zip(y) {
+                        self.apply_tail(x, y, shift);
+                    }
+                    return;
                 }
+                FastOp::Dof1 { stencil, csr } => {
+                    let has_shift = !shift.is_empty();
+                    // The SIMD stencil reads `x` and `shift` unchecked: a short one must panic here, not read past its end.
+                    assert!((!has_shift || shift.len() >= self.ndofs) && x.iter().all(|v| v.len() >= self.ndofs) && y.iter().all(|v| v.len() >= self.ndofs));
+                    if !self.hang_of.is_empty() {
+                        for (xv, yv) in x.iter().zip(y.iter_mut()) {
+                            for (n, &h) in self.hang_of.iter().enumerate() {
+                                if h != u32::MAX {
+                                    yv[n] = if has_shift { shift[n] * xv[n] } else { 0.0 };
+                                }
+                            }
+                        }
+                    }
+                    let yp: [Ptr; M] = std::array::from_fn(|v| Ptr(y[v].as_mut_ptr()));
+                    if let Some(st) = stencil {
+                        apply_stencil1::<M>(st, &x, shift, &yp);
+                    }
+                    apply_csr1::<M>(csr, &x, shift, &yp);
+                    for (x, y) in x.into_iter().zip(y) {
+                        self.apply_tail(x, y, &[]);
+                    }
+                    return;
+                }
+                FastOp::Dof3 { .. } => {}
             }
-            let yp: [Ptr; M] = std::array::from_fn(|v| Ptr(y[v].as_mut_ptr()));
-            if let Some(st) = &fast.stencil {
-                apply_stencil::<M>(st, &x, &yp);
-            }
-            apply_bsr3::<M>(&fast.bsr, &x, &yp, tier);
-            for (x, y) in x.into_iter().zip(y) {
-                self.apply_tail(x, y);
-            }
-            return;
         }
         for y in y.iter_mut() {
             if self.ndofs >= PAR_DOFS {
@@ -369,7 +403,7 @@ impl System {
             }
         }
         for (x, y) in x.into_iter().zip(y) {
-            self.apply_tail(x, y);
+            self.apply_tail(x, y, shift);
         }
     }
 }

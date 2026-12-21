@@ -53,7 +53,7 @@ pub(crate) fn gpu_errors<T>(device: &wgpu::Device, work: impl FnOnce() -> Result
     result
 }
 
-pub fn for_the_cpu(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<wgpu::CommandBuffer> {
+fn for_the_cpu(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<wgpu::CommandBuffer> {
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
     {
         use wgpu::hal::CommandEncoder as _;

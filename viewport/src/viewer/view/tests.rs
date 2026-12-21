@@ -1,3 +1,4 @@
+use super::pace::{LEAST, Remembered, WAIT_FIRST};
 use super::*;
 use crate::lit::Counts;
 use crate::viewer::draw::Gpu;
@@ -457,4 +458,44 @@ fn marched_picture_is_identical_across_band_counts() {
         let diffs = imgs[0].1.rgba.as_chunks::<4>().0.iter().zip(img.rgba.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
         assert_eq!(diffs, 0, "unfitted marched picture differed at {diffs} pixels between 1 band and {band_count} bands");
     }
+}
+
+/// An animated streamline moves with time alone: at rest the viewer shows its picture again each
+/// frame while one is shown, and asks for no frame once none is (hidden, or still).
+#[test]
+fn animated_streamlines_draw_again_at_rest_only_while_shown() {
+    use crate::{SimOverlay, Viewport};
+    let _gpu = crate::gpu_test_lock();
+    let Some((mut v, texture)) = open_test_viewer("solid.ink") else { return };
+    let (w, h) = v.size;
+    let target = texture.create_view(&Default::default());
+    v.set_overlay(false);
+    v.input(Input::Lit(Some(false)));
+    let mut vp = Viewport::new_in_memory(v.gpu.clone(), texture.format(), (w, h), 1.0);
+    vp.v = v;
+    let rest = |vp: &mut Viewport| {
+        for _ in 0..64 {
+            if !vp.wants_frame() {
+                return;
+            }
+            vp.v.frame(&target).unwrap();
+        }
+        panic!("the view never rests");
+    };
+    rest(&mut vp);
+    let flow = |visible, animated| -> SimOverlay {
+        serde_json::from_value(
+            serde_json::json!({ "id": "flow", "title": "flow", "visible": visible, "polylines": [{ "points_mm": [[-5, 0, 0], [5, 0, 0]], "animated": animated }] }),
+        )
+        .unwrap()
+    };
+    vp.v.set_sim_overlays(vec![flow(true, true)]);
+    for frame in 0..4 {
+        assert!(vp.wants_frame(), "frame {frame}: a shown pulse is drawn again");
+        vp.v.frame(&target).unwrap();
+    }
+    vp.v.set_sim_overlays(vec![flow(false, true)]);
+    rest(&mut vp);
+    vp.v.set_sim_overlays(vec![flow(true, false)]);
+    rest(&mut vp);
 }

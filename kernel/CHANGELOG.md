@@ -1,5 +1,37 @@
 # Changes
 
+## 0.3.7
+
+Versions 0.3.5 and 0.3.6 were desktop-only releases. Both shipped with Ink 0.3.4.
+
+### Design and inspect
+
+- **Faster meshes and measurements.** Ink spreads more work across CPU cores. Across ten assemblies, the average speedups were 1.52× for STL export, 1.62× for 3MF export and 1.51× for evaluating ten points. All ten meshes stayed watertight in both formats, with unchanged measured deviation.
+- **Less memory and deterministic Apple Metal frames.** The viewer stops subdividing painted surfaces when it can prove that smaller regions will not simplify the paint (cutting one stress case from 12.05 s / 6,257 MiB to 0.09 s / 32 MiB), cuts peak viewer memory roughly in half on large assemblies (3.57 GB to 1.72 GB), and fixes a 2-pixel raymarching nondeterminism on Apple M4 Metal 4.
+- **Wiring and checks.** Route wire bundles and ribbon cables around obstacles. Move the second board in the [controller example](demos/controller.ink) and Ink recalculates all eleven cut lengths. Run `ink check model.ink --cable-clearance 4` to check for a 4 mm gap around cable jackets at the current pose. Threaded screws on moving carriages now pass continuous interference proofs, blind-thread contact stops at the end of the thread, and load-time validation catches multi-entry thread strings cleanly.
+- **Simulation.** Heat, vibration and buckling studies reuse work across time steps or mesh refinements. Rendering also uses multiple CPU cores.
+
+### Parts and manufacturing tools
+
+These highlights cover optional tools and parts available separately from the core source release.
+
+- **Off-the-shelf hardware.** Place motors, rails, pulleys and fans using their mounting points. New parts include LAPP cable glands, WAGO and Phoenix Contact rail stops, Omron proximity sensors, an SMC elbow fitting, Mean Well 24 V supplies, a MISUMI shaft coupling, E-Switch panel controls, LDO steppers, Keenovo bed heaters, a Sunon 4010 fan, and Octopus Pro and DM542T boards.
+- **Verified STEP.** Export the Raspberry Pi 5, Pico 2, Teensy 4.1, WAGO 249-116, and standard pointed drill holes (cylinder plus conical surface) as analytic AP242 solids. With freeform surfaces enabled, a complete DIN-rail controller exported as 57 closed solids within 0.002 mm of the model, and a 300-instance CoreXY machine averaged 64.9 seconds to export and verify all 572 solids.
+- **Shop drawings.** Regenerating an industrial control cabinet's drawings took 6.76 seconds instead of 65.02 seconds with a warm cache (9.6× faster), and flush-seam sections run roughly 60× faster. Off-grid retries cover 45° chamfers and R1 cutouts without relaxing blind-slit refusals, broken-through holes and hub/edge threads are flagged, and sheet-metal checks distinguish a measured tool collision from an unresolved clearance.
+- **Ordering and printing.** Reprice a saved bill of materials for a batch using pack sizes, minimum orders and volume discounts, with surface-area shell-plus-infill print-weight estimates. Dual-nozzle and single-nozzle slicing verify walls, holes, and unsupported mid-air starts, with `--orient auto` rotating parts onto a clean build face.
+- **Electrical protection and circuit boards.** Check fuse ratings, MOSFET switching limits, flyback diodes, per-load relay protection, drill clearances, silkscreen over copper, differential-pair return paths, and thermal pads. Board builds produce repeatable digests, exports reuse and snapshot the checked board, and electrical checks gate fabrication export with segment coordinates and per-pin current budgets.
+- **Agents.** Ask for help over MCP to discover available operations. Agents can use saved hardware contracts, import boards and select a press-brake profile for sheet-metal checks.
+
+### Desktop and sharing
+
+- Smoother CAD mouse orbit/pan and parameter sliders, coupled joint sliders, perspective/orthographic toggle (`P`), clean PNG capture without UI chrome, and interactive browser share links.
+- Narrow panels keep drawing controls and simulation results legible, exploded views refresh after reassembly, cancelling a job stops its background tools on macOS and Linux, and late previews cannot overwrite newer ones.
+
+### Reference designs
+
+- **Commercial hardware.** All 20 reference assemblies pass their stricter design, bearing-seat, and fastener-engagement checks.
+- **Machining simulations.** Tested parts across planetary actuator, linear axis, and CoreXY carriage plates with both LinuxCNC and GRBL output, meeting the 0.05 mm leftover-stock limit across over 2 million sampled points.
+
 ## 0.3.4
 
 - **macOS project path checks.** `ink-agent` now resolves symlinked ancestors such as `/var` pointing to `/private/var` on macOS when checking whether an absolute path stays inside the project. It still rejects dangling links and symlinks that escape the project.

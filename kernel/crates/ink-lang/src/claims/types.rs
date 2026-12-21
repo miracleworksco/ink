@@ -224,6 +224,10 @@ pub struct ClaimOptions {
     /// When set (by `ink interfere` time-slice children), skip sampled-moment
     /// stepping and run the ranged search directly over the slice.
     pub ranged_only: bool,
+    /// When set (by `ink interfere` without a tight deadline), launch ranged
+    /// searches directly and only fall back to sampled moments + between-moments
+    /// when a ranged search does not decide the claim.
+    pub ranged_first: bool,
     /// A node every read of t passes through, to try as the drive before any found.
     pub through: Option<u32>,
 }

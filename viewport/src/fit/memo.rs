@@ -5,14 +5,14 @@
 use super::Step;
 use super::boxes::{Part, apply_dyadic, can_halve, can_halve_exact, locate_dyadic};
 use super::tree::Built;
-use crate::scene::{Fast, FastHasher};
+use ink_core::hash::{Fx, MixHash};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 /// 64 locked shards of hash buckets, each bucket of at most 8 entries and each shard of at most
 /// `most` buckets (later entries are not kept).
-struct Shards<E>([Mutex<HashMap<u64, Vec<E>, Fast>>; 64]);
+struct Shards<E>([Mutex<HashMap<u64, Vec<E>, MixHash>>; 64]);
 
 impl<E> Shards<E> {
     fn new() -> Self {
@@ -45,7 +45,7 @@ fn active(axes: u8, lo: [f32; 3], hi: [f32; 3]) -> ([u32; 3], [u32; 3]) {
     (at(lo), at(hi))
 }
 
-fn hash_steps(ssa: &[Step], h: &mut FastHasher) {
+fn hash_steps(ssa: &[Step], h: &mut Fx<true>) {
     ssa.len().hash(h);
     for x in ssa {
         (x.op, x.a, x.b, x.c, x.v.to_bits()).hash(h);
@@ -72,7 +72,7 @@ struct Place {
 
 impl Place {
     /// `h` given the place (`spans` only where `axes` is 0: `cell_size` reads only active axes).
-    fn new(axes: u8, lo: [f32; 3], hi: [f32; 3], h: &mut FastHasher) -> Place {
+    fn new(axes: u8, lo: [f32; 3], hi: [f32; 3], h: &mut Fx<true>) -> Place {
         let (active_lo, active_hi) = active(axes, lo, hi);
         let spans = if axes == 0 { std::array::from_fn(|a| (hi[a] - lo[a]).to_bits()) } else { [0; 3] };
         axes.hash(h);
@@ -85,9 +85,8 @@ impl Place {
     }
 }
 
-/// Reconstructs exact dyadic sub-box bounds on inactive axes, producing bit-identical `Part`s.
-/// Uses integer program IDs for unshortened programs (zero step hashing/cloning) and shares
-/// `Arc<[CachedPart]>` across hits (zero `Built` cloning on cache hits).
+/// A cell's fitted parts, each kept on the axes its formula does not read as a dyadic piece of the
+/// cell (`locate_dyadic`), so a hit places them bit for bit in another cell of the same `Place`.
 pub struct AxisMemo {
     by_prog: Shards<CachedProgFit>,
     by_short: Shards<CachedShortFit>,
@@ -123,14 +122,14 @@ impl AxisMemo {
     }
 
     fn key_prog(prog_id: u32, axes: u8, lo: [f32; 3], hi: [f32; 3]) -> (u64, Place) {
-        let mut h = FastHasher::default();
+        let mut h = Fx::<true>::default();
         prog_id.hash(&mut h);
         let place = Place::new(axes, lo, hi, &mut h);
         (h.finish(), place)
     }
 
     fn key_short(ssa: &[Step], axes: u8, lo: [f32; 3], hi: [f32; 3]) -> (u64, Place) {
-        let mut h = FastHasher::default();
+        let mut h = Fx::<true>::default();
         let place = Place::new(axes, lo, hi, &mut h);
         hash_steps(ssa, &mut h);
         (h.finish(), place)
@@ -188,10 +187,8 @@ pub(super) fn emit_cached(entries: &[CachedPart], axes: u8, lo: [f32; 3], hi: [f
     }
 }
 
-/// Per-body cache for `fit_exact` above the cell when `short` omits at least one axis.
-/// Caches hits, empties, and failures alike across extruded slices, using integer program IDs
-/// when unshortened (zero step hashing/cloning) and compact `CachedExactRes` (zero `Built`
-/// allocations for empties/failures).
+/// Per-body cache of `fit_exact` above the cell for formulas reading one or two axes: hits,
+/// empties and failures alike (those two keep only their `state`, all the caller reads of them).
 pub struct ExactAxisMemo {
     by_prog: Shards<CachedProgExact>,
     by_short: Shards<CachedShortExact>,
@@ -231,7 +228,7 @@ struct Level {
 }
 
 impl Level {
-    fn new(axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3], h: &mut FastHasher) -> Level {
+    fn new(axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3], h: &mut Fx<true>) -> Level {
         let (active_lo, active_hi) = active(axes, lo, hi);
         axes.hash(h);
         level.hash(h);
@@ -261,14 +258,14 @@ impl ExactAxisMemo {
     }
 
     fn key_prog(prog_id: u32, axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> (u64, Level) {
-        let mut h = FastHasher::default();
+        let mut h = Fx::<true>::default();
         prog_id.hash(&mut h);
         let at = Level::new(axes, level, lo, hi, &mut h);
         (h.finish(), at)
     }
 
     fn key_short(ssa: &[Step], axes: u8, level: u32, lo: [f32; 3], hi: [f32; 3]) -> (u64, Level) {
-        let mut h = FastHasher::default();
+        let mut h = Fx::<true>::default();
         let at = Level::new(axes, level, lo, hi, &mut h);
         hash_steps(ssa, &mut h);
         (h.finish(), at)

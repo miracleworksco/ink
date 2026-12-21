@@ -101,7 +101,10 @@ pub(crate) fn in_cell(cells: &[Classified], dims: [i64; 3], idx: [i64; 3]) -> st
     let lin = |i: [i64; 3]| grid::index(i.map(|v| v as usize), dims.map(|v| v as usize));
     let l = lin(idx);
     let a = cells.partition_point(|c| lin(c.idx) < l);
-    a..a + cells[a..].iter().take_while(|c| c.idx == idx).count()
+    // Hundreds of refined children can share one parent. Its entries are contiguous.
+    let tail = &cells[a..];
+    let count = if tail.get(1).is_some_and(|c| c.idx == idx) { tail.partition_point(|c| c.idx == idx) } else { usize::from(tail.first().is_some_and(|c| c.idx == idx)) };
+    a..a + count
 }
 
 pub(crate) fn lattice(c: &impl Placed, depth: u8) -> ([i64; 3], i64) {
@@ -141,10 +144,11 @@ fn window(mask: u64, lo: [i64; 3], side: i64, at: [i64; 3], unit: i64) -> u64 {
 
 pub(crate) fn locate<T: Placed>(cells: &[T], range: std::ops::Range<usize>, grid: &Grid, q: V3) -> Option<(usize, V3)> {
     let lo = grid.pos(cells.get(range.start)?.idx());
-    let mut levels: Vec<u8> = range.clone().map(|i| cells[i].level()).collect();
-    levels.sort_unstable();
-    levels.dedup();
-    levels.into_iter().find_map(|level| {
+    let mut levels = [false; MAX_DEPTH as usize + 1];
+    for i in range.clone() {
+        *levels.get_mut(cells[i].level() as usize)? = true;
+    }
+    (0..=MAX_DEPTH).filter(|&level| levels[level as usize]).find_map(|level| {
         let size = grid.h / (1u64 << level) as f64;
         let n = 1i64 << level;
         let s0: [i64; 3] = std::array::from_fn(|a| (((q[a] - lo[a]) / size).floor() as i64).clamp(0, n - 1));
@@ -152,9 +156,12 @@ pub(crate) fn locate<T: Placed>(cells: &[T], range: std::ops::Range<usize>, grid
         (0..8).filter(|&m: &usize| (0..3).all(|a| m >> a & 1 == 0 || below[a])).find_map(|m| {
             let sub: [u16; 3] = std::array::from_fn(|a| (s0[a] - (m >> a & 1) as i64) as u16);
             let xi: V3 = std::array::from_fn(|a| (q[a] - lo[a] - size * (sub[a] as f64 + 0.5)) * 2.0 / size);
-            let at: Vec<usize> = range.clone().filter(|&i| cells[i].level() == level && cells[i].sub() == sub).collect();
-            let near = nearest_piece(at.iter().map(|&i| cells[i].mask()), xi.map(|v| v.clamp(-1.0, 1.0)));
-            at.get(near).map(|&i| (i, xi))
+            let mut at = range.clone().filter(|&i| cells[i].level() == level && cells[i].sub() == sub);
+            let first = at.next()?;
+            let Some(second) = at.next() else { return Some((first, xi)) };
+            let pieces = [first, second].into_iter().chain(at);
+            let near = nearest_piece(pieces.clone().map(|i| cells[i].mask()), xi.map(|v| v.clamp(-1.0, 1.0)));
+            pieces.into_iter().nth(near).map(|i| (i, xi))
         })
     })
 }

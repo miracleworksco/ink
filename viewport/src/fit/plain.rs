@@ -35,9 +35,12 @@ pub(super) fn is_fast_plain(tape: &Tape) -> bool {
         }
         neg
     };
-    for ins in ssa {
+    for (i, ins) in ssa.iter().enumerate() {
+        if tape.fixed[i] && !matches!(ins.op, Op::Const(_)) {
+            return false;
+        }
         match ins.op {
-            Op::Const(_) | Op::Var(Var::X | Var::Y | Var::Z) => {}
+            Op::Const(_) | Op::Var(Var::X | Var::Y | Var::Z) | Op::Tag(_) | Op::Real | Op::Within(_) => {}
             Op::Un(UnOp::Neg | UnOp::Abs | UnOp::Sqrt | UnOp::Square) => {}
             Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Emax) => {}
             Op::Bin(BinOp::Min | BinOp::Max) => {
@@ -65,12 +68,15 @@ unsafe fn eval_tape_plain_fma(tape: &Tape, bx: [I; 3], mut choices: Option<&mut 
             Op::Var(Var::X) => bx[0],
             Op::Var(Var::Y) => bx[1],
             Op::Var(Var::Z) => bx[2],
+            Op::Tag(_) | Op::Real => s[ins.a as usize],
+            Op::Within(_) => I::new(s[ins.a as usize].lo, s[ins.b as usize].hi),
             Op::Un(UnOp::Neg) => rounded::neg(s[ins.a as usize]),
             Op::Un(UnOp::Abs) => rounded::abs(s[ins.a as usize]),
             Op::Un(UnOp::Sqrt) => rounded::sqrt(s[ins.a as usize]),
             Op::Un(UnOp::Square) => rounded::square(s[ins.a as usize]),
             Op::Bin(BinOp::Add) => rounded::add(s[ins.a as usize], s[ins.b as usize]),
             Op::Bin(BinOp::Sub) => rounded::sub(s[ins.a as usize], s[ins.b as usize]),
+            Op::Bin(BinOp::Mul) if ins.a == ins.b => rounded::square(s[ins.a as usize]),
             Op::Bin(BinOp::Mul) => rounded::mul(s[ins.a as usize], s[ins.b as usize]),
             Op::Bin(BinOp::Div) => rounded::div(s[ins.a as usize], s[ins.b as usize]),
             Op::Bin(BinOp::Min) => {
@@ -156,4 +162,30 @@ pub(super) fn eval_tape_plain(tape: &Tape, ctx: &Ctx, bx: [I; 3], choices: Optio
         }
     }
     eval_interval(tape, ctx, bx, choices)
+}
+
+#[cfg(test)]
+#[test]
+fn fast_plain_with_within_tag_real_matches_kernel() {
+    use ink::graph::Graph;
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let y = g.var(Var::Y);
+    let z = g.var(Var::Z);
+    let w = g.within(0.49, 0.51, 0.5, 42);
+    let a = g.bin(BinOp::Mul, x, w);
+    let b = g.bin(BinOp::Add, a, y);
+    let tagged = g.tag("arm", b);
+    let c = g.bin(BinOp::Min, tagged, z);
+    let tape = Tape::new(&g, c);
+    assert!(is_fast_plain(&tape));
+    let ctx = Ctx::new(0.0, vec![]);
+    for bx in [[I::new(-2.0, 2.0), I::new(-1.0, 1.0), I::new(5.0, 6.0)], [I::new(0.0, 1.0), I::new(0.0, 1.0), I::new(-3.0, 3.0)]] {
+        let mut ch_fast = vec![ink::tape::BOTH; tape.len()];
+        let mut ch_ref = vec![ink::tape::BOTH; tape.len()];
+        let rf = eval_tape_plain(&tape, &ctx, bx, Some(&mut ch_fast));
+        let rr = eval_interval(&tape, &ctx, bx, Some(&mut ch_ref));
+        assert_eq!((rf.lo.to_bits(), rf.hi.to_bits()), (rr.lo.to_bits(), rr.hi.to_bits()));
+        assert_eq!(ch_fast, ch_ref);
+    }
 }

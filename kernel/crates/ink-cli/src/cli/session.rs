@@ -214,6 +214,10 @@ pub fn paint<const N: usize>(s: &Session, fields: [Option<ink::graph::NodeId>; N
         let Some(f) = f else { continue };
         match s.doc.g.as_const(f) {
             Some(c) => out.iter_mut().for_each(|o| o[j] = c.clamp(0.0, 1.0) as f32),
+            None if !s.doc.g.depends_on_spatial(f) => {
+                let c = s.doc.scalar(f, &s.ctx).clamp(0.0, 1.0) as f32;
+                out.iter_mut().for_each(|o| o[j] = c);
+            }
             None => read.push((j, Tape::new(&s.doc.g, f))),
         }
     }

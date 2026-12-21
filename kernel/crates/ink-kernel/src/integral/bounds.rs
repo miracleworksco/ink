@@ -9,8 +9,6 @@ use ink_core::eval::{eval_interval_every, eval_interval_grad_every, throttled_co
 use ink_core::graph::{BinOp, UnOp};
 use ink_core::interval::{G, I, add_o, add_up, div_o, mul_o, mul_up, sub_o, un};
 use ink_core::tape::{Op, Tape};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 #[inline]
 fn span(v: I) -> f64 {
@@ -54,31 +52,7 @@ pub(super) fn centred(g: &Tape, ctx: &Ctx, b: [I; 3], vol: I) -> (I, [I; 3]) {
     (centred, gg.d)
 }
 
-#[derive(Default)]
-pub(super) struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-pub(super) type Memo = HashMap<(usize, u8, u64, u64), u32, BuildHasherDefault<FxHasher>>;
+pub(super) type Memo = ink_core::hash::FxMap<(usize, u8, u64, u64), u32>;
 
 /// The volume of the material a box's joins make: its terms' faces as a region, measured (faces.rs).
 #[cfg(test)]
@@ -375,12 +349,16 @@ impl Terms<'_> {
                         let (inner, own) = (self.part(a, flip, t, closed, depth, r, memo), self.leaf(j, flip, t, closed, r));
                         r.known(inner, own)
                     }
-                    // An emax is its max only at levels of at most 0.
-                    Op::Bin(op @ (BinOp::Max | BinOp::Min | BinOp::Emax)) if op != BinOp::Emax || if flip { t.lo >= 0.0 } else { t.hi <= 0.0 } => {
+                    // An emax is its max at levels of at most 0, or wherever either operand is at most 0.
+                    Op::Bin(op @ (BinOp::Max | BinOp::Min | BinOp::Emax))
+                        if op != BinOp::Emax || (if flip { t.lo >= 0.0 } else { t.hi <= 0.0 }) || self.over[a].v.hi <= 0.0 || self.over[e].v.hi <= 0.0 =>
+                    {
                         let (x, y) = (self.part(a, flip, t, closed, depth, r, memo), self.part(e, flip, t, closed, depth, r, memo));
                         let joined = if (op == BinOp::Min) == flip { r.and(x, y) } else { r.or(x, y) };
                         self.with_own(j, flip, t, closed, [x, y], joined, r)
                     }
+                    // Where both operands are strictly positive, emax is their Euclidean length alone.
+                    Op::Bin(BinOp::Emax) if self.over[a].v.lo > 0.0 && self.over[e].v.lo > 0.0 => self.corner(j, [a, e], flip, t, closed, r),
                     // Over 0 an emax is below a level where both are and, where both are over 0, their length is.
                     Op::Bin(BinOp::Emax) => {
                         let (zero, long) = (I::point(0.0), self.corner(j, [a, e], flip, t, closed, r));

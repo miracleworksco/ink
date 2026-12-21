@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::{AppState, Bot, BotStatus, CheckRun, CheckStatus, Health, Helper, Scope};
@@ -165,7 +165,7 @@ impl AgentBridge for MockAgent {
         let reply = self.reply(&r);
         let mut events = vec![
             AgentEvent::BotStatus { bot: r.bot.clone(), status: BotStatus::Thinking },
-            AgentEvent::HelperStarted(Helper { id, label: format!("{check} (helper)"), subsystem: subsystem.clone() }),
+            AgentEvent::HelperStarted(Helper { id, label: format!("{check} (helper)") }),
             AgentEvent::Check(CheckRun { name: check.clone(), subsystem: subsystem.clone(), status: CheckStatus::Running, detail: "Running…".into(), ..Default::default() }),
         ];
         if let Some(s) = &subsystem {
@@ -200,13 +200,13 @@ impl AgentBridge for MockAgent {
         if self.queue.is_empty() {
             return;
         }
-        let mut unstarted_helpers = std::collections::HashSet::new();
-        let mut unstarted_checks = std::collections::HashSet::new();
-        let mut unstarted_health = std::collections::HashSet::new();
-        let mut stopped_subsystems = std::collections::HashSet::new();
-        let mut emitted_health = std::collections::HashSet::new();
+        let mut unstarted_helpers = HashSet::new();
+        let mut unstarted_checks = HashSet::new();
+        let mut unstarted_health = HashSet::new();
+        let mut stopped_subsystems = HashSet::new();
+        let mut emitted_health = HashSet::new();
         let mut unstarted_replies = 0usize;
-        let mut idle_bots = std::collections::HashSet::new();
+        let mut idle_bots = HashSet::new();
         let mut cleanup = VecDeque::new();
         while let Some(ev) = self.queue.pop_front() {
             match ev {

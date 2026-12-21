@@ -2,7 +2,7 @@
 
 use super::Lattice;
 use super::near::{Near, OWN};
-use super::walk::{flush_mouth_air, segment_in_material, tape_for, touched, touched_with, walk, walk_checked};
+use super::walk::{can_flush_mouth_in_cell, flush_mouth_air, flush_mouth_air_hint, segment_in_material, tape_for, touched, touched_with, walk, walk_checked};
 use crate::eval::{Ctx, eval_interval_sign, eval_points};
 use crate::tape::Tape;
 use ink_core::{V3, eval, interval, v3};
@@ -40,6 +40,7 @@ pub(super) struct Deep<'a> {
     pub(super) local: Option<&'a crate::octree::Local<'a>>,
     pub(super) cell: [interval::I; 3],
     pub(super) mono_dir: [i8; 3],
+    pub(super) can_flush_mouth: bool,
     pub(super) ctx: &'a Ctx,
     pub(super) floor: f64,
     pub(super) tol: f64,
@@ -52,7 +53,27 @@ pub(super) struct Deep<'a> {
 }
 
 impl Deep<'_> {
-    fn walk(&self, b: [interval::I; 3]) -> Option<V3> {
+    fn walk(&self, b: [interval::I; 3], parent_anchor: Option<V3>) -> Option<V3> {
+        // Pure-arithmetic band check before any tape evaluation: skips millions of interior-band sub-boxes.
+        let mut corners = [[0.0; 3]; 8];
+        let mut n_corners = 0usize;
+        let xn = if b[0].lo < b[0].hi { 2 } else { 1 };
+        let yn = if b[1].lo < b[1].hi { 2 } else { 1 };
+        let zn = if b[2].lo < b[2].hi { 2 } else { 1 };
+        let xs = [b[0].lo, b[0].hi];
+        let ys = [b[1].lo, b[1].hi];
+        let zs = [b[2].lo, b[2].hi];
+        for &z in &zs[..zn] {
+            for &y in &ys[..yn] {
+                for &x in &xs[..xn] {
+                    corners[n_corners] = [x, y, z];
+                    n_corners += 1;
+                }
+            }
+        }
+        if corners[..n_corners].iter().all(self.band) {
+            return None;
+        }
         let (tape, ctx) = (tape_for(self.tape, self.full, &self.cell, &b), self.ctx);
         let q_min = if self.mono_dir != [0; 3] && (0..3).all(|a| b[a].lo >= self.cell[a].lo && b[a].hi <= self.cell[a].hi) {
             std::array::from_fn(|a| match self.mono_dir[a] {
@@ -64,49 +85,84 @@ impl Deep<'_> {
             b
         };
         let r = eval_interval_sign(tape, ctx, q_min);
-        if r.lo > 0.0 || {
-            let r_full = if q_min == b { r } else { eval_interval_sign(tape, ctx, b) };
-            r_full.lo > 0.0 || touched(tape, self.full, self.local, &self.cell, ctx, &b, r_full) || flush_mouth_air(tape, self.full, self.local, &self.cell, ctx, &b, r_full)
-        } {
+        if r.lo > 0.0 {
             return None;
         }
-        let corners: [V3; 8] = std::array::from_fn(|n| std::array::from_fn(|a| if n >> a & 1 == 1 { b[a].hi } else { b[a].lo }));
-        if corners.iter().all(self.band) || (self.empty)(&b) {
+        let r_full = if q_min == b { r } else { eval_interval_sign(tape, ctx, b) };
+        if r_full.lo > 0.0
+            || touched(tape, self.full, self.local, &self.cell, ctx, &b, r_full)
+            || flush_mouth_air_hint(tape, self.full, self.local, &self.cell, ctx, &b, r_full, self.can_flush_mouth)
+        {
+            return None;
+        }
+        if (self.empty)(&b) {
             return None;
         }
         let w: V3 = std::array::from_fn(|a| b[a].hi - b[a].lo);
         let c: V3 = std::array::from_fn(|a| b[a].mid());
         let (pts_arr, n_pts) = points_4_and_center(&b, c);
         let pts = &pts_arr[..n_pts];
-        thread_local! {
-            static DEEP_V: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
-        }
-        let mut v = DEEP_V.try_with(std::cell::Cell::take).unwrap_or_default();
-        eval_points(tape, ctx, pts, &mut v);
-        let vc = v[n_pts - 1];
+        let all_solid = r_full.hi <= 0.0;
         let mut read_arr = [[0.0; 3]; 65];
         let mut n_read = 0usize;
-        for (x, &val) in pts.iter().zip(&v) {
-            if val <= 0.0 && !(self.band)(x) {
-                read_arr[n_read] = *x;
-                n_read += 1;
+        let (vc, v_min, grid_vals): (f64, f64, [f64; 64]) = if all_solid {
+            for x in pts {
+                if !(self.band)(x) {
+                    read_arr[n_read] = *x;
+                    n_read += 1;
+                }
             }
-        }
-        let _ = DEEP_V.try_with(|cell| cell.set(v));
-        let face = match self.sort(&read_arr[..n_read]) {
+            (0.0, 0.0, [0.0; 64])
+        } else {
+            thread_local! {
+                static DEEP_V: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut v = DEEP_V.try_with(std::cell::Cell::take).unwrap_or_default();
+            eval_points(tape, ctx, pts, &mut v);
+            let vc = v[n_pts - 1];
+            let n_grid = n_pts - 1;
+            let mut v_min = f64::INFINITY;
+            let mut gv = [0.0; 64];
+            for i in 0..n_grid {
+                let val = v[i];
+                gv[i] = val;
+                if val < v_min {
+                    v_min = val;
+                }
+            }
+            for (x, &val) in pts.iter().zip(&v) {
+                if val <= 0.0 && !(self.band)(x) {
+                    read_arr[n_read] = *x;
+                    n_read += 1;
+                }
+            }
+            let _ = DEEP_V.try_with(|cell| cell.set(v));
+            (vc, v_min, gv)
+        };
+        let (face, next_anchor) = match self.sort(&read_arr[..n_read], parent_anchor, all_solid) {
             Err(x) => return Some(x),
-            Ok(face) => face,
+            Ok(res) => res,
         };
         let bottom = !(0..3).any(|a| w[a] > self.floor * (1.0 + 1e-9) && b[a].lo < c[a] && c[a] < b[a].hi);
-        if face && w.iter().all(|&w| w <= self.tol * (1.0 + 1e-9))
-            || bottom
-            || vc > 0.0 && vc >= interval::lipschitz(&eval::eval_interval_grad(tape, ctx, b)) * 0.5 * interval::norm(w)
-        {
+        if (face && w.iter().all(|&w| w <= self.tol * (1.0 + 1e-9))) || bottom {
             return None;
         }
-        self.split(&b)
+        if !all_solid && (vc > 0.0 || v_min > 0.0) {
+            let g_b = eval::eval_interval_grad(tape, ctx, b);
+            if vc > 0.0 && vc >= interval::lipschitz(&g_b) * 0.5 * interval::norm(w) {
+                return None;
+            }
+            if g_b.d.iter().all(|d| d.lo.is_finite() && d.hi.is_finite()) {
+                let sub_bound = interval::mul_up(0.125_000_000_001, interval::sum_up((0..3).map(|a| interval::mul_up(interval::mag(g_b.d[a]), w[a]))));
+                if v_min > 0.0 && v_min > sub_bound {
+                    return None;
+                }
+                return self.split_pruned(&b, next_anchor, &grid_vals[..n_pts - 1], sub_bound);
+            }
+        }
+        self.split(&b, next_anchor)
     }
-    pub(super) fn split(&self, b: &[interval::I; 3]) -> Option<V3> {
+    pub(super) fn split(&self, b: &[interval::I; 3], parent_anchor: Option<V3>) -> Option<V3> {
         let can = |a: usize| {
             let m = b[a].mid();
             b[a].hi - b[a].lo > self.floor * (1.0 + 1e-9) && b[a].lo < m && m < b[a].hi
@@ -118,17 +174,72 @@ impl Deep<'_> {
             if !can(a) { ([b[a], b[a]], 1) } else { ([interval::I::new(b[a].lo, b[a].mid()), interval::I::new(b[a].mid(), b[a].hi)], 2) }
         };
         let ((h0, n0), (h1, n1), (h2, n2)) = (halves(0), halves(1), halves(2));
-        h0[..n0].iter().find_map(|x| h1[..n1].iter().find_map(|y| h2[..n2].iter().find_map(|z| self.walk([*x, *y, *z]))))
+        h0[..n0].iter().find_map(|x| h1[..n1].iter().find_map(|y| h2[..n2].iter().find_map(|z| self.walk([*x, *y, *z], parent_anchor))))
     }
-    pub(super) fn sort(&self, xs: &[V3]) -> Result<bool, V3> {
+    /// Splits `b` while skipping any child whose already-evaluated 4x4(x4) subgrid points all exceed
+    /// `sub_bound` (exact MVT proof that `f > 0` throughout that child).
+    pub(super) fn split_pruned(&self, b: &[interval::I; 3], parent_anchor: Option<V3>, grid_vals: &[f64], sub_bound: f64) -> Option<V3> {
+        let can = |a: usize| {
+            let m = b[a].mid();
+            b[a].hi - b[a].lo > self.floor * (1.0 + 1e-9) && b[a].lo < m && m < b[a].hi
+        };
+        if !(0..3).any(can) {
+            return None;
+        }
+        let halves = |a: usize| -> ([interval::I; 2], usize) {
+            if !can(a) { ([b[a], b[a]], 1) } else { ([interval::I::new(b[a].lo, b[a].mid()), interval::I::new(b[a].mid(), b[a].hi)], 2) }
+        };
+        let ((h0, n0), (h1, n1), (h2, n2)) = (halves(0), halves(1), halves(2));
+        let k: [usize; 3] = std::array::from_fn(|a| if b[a].hi - b[a].lo > 0.0 { 4 } else { 1 });
+        let range = |idx: usize, n: usize, ka: usize| -> std::ops::Range<usize> {
+            if n == 1 || ka == 1 {
+                0..ka
+            } else if idx == 0 {
+                0..2
+            } else {
+                2..4
+            }
+        };
+        for ix in 0..n0 {
+            for iy in 0..n1 {
+                for iz in 0..n2 {
+                    let mut all_air = true;
+                    'check: for jz in range(iz, n2, k[2]) {
+                        for jy in range(iy, n1, k[1]) {
+                            for jx in range(ix, n0, k[0]) {
+                                let gi = jx + k[0] * (jy + k[1] * jz);
+                                if !(grid_vals[gi] > sub_bound) {
+                                    all_air = false;
+                                    break 'check;
+                                }
+                            }
+                        }
+                    }
+                    if all_air {
+                        continue;
+                    }
+                    if let Some(found) = self.walk([h0[ix], h1[iy], h2[iz]], parent_anchor) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub(super) fn sort(&self, xs: &[V3], parent_anchor: Option<V3>, all_solid: bool) -> Result<(bool, Option<V3>), V3> {
         let mut joined: Vec<V3> = Vec::new();
         let mut by: Vec<V3> = Vec::new();
         for &x in xs {
-            let nearest = joined.iter().min_by(|a, b| v3::norm(v3::sub(**a, x)).total_cmp(&v3::norm(v3::sub(**b, x))));
-            let by_line = nearest.is_some_and(|&y| {
-                let seg: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(x[a].min(y[a]), x[a].max(y[a])));
-                segment_in_material(tape_for(self.tape, self.full, &self.cell, &seg), self.ctx, x, y, 1e-9 * self.tol / OWN)
-            });
+            let by_line = if all_solid && !joined.is_empty() {
+                // Entire box `b` satisfies `f <= 0`, so every segment between points of `b` stays in material.
+                true
+            } else {
+                let nearest = joined.iter().min_by(|a, b| v3::norm(v3::sub(**a, x)).total_cmp(&v3::norm(v3::sub(**b, x)))).copied().or(parent_anchor);
+                nearest.is_some_and(|y| {
+                    let seg: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(x[a].min(y[a]), x[a].max(y[a])));
+                    segment_in_material(tape_for(self.tape, self.full, &self.cell, &seg), self.ctx, x, y, 1e-9 * self.tol / OWN)
+                })
+            };
             if if by_line { !(self.counted)(x) && (self.lose)(x) } else { (self.lost)(x) } {
                 return Err(x);
             }
@@ -140,7 +251,7 @@ impl Deep<'_> {
         if !by.is_empty() {
             (self.thin)(&by);
         }
-        Ok(!joined.is_empty())
+        Ok((!joined.is_empty(), joined.first().copied().or(parent_anchor)))
     }
 }
 
@@ -213,7 +324,8 @@ pub(crate) fn missed_in_cell_with_monotone(
             (m, md)
         }
     };
-    let nb = Near::of(lat, i, cell, tape, on, monotone, mono_dir);
+    let can_flush_mouth = can_flush_mouth_in_cell(t, ctx, cb);
+    let nb = Near::of(lat, i, cell, tape, on, monotone, mono_dir, can_flush_mouth);
     walk_cell(tape, ctx, i, ctr, h, lat, &nb);
     Missed { found: nb.found.into_inner(), joined: nb.joined.into_inner() }
 }
@@ -301,6 +413,20 @@ fn walk_cell(tape: &Tape, ctx: &Ctx, i: [i64; 3], ctr: V3, h: f64, lat: &Lattice
                         let mut sb = [interval::I::new(at(ax, n), at(ax, n)); 3];
                         sb[u] = interval::I::new(edges[u][mu], edges[u][mu + 1]);
                         sb[w] = interval::I::new(edges[w][mw], edges[w][mw + 1]);
+                        let mut sc = [[0.0; 3]; 4];
+                        let ax_v = sb[ax].lo;
+                        for (ci, &(uv, wv)) in [(sb[u].lo, sb[w].lo), (sb[u].hi, sb[w].lo), (sb[u].lo, sb[w].hi), (sb[u].hi, sb[w].hi)].iter().enumerate() {
+                            sc[ci][ax] = ax_v;
+                            sc[ci][u] = uv;
+                            sc[ci][w] = wv;
+                        }
+                        if let Some(ref m) = mine {
+                            if !sc.iter().any(|x| m.past(x)) {
+                                continue;
+                            }
+                        } else if !seen_g && nb.beside(g).next().is_some() && nb.own(lat, ctx, g, &sc) {
+                            continue;
+                        }
                         let t_sb = tape_for(tape, lat.shape, &nb.cell, &sb);
                         let sb_min = nb.min_box(&sb);
                         let r_sb = eval_interval_sign(t_sb, ctx, sb_min);
@@ -308,7 +434,7 @@ fn walk_cell(tape: &Tape, ctx: &Ctx, i: [i64; 3], ctr: V3, h: f64, lat: &Lattice
                             let r_full = if sb_min == sb { r_sb } else { eval_interval_sign(t_sb, ctx, sb) };
                             r_full.lo > 0.0
                                 || touched(t_sb, lat.shape, lat.local, &nb.cell, ctx, &sb, r_full)
-                                || flush_mouth_air(t_sb, lat.shape, lat.local, &nb.cell, ctx, &sb, r_full)
+                                || flush_mouth_air_hint(t_sb, lat.shape, lat.local, &nb.cell, ctx, &sb, r_full, nb.can_flush_mouth)
                         } {
                             continue;
                         }
@@ -330,7 +456,7 @@ fn walk_cell(tape: &Tape, ctx: &Ctx, i: [i64; 3], ctr: V3, h: f64, lat: &Lattice
                                     let r_full = if q_min == q { r_q } else { eval_interval_sign(t_q, ctx, q) };
                                     r_full.lo > 0.0
                                         || touched(t_q, lat.shape, lat.local, &nb.cell, ctx, &q, r_full)
-                                        || flush_mouth_air(t_q, lat.shape, lat.local, &nb.cell, ctx, &q, r_full)
+                                        || flush_mouth_air_hint(t_q, lat.shape, lat.local, &nb.cell, ctx, &q, r_full, nb.can_flush_mouth)
                                 } {
                                     continue;
                                 }

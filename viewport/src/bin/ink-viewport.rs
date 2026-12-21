@@ -242,7 +242,7 @@ fn run() -> Result<(), String> {
         let _ = proxy.send_event(Wake);
     });
     let real = if o.look == LookMode::Plain { LookMode::Real } else { o.look };
-    let mut app = App { o, w: None, failed: None, shift: false, focused: true, cap, real };
+    let mut app = App { o, w: None, failed: None, shift: false, focused: true, hidden: false, cap, real };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.failed.map_or(Ok(()), Err)
 }
@@ -352,6 +352,9 @@ struct App {
     failed: Option<String>,
     shift: bool,
     focused: bool,
+    /// The window is covered or minimized (`WindowEvent::Occluded`): nothing it draws is seen, so it
+    /// asks for no frame (an animated streamline's among them) until it is shown again.
+    hidden: bool,
     cap: SpaceMouse,
     real: LookMode,
 }
@@ -446,8 +449,17 @@ impl ApplicationHandler<Wake> for App {
         let dpi = w.window.scale_factor();
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Focused(f) => self.focused = f,
+            WindowEvent::Focused(f) => {
+                self.focused = f;
+                self.cap.set_focused(f);
+            }
             WindowEvent::RedrawRequested => self.redraw(el),
+            WindowEvent::Occluded(hidden) => {
+                self.hidden = hidden;
+                if !hidden {
+                    w.window.request_redraw();
+                }
+            }
             WindowEvent::Resized(s) => {
                 (w.config.width, w.config.height) = (s.width.max(1), s.height.max(1));
                 w.surface.configure(&w.vp.gpu().device, &w.config);
@@ -517,7 +529,7 @@ impl ApplicationHandler<Wake> for App {
             eprintln!("ink-viewport: {warning}");
         }
         let pending = w.vp.frame_pending();
-        if !pending && w.vp.wants_frame() {
+        if !pending && !self.hidden && w.vp.wants_frame() {
             w.window.request_redraw();
         } else if !pending {
             w.ticked = Instant::now();

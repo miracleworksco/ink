@@ -4,15 +4,16 @@ use super::land::{Lands, Step, find, land, union, ways};
 use super::reach::{OUTSIDE, settle_by_reach};
 use super::sort::Term;
 use super::{Face, Kind, Leaf, Voids};
-use crate::octree::{Cell, CellHash, Grid};
+use crate::octree::{Cell, Grid};
 use ink_core::eval::Ctx;
+use ink_core::hash::MixHash;
 use ink_core::interval::I;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
 pub(super) fn count(ask: &Ask, ctx: &Ctx, grid: &Grid, root: Cell, leaves: &[Leaf]) -> (Voids, Vec<usize>, bool) {
     let n = leaves.len();
-    let mut index: HashMap<([i64; 3], i64), usize, CellHash> = HashMap::with_capacity_and_hasher(n, CellHash);
+    let mut index: HashMap<([i64; 3], i64), usize, MixHash> = HashMap::with_capacity_and_hasher(n, MixHash::default());
     index.extend(leaves.iter().enumerate().map(|(i, l)| ((l.cell.i, l.cell.size), i)));
     let at_least = |p: [i64; 3], from: i64| -> Option<usize> {
         if p.iter().any(|&x| x < 0 || x >= root.size) {

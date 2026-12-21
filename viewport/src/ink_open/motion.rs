@@ -592,7 +592,9 @@ pub(super) fn expand_motion_bounds(motion: &Table, placed: &[(u32, Option<ink::l
                     let p = corner(b.lo, b.hi, c);
                     for j in 0..3 {
                         let q = rel[j * 4] * p[0] + rel[j * 4 + 1] * p[1] + rel[j * 4 + 2] * p[2] + rel[j * 4 + 3];
-                        (lo[j], hi[j]) = (lo[j].min(q), hi[j].max(q));
+                        if q.is_finite() {
+                            (lo[j], hi[j]) = (lo[j].min(q), hi[j].max(q));
+                        }
                     }
                 }
             }
@@ -615,7 +617,11 @@ pub(super) fn expand_motion_bounds(motion: &Table, placed: &[(u32, Option<ink::l
         )
         .reduce(|| ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(a0, a1), (b0, b1)| (std::array::from_fn(|j| a0[j].min(b0[j])), std::array::from_fn(|j| a1[j].max(b1[j]))));
     for j in 0..3 {
-        scene_lo[j] = scene_lo[j].min(mlo[j]);
-        scene_hi[j] = scene_hi[j].max(mhi[j]);
+        if mlo[j].is_finite() {
+            scene_lo[j] = scene_lo[j].min(mlo[j]);
+        }
+        if mhi[j].is_finite() {
+            scene_hi[j] = scene_hi[j].max(mhi[j]);
+        }
     }
 }

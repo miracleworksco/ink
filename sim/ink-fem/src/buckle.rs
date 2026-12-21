@@ -8,13 +8,13 @@ mod tests;
 
 use crate::Physics;
 use crate::cells::MIN_FRACTION;
-use crate::eigen::{dense_sym_eigen, spare_of, unit_peak};
+use crate::eigen::{spare_of, unit_peak};
 use crate::element::{b_matrix, combine, d_matrix, element_basis, full_moments, laminate_mean, laminate_strains, signs};
 use crate::multigrid::Multigrid;
 use crate::numerics::{dot, each_pair};
 use crate::report::Buckle;
 use crate::system::System;
-use geometric::{GeometricOp, geometric, gradient_basis};
+use geometric::{CoarsestKg, GeometricOp, geometric, gradient_basis};
 use ink_core::V3;
 use rayon::prelude::*;
 #[cfg(test)]
@@ -196,6 +196,9 @@ impl BucklePrestress {
             .par_iter()
             .zip(&stress)
             .map(|(c, sigma)| {
+                if *sigma == [0.0; 6] {
+                    return [0.0; 64];
+                }
                 let size = h / f64::from(1u32 << c.level);
                 match c.material.as_deref() {
                     Some(m) => geometric(&combine(grads, m, 1.0), sigma, size),
@@ -209,9 +212,12 @@ impl BucklePrestress {
             .zip(&stress)
             .zip(held)
             .map(|((c, sigma), held)| {
+                if *sigma == [0.0; 6] {
+                    return None;
+                }
                 held.as_deref().map(|&(_, ref per, axes)| {
                     let size = h / f64::from(1u32 << c.level);
-                    let g: [[f64; 64]; 3] = std::array::from_fn(|d| geometric(&combine(grads, &per[d], 1.0), sigma, size));
+                    let g: [[f64; 64]; 3] = std::array::from_fn(|d| if axes[d] { geometric(&combine(grads, &per[d], 1.0), sigma, size) } else { [0.0; 64] });
                     (Box::new(g), axes)
                 })
             })
@@ -228,6 +234,7 @@ pub(crate) fn buckle_with_prestress<'a>(
     sign: f64,
     pos: &[V3],
     rotations: impl Iterator<Item = &'a Vec<f64>>,
+    warm_mode: Option<&[f64]>,
 ) -> (Buckle, Vec<Vec<f64>>) {
     let rotations: Vec<&Vec<f64>> = rotations.collect();
     let h = pre.h;
@@ -254,7 +261,7 @@ pub(crate) fn buckle_with_prestress<'a>(
         let geometric_force = |x: &[f64]| -> Vec<f64> {
             let mut y = vec![0.0; x.len()];
             let mut ys = [&mut y[..]];
-            g_op.apply_add_scaled(sys, &[x], sign, &mut ys);
+            g_op.apply_scaled(sys, &[x], sign, &mut ys);
             y
         };
         // Free rotations carry prestress energy; minimise it over them (Schur complement): for G-orthonormal
@@ -310,42 +317,36 @@ pub(crate) fn buckle_with_prestress<'a>(
                 each_pair(y, force, |y, f| *y -= coefficient * f);
             }
         };
-        // Batched (K_G * x, K * x) for LOBPCG using assembled GeometricOp + EBE K.
-        let apply_kg_and_k = |xs: &[&[f64]; 2], mut ygs: [&mut [f64]; 2], yks: [&mut [f64]; 2]| {
-            sys.applies(*xs, yks);
-            g_op.apply_add_scaled(sys, xs, sign, &mut ygs);
-            for v in 0..2 {
-                unturn(xs[v], &mut *ygs[v], None);
-            }
-        };
         let apply_kg_and_k_1 = |x: &[f64], yg_out: &mut [f64], yk_out: &mut [f64]| {
             sys.apply(x, yk_out);
             let mut ygs = [&mut *yg_out];
-            g_op.apply_add_scaled(sys, &[x], sign, &mut ygs);
+            g_op.apply_scaled(sys, &[x], sign, &mut ygs);
             unturn(x, yg_out, None);
         };
-        // Each product over a vector from `spare`: K's are written whole; K_G's are added, onto zeros.
+        // Each product over a vector from `spare`: both K and K_G overwrite their output buffers directly.
         let mut products = |vs: &[Vec<f64>], spare: &mut Vec<Vec<f64>>| -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
             let (mut ga, mut gb) = (Vec::with_capacity(vs.len()), Vec::with_capacity(vs.len()));
-            let zeroed = |spare: &mut Vec<Vec<f64>>| {
-                let mut g = spare_of(spare, sys.ndofs);
-                g.fill(0.0);
-                g
-            };
             for chunk in vs.chunks(2) {
                 match chunk {
                     [v0, v1] => {
-                        let (mut g0, mut g1) = (zeroed(spare), zeroed(spare));
+                        let (mut g0, mut g1) = (spare_of(spare, sys.ndofs), spare_of(spare, sys.ndofs));
                         let (mut k0, mut k1) = (spare_of(spare, sys.ndofs), spare_of(spare, sys.ndofs));
-                        apply_kg_and_k(&[v0.as_slice(), v1.as_slice()], [&mut g0, &mut g1], [&mut k0, &mut k1]);
+                        sys.applies([v0.as_slice(), v1.as_slice()], [&mut k0, &mut k1]);
+                        let mut ygs = [&mut g0[..], &mut g1[..]];
+                        g_op.apply_scaled(sys, &[v0.as_slice(), v1.as_slice()], sign, &mut ygs);
+                        unturn(v0, &mut g0, None);
+                        unturn(v1, &mut g1, None);
                         ga.push(g0);
                         ga.push(g1);
                         gb.push(k0);
                         gb.push(k1);
                     }
                     _ => {
-                        let (mut g0, mut k0) = (zeroed(spare), spare_of(spare, sys.ndofs));
-                        apply_kg_and_k_1(&chunk[0], &mut g0, &mut k0);
+                        let (mut g0, mut k0) = (spare_of(spare, sys.ndofs), spare_of(spare, sys.ndofs));
+                        sys.apply(&chunk[0], &mut k0);
+                        let mut ygs = [&mut g0[..]];
+                        g_op.apply_scaled(sys, &[chunk[0].as_slice()], sign, &mut ygs);
+                        unturn(&chunk[0], &mut g0, None);
                         ga.push(g0);
                         gb.push(k0);
                     }
@@ -360,21 +361,47 @@ pub(crate) fn buckle_with_prestress<'a>(
         let stiffness_at = |x: f64, v: &[f64], out: &mut [f64]| {
             sys.apply(v, out);
             let mut outs = [&mut *out];
-            g_op.apply_add_scaled(sys, &[v], sign * x, &mut outs);
+            g_op.apply_add_scaled(&[v], sign * x, &mut outs);
             unturn(v, out, Some(x));
         };
         let own = |b: &mut Vec<f64>| sys.fold(b, 3);
-        // Wherever the search's low end is at least `STABLE_TO` (loads far from buckling, the common case) the check's
-        // first run is at `STABLE_TO`, so it runs beside the search, not after it, on the plain cycle: the cycle
-        // `deflated_in` gives where no mode the search found is softened under 0.85 there (a factor past about 670);
-        // between, the same check under another preconditioner, whose steps differ and whose proof does not. It is kept
-        // only where the search ends so. `unwanted` stops it early where the search cannot (its quotient under
-        // `-1 / STABLE_TO`, or its end otherwise), so a part that buckles pays only the steps taken meanwhile.
-        let unwanted = AtomicBool::new(false);
+        let warm_start: Vec<Vec<f64>> = match warm_mode {
+            Some(wm) if wm.len() == sys.ndofs && turns.is_empty() => {
+                let mut v = wm.to_vec();
+                if !sys.hang_of.is_empty() {
+                    for (n, &h) in sys.hang_of.iter().enumerate() {
+                        if h != u32::MAX {
+                            v[n * 3] = 0.0;
+                            v[n * 3 + 1] = 0.0;
+                            v[n * 3 + 2] = 0.0;
+                        }
+                    }
+                }
+                vec![v]
+            }
+            _ => Vec::new(),
+        };
+        // Each check at `x` is preconditioned by a cycle whose bottom is the coarsest grid's
+        // `K_L + x K_{G,L}` (`CoarsestKg`: K_G and the turns restricted exactly), factored where it is
+        // positive definite, else `K_L`'s: a preconditioner, so no part of the check's proof. On the
+        // coarse subspace it is the whole's operator, its supports' penalties lumped (only stiffer),
+        // so where it does not factor at `STABLE_TO` the factor is under it and the check there will
+        // not be the first: it does not run beside the search. That is scheduling only: wherever
+        // `finish_search` asks for it, it runs then. A bottom that is smoothed has no such test.
+        let coarsest_kg = mg.has_direct_coarsest().then(|| CoarsestKg::build(mg, g_op, &turns));
+        let shifted_at = |x: f64| coarsest_kg.as_ref().and_then(|kg| kg.shifted_coarsest(sys, mg, sign, x));
+        let shifted_stable = shifted_at(STABLE_TO);
+        let unwanted = AtomicBool::new(coarsest_kg.is_some() && shifted_stable.is_none());
         let ((nu, vecs, extra_pairs, iterations, converged, delta), early) = rayon::join(
             || {
-                let (nu, vecs, extra_pairs, iterations, converged) =
-                    search_in(sys.ndofs, &mut products, &mut |r, spare| mg.vcycle_each_with(sys, r, spare, &mut scratch2, &mut scratch1), weights.as_deref(), &unwanted);
+                let (nu, vecs, extra_pairs, iterations, converged) = search_in(
+                    sys.ndofs,
+                    &mut products,
+                    &mut |r, spare| mg.vcycle_each_with(sys, r, spare, &mut scratch2, &mut scratch1),
+                    weights.as_deref(),
+                    &warm_start,
+                    &unwanted,
+                );
                 let delta = vecs.first().map_or(f64::NAN, |v0| {
                     let (mut gx, mut kx) = (vec![0.0; sys.ndofs], vec![0.0; sys.ndofs]);
                     apply_kg_and_k_1(v0, &mut gx, &mut kx);
@@ -384,7 +411,7 @@ pub(crate) fn buckle_with_prestress<'a>(
                     mg.vcycle_into(sys, &gx, &mut pr, &mut scratch1);
                     distance(&gx, &pr)
                 });
-                if !(converged && nu[0].is_finite() && low_end(nu[0], delta) >= STABLE_TO) {
+                if !converged || nu.first().is_none_or(|&n| low_end(n, delta) < STABLE_TO) {
                     unwanted.store(true, Ordering::Relaxed);
                 }
                 (nu, vecs, extra_pairs, iterations, converged, delta)
@@ -395,7 +422,9 @@ pub(crate) fn buckle_with_prestress<'a>(
                 }
                 let mut scratch = mg.scratch::<1>(sys);
                 let mut a = |v: &[f64], out: &mut [f64]| stiffness_at(STABLE_TO, v, out);
-                stable_at_in(sys.ndofs, &mut a, &mut |r, z| mg.vcycle_into(sys, r, z, &mut scratch), &own, &|| unwanted.load(Ordering::Relaxed))
+                stable_at_in(sys.ndofs, &mut a, &mut |r, z| mg.vcycle_into_with_coarsest(sys, r, z, &mut scratch, shifted_stable.as_ref()), &own, &|| {
+                    unwanted.load(Ordering::Relaxed)
+                })
             },
         );
         drop(scratch2);
@@ -433,7 +462,6 @@ pub(crate) fn buckle_with_prestress<'a>(
         let at = (0..shape.len() / 3).max_by(|&a, &b| norm2(a).total_cmp(&norm2(b))).map_or([0.0; 3], |n| pos[n]);
         let nu0 = nu[0];
         let pairs: Vec<(f64, Vec<f64>)> = if !extra_pairs.is_empty() { extra_pairs } else { nu.into_iter().zip(vecs).collect() };
-        // Its answer, where it gave one and was wanted to the end (`unwanted` holds wherever the first check is not at `STABLE_TO`).
         let mut early = early.filter(|_| !unwanted.load(Ordering::Relaxed));
         let (low, factor, checks, failure) = finish_search(nu0, delta, failure, |x: f64| {
             if x == STABLE_TO
@@ -441,8 +469,10 @@ pub(crate) fn buckle_with_prestress<'a>(
             {
                 return Some(answer);
             }
+            let shifted_x = if x == STABLE_TO { None } else { shifted_at(x) };
+            let shifted = if x == STABLE_TO { shifted_stable.as_ref() } else { shifted_x.as_ref() };
             let mut a = |v: &[f64], out: &mut [f64]| stiffness_at(x, v, out);
-            let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch1);
+            let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into_with_coarsest(sys, r, z, &mut scratch1, shifted);
             match deflated_in(&mut a, &mut precond, &pairs, x) {
                 Ok(mut t) => stable_at_in(sys.ndofs, &mut a, &mut *t, &own, &|| false),
                 Err(()) => Some(Err(())),
@@ -456,13 +486,46 @@ pub(crate) fn buckle_with_prestress<'a>(
     })
 }
 
+/// Zero-allocation stack cyclic Jacobi eigenvalues (ascending) for a symmetric 3x3 tensor `[xx, yy, zz, xy, yz, xz]`.
+#[inline]
+fn sym3_eigenvalues(s: &[f64; 6]) -> [f64; 3] {
+    let mut a = [s[0], s[3], s[5], s[3], s[1], s[4], s[5], s[4], s[2]];
+    for _ in 0..100 {
+        let off = 2.0 * (a[1] * a[1] + a[2] * a[2] + a[5] * a[5]);
+        let diag = a[0] * a[0] + a[4] * a[4] + a[8] * a[8];
+        if off <= 1e-30 * diag.max(1e-300) {
+            break;
+        }
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = a[p * 3 + q];
+            if apq.abs() < 1e-300 {
+                continue;
+            }
+            let theta = 0.5 * libm::atan2(2.0 * apq, a[q * 3 + q] - a[p * 3 + p]);
+            let (c, sn) = (libm::cos(theta), libm::sin(theta));
+            for k in 0..3 {
+                let (x, y) = (a[k * 3 + p], a[k * 3 + q]);
+                a[k * 3 + p] = c * x - sn * y;
+                a[k * 3 + q] = sn * x + c * y;
+            }
+            for k in 0..3 {
+                let (x, y) = (a[p * 3 + k], a[q * 3 + k]);
+                a[p * 3 + k] = c * x - sn * y;
+                a[q * 3 + k] = sn * x + c * y;
+            }
+        }
+    }
+    let mut vals = [a[0], a[4], a[8]];
+    vals.sort_by(f64::total_cmp);
+    vals
+}
+
 /// Where no cell is compressed beyond roundoff, Ok(low) gives a low end of the least factor;
 /// otherwise Err returns each cell's compressive elastic strain `max(0, -sigma_min) / E`.
 /// Ignored compression stays under 1e-12 of the peak and 1e-3 of 0.05 E (t / D)^2 (t >= finest / 100),
 /// a floor under Euler strut, plate (k 0.425) and thin-section torsion buckling stress.
 fn uncompressed(sys: &System, stress: &[[f64; 6]], h: f64, pos: &[V3]) -> Result<f64, Vec<f64>> {
-    let principal = |s: &[f64; 6]| dense_sym_eigen(&[s[0], s[3], s[5], s[3], s[1], s[4], s[5], s[4], s[2]], 3).0;
-    let values: Vec<Vec<f64>> = stress.par_iter().map(principal).collect();
+    let values: Vec<[f64; 3]> = stress.par_iter().map(sym3_eigenvalues).collect();
     let comp_strain = || -> Vec<f64> {
         values
             .iter()

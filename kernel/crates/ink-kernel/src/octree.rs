@@ -4,54 +4,13 @@ pub use traverse::{descend, descend_padded, grid_inside};
 
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_points};
+use ink_core::hash::MixHash;
 use ink_core::interval::I;
 use ink_core::tape::{BOTH, Pass, Tape};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-
-/// Hashes grid cell keys (coordinates in cells, a size, an axis) cheaply: a table of cells is looked up, never
-/// walked in its order.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct CellHash;
-
-impl std::hash::BuildHasher for CellHash {
-    type Hasher = CellHasher;
-    fn build_hasher(&self) -> CellHasher {
-        CellHasher(0)
-    }
-}
-
-pub(crate) struct CellHasher(u64);
-
-impl std::hash::Hasher for CellHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for w in bytes.chunks(8) {
-            let mut b = [0u8; 8];
-            b[..w.len()].copy_from_slice(w);
-            self.write_u64(u64::from_le_bytes(b));
-        }
-    }
-
-    fn write_u64(&mut self, x: u64) {
-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-
-    fn write_usize(&mut self, x: usize) {
-        self.write_u64(x as u64);
-    }
-
-    /// murmur3's finaliser, so the low bits a table slots by are not a cell's (a size's multiples).
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        h ^ h >> 33
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
@@ -135,10 +94,12 @@ pub struct Local<'a> {
     origin: V3,
     size: f64,
     top: i32,
-    blocks: RwLock<HashMap<(i32, [i64; 3]), Arc<OnceLock<Arc<Tape>>>>>,
-    near: Vec<Mutex<HashMap<(i32, [i64; 3]), Arc<Tape>>>>,
+    blocks: RwLock<HashMap<(i32, [i64; 3]), Arc<OnceLock<Arc<Tape>>>, MixHash>>,
+    near: Vec<Mutex<HashMap<(i32, [i64; 3]), Arc<Tape>, MixHash>>>,
     /// The level-0 blocks with a finer block made in them (`dense`, `tapes_in`).
-    fine: RwLock<HashSet<[i64; 3]>>,
+    fine: RwLock<HashSet<[i64; 3], MixHash>>,
+    /// Cached finiteness of each level-0 block's interval evaluation over its full box.
+    finite0: RwLock<HashMap<[i64; 3], bool, MixHash>>,
     has_fine: std::sync::atomic::AtomicBool,
     work: AtomicUsize,
     made: AtomicUsize,
@@ -165,7 +126,7 @@ const EACH_MOST: usize = 4096;
 
 impl<'a> Local<'a> {
     pub fn new(tape: &'a Arc<Tape>, ctx: &'a Ctx, origin: V3, size: f64) -> Local<'a> {
-        let near = (0..rayon::current_num_threads()).map(|_| Mutex::new(HashMap::new())).collect();
+        let near = (0..rayon::current_num_threads()).map(|_| Mutex::new(HashMap::default())).collect();
         Self::with_near(tape, ctx, origin, size, near)
     }
 
@@ -173,16 +134,17 @@ impl<'a> Local<'a> {
         Self::with_near(tape, ctx, [0.0; 3], f64::INFINITY, Vec::new())
     }
 
-    fn with_near(tape: &'a Arc<Tape>, ctx: &'a Ctx, origin: V3, size: f64, near: Vec<Mutex<HashMap<(i32, [i64; 3]), Arc<Tape>>>>) -> Self {
+    fn with_near(tape: &'a Arc<Tape>, ctx: &'a Ctx, origin: V3, size: f64, near: Vec<Mutex<HashMap<(i32, [i64; 3]), Arc<Tape>, MixHash>>>) -> Self {
         Local {
             tape,
             ctx,
             origin,
             size,
             top: LEVELS,
-            blocks: RwLock::new(HashMap::new()),
+            blocks: RwLock::new(HashMap::default()),
             near,
-            fine: Default::default(),
+            fine: RwLock::new(HashSet::default()),
+            finite0: RwLock::new(HashMap::default()),
             has_fine: Default::default(),
             work: Default::default(),
             made: Default::default(),
@@ -210,6 +172,38 @@ impl<'a> Local<'a> {
 
     pub fn size(&self) -> f64 {
         self.size
+    }
+
+    /// Seed an already-narrowed tape for `(level, k)` if it has not been initialized yet.
+    /// Caller must guarantee `tape` is sound over `self.block_box(level, k)`.
+    pub fn seed_block(&self, level: i32, k: [i64; 3], tape: Arc<Tape>) {
+        if level >= self.top || !self.blocked() {
+            return;
+        }
+        let cell = {
+            let guard = self.blocks.read().unwrap();
+            if let Some(c) = guard.get(&(level, k)) {
+                if c.get().is_some() {
+                    return;
+                }
+                c.clone()
+            } else {
+                drop(guard);
+                let mut guard = self.blocks.write().unwrap();
+                guard.entry((level, k)).or_insert_with(|| Arc::new(OnceLock::new())).clone()
+            }
+        };
+        let _ = cell.set(tape);
+    }
+
+    /// Check whether `domain` covers `self.block_box(level, k)` so a tape narrowed to `domain`
+    /// can be soundly seeded into `(level, k)`.
+    pub fn domain_covers_block(&self, level: i32, k: [i64; 3], domain: &[I; 3]) -> bool {
+        if level >= self.top || !self.blocked() {
+            return false;
+        }
+        let bb = self.block_box(level, k);
+        (0..3).all(|a| domain[a].lo <= bb[a].lo && bb[a].hi <= domain[a].hi)
     }
 
     /// Evaluate `f` on each level-0 block overlapping `b`, passing the block's tape and the
@@ -367,6 +361,96 @@ impl<'a> Local<'a> {
         eval_interval(&self.tape_over(&b), self.ctx, b, None)
     }
 
+    /// Batched `eval_box(b).is_finite()` using cached per-level-0-block finiteness: by interval
+    /// inclusion isotonicity, if a level-0 block's full box evaluates finite on its narrowed tape,
+    /// every sub-box `b` inside it also evaluates finite.
+    pub fn boxes_are_finite(&self, boxes: &[[I; 3]]) -> Vec<bool> {
+        if boxes.is_empty() {
+            return Vec::new();
+        }
+        if !self.blocked() {
+            return boxes.par_iter().map(|&b| self.eval_box(b).is_finite()).collect();
+        }
+        let inv_size = 1.0 / self.size;
+        let origin = self.origin;
+        let single_block = |b: &[I; 3]| -> Option<[i64; 3]> {
+            if !b.iter().all(|i| i.lo.is_finite() && i.hi.is_finite()) {
+                return None;
+            }
+            let mut k = [0i64; 3];
+            for a in 0..3 {
+                let klo = ((b[a].lo - origin[a]) * inv_size).floor() as i64;
+                let khi = ((b[a].hi - origin[a]) * inv_size).floor() as i64;
+                if klo != khi {
+                    return None;
+                }
+                k[a] = klo;
+            }
+            let bb = self.block_box(0, k);
+            (0..3).all(|a| bb[a].lo <= b[a].lo && b[a].hi <= bb[a].hi).then_some(k)
+        };
+        // Fast path: check cached `finite0` in parallel, collecting only uncached block keys.
+        let mut missing: Vec<[i64; 3]> = {
+            let guard = self.finite0.read().unwrap();
+            boxes
+                .par_chunks(4096)
+                .fold(Vec::new, |mut acc, chunk| {
+                    let mut last: Option<[i64; 3]> = None;
+                    for b in chunk {
+                        if let Some(k) = single_block(b) {
+                            if last == Some(k) {
+                                continue;
+                            }
+                            last = Some(k);
+                            if !guard.contains_key(&k) {
+                                acc.push(k);
+                            }
+                        }
+                    }
+                    acc
+                })
+                .reduce(Vec::new, |mut a, mut b| {
+                    a.append(&mut b);
+                    a
+                })
+        };
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            missing.dedup();
+            let computed: Vec<([i64; 3], bool)> = missing.par_iter().map(|&k| (k, eval_interval(&self.block(0, k), self.ctx, self.block_box(0, k), None).is_finite())).collect();
+            let mut guard = self.finite0.write().unwrap();
+            for (k, ok) in computed {
+                guard.insert(k, ok);
+            }
+        }
+        let guard = self.finite0.read().unwrap();
+        boxes
+            .par_chunks(4096)
+            .flat_map_iter(|bs| {
+                let mut out = Vec::with_capacity(bs.len());
+                let mut last: Option<([i64; 3], bool)> = None;
+                for &b in bs {
+                    let ok = match single_block(&b) {
+                        Some(k) => {
+                            let finite_block = match last {
+                                Some((lk, lv)) if lk == k => lv,
+                                _ => {
+                                    let lv = guard.get(&k).copied().unwrap_or(false);
+                                    last = Some((k, lv));
+                                    lv
+                                }
+                            };
+                            if finite_block { true } else { eval_interval(&self.block(0, k), self.ctx, b, None).is_finite() }
+                        }
+                        None => self.eval_box(b).is_finite(),
+                    };
+                    out.push(ok);
+                }
+                out
+            })
+            .collect()
+    }
+
     /// A coordinate in blocks, as its block `FINER` levels below 0: its block at a level over that is this
     /// shifted down by the levels between, exactly (halving a block doubles the coordinate, exactly).
     fn fine_key(&self, x: f64) -> i64 {
@@ -410,7 +494,6 @@ impl<'a> Local<'a> {
                 self.work.fetch_add(work_sum, Relaxed);
             }
         };
-        let mut out = vec![R::default(); pts.len() * width];
         // A chunk's points read in place: by their blocks, its values written where they are asked for.
         let read_in_place = |out: &mut [R], pts: &[V3]| {
             let mut order: Vec<([i64; 3], u32)> = pts.iter().enumerate().map(|(i, p)| (key(p), i as u32)).collect();
@@ -424,9 +507,31 @@ impl<'a> Local<'a> {
         // A few points (a collapse's probes, a probe's own) are read where they are asked for; many in chunks
         // side by side.
         if pts.len() <= EACH_ALONE {
+            if pts.is_empty() {
+                return Vec::new();
+            }
+            // Fast path: when all points lie in one level-0 block without finer sub-blocks
+            // (the common case inside per-block simplification workers), evaluate directly
+            // without sorting, gathering, or scattering.
+            let k0 = key(&pts[0]);
+            if pts[1..].iter().all(|p| key(p) == k0) {
+                let has_fine = self.has_fine.load(Relaxed);
+                if !has_fine || !self.fine.read().unwrap().contains(&k0) {
+                    let tape = self.block(0, k0);
+                    let w = tape.work(pass) * pts.len();
+                    if w != 0 {
+                        self.work.fetch_add(w, Relaxed);
+                    }
+                    let mut out = Vec::with_capacity(pts.len() * width);
+                    run(&tape, pts, &mut out);
+                    return out;
+                }
+            }
+            let mut out = vec![R::default(); pts.len() * width];
             read_in_place(&mut out, pts);
             return out;
         }
+        let mut out = vec![R::default(); pts.len() * width];
         if pts.len() > EACH_RUNS {
             out.par_chunks_mut(EACH_MOST * width).zip(pts.par_chunks(EACH_MOST)).for_each(|(out, pts)| read_in_place(out, pts));
             return out;

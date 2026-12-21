@@ -63,11 +63,11 @@ fn lamp_ray(i: u32, px: vec2u, g: G, again: bool, later: bool) {
   let s = seen(g, d);
   let l = lit.sun.xyz;
   var k = 2u;
-  if s.hit && (lit.flags & SHADOW) != 0u && dot(s.n, l) > 0.0 && !(s.ground && faded(d * s.t) >= 1.0) {
+  if s.hit && (lit.flags & SHADOW) != 0u && dot(s.n, l) > 0.0 && !(s.ground && faded(pixel_origin + d * s.t) >= 1.0) {
     if (lit.flags & GROUND) != 0u && l.z < 0.0 {
       k = 0u; // (a lamp below the floor lights nothing)
     } else {
-      ray_from = d * s.t + s.n * (lit.eps + 2.0 * held(s.t)) + l * 1e-3;
+      ray_from = pixel_origin + d * s.t + s.n * (lit.eps + 2.0 * held(s.t)) + l * 1e-3;
       // A box the ray comes into already in material stops it there
       // (near-real's rule, as the eye's rays have it). Without it such a box
       // let the lamp ray through, and the printer's shadows sparkled (the
@@ -170,6 +170,7 @@ fn lamp_ray(i: u32, px: vec2u, g: G, again: bool, later: bool) {
 //M:   var need = 0u;
 //M:   var rep = 4u;
 //M:   var rep_s = Seen(false, false, 0.0, vec3f(0.0));
+//M:   var rep_origin = vec3f(0.0);
 //M:   var rep_d = vec3f(0.0);
 //M:   var rep_px = vec2u(0u);
 //M:   for (var q_raw = 0u; q_raw < 4u; q_raw++) {
@@ -187,11 +188,12 @@ fn lamp_ray(i: u32, px: vec2u, g: G, again: bool, later: bool) {
 //M:       let d = pixel_dir(px);
 //M:       if g.inst >= 0 || d.z < 0.0 {
 //M:         let s = seen(g, d);
-//M:         if s.hit && dot(s.n, l) > 0.0 && !(s.ground && faded(d * s.t) >= 1.0) {
+//M:         if s.hit && dot(s.n, l) > 0.0 && !(s.ground && faded(pixel_origin + d * s.t) >= 1.0) {
 //M:           need |= 1u << q;
 //M:           if rep == 4u || (rep_s.ground && !s.ground) {
 //M:             rep = q;
 //M:             rep_s = s;
+//M:             rep_origin = pixel_origin;
 //M:             rep_d = d;
 //M:             rep_px = px;
 //M:           }
@@ -205,7 +207,7 @@ fn lamp_ray(i: u32, px: vec2u, g: G, again: bool, later: bool) {
 //M:       k = 0u; // (a lamp below the floor lights nothing)
 //M:     } else {
 //M:       begin_work();
-//M:       ray_from = rep_d * rep_s.t + rep_s.n * (lit.eps + 2.0 * held(rep_s.t)) + l * 1e-3;
+//M:       ray_from = rep_origin + rep_d * rep_s.t + rep_s.n * (lit.eps + 2.0 * held(rep_s.t)) + l * 1e-3;
 //M:       let kept = slice_walk(ray_from, l, false);
 //M:       let ri = rep_px.y * cam.width + rep_px.x;
 //M:       // Fast root-AABB cull before loading temporal seeds or walking the TLAS:

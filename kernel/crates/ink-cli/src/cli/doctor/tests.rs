@@ -389,3 +389,35 @@ fn a_catalog_beside_the_binary_is_on_the_import_path() {
     assert_eq!(check(&run_doctor(&env).to_json(), "catalog")["status"], json!("warn"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn doctor_validates_skill_integrity_and_flags_empty_malformed_or_oversized() {
+    let root = mk_temp_root("skill-integrity");
+    let exe = root.join("bin").join("ink");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "").unwrap();
+    let skill = root.join("SKILL.md");
+    let mut env = linux_env(&root, exe);
+    env.ink_skill_path = Some(skill.clone().into_os_string());
+
+    // Valid frontmatter skill passes and records integrity metadata.
+    std::fs::write(&skill, "---\nname: ink\ndescription: CAD\n---\nUse ink check.\n").unwrap();
+    let c = check(&run_doctor(&env).to_json(), "skill").clone();
+    assert_eq!((&c["status"], &c["details"]["valid"], &c["details"]["has_frontmatter"]), (&json!("pass"), &json!(true), &json!(true)), "{c}");
+    assert!(c.get("fix").is_none(), "{c}");
+
+    // Empty, unclosed frontmatter, wrong name, and oversized skills warn with actionable fixes.
+    for (body, expected) in [
+        ("   \n", "empty file"),
+        ("---\nname: ink\nno closing fence\n", "unclosed YAML frontmatter"),
+        ("---\nname: other\n---\nbody\n", "frontmatter missing name: ink"),
+        (&"x".repeat(5000), "oversized"),
+    ] {
+        std::fs::write(&skill, body).unwrap();
+        let c = check(&run_doctor(&env).to_json(), "skill").clone();
+        assert_eq!((&c["status"], &c["details"]["valid"]), (&json!("warn"), &json!(false)), "{expected}: {c}");
+        assert!(c["summary"].as_str().unwrap().contains(expected), "{expected}: {c}");
+        assert!(c["fix"].is_string(), "{expected}: {c}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

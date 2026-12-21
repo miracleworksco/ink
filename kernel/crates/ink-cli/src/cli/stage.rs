@@ -89,7 +89,7 @@ impl Report {
     fn record(&mut self, verdict: &str, mut details: J) -> Result<(), InkError> {
         let stopped = ink::stop::reached() || details["stopped"] == true;
         details["verdict"] = json!(if stopped { "stopped" } else { verdict });
-        details["ms"] = n(self.started.elapsed().as_secs_f64() * 1000.);
+        details["ms"] = round_ms(self.started.elapsed().as_secs_f64() * 1000.);
         self.checks[self.active] = details;
         if stopped {
             return Err(InkError::time_limit(self.active));
@@ -124,7 +124,20 @@ impl Report {
             None => (!proof).then_some(2000),
         };
         let timeout = budget.map(|ms| ms as f64 / 1000.).into_iter().chain(a.timeout()?).reduce(f64::min);
-        self.scope = json!({"deadline_ms": timeout.map(|s| s * 1000.), "params": a.opts.get("param"), "dfm_process": process, "min_bend_radius": radius});
+        let mut scope = serde_json::Map::new();
+        if let Some(s) = timeout {
+            scope.insert("deadline_ms".into(), round_ms(s * 1000.));
+        }
+        if let Some(params) = a.opts.get("param") {
+            scope.insert("params".into(), json!(params));
+        }
+        if let Some(p) = process {
+            scope.insert("dfm_process".into(), json!(p));
+        }
+        if let Some(r) = radius {
+            scope.insert("min_bend_radius".into(), json!(r));
+        }
+        self.scope = J::Object(scope);
         // The kernel needs a chance to return finished pairs before the hard
         // cutoff. The gimbal took up to 64 ms just to publish and exit. Cap
         // the reserve at 100 ms and scale it down for shorter calls.
@@ -167,12 +180,20 @@ impl Report {
         } else {
             "none"
         });
-        self.scope["t_span"] = json!(span);
-        self.scope["pose"] = json!(span.is_none().then_some(s.ctx.t));
-        self.scope["target"] = json!(s.doc.default_target_name());
-        self.scope["additional_cases_excluded_from_clearance"] = json!(!s.doc.cases.is_empty());
+        if let Some(sp) = span {
+            self.scope["t_span"] = json!(sp);
+        } else {
+            self.scope["pose"] = json!(s.ctx.t);
+        }
         let target = s.doc.default_target_name();
-        self.scope["other_top_assemblies"] = json!(s.doc.top_assemblies().into_iter().filter(|&name| Some(name) != target).collect::<Vec<_>>());
+        if let Some(target) = target {
+            self.scope["target"] = json!(target);
+        }
+        self.scope["additional_cases_excluded_from_clearance"] = json!(!s.doc.cases.is_empty());
+        let others: Vec<_> = s.doc.top_assemblies().into_iter().filter(|&name| Some(name) != target).collect();
+        if !others.is_empty() {
+            self.scope["other_top_assemblies"] = json!(others);
+        }
         self.scope["outside_contact_zones"] = json!(true);
         scope_fields(&mut self.scope, &s);
         self.record("passed", json!({"warnings": s.doc.load_warnings, "bodies": s.doc.bodies.len()}))?;
@@ -308,7 +329,7 @@ impl Report {
         let error = result.err().filter(|_| !stopped);
         if error.is_some() || stopped {
             self.checks[self.active]["verdict"] = json!(if stopped { "stopped" } else { "failed" });
-            self.checks[self.active]["ms"] = n(self.started.elapsed().as_secs_f64() * 1000.);
+            self.checks[self.active]["ms"] = round_ms(self.started.elapsed().as_secs_f64() * 1000.);
         }
         let proof = a.get("stage") == Some("proof");
         let mut counts = json!({"passed":0, "failed":0, "stopped":0, "unknown":0, "skipped":0});
@@ -362,7 +383,7 @@ impl Report {
             "review release criteria beyond motion and requirements"
         };
         let mut out = json!({"ok":error.is_none(), "revision":self.revision, "stage":a.get("stage"), "applied_scope":self.scope,
-            "checks":self.checks, "counts":counts, "remaining":remaining, "next_action":next, "ms":n(start.elapsed().as_secs_f64()*1000.),
+            "checks":self.checks, "counts":counts, "remaining":remaining, "next_action":next, "ms":round_ms(start.elapsed().as_secs_f64()*1000.),
             "all_pairs_proven_clear":sweep || static_clear, "release_clear":false, "stopped":stopped});
         if let Some(e) = error {
             out["error"] = e.to_json();
@@ -588,6 +609,7 @@ impl Request {
                     _ => true,
                 })
                 .collect(),
+            "check" if a.get("cable-clearance").is_some() => vec!["load", "cable_clearance"],
             "check" if a.get("brake-profile").is_some() || a.get("die-opening").is_some() => vec!["load", "press_brake"],
             "check" => vec!["load"],
             "interfere" => vec!["clearance"],
@@ -643,8 +665,11 @@ impl Request {
                 }
             }
         }
+        // A plain check answers for every native sheet it found, asked by a brake flag or not: bends it reports
+        // and cannot plan are no pass.
+        let brake = (a.cmd == "check" && !staged && out["press_brake"].is_object() && !self.checks.contains(&"press_brake")).then_some("press_brake");
         let mut blockers = Vec::<J>::new();
-        for &check in &self.checks {
+        for &check in self.checks.iter().chain(&brake) {
             let row = if staged { &out["checks"][check] } else { &*out };
             let mut groups = BTreeMap::<&str, (usize, Vec<J>)>::new();
             let mut block = |reason, id: J| {
@@ -668,6 +693,15 @@ impl Request {
                     block("stopped", J::Null);
                 }
                 match check {
+                    "cable_clearance" => {
+                        let report = &row["cable_clearance"];
+                        if report["cables"].as_array().is_none_or(Vec::is_empty) || report["moving_parts"].as_array().is_none_or(Vec::is_empty) {
+                            block("empty", J::Null);
+                        }
+                        for f in report["findings"].as_array().into_iter().flatten() {
+                            block(if f["status"] == "failed" { "failed" } else { "unknown" }, json!([f["cable"], f["hazard"]]));
+                        }
+                    }
                     "attachments" if status == Some("unknown") => {
                         let ids = row["findings"].as_array().into_iter().flatten().map(|finding| finding["part"].clone()).collect();
                         groups.insert("unknown", (row["unknown"].as_u64().unwrap_or(1) as usize, ids));
@@ -730,7 +764,7 @@ impl Request {
                             {
                                 block("unknown", json!(id));
                             } else if !issues.is_empty() {
-                                block(if issues.iter().any(|i| !i.as_str().unwrap_or("").starts_with("Unverified:")) { "failed" } else { "unknown" }, json!(id));
+                                block(if issues.iter().any(|i| i.as_str().is_some_and(ink::lang::brake::is_finding)) { "failed" } else { "unknown" }, json!(id));
                             }
                         }
                         for id in row["without_bend_data"].as_array().into_iter().flatten() {
@@ -807,10 +841,18 @@ impl Request {
                     groups.insert("missing_scope", (1, vec![scope["target"].clone()]));
                 }
             }
+            let brake_parts = (check == "press_brake" || (check == "dfm" && row["parts"].is_object())).then(|| if staged { &row["parts"] } else { &row["press_brake"]["parts"] });
             for (reason, (count, subject)) in groups {
+                let found = match reason {
+                    "failed" if check == "clearance" => clearance_blocker_detail(row, count),
+                    "failed" | "unknown" if brake_parts.is_some() => brake_parts.and_then(|parts| brake_blocker_detail(parts, reason, &subject, count)),
+                    "failed" | "unknown" if check == "printability" || check == "dfm" => print_blocker_detail(row, &subject, count),
+                    _ => None,
+                };
                 let detail = match reason {
                     "not_installed" => "Offline probe is not installed in this binary.",
                     "failed" if check == "connectivity" => row["detail"].as_str().unwrap_or("Evidence contradicts the requested check."),
+                    "failed" | "unknown" if found.is_some() => found.as_deref().unwrap_or_default(),
                     "unknown" | "failed" if check == "sourcing" || check == "attachments" => {
                         row["detail"].as_str().or_else(|| row["hold"].as_str()).or_else(|| row["findings"][0]["detail"].as_str()).unwrap_or("Offline evidence is incomplete.")
                     }
@@ -858,7 +900,7 @@ impl Request {
         });
         summary["requested_checks"] = json!(self.checks);
         summary["blockers"] = J::Array(blockers);
-        if a.cmd == "check" {
+        if a.cmd == "check" && (a.get("stage").is_some() || a.get("brake-profile").is_some() || out["press_brake"].is_object()) {
             readiness::summarize(a, out, &mut summary);
         }
         // A progress checkpoint may already contain a provisional decision.
@@ -878,6 +920,61 @@ impl Request {
             _ => 1,
         }
     }
+}
+
+/// The first blocked part's own words: its finding when the plan failed, else what was not
+/// established; with the first stroke that witnesses it, when the line is the search's.
+fn brake_blocker_detail(parts: &J, reason: &str, subject: &[J], count: usize) -> Option<String> {
+    use ink::lang::brake::is_finding;
+    let (id, said) = subject.iter().find_map(|id| {
+        let id = id.as_str()?;
+        let issues: Vec<&str> = parts[id]["issues"].as_array()?.iter().filter_map(J::as_str).collect();
+        let k = issues.iter().position(|i| if reason == "failed" { is_finding(i) } else { i.starts_with("Unverified:") })?;
+        Some((
+            id,
+            match issues.get(k + 1).filter(|w| !is_finding(w) && !w.starts_with("Unverified:")) {
+                Some(witness) => format!("{} ({witness})", issues[k]),
+                None => issues[k].to_string(),
+            },
+        ))
+    })?;
+    Some(format!("{id}: {said}{}", more(count)))
+}
+
+/// The first blocked target's own words: why it was not read, else its first finding.
+fn print_blocker_detail(row: &J, subject: &[J], count: usize) -> Option<String> {
+    let (name, said) = subject.iter().find_map(|name| {
+        let target = row["targets"].as_array()?.iter().find(|t| t["target"] == *name)?;
+        Some((name.as_str()?, target["unread"].as_str().or_else(|| target["issues"][0].as_str())?))
+    })?;
+    Some(format!("{name}: {said}{}", more(count)))
+}
+
+fn more(count: usize) -> String {
+    if count > 1 { format!(" (+{} more)", count - 1) } else { String::new() }
+}
+
+fn clearance_blocker_detail(row: &J, count: usize) -> Option<String> {
+    let pairs = row["pairs"].as_array()?;
+    let worst = pairs
+        .iter()
+        .filter(|p| p["status"] == "fails")
+        .filter_map(|p| {
+            let arr = p["pair"].as_array()?;
+            let (a, b) = (arr.first()?.as_str()?, arr.get(1)?.as_str()?);
+            let depth = p["depth"].as_f64().or_else(|| p["value"].as_f64().filter(|v| *v < 0.0).map(|v| -v));
+            let witness = p["witness"].as_array().filter(|w| w.len() == 3).and_then(|w| Some([w[0].as_f64()?, w[1].as_f64()?, w[2].as_f64()?]));
+            Some((a, b, depth, witness))
+        })
+        .max_by(|x, y| x.2.unwrap_or(-1.0).total_cmp(&y.2.unwrap_or(-1.0)))?;
+    let (a, b, depth, witness) = worst;
+    let depth_s = depth.map_or(String::new(), |d| format!(" by {d:.2} mm"));
+    let at_s = witness.map_or(String::new(), |[x, y, z]| format!(" at [{x:.2}, {y:.2}, {z:.2}]"));
+    Some(if count <= 1 {
+        format!("{a} and {b} overlap{depth_s}{at_s}. Separate placements, cut clearance, or add (contact ...) for intended mating.")
+    } else {
+        format!("{count} overlapping pairs (worst: {a} and {b}, overlap{depth_s}{at_s}). Separate placements, cut clearance, or add (contact ...) for intended mating.")
+    })
 }
 
 #[test]

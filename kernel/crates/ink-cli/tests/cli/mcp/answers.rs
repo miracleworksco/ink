@@ -298,3 +298,61 @@ fn mcp_interfere_summarizes_many_overlaps_while_cli_keeps_full_pairs() {
     let chk_ok = s.ink(["check", connected.as_str()]).ok();
     assert!(chk_ok.get("disconnected_parts").is_none(), "connected assembly must omit disconnected_parts: {}", pretty(&chk_ok));
 }
+
+#[test]
+fn mcp_error_hints_and_compact_schemas_guide_next_fix() {
+    let s = Scratch::new("mcp-ergonomics");
+    let cat = s.join("cat");
+    std::fs::create_dir_all(cat.join("parts/widget")).unwrap();
+    let mut srv = Server::start_with_args(ROOT, &s, &[], &[("INK_PATH", cat.to_str().unwrap())]);
+    srv.rpc(1, "initialize", json!({"protocolVersion": "2025-11-25"}));
+
+    // Default tools/list strips x-unit/default noise and omits dedicated front tools from ink_run's enum.
+    let tools = srv.rpc(2, "tools/list", json!({}))["result"]["tools"].as_array().cloned().unwrap();
+    let check_props = tools.iter().find(|t| t["name"] == "ink_check").unwrap()["inputSchema"]["properties"].as_object().unwrap();
+    for (k, prop) in check_props {
+        assert!(prop.get("x-unit").is_none() && prop.get("default").is_none(), "default ink_check.{k} must omit x-unit/default: {prop}");
+    }
+    let run_ops: Vec<&str> =
+        tools.iter().find(|t| t["name"] == "ink_run").unwrap()["inputSchema"]["properties"]["operation"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!run_ops.contains(&"check") && !run_ops.contains(&"help") && run_ops.contains(&"bounds") && run_ops.contains(&"interfere"), "{run_ops:?}");
+
+    // New help topics for wiring and print are served directly via ink_help.
+    for (id, topic, needle) in [(3, "wiring", "wire-bundle"), (4, "print", "print.fit")] {
+        let (err, c) = srv.call_on(id, "ink_help", json!({"topic": topic}));
+        assert!(!err && text(&c).contains(needle), "{topic}: {}", cut(text(&c)));
+    }
+
+    // 1) Unresolved catalog import (with INK_PATH set) directs the agent to search via `ink parts`.
+    let bad_cat = s.model("bad_cat.ink", "(import \"std\")\n(import \"parts/widget/MISSING.ink\" as t)\n(body b (shape (box 10 10 10)))\n");
+    let (err, c) = srv.call_on(5, "ink_check", json!({"file": bad_cat}));
+    let cat_j: Value = serde_json::from_str(text(&c)).unwrap();
+    assert!(err && cat_j.get("coverage").is_none() && cat_j["error"]["hint"].as_str().is_some_and(|h| h.contains("ink parts")), "{cat_j}");
+
+    // 2) Bad (move ...) arity in shape and placement contexts explains the required dz coordinate.
+    let bad_move = s.model("bad_move.ink", "(import \"std\")\n(body b (shape (move (box 10 10 10) 5 6)))\n");
+    let (err, c) = srv.call_on(6, "ink_check", json!({"file": bad_move}));
+    let move_j: Value = serde_json::from_str(text(&c)).unwrap();
+    assert!(err && move_j["error"]["hint"].as_str().is_some_and(|h| h.contains("dz even in 2D")), "{move_j}");
+
+    let bad_at = s.model("bad_at.ink", "(import \"std\")\n(body b (shape (box 10 10 10)) (frame f (at (move 5 6))))\n");
+    let (err, c) = srv.call_on(7, "ink_check", json!({"file": bad_at}));
+    let at_j: Value = serde_json::from_str(text(&c)).unwrap();
+    assert!(err && at_j["error"]["hint"].as_str().is_some_and(|h| h.contains("dz even in 2D")), "{at_j}");
+
+    // 3) Clearance violation blocker names the worst overlapping pair, depth, witness, and fix options.
+    let clash = s.model(
+        "clash.ink",
+        "(import \"std\")\n(body a (shape (box 20 20 10)))\n(body b (shape (box 20 20 10)))\n(assembly root (instance p1 a) (instance p2 b (at (move 15 0 0))))\n",
+    );
+    let (err, c) = srv.call_on(8, "ink_check", json!({"file": clash, "stage": "proof"}));
+    let clash_j: Value = serde_json::from_str(text(&c)).unwrap();
+    let detail = clash_j["blockers"][0]["detail"].as_str().unwrap_or("");
+    assert!(
+        !err && clash_j["verdict"] == "failed" && detail.contains("root/p1 and root/p2 overlap") && detail.contains("mm at [") && detail.contains("(contact ...)"),
+        "{clash_j}"
+    );
+    // Staged applied_scope omits unused null fields while preserving required keys.
+    assert!(clash_j["applied_scope"].get("deadline_ms").is_none() && clash_j["applied_scope"].get("dfm_process").is_none(), "{clash_j}");
+    assert_eq!(srv.close().code(), Some(0));
+}

@@ -14,7 +14,7 @@ pub struct Names<'a> {
 }
 
 fn params_json(names: &Names, ps: &[(u32, f64)]) -> J {
-    J::Object(ps.iter().filter(|(k, _)| names.read.contains(k)).map(|(k, v)| (names.all[*k as usize].clone(), n(*v))).collect())
+    J::Object(ps.iter().filter(|(k, _)| names.read.contains(k)).filter_map(|(k, v)| names.all.get(*k as usize).map(|name| (name.clone(), n(*v)))).collect())
 }
 
 fn accuracy_fields(r: &mut J, status: Status, asked: Option<f64>) {
@@ -395,7 +395,7 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                     r["near"]["at"] = v3(*p);
                     let mut params = params_json(names, &at.params);
                     if c.motion.as_ref().is_some_and(|m| m.ranged)
-                        && let Some((_, t)) = at.params.iter().find(|(k, _)| all[*k as usize] == "t")
+                        && let Some((_, t)) = at.params.iter().find(|(k, _)| all.get(*k as usize).is_some_and(|name| name == "t"))
                     {
                         params["t"] = n(*t);
                     }
@@ -427,8 +427,8 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
     let spans: serde_json::Map<String, J> = c
         .ranged
         .iter()
-        .filter(|(k, _)| names.read.contains(k) && !crate::unnamed_range(&names.all[*k as usize]))
-        .map(|(k, (a, b))| (names.all[*k as usize].clone(), bounds(*a, *b)))
+        .filter(|(k, _)| names.read.contains(k))
+        .filter_map(|(k, (a, b))| names.all.get(*k as usize).filter(|name| !crate::unnamed_range(name)).map(|name| (name.clone(), bounds(*a, *b))))
         .collect();
     if !spans.is_empty() {
         r["param_spans"] = J::Object(spans);

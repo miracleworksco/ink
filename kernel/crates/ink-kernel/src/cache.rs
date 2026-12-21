@@ -312,13 +312,37 @@ pub fn stored(key: Option<u128>) -> Option<u128> {
 }
 
 /// Each index's answer, computed once for each key (all at once) and once for each index with none.
-pub fn once_per_key<T: Clone + Send + Sync>(keys: &[Option<u128>], compute: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// Unique items are scheduled in descending `weight` order (LPT) so large shapes start first; the
+/// returned `Vec` keeps the input order.
+pub fn once_per_key_weighted<T: Clone + Send + Sync>(keys: &[Option<u128>], weight: impl Fn(usize) -> usize, compute: impl Fn(usize) -> T + Sync) -> Vec<T> {
     use rayon::prelude::*;
     let mut first = std::collections::HashMap::new();
-    let class: Vec<usize> = keys.iter().enumerate().map(|(i, k)| k.map_or(i, |k| *first.entry(k).or_insert(i))).collect();
+    let mut unique: Vec<usize> = Vec::new();
+    let class: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| match k {
+            Some(k) => *first.entry(*k).or_insert_with(|| {
+                unique.push(i);
+                i
+            }),
+            None => {
+                unique.push(i);
+                i
+            }
+        })
+        .collect();
     #[cfg(test)]
-    COMPUTED.with(|n| n.set(n.get() + (0..keys.len()).filter(|&i| class[i] == i).count()));
-    let done: Vec<Option<T>> = (0..keys.len()).into_par_iter().map(|i| (class[i] == i).then(|| compute(i))).collect();
+    COMPUTED.with(|n| n.set(n.get() + unique.len()));
+    let mut order: Vec<(usize, usize)> = unique.into_iter().map(|i| (weight(i), i)).collect();
+    if order.iter().any(|&(w, _)| w > 0) {
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    let computed: Vec<(usize, T)> = order.into_par_iter().with_max_len(1).map(|(_, i)| (i, compute(i))).collect();
+    let mut done: Vec<Option<T>> = vec![None; keys.len()];
+    for (i, val) in computed {
+        done[i] = Some(val);
+    }
     class.iter().map(|&c| done[c].clone().unwrap()).collect()
 }
 

@@ -2,12 +2,68 @@ use super::brick::{B, Brick, N, cell_of, vidx};
 use super::report::Ran;
 use crate::octree::Grid;
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grad, eval_interval, eval_interval_clamped, eval_interval_grad_live};
+use ink_core::eval::{Ctx, eval_grad, eval_interval, eval_interval_clamped, eval_interval_clamped_ssa, eval_interval_grad_live_in, rotation_tights};
 use ink_core::interval::{G, I, add_o, mul_o};
 use ink_core::sign::inside;
 use ink_core::tape::{Pass, PointValues, Sheet, SheetScratch, Tape};
 use ink_core::v3::norm;
 use rayon::prelude::*;
+
+thread_local! {
+    static PROOF_G: std::cell::Cell<Vec<G>> = const { std::cell::Cell::new(Vec::new()) };
+    static PROOF_CH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    static PROOF_VALS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
+    static PROOF_SCRATCH: std::cell::Cell<SheetScratch> = std::cell::Cell::new(SheetScratch::default());
+}
+
+#[inline]
+fn take_g() -> Vec<G> {
+    PROOF_G.with(std::cell::Cell::take)
+}
+
+#[inline]
+fn put_g(v: Vec<G>) {
+    if v.capacity() * size_of::<G>() <= 4 << 20 {
+        PROOF_G.with(|c| c.set(v));
+    }
+}
+
+#[inline]
+fn take_ch(len: usize) -> Vec<u8> {
+    let mut v = PROOF_CH.with(std::cell::Cell::take);
+    v.clear();
+    v.resize(len, ink_core::tape::BOTH);
+    v
+}
+
+#[inline]
+fn put_ch(v: Vec<u8>) {
+    if v.capacity() <= 65536 {
+        PROOF_CH.with(|c| c.set(v));
+    }
+}
+
+#[inline]
+fn take_vals() -> Vec<I> {
+    PROOF_VALS.with(std::cell::Cell::take)
+}
+
+#[inline]
+fn put_vals(v: Vec<I>) {
+    if v.capacity() <= 65536 {
+        PROOF_VALS.with(|c| c.set(v));
+    }
+}
+
+#[inline]
+fn take_scratch() -> SheetScratch {
+    PROOF_SCRATCH.with(std::cell::Cell::take)
+}
+
+#[inline]
+fn put_scratch(s: SheetScratch) {
+    PROOF_SCRATCH.with(|c| c.set(s));
+}
 
 pub(super) const INSIDE: u8 = 1;
 pub(super) const PROVEN: u8 = 2;
@@ -66,31 +122,37 @@ pub(super) fn unshown(
             if bx.iter().any(|i| !(i.lo <= i.hi)) {
                 return;
             }
-            let focused = match n {
+            let (focused, bound) = match n {
                 1 => {
                     p.read += tape.work(Pass::Box);
                     let r = eval_interval(tape, ctx, bx, None);
                     if if side { r.all_inside() } else { r.none_inside() } {
                         return;
                     }
-                    None
+                    // `eval_interval(..., None)` ran plain only; let `solid_uncrossed`/`air_uncrossed`
+                    // run affine if eligible (still skipping redundant corner checks).
+                    (None, (!tape.affine_eligible()).then_some(r))
                 }
                 _ => {
                     p.read += tape.work(Pass::Box);
-                    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+                    let mut ch = take_ch(tape.len());
                     let r = eval_interval(tape, ctx, bx, Some(&mut ch));
                     if if side { r.all_inside() } else { r.none_inside() } {
+                        put_ch(ch);
                         return;
                     }
                     let simple = ch.iter().any(|&x| x != ink_core::tape::BOTH).then(|| tape.simplify(&ch));
+                    put_ch(ch);
                     p.read += simple.as_ref().map_or(0, |s| tape.simplify_work(s));
-                    simple
+                    // When `simple.is_none()`, `eval_interval(..., Some(&mut ch))` already ran affine.
+                    let known = simple.is_none().then_some(r);
+                    (simple, known)
                 }
             };
             p.tapes += focused.is_some() as usize;
             let t = focused.as_ref().unwrap_or(tape);
             p.read += 4 * t.work(Pass::Box);
-            if if side { ink_core::sign::solid(t, ctx, bx) } else { ink_core::sign::air(t, ctx, bx) } {
+            if if side { ink_core::sign::solid_uncrossed(t, ctx, bx, bound) } else { ink_core::sign::air_uncrossed(t, ctx, bx, bound) } {
                 return;
             }
             if n == 1 {
@@ -180,9 +242,10 @@ pub(super) fn unshown(
 
 fn focus(tape: &Tape, ctx: &Ctx, b: [I; 3], read: &mut usize) -> (I, Option<Tape>) {
     *read += tape.work(Pass::Box);
-    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+    let mut ch = take_ch(tape.len());
     let r = eval_interval(tape, ctx, b, Some(&mut ch));
     let simple = ch.iter().any(|&x| x != ink_core::tape::BOTH).then(|| tape.simplify(&ch));
+    put_ch(ch);
     *read += simple.as_ref().map_or(0, |s| tape.simplify_work(s));
     (r, simple)
 }
@@ -199,7 +262,7 @@ pub(super) fn sheet(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, read: &mut usize) ->
 pub(super) fn ways_along_with_origin(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, step: f64, origin: Option<V3>, dirs: &[V3]) -> Vec<i8> {
     let min_gap = min_sample_gap(step, lo, hi, origin);
     let part = Part { b: std::array::from_fn(|a| I::new(lo[a], hi[a])), clamps: Vec::new(), min_gap };
-    ways(tape, ctx, &part, None, dirs, ink_core::sign::SPLITS, ink_core::sign::levels(tape), &mut 0)
+    ways(tape, ctx, &part, None, None, dirs, ink_core::sign::SPLITS, ink_core::sign::levels(tape), &mut 0)
 }
 
 /// Each direction's way through the box, one cell's: 1 below 0 then not, -1 the reverse, 2 one sign, 0 unknown.
@@ -242,19 +305,23 @@ fn sheet_in(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, min_gap: f64, need_thin: boo
         return (Sheet::Unknown, false);
     }
     let b: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
-    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+    let mut ch = take_ch(tape.len());
     if !all_both {
         *read += tape.work(Pass::Box);
         eval_interval(tape, ctx, b, Some(&mut ch));
     }
     let live = tape.live(&ch);
     if skip_seam && tape.has_seam(&ch, &live) {
+        put_ch(ch);
         return (Sheet::Unknown, true);
     }
     *read += 3 * tape.work(Pass::Box);
-    let g = eval_interval_grad_live(tape, ctx, b, &ch, &live);
+    let mut g = take_g();
+    eval_interval_grad_live_in(tape, ctx, b, &ch, &live, &mut g);
     let g_root = g[g.len() - 1].d;
     if g_root.iter().any(|i| i.lo > 0.0 || i.hi < 0.0) {
+        put_g(g);
+        put_ch(ch);
         return (Sheet::One, false);
     }
     let mid: V3 = std::array::from_fn(|a| 0.5 * (g_root[a].lo + g_root[a].hi));
@@ -269,15 +336,20 @@ fn sheet_in(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, min_gap: f64, need_thin: boo
             ink_core::interval::mul_o(g_root[2], I::point(u[2])),
         );
         if dot.lo > 0.0 || dot.hi < 0.0 {
+            put_g(g);
+            put_ch(ch);
             return (Sheet::One, false);
         }
     }
     let sheets = tape.sheets_live(&ch, &g, live);
     let seam = sheets.switches();
-    let mut scratch = SheetScratch::default();
+    let mut scratch = take_scratch();
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     *read += 3 * sheets.reads();
     if axes.iter().any(|&d| sheets.way_in(d, &mut scratch).0 == Sheet::One) {
+        put_scratch(scratch);
+        put_g(g);
+        put_ch(ch);
         return (Sheet::One, seam);
     }
     let centre: V3 = std::array::from_fn(|a| b[a].mid());
@@ -292,19 +364,35 @@ fn sheet_in(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, min_gap: f64, need_thin: boo
             let held = sheets.sheet_lazy(&mut pv, half, need_thin, d, &mut scratch);
             if held == Sheet::One {
                 *read += pv.read;
+                put_scratch(scratch);
+                put_g(g);
+                put_ch(ch);
                 return (Sheet::One, seam);
             }
             best = least(best, held);
         }
         *read += pv.read;
+        put_scratch(scratch);
+        put_g(g);
+        put_ch(ch);
         return (best, seam);
     }
     let base: Vec<V3> = dirs.into_iter().flatten().collect();
     *read += 2 * sheets.reads();
     if base.iter().any(|&d| sheets.way_in(d, &mut scratch).0 == Sheet::One) {
+        put_scratch(scratch);
+        put_g(g);
+        put_ch(ch);
         return (Sheet::One, seam);
     }
-    let ls = ink_core::sign::levels_in(tape, &ch);
+    put_scratch(scratch);
+    let owned_ls;
+    let ls: &[(u32, f64)] = if all_both || ch.iter().all(|&c| c == ink_core::tape::BOTH) {
+        ink_core::sign::levels(tape)
+    } else {
+        owned_ls = ink_core::sign::levels_in(tape, &ch);
+        &owned_ls
+    };
     // A face at an angle is crossed along its normal, and where it meets another, along
     // a direction between theirs.
     let normals: Vec<V3> = ls
@@ -321,7 +409,10 @@ fn sheet_in(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, min_gap: f64, need_thin: boo
     let dirs: Vec<V3> = base.iter().copied().chain(axes).chain(normals.iter().copied()).chain(tilted).collect();
     let part = Part { b, clamps: Vec::new(), min_gap };
     let at = Bounds { ch: &ch, live: sheets.live(), g: &g };
-    if split(tape, ctx, &part, Some(&at), &dirs, ink_core::sign::SPLITS, &ls, read).iter().any(|&w| w != 0) {
+    let hit = split_in(tape, ctx, &part, Some(&at), &dirs, ink_core::sign::SPLITS, ls, true, read).iter().any(|&w| w != 0);
+    put_g(g);
+    put_ch(ch);
+    if hit {
         return (Sheet::One, seam);
     }
     (Sheet::Unknown, seam)
@@ -357,30 +448,63 @@ pub(super) struct Bounds<'a> {
     g: &'a [G],
 }
 
-fn ways(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
-    let (mut ch, mut live, mut g) = (Vec::new(), Vec::new(), Vec::new());
+/// Reusable parent-box clamped evaluation state across `Cut::Level` splits on the same `Part`.
+struct LevelBase {
+    rot: Vec<I>,
+    vals: Vec<I>,
+    live: Vec<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ways(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, pre_vals: Option<Option<&[I]>>, dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
+    let mut ch = Vec::new();
+    let mut live = Vec::new();
+    let mut g = take_g();
     match at {
-        Some(at) => g.extend_from_slice(at.g),
+        Some(at) => {
+            g.clear();
+            g.extend_from_slice(at.g);
+        }
         None => {
             *read += 4 * tape.work(Pass::Box);
-            ch.resize(tape.len(), ink_core::tape::BOTH);
+            ch = take_ch(tape.len());
             eval_interval(tape, ctx, part.b, Some(&mut ch));
             live = tape.live(&ch);
-            g = eval_interval_grad_live(tape, ctx, part.b, &ch, &live);
+            eval_interval_grad_live_in(tape, ctx, part.b, &ch, &live, &mut g);
         }
     }
-    let (ch, live) = at.map_or((&ch[..], &live[..]), |at| (at.ch, at.live));
+    let (ch_ref, live_ref) = at.map_or((&ch[..], &live[..]), |at| (at.ch, at.live));
     if !part.clamps.is_empty() {
-        *read += tape.work(Pass::Box);
-        let mut vals = Vec::new();
-        // No point is in it.
-        if eval_interval_clamped(tape, ctx, part.b, &part.clamps, &mut vals).is_none() {
-            return vec![2; dirs.len()];
+        match pre_vals {
+            Some(None) => {
+                put_g(g);
+                if at.is_none() {
+                    put_ch(ch);
+                }
+                return vec![2; dirs.len()];
+            }
+            Some(Some(vals)) => {
+                ink_core::sign::within(&mut g, vals, Some(live_ref));
+            }
+            None => {
+                *read += tape.work(Pass::Box);
+                let mut vals = take_vals();
+                // No point is in it.
+                if eval_interval_clamped(tape, ctx, part.b, &part.clamps, &mut vals).is_none() {
+                    put_vals(vals);
+                    put_g(g);
+                    if at.is_none() {
+                        put_ch(ch);
+                    }
+                    return vec![2; dirs.len()];
+                }
+                ink_core::sign::within(&mut g, &vals, Some(live_ref));
+                put_vals(vals);
+            }
         }
-        ink_core::sign::within(&mut g, &vals, Some(live));
     }
-    let sheets = tape.sheets_live(ch, &g, live.to_vec());
-    let mut scratch = SheetScratch::default();
+    let sheets = tape.sheets_live(ch_ref, &g, live_ref.to_vec());
+    let mut scratch = take_scratch();
     let mut w: Vec<i8> = dirs
         .iter()
         .map(|&d| {
@@ -391,11 +515,16 @@ fn ways(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, dirs: &[V3], d
             }
         })
         .collect();
+    put_scratch(scratch);
     let open: Vec<usize> = (0..dirs.len()).filter(|&k| w[k] == 0).collect();
     if depth > 0 && !open.is_empty() {
-        let own = Bounds { ch, live, g: &g };
-        let found = split(tape, ctx, part, Some(&own), &open.iter().map(|&k| dirs[k]).collect::<Vec<_>>(), depth, ls, read);
+        let own = Bounds { ch: ch_ref, live: live_ref, g: &g };
+        let found = split_in(tape, ctx, part, Some(&own), &open.iter().map(|&k| dirs[k]).collect::<Vec<_>>(), depth, ls, false, read);
         open.iter().zip(found).for_each(|(&k, f)| w[k] = f);
+    }
+    put_g(g);
+    if at.is_none() {
+        put_ch(ch);
     }
     w
 }
@@ -410,23 +539,57 @@ enum Cut {
 
 /// A cut square to an axis first; a direction it leaves open, then by a face at an angle:
 /// the first level to cut a part may be no face of it, so each of a few in turn.
+#[cfg(test)]
 pub(super) fn split(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
+    split_in(tape, ctx, part, at, dirs, depth, ls, false, read)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_in(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, dirs: &[V3], depth: usize, ls: &[(u32, f64)], any_only: bool, read: &mut usize) -> Vec<i8> {
     let b = part.b;
     let plane = ls.iter().find_map(|&(i, c)| ink_core::sign::axis(tape, i as usize).filter(|&k| b[k].lo < c && c < b[k].hi).map(|k| (Cut::Axis(k), c)));
-    // Its bounds are the part's, so a level between a value's cuts the part.
-    let levels = at.into_iter().flat_map(|at| {
-        let every = vec![ink_core::tape::BOTH; tape.len()];
-        let cuts = move |i: usize, c: f64| ink_core::sign::axis(tape, i).is_none() && at.live[i] && at.g[i].v.lo < c && c < at.g[i].v.hi && tape.continuous(i, &every);
-        ls.iter().map(|&(i, c)| (i as usize, c)).filter(move |&(i, c)| cuts(i, c)).map(|(i, c)| (Cut::Level(i), c)).take(LEVELS)
-    });
+    let mut cuts: [(Cut, f64); LEVELS + 1] = [(Cut::Axis(0), 0.0); LEVELS + 1];
+    let mut n_cuts = 0usize;
+    if let Some(p) = plane {
+        cuts[n_cuts] = p;
+        n_cuts += 1;
+    }
+    if let Some(at) = at {
+        let every = take_ch(tape.len());
+        let mut added = 0usize;
+        for &(i, c) in ls {
+            let i = i as usize;
+            if ink_core::sign::axis(tape, i).is_none() && at.live[i] && at.g[i].v.lo < c && c < at.g[i].v.hi && tape.continuous(i, &every) {
+                cuts[n_cuts] = (Cut::Level(i), c);
+                n_cuts += 1;
+                added += 1;
+                if added == LEVELS {
+                    break;
+                }
+            }
+        }
+        put_ch(every);
+    }
     let mut out = vec![0; dirs.len()];
-    for cut in plane.into_iter().chain(levels) {
+    let mut level_base: Option<Option<LevelBase>> = None;
+    for &cut in &cuts[..n_cuts] {
         let open: Vec<usize> = (0..dirs.len()).filter(|&q| out[q] == 0).collect();
         if open.is_empty() {
             break;
         }
-        let found = split_at(tape, ctx, part, at, cut, &open.iter().map(|&q| dirs[q]).collect::<Vec<_>>(), depth, ls, read);
-        open.iter().zip(found).for_each(|(&q, f)| out[q] = f);
+        let open_dirs: Vec<V3> = open.iter().map(|&q| dirs[q]).collect();
+        let found = split_at(tape, ctx, part, at, cut, &open_dirs, depth, ls, any_only, &mut level_base, read);
+        let mut any_hit = false;
+        for (&q, f) in open.iter().zip(found) {
+            out[q] = f;
+            any_hit |= f != 0;
+        }
+        if any_only && any_hit {
+            break;
+        }
+    }
+    if let Some(Some(lb)) = level_base {
+        put_vals(lb.vals);
     }
     out
 }
@@ -438,7 +601,19 @@ const LEVELS: usize = 3;
 /// one sign over the box rises (or falls) all along each line along d: the line is
 /// in the part below its level, then in the part above, each over one stretch.
 #[allow(clippy::too_many_arguments)]
-fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): (Cut, f64), dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
+fn split_at(
+    tape: &Tape,
+    ctx: &Ctx,
+    part: &Part,
+    at: Option<&Bounds>,
+    (cut, c): (Cut, f64),
+    dirs: &[V3],
+    depth: usize,
+    ls: &[(u32, f64)],
+    any_only: bool,
+    level_base: &mut Option<Option<LevelBase>>,
+    read: &mut usize,
+) -> Vec<i8> {
     let b = part.b;
     let (mut lower, mut upper) = (part.clone(), part.clone());
     match cut {
@@ -454,12 +629,6 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
     let parts = [lower, upper];
     // The parts of a box cut at a level share its bounds.
     let shared = at.filter(|_| matches!(cut, Cut::Level(_)));
-    // A plane square to an axis is where a coordinate is c, exactly. A face at an angle is where a value is,
-    // as a real number; as computed the value is within `rounding` of that, and two points along d are read
-    // in the order of their real values where those are more than twice it apart: wherever the points are
-    // farther apart than 2 rounding / rate. Which cells a mesh crosses is read at their corners and their faces'
-    // centres, no two nearer than step / sqrt 2. Where 2 rounding / rate is under half a step, a line along d
-    // sampled by them is read under the level, then over it: where the cell is, and how far off, is no part of it.
     let rounding = std::cell::OnceCell::new();
     let rounding = |i: usize, at: &Bounds| *rounding.get_or_init(|| tape.rounding(i, &|j| at.live[j].then(|| at.g[j].v)));
     // Along d, the cut's value rises (above 0), falls, or keeps still (0: a line along d stays in one part). None:
@@ -496,16 +665,77 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
             }
         }
     };
+    let rises: Vec<Option<f64>> = dirs.iter().map(|&d| rise(d)).collect();
+    let mut out = vec![0; dirs.len()];
+    let active_idx: Vec<usize> = rises.iter().enumerate().filter_map(|(q, r)| r.is_some().then_some(q)).collect();
+    if active_idx.is_empty() {
+        return out;
+    }
+    let active_dirs: Vec<V3> = active_idx.iter().map(|&q| dirs[q]).collect();
+    // Lazily evaluate clamped SSA values once per half for `Cut::Level`, sharing
+    // parent `rot_tight`, `base_vals[..cut_i]`, and `live` between `is_air` and `ways`.
+    let level_cut = match cut {
+        Cut::Level(i) => Some(i),
+        Cut::Axis(_) => None,
+    };
+    if level_cut.is_some() && level_base.is_none() {
+        let rot = rotation_tights(tape, ctx, part.b);
+        let mut vals = take_vals();
+        if eval_interval_clamped_ssa(tape, ctx, part.b, &part.clamps, &rot, 0, None, &mut vals).is_some() {
+            let mut live = Vec::new();
+            ink_core::sign::live_from_vals(tape, &vals, &part.clamps, &mut live);
+            *level_base = Some(Some(LevelBase { rot, vals, live }));
+        } else {
+            put_vals(vals);
+            *level_base = Some(None);
+        }
+    }
+    if level_cut.is_some() && level_base.as_ref().is_some_and(Option::is_none) {
+        return vec![2; dirs.len()];
+    }
+    let lb_ref = level_base.as_ref().and_then(Option::as_ref);
+    let mut part_vals: [Option<Option<Vec<I>>>; 2] = [None, None];
+    fn eval_half_vals<'a>(
+        tape: &Tape,
+        ctx: &Ctx,
+        part: &Part,
+        level_cut: Option<usize>,
+        lb_ref: Option<&LevelBase>,
+        slot_opt: &'a mut Option<Option<Vec<I>>>,
+        read: &mut usize,
+    ) -> Option<Option<&'a [I]>> {
+        let cut_i = level_cut?;
+        let lb = lb_ref?;
+        let slot = slot_opt.get_or_insert_with(|| {
+            *read += tape.work(Pass::Box);
+            let mut vals = take_vals();
+            vals.clear();
+            vals.extend_from_slice(&lb.vals);
+            let use_live = lb.live.get(cut_i).copied().unwrap_or(false).then_some(lb.live.as_slice());
+            if eval_interval_clamped_ssa(tape, ctx, part.b, &part.clamps, &lb.rot, cut_i, use_live, &mut vals).is_some() {
+                Some(vals)
+            } else {
+                put_vals(vals);
+                None
+            }
+        });
+        Some(slot.as_deref())
+    }
     let mut halves: [Option<Vec<i8>>; 2] = [None, None];
     let mut airs: [Option<bool>; 2] = [None, None];
     let mut solids: [Option<bool>; 2] = [None, None];
-    let mut half = |h: usize, q: usize, read: &mut usize| -> i8 { halves[h].get_or_insert_with(|| ways(tape, ctx, &parts[h], shared, dirs, depth - 1, ls, read))[q] };
-    let mut out = vec![0; dirs.len()];
-    for (q, d) in dirs.iter().enumerate() {
-        let Some(rise) = rise(*d) else { continue };
+    for (aq, &q) in active_idx.iter().enumerate() {
+        let rise = rises[q].unwrap();
         // d along the plane: each line along d stays in one half, so the halves need only agree.
         if rise == 0.0 {
-            let (wl, wu) = (half(0, q, read), half(1, q, read));
+            let wl = halves[0].get_or_insert_with(|| {
+                let pv = eval_half_vals(tape, ctx, &parts[0], level_cut, lb_ref, &mut part_vals[0], read);
+                ways(tape, ctx, &parts[0], shared, pv, &active_dirs, depth - 1, ls, read)
+            })[aq];
+            let wu = halves[1].get_or_insert_with(|| {
+                let pv = eval_half_vals(tape, ctx, &parts[1], level_cut, lb_ref, &mut part_vals[1], read);
+                ways(tape, ctx, &parts[1], shared, pv, &active_dirs, depth - 1, ls, read)
+            })[aq];
             let agreed = match (wl, wu) {
                 (0, _) | (_, 0) => 0,
                 (2, w) | (w, 2) => w,
@@ -514,24 +744,38 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
             };
             if agreed != 0 {
                 out[q] = agreed;
+                if any_only {
+                    break;
+                }
                 continue;
             }
         }
+        let mut hit = false;
         for (air, other, s) in [(0, 1, -1.0), (1, 0, 1.0)] {
             let is_air = *airs[air].get_or_insert_with(|| {
-                *read += 2 * tape.work(Pass::Box);
                 let p = &parts[air];
                 if p.clamps.is_empty() {
+                    *read += 2 * tape.work(Pass::Box);
                     ink_core::sign::air(tape, ctx, p.b)
+                } else if let Some(pv) = eval_half_vals(tape, ctx, p, level_cut, lb_ref, &mut part_vals[air], read) {
+                    *read += tape.work(Pass::Box);
+                    pv.is_none_or(|v| v[v.len() - 1].none_inside())
                 } else {
-                    eval_interval_clamped(tape, ctx, p.b, &p.clamps, &mut Vec::new()).is_none_or(|r| r.none_inside())
+                    *read += 2 * tape.work(Pass::Box);
+                    let mut vals = take_vals();
+                    let ok = eval_interval_clamped(tape, ctx, p.b, &p.clamps, &mut vals).is_none_or(|r| r.none_inside());
+                    put_vals(vals);
+                    ok
                 }
             });
             if !is_air {
                 continue;
             }
             let toward = rise * s;
-            let mut w = half(other, q, read);
+            let mut w = halves[other].get_or_insert_with(|| {
+                let pv = eval_half_vals(tape, ctx, &parts[other], level_cut, lb_ref, &mut part_vals[other], read);
+                ways(tape, ctx, &parts[other], shared, pv, &active_dirs, depth - 1, ls, read)
+            })[aq];
             if w == 0
                 && *solids[other].get_or_insert_with(|| {
                     let p = &parts[other];
@@ -545,8 +789,8 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
                         _ if c >> a & 1 == 0 => h[a].lo,
                         _ => h[a].hi,
                     };
-                    let pts: Vec<V3> = (0..9).map(|c| std::array::from_fn(|a| at(c, a))).collect();
-                    let mut v = Vec::new();
+                    let pts: [V3; 9] = std::array::from_fn(|c| std::array::from_fn(|a| at(c, a)));
+                    let mut v = Vec::with_capacity(9);
                     *read += 9 * tape.work(Pass::Point);
                     ink_core::eval::eval_points(tape, ctx, &pts, &mut v);
                     !v.iter().any(|&x| x > 0.0) && {
@@ -569,8 +813,17 @@ fn split_at(tape: &Tape, ctx: &Ctx, part: &Part, at: Option<&Bounds>, (cut, c): 
                 }
                 _ => 0,
             };
+            if any_only && out[q] != 0 {
+                hit = true;
+            }
             break;
         }
+        if hit {
+            break;
+        }
+    }
+    for pv in part_vals.into_iter().flatten().flatten() {
+        put_vals(pv);
     }
     out
 }

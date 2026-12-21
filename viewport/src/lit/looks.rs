@@ -110,14 +110,24 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
         let e: [f64; 3] = std::array::from_fn(|k| (hi[k] - lo[k]).max(1e-6) as f64);
         e[0] * e[1] * e[2]
     }
+    fn grow(lo: &mut [f32; 3], hi: &mut [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]) {
+        for d in 0..3 {
+            lo[d] = lo[d].min(b_lo[d]);
+            hi[d] = hi[d].max(b_hi[d]);
+        }
+    }
+    /// Twice the centre of `b` along `axis`.
+    fn centre(b: &TNode, axis: usize) -> f32 {
+        b.lo[axis] + b.hi[axis]
+    }
+    fn order(leaf: &[&TNode], axis: usize, a: usize, b: usize) -> std::cmp::Ordering {
+        centre(leaf[a], axis).total_cmp(&centre(leaf[b], axis)).then(a.cmp(&b))
+    }
     fn go(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: &[&TNode], level: usize) -> (u32, f64) {
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
         for &i in ids.iter() {
-            for k in 0..3 {
-                lo[k] = lo[k].min(leaf[i].lo[k]);
-                hi[k] = hi[k].max(leaf[i].hi[k]);
-            }
+            grow(&mut lo, &mut hi, leaf[i].lo, leaf[i].hi);
         }
         let n = ids.len();
         if n == 1 {
@@ -131,23 +141,15 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
             let mut cut = (f64::MAX, 0usize, n / 2);
             let mut after = [0f64; 32];
             for axis in 0..3 {
-                ids.sort_by(|&a, &b| (leaf[a].lo[axis] + leaf[a].hi[axis]).total_cmp(&(leaf[b].lo[axis] + leaf[b].hi[axis])).then(a.cmp(&b)));
+                ids.sort_by(|&a, &b| order(leaf, axis, a, b));
                 let (mut bl, mut bh) = ([f32::MAX; 3], [f32::MIN; 3]);
                 for k in (1..n).rev() {
-                    let b = leaf[ids[k]];
-                    for d in 0..3 {
-                        bl[d] = bl[d].min(b.lo[d]);
-                        bh[d] = bh[d].max(b.hi[d]);
-                    }
+                    grow(&mut bl, &mut bh, leaf[ids[k]].lo, leaf[ids[k]].hi);
                     after[k] = area(bl, bh) * (n - k) as f64;
                 }
                 let (mut bl, mut bh) = ([f32::MAX; 3], [f32::MIN; 3]);
                 for k in 1..n {
-                    let b = leaf[ids[k - 1]];
-                    for d in 0..3 {
-                        bl[d] = bl[d].min(b.lo[d]);
-                        bh[d] = bh[d].max(b.hi[d]);
-                    }
+                    grow(&mut bl, &mut bh, leaf[ids[k - 1]].lo, leaf[ids[k - 1]].hi);
                     let cost = area(bl, bh) * k as f64 + after[k];
                     if fits(k) && (cost < cut.0 || (cost == cut.0 && off(k) <= off(cut.2))) {
                         cut = (cost, axis, k);
@@ -155,17 +157,13 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
                 }
             }
             let axis = cut.1;
-            ids.sort_by(|&a, &b| (leaf[a].lo[axis] + leaf[a].hi[axis]).total_cmp(&(leaf[b].lo[axis] + leaf[b].hi[axis])).then(a.cmp(&b)));
+            ids.sort_by(|&a, &b| order(leaf, axis, a, b));
             (axis, cut.2)
         } else {
             let (mut c_lo, mut c_hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             for &i in ids.iter() {
-                let b = leaf[i];
-                for a in 0..3 {
-                    let c = b.lo[a] + b.hi[a];
-                    c_lo[a] = c_lo[a].min(c);
-                    c_hi[a] = c_hi[a].max(c);
-                }
+                let c = [0, 1, 2].map(|a| centre(leaf[i], a));
+                grow(&mut c_lo, &mut c_hi, c, c);
             }
             let mut best = (f64::MAX, 0usize, 0usize, 0usize);
             for axis in 0..3 {
@@ -178,22 +176,15 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
                 let mut b_hi = [[f32::MIN; 3]; BINS];
                 let mut b_cnt = [0usize; BINS];
                 for &i in ids.iter() {
-                    let bx = leaf[i];
-                    let bin = (((bx.lo[axis] + bx.hi[axis] - c_lo[axis]) * scale) as usize).min(BINS - 1);
-                    for d in 0..3 {
-                        b_lo[bin][d] = b_lo[bin][d].min(bx.lo[d]);
-                        b_hi[bin][d] = b_hi[bin][d].max(bx.hi[d]);
-                    }
+                    let bin = (((centre(leaf[i], axis) - c_lo[axis]) * scale) as usize).min(BINS - 1);
+                    grow(&mut b_lo[bin], &mut b_hi[bin], leaf[i].lo, leaf[i].hi);
                     b_cnt[bin] += 1;
                 }
                 let mut r_area = [0f64; BINS];
                 let (mut rl, mut rh, mut rc) = ([f32::MAX; 3], [f32::MIN; 3], 0usize);
                 for k in (1..BINS).rev() {
                     if b_cnt[k] > 0 {
-                        for d in 0..3 {
-                            rl[d] = rl[d].min(b_lo[k][d]);
-                            rh[d] = rh[d].max(b_hi[k][d]);
-                        }
+                        grow(&mut rl, &mut rh, b_lo[k], b_hi[k]);
                         rc += b_cnt[k];
                     }
                     r_area[k] = if rc > 0 { area(rl, rh) * rc as f64 } else { 0.0 };
@@ -201,10 +192,7 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
                 let (mut ll, mut lh, mut lc) = ([f32::MAX; 3], [f32::MIN; 3], 0usize);
                 for k in 1..BINS {
                     if b_cnt[k - 1] > 0 {
-                        for d in 0..3 {
-                            ll[d] = ll[d].min(b_lo[k - 1][d]);
-                            lh[d] = lh[d].max(b_hi[k - 1][d]);
-                        }
+                        grow(&mut ll, &mut lh, b_lo[k - 1], b_hi[k - 1]);
                         lc += b_cnt[k - 1];
                     }
                     if fits(lc) {
@@ -220,8 +208,7 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
                 let scale = (BINS as f32) / (c_hi[axis] - c_lo[axis]);
                 let (mut l, mut r) = (0usize, n);
                 while l < r {
-                    let bx = leaf[ids[l]];
-                    let bin = (((bx.lo[axis] + bx.hi[axis] - c_lo[axis]) * scale) as usize).min(BINS - 1);
+                    let bin = (((centre(leaf[ids[l]], axis) - c_lo[axis]) * scale) as usize).min(BINS - 1);
                     if bin < bin_cut {
                         l += 1;
                     } else {
@@ -233,7 +220,7 @@ pub(crate) fn split(nodes: &mut Vec<TNode>, at: usize, ids: &mut [usize], leaf: 
             } else {
                 let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
                 let mid = n / 2;
-                ids.select_nth_unstable_by(mid, |&a, &b| (leaf[a].lo[axis] + leaf[a].hi[axis]).total_cmp(&(leaf[b].lo[axis] + leaf[b].hi[axis])).then(a.cmp(&b)));
+                ids.select_nth_unstable_by(mid, |&a, &b| order(leaf, axis, a, b));
                 (axis, mid)
             }
         };

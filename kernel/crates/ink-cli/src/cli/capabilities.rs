@@ -70,7 +70,7 @@ ink solve load.ink --study press --setup"#,
     ),
     (
         "cnc",
-        r#"Requires the verify plugin, available at https://ink.build.
+        r#"Requires the verify plugin, available at https://inkbuild.com.
 Specify the actual cutter directions. Two opposed setups differ from six-face access.
 ink verify dfm plate.ink --process cnc --setups 2-side --json"#,
     ),
@@ -81,7 +81,7 @@ ink check sheet.ink --brake-profile standard"#,
     ),
     (
         "staged-access",
-        r#"Requires the verify plugin, available at https://ink.build.
+        r#"Requires the verify plugin, available at https://inkbuild.com.
 List the obstructions installed at this step. Pin the handle clock and required direction. Passing clockwise alone does not establish reverse access or a positive safety margin.
 ink verify tool-access access.ink --part bolt --tool hex:3 --installed wall --clock 0 --swing cw --json"#,
     ),
@@ -125,12 +125,18 @@ Size is a string ("25", "35", "40", "06B"). Use at least nine teeth. For equal e
         "elevator" => {
             "WCP-0897 elevator block. Seat tube-seat at z=0 facing -z. WCP-0212 rollers at x=±34.925 mm straddle the moving tube's two-inch depth. WCP-0498 side bearings face inward across the 0.5in stage gap. Mirror one block per side."
         }
+        "wiring" => {
+            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias]) or (ribbon-cable a b obstacles width thickness gap bend color [bias]). Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). STEP export of twisted ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
+        }
+        "print" => {
+            "Native SDF slicing and local print server (ink spec --section Slicer). Check fit with print.fit, slice verified G-code with print.slice, queue with print.submit, and inspect printers with print.discover, print.printers, print.queue and print.status."
+        }
         "export" => {
-            "Keep target, pose and overrides fixed. Run `ink print-check fit.ink --target spacer --param bore=8 --t 1` then `ink mesh fit.ink --target spacer --param bore=8 --t 1 --out spacer.3mf`. Inspect warnings, objects and dimensions. See ink help mesh (STL, 3MF or GLB) and ink help slice (DXF). For machining, check available operations for step.export and drawing."
+            "Keep target, pose and overrides fixed. Run `ink print-check fit.ink --target spacer --param bore=8 --t 1` then `ink mesh fit.ink --target spacer --param bore=8 --t 1 --out spacer.3mf`. Inspect warnings, objects and dimensions. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted ribbons or non-elementary surfaces) and drawing."
         }
         "operations" => {
             return Some(
-                json!({"topics":(["syntax","chain","elevator","viewer","verification","export"].into_iter().chain(TASKS.iter().map(|t| t.0)).collect::<Vec<_>>()),"operations":registry::all().iter().map(|o|&o.id).collect::<Vec<_>>()}).to_string(),
+                json!({"topics":(["syntax","wiring","print","chain","elevator","viewer","verification","export"].into_iter().chain(TASKS.iter().map(|t| t.0)).collect::<Vec<_>>()),"operations":registry::all().iter().map(|o|&o.id).collect::<Vec<_>>()}).to_string(),
             );
         }
         _ => return registry::find(name.strip_prefix("operation.")?).map(|op| op.describe().to_string()),

@@ -1,5 +1,6 @@
 use super::pack::append_tree;
-use super::{Anchor, Body, Built, COMPILED, Dump, Fast, KIND_FOLD, KIND_PLANE, KIND_QUADRIC, KIND_ROOT, NODE, Quad, REFUSED};
+use super::{Anchor, Body, Built, COMPILED, Cell, Dump, KIND_FOLD, KIND_PLANE, KIND_QUADRIC, KIND_ROOT, NODE, Quad, REFUSED};
+use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -35,6 +36,26 @@ fn locate(mut l: f32, mut h: f32, lo: f32, hi: f32) -> Option<(u32, u32)> {
     Some((lv, idx))
 }
 
+/// Each slot (x | y << 2 | z << 4) of the 4x4x4 node from `min`, slots `1 << sh` wide, that `b` covers.
+#[inline(always)]
+fn each_slot(b: &Brick, min: [u32; 3], sh: u32, mut f: impl FnMut(usize)) {
+    let span = 4u32 << sh;
+    let range = |k: usize| ((b.pos[k].max(min[k]) - min[k]) >> sh, ((b.pos[k] + (1u32 << b.lg[k])).min(min[k] + span) - 1 - min[k]) >> sh);
+    let ((x0, x1), (y0, y1), (z0, z1)) = (range(0), range(1), range(2));
+    if x0 == x1 && y0 == y1 && z0 == z1 {
+        f((x0 | y0 << 2 | z0 << 4) as usize);
+        return;
+    }
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            let yz = y << 2 | z << 4;
+            for x in x0..=x1 {
+                f((x | yz) as usize);
+            }
+        }
+    }
+}
+
 struct Making<'a> {
     d: &'a Dump,
     bricks: &'a [Brick],
@@ -62,41 +83,44 @@ impl Making<'_> {
         (pos[0] >> sh) as u64 | ((pos[1] >> sh) as u64) << 20 | ((pos[2] >> sh) as u64) << 40
     }
 
-    fn slots(&self, level: u32, min: [u32; 3], items: &[u32]) -> ([u32; 65], Vec<u32>) {
-        let s = 1u32 << (2 * level);
-        let range = |id: u32| -> [(u32, u32); 3] {
-            let b = &self.bricks[id as usize];
-            std::array::from_fn(|k| {
-                let a = b.pos[k].max(min[k]);
-                let z = (b.pos[k] + (1 << b.lg[k])).min(min[k] + 4 * s);
-                ((a - min[k]) / s, (z - 1 - min[k]) / s)
-            })
-        };
-        let each = |r: [(u32, u32); 3], f: &mut dyn FnMut(usize)| {
-            for z in r[2].0..=r[2].1 {
-                for y in r[1].0..=r[1].1 {
-                    for x in r[0].0..=r[0].1 {
-                        f((x | y << 2 | z << 4) as usize);
-                    }
-                }
-            }
-        };
+    /// The bricks of `items` in each slot of the node at `level` from `min`, appended to `scratch`:
+    /// slot `i`'s at `scratch[base + at[i]..base + at[i + 1]]`.
+    fn slots_into(&self, level: u32, min: [u32; 3], items: &[u32], scratch: &mut Vec<u32>) -> ([u32; 65], usize) {
+        let at = self.count_slots(level, min, items);
+        let base = scratch.len();
+        scratch.resize(base + at[64] as usize, 0);
+        self.fill_slots(level, min, items, at, &mut scratch[base..]);
+        (at, base)
+    }
+
+    /// `slots_into` of the bricks `scratch[lo..hi]`.
+    fn slots_into_range(&self, level: u32, min: [u32; 3], lo: usize, hi: usize, scratch: &mut Vec<u32>) -> ([u32; 65], usize) {
+        let at = self.count_slots(level, min, &scratch[lo..hi]);
+        let base = scratch.len();
+        scratch.resize(base + at[64] as usize, 0);
+        let (src, dst) = scratch.split_at_mut(base);
+        self.fill_slots(level, min, &src[lo..hi], at, dst);
+        (at, base)
+    }
+
+    fn count_slots(&self, level: u32, min: [u32; 3], items: &[u32]) -> [u32; 65] {
         let mut at = [0u32; 65];
         for &id in items {
-            each(range(id), &mut |i| at[i + 1] += 1);
+            each_slot(&self.bricks[id as usize], min, 2 * level, |i| at[i + 1] += 1);
         }
         for i in 0..64 {
             at[i + 1] += at[i];
         }
-        let mut list = vec![0u32; at[64] as usize];
-        let mut next = at;
+        at
+    }
+
+    fn fill_slots(&self, level: u32, min: [u32; 3], items: &[u32], mut next: [u32; 65], list: &mut [u32]) {
         for &id in items {
-            each(range(id), &mut |i| {
+            each_slot(&self.bricks[id as usize], min, 2 * level, |i| {
                 list[next[i] as usize] = id;
                 next[i] += 1;
             });
         }
-        (at, list)
     }
 
     fn is_leaf(&self, level: u32, ids: &[u32]) -> bool {
@@ -105,12 +129,14 @@ impl Making<'_> {
     }
 
     fn node(&self, level: u32, min: [u32; 3], items: &[u32]) -> Lay {
-        let mut lay = Lay::default();
+        let mut lay = Lay::for_making(self, items.len());
         if level < self.la || items.len() < self.shared {
-            lay.node(self, level, min, items);
+            let mut scratch = Vec::with_capacity(items.len() * 2);
+            lay.node(self, level, min, items, &mut scratch);
             return lay;
         }
-        let (at, list) = self.slots(level, min, items);
+        let mut list = Vec::with_capacity(items.len());
+        let (at, _) = self.slots_into(level, min, items, &mut list);
         let s = 1u32 << (2 * level);
         let held: Vec<usize> = (0..64).filter(|&i| at[i] < at[i + 1]).collect();
         let kids: Vec<(Lay, Option<u32>)> = held
@@ -118,7 +144,7 @@ impl Making<'_> {
             .map(|&i| {
                 let ids = &list[at[i] as usize..at[i + 1] as usize];
                 if self.is_leaf(level, ids) {
-                    let mut lay = Lay::default();
+                    let mut lay = Lay::for_making(self, 1);
                     let w = lay.leaf(self, &self.bricks[ids[0] as usize]);
                     return (lay, Some(w));
                 }
@@ -144,15 +170,31 @@ struct Lay {
     aidx: Vec<u32>,
     surf: Vec<f64>,
     curved: bool,
-    prog_at: HashMap<(u32, u64), u32, Fast>,
-    atom_at: HashMap<(u32, u64), u32, Fast>,
-    changing_at: HashMap<(u32, u32, u32), u32, Fast>,
+    /// When `la == 255` (single body-wide anchor, `key == 0`), index directly by `program`/`atom`
+    /// ID in O(1) instead of hashing `(id, 0)` on every leaf.
+    prog_flat: Vec<u32>,
+    atom_flat: Vec<u32>,
+    prog_at: HashMap<(u32, u64), u32, MixHash>,
+    atom_at: HashMap<(u32, u64), u32, MixHash>,
+    changing_at: HashMap<(u32, u32, u32), u32, MixHash>,
 }
 
 impl Lay {
-    fn node(&mut self, m: &Making, level: u32, min: [u32; 3], items: &[u32]) -> u32 {
+    fn for_making(m: &Making, items: usize) -> Self {
+        let mut lay = Self { tree: Vec::with_capacity(items.saturating_mul(2).min(1 << 20)), ..Self::default() };
+        if m.la == 255 && items > 1 {
+            lay.prog_flat = vec![u32::MAX; m.d.programs.len()];
+            lay.atom_flat = vec![u32::MAX; m.d.atoms.len()];
+        }
+        lay
+    }
+    fn node(&mut self, m: &Making, level: u32, min: [u32; 3], items: &[u32], scratch: &mut Vec<u32>) -> u32 {
+        let (at, base) = m.slots_into(level, min, items, scratch);
+        self.node_from_slots(m, level, min, at, base, scratch)
+    }
+
+    fn node_from_slots(&mut self, m: &Making, level: u32, min: [u32; 3], at: [u32; 65], base: usize, scratch: &mut Vec<u32>) -> u32 {
         let s = 1u32 << (2 * level);
-        let (at, list) = m.slots(level, min, items);
         let mut mask = 0u64;
         for i in 0..64 {
             if at[i] < at[i + 1] {
@@ -164,21 +206,25 @@ impl Lay {
         self.tree.push((mask >> 32) as u32);
         self.tree.resize(here + 2 + mask.count_ones() as usize, 0);
         let mut rank = 0;
-        for i in 0..64 {
-            let ids = &list[at[i] as usize..at[i + 1] as usize];
-            if ids.is_empty() {
-                continue;
-            }
-            let word = if m.is_leaf(level, ids) {
-                self.leaf(m, &m.bricks[ids[0] as usize])
+        let mut rem = mask;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let lo = base + at[i] as usize;
+            let hi = base + at[i + 1] as usize;
+            let word = if m.is_leaf(level, &scratch[lo..hi]) {
+                self.leaf(m, &m.bricks[scratch[lo] as usize])
             } else {
                 assert!(level > 0, "boxes overlap");
-                let i = i as u32;
-                NODE | self.node(m, level - 1, [min[0] + (i & 3) * s, min[1] + (i >> 2 & 3) * s, min[2] + (i >> 4) * s], ids)
+                let iu = i as u32;
+                let sub_min = [min[0] + (iu & 3) * s, min[1] + (iu >> 2 & 3) * s, min[2] + (iu >> 4) * s];
+                let (c_at, c_base) = m.slots_into_range(level - 1, sub_min, lo, hi, scratch);
+                NODE | self.node_from_slots(m, level - 1, sub_min, c_at, c_base, scratch)
             };
             self.tree[here + 2 + rank] = word;
             rank += 1;
         }
+        scratch.truncate(base);
         here as u32
     }
 
@@ -194,8 +240,14 @@ impl Lay {
             assert!(copy < 1 << 28);
             return copy | b.lg[0] << 28;
         }
-        let key = m.key_of(b.pos);
-        if let Some(&copy) = self.prog_at.get(&(b.program, key)) {
+        let use_flat = !self.prog_flat.is_empty();
+        let key = if use_flat { 0 } else { m.key_of(b.pos) };
+        if use_flat {
+            let copy = self.prog_flat[b.program as usize];
+            if copy != u32::MAX {
+                return copy | b.lg[0] << 28;
+            }
+        } else if let Some(&copy) = self.prog_at.get(&(b.program, key)) {
             return copy | b.lg[0] << 28;
         }
         let g = &d.programs[b.program as usize];
@@ -203,62 +255,83 @@ impl Lay {
         let (lo, unit) = (m.lo, m.unit);
         let at: [f64; 3] = std::array::from_fn(|k| lo[k] + unit[k] * a[k] as f64);
         let h_ext = if m.la == 255 { (2.0 * m.whole.iter().copied().fold(1.0f32, f32::max) as f64).max(1.0) } else { (1u64 << (2 * m.la)) as f64 };
-        let mut refs = Vec::with_capacity(g.qcount as usize);
-        for j in 0..g.qcount {
-            let id = d.atom_idx[(g.qoffset + j) as usize];
-            let (surf, curved) = (&mut self.surf, &mut self.curved);
-            let r = *self.atom_at.entry((id, key)).or_insert_with(|| {
-                let atom = &d.atoms[id as usize];
-                let mut p = if atom.p >= 0 { moved(&d.quads[atom.p as usize], at, unit) } else { [0.0; 10] };
-                clean_quad_f64(&mut p, h_ext);
-                let off = surf.len() as u32;
-                assert!(off < 1 << 30);
-                if atom.q >= 0 && atom.k != 0.0 {
-                    let q = moved(&d.quads[atom.q as usize], at, unit);
-                    if let Some(l) = plane_squared(&q) {
-                        surf.push(atom.k);
-                        surf.extend_from_slice(&p);
-                        surf.extend_from_slice(&l);
-                        return KIND_FOLD << 30 | off;
-                    }
-                    if p[4..].iter().any(|&v| v != 0.0) {
-                        *curved = true;
-                    }
-                    let mut r = rule(&p, &q, atom.k);
-                    clean_quad_f64(&mut r, h_ext);
-                    // When p is a nonzero constant (p1=p2=p3=0), p + k*sqrt(q) < 0 has the exact
-                    // same sign, roots, and normal as plain quadric Q (k>0, p0<0) or -Q (k<0, p0>0).
-                    if p[1] == 0.0 && p[2] == 0.0 && p[3] == 0.0 {
-                        if atom.k > 0.0 && p[0] < 0.0 {
-                            return emit_quad_or_plane(surf, off, r);
-                        }
-                        if atom.k < 0.0 && p[0] > 0.0 {
-                            return emit_quad_or_plane(surf, off, r.map(|v| -v));
-                        }
-                    }
-                    surf.push(atom.k);
-                    surf.extend_from_slice(&p[..4]);
-                    surf.extend_from_slice(&r);
-                    KIND_ROOT << 30 | off
-                } else {
-                    emit_quad_or_plane(surf, off, p)
-                }
-            });
-            refs.push(r);
-        }
         assert!(g.qcount <= 32);
+        let qcount = g.qcount as usize;
+        let mut refs = [0u32; 32];
+        let qoff = g.qoffset as usize;
+        for (dst, &id) in refs[..qcount].iter_mut().zip(&d.atom_idx[qoff..qoff + qcount]) {
+            let cached = if use_flat {
+                let r = self.atom_flat[id as usize];
+                (r != u32::MAX).then_some(r)
+            } else {
+                self.atom_at.get(&(id, key)).copied()
+            };
+            let r = match cached {
+                Some(r) => r,
+                None => {
+                    let (surf, curved) = (&mut self.surf, &mut self.curved);
+                    let atom = &d.atoms[id as usize];
+                    let mut p = if atom.p >= 0 { moved(&d.quads[atom.p as usize], at, unit) } else { [0.0; 10] };
+                    clean_quad_f64(&mut p, h_ext);
+                    let off = surf.len() as u32;
+                    assert!(off < 1 << 30);
+                    let r = if atom.q >= 0 && atom.k != 0.0 {
+                        let q = moved(&d.quads[atom.q as usize], at, unit);
+                        if let Some(l) = plane_squared(&q) {
+                            surf.push(atom.k);
+                            surf.extend_from_slice(&p);
+                            surf.extend_from_slice(&l);
+                            KIND_FOLD << 30 | off
+                        } else {
+                            if !is_plane(&p) {
+                                *curved = true;
+                            }
+                            let mut r = rule(&p, &q, atom.k);
+                            clean_quad_f64(&mut r, h_ext);
+                            // When p is a nonzero constant (p1=p2=p3=0), p + k*sqrt(q) < 0 has the exact
+                            // same sign, roots, and normal as plain quadric Q (k>0, p0<0) or -Q (k<0, p0>0).
+                            let constant = p[1] == 0.0 && p[2] == 0.0 && p[3] == 0.0;
+                            if constant && atom.k > 0.0 && p[0] < 0.0 {
+                                emit_quad_or_plane(surf, off, r)
+                            } else if constant && atom.k < 0.0 && p[0] > 0.0 {
+                                emit_quad_or_plane(surf, off, r.map(|v| -v))
+                            } else {
+                                surf.push(atom.k);
+                                surf.extend_from_slice(&p[..4]);
+                                surf.extend_from_slice(&r);
+                                KIND_ROOT << 30 | off
+                            }
+                        }
+                    } else {
+                        emit_quad_or_plane(surf, off, p)
+                    };
+                    if use_flat {
+                        self.atom_flat[id as usize] = r;
+                    } else {
+                        self.atom_at.insert((id, key), r);
+                    }
+                    r
+                }
+            };
+            *dst = r;
+        }
+        let refs = &refs[..qcount];
         let ops = &d.ops[g.offset as usize..];
         let table = g.qcount <= 5 && ops[0] == 255;
         let w1 = if table { u32::from_le_bytes(std::array::from_fn(|i| *ops.get(1 + i).unwrap_or(&0))) } else { g.offset as u32 };
         let (w2, w3) = if refs.len() <= 2 {
             (refs.first().copied().unwrap_or(0), refs.get(1).copied().unwrap_or(0))
         } else {
-            self.aidx.extend_from_slice(&refs);
+            self.aidx.extend_from_slice(refs);
             ((self.aidx.len() - refs.len()) as u32, 0)
         };
         self.progs.push([g.qcount as u32 | (table as u32) << 8, w1, w2, w3]);
         let copy = self.progs.len() as u32 - 1;
-        self.prog_at.insert((b.program, key), copy);
+        if use_flat {
+            self.prog_flat[b.program as usize] = copy;
+        } else {
+            self.prog_at.insert((b.program, key), copy);
+        }
         assert!(copy < 1 << 28);
         copy | b.lg[0] << 28
     }
@@ -329,8 +402,12 @@ fn clean_quad_f64(c: &mut [f64; 10], h: f64) {
     }
 }
 
+fn is_plane(c: &[f64; 10]) -> bool {
+    c[4..].iter().all(|&v| v == 0.0)
+}
+
 fn emit_quad_or_plane(surf: &mut Vec<f64>, off: u32, c: [f64; 10]) -> u32 {
-    if c[4..].iter().all(|&v| v == 0.0) {
+    if is_plane(&c) {
         surf.extend_from_slice(&c[..4]);
         KIND_PLANE << 30 | off
     } else {
@@ -399,31 +476,153 @@ fn plane_squared(q: &[f64; 10]) -> Option<[f64; 4]> {
     (0..10).all(|i| (q[i] - again[i]).abs() <= 1e-12 * scale).then_some(l)
 }
 
+impl Dump {
+    /// Whether this is a fitted body's store as `fit::Store::finish` makes one, which
+    /// `build_body` builds without reading past a table, panicking or failing: one body, every
+    /// number finite, each program's atoms and ops blob in range and whole, and each box drawn
+    /// one of its body's halvings, cut evenly, within the tree's seven levels, overlapping no
+    /// other. A store read from a project's cache or a pack is anyone's.
+    pub(crate) fn sound(&self) -> bool {
+        let [body] = self.bodies[..] else { return false };
+        let finite = |v: &[f32; 3]| v.iter().all(|x| x.is_finite());
+        if body.start != 0 || body.count as usize != self.cells.len() || !self.instances.is_empty() || !finite(&body.lo) || !finite(&body.hi) {
+            return false;
+        }
+        let quad = |i: i32| i == -1 || usize::try_from(i).is_ok_and(|i| i < self.quads.len());
+        // The fitter only emits p + k sqrt(q) with affine p (fit::tree::form).
+        // Enforce that before anchoring, where the sign rule needs a plane.
+        let sound_atom = |a: &super::Atom| {
+            if !quad(a.p) || !quad(a.q) || !a.k.is_finite() {
+                return false;
+            }
+            a.q < 0 || a.k == 0.0 || a.p < 0 || is_plane(&self.quads[a.p as usize].c)
+        };
+        if !self.quads.iter().all(|q| q.c.iter().all(|v| v.is_finite()))
+            || !self.atoms.iter().all(sound_atom)
+            || self.atom_idx.iter().any(|&a| a as usize >= self.atoms.len())
+            || !self.programs.iter().all(|g| g.closed != 3 || self.tree_sound(g))
+            || self.compiled.keys().any(|&k| k as usize >= self.programs.len())
+        {
+            return false;
+        }
+        let mut placed = Vec::new();
+        for c in &self.cells {
+            let Some(g) = self.programs.get(c.program as usize) else { return false };
+            if !finite(&c.lo)
+                || !finite(&c.hi)
+                || c.lipschitz.is_nan()
+                || c.lipschitz < 0.0
+                || (0..3).any(|k| !(body.lo[k] <= c.lo[k] && c.lo[k] < c.hi[k] && c.hi[k] <= body.hi[k]))
+            {
+                return false;
+            }
+            if g.closed == 3 || self.compiled.contains_key(&c.program) {
+                let [Some(x), Some(y), Some(z)] = [0, 1, 2].map(|k| locate(body.lo[k], body.hi[k], c.lo[k], c.hi[k])) else { return false };
+                placed.push([x, y, z]);
+            }
+        }
+        // As `build_body_inner` places them: each box `j` levels below the least level on every
+        // axis (else cut unevenly), at most 14 halvings in all (its tree's 7 levels of 4x4x4).
+        let least: [u32; 3] = std::array::from_fn(|k| placed.iter().map(|p| p[k].0).min().unwrap_or(0));
+        let mut most = 0;
+        for p in &placed {
+            let j = p[0].0 - least[0];
+            if (1..3).any(|k| p[k].0 - least[k] != j) {
+                return false;
+            }
+            most = most.max(j);
+        }
+        if least.iter().max().unwrap() + most > 14 {
+            return false;
+        }
+        // Each box as a run of an octree order over the finest cells: its block at the least
+        // levels, then the 3-bit digits below it. Runs of an octree's cells nest or part, so
+        // none overlaps another if, in order, each starts past the one before it.
+        let mut runs: Vec<(u128, u128)> = placed
+            .iter()
+            .map(|p| {
+                let j = p[0].0 - least[0];
+                let block = p.iter().fold(0u128, |b, &(_, i)| b << 14 | u128::from(i >> j));
+                let digits = (0..j).rev().fold(0u128, |m, t| p.iter().fold(m, |m, &(_, i)| m << 1 | u128::from(i >> t & 1)));
+                let below = 3 * (14 - j);
+                (block << 42 | digits << below, 1 << below)
+            })
+            .collect();
+        if !runs.is_sorted() {
+            runs.sort_unstable();
+        }
+        runs.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
+    }
+
+    /// A fitted tree's program: its atoms in range and its ops blob (`pack::ops_blob`) exactly
+    /// its bytes, a truth table over its atoms or steps each reading an atom or a step before it.
+    fn tree_sound(&self, g: &super::Program) -> bool {
+        let (Ok(at), Ok(len), Ok(qat), Ok(q)) = (usize::try_from(g.offset), usize::try_from(g.count), usize::try_from(g.qoffset), usize::try_from(g.qcount)) else { return false };
+        if q > 32 || qat + q > self.atom_idx.len() {
+            return false;
+        }
+        match at.checked_add(len).and_then(|end| self.ops.get(at..end)) {
+            Some([255, table @ ..]) => table.len() as u64 == (1u64 << q).div_ceil(8),
+            Some([254, n, steps @ ..]) => {
+                steps.len() == 3 * *n as usize
+                    && steps.chunks(3).enumerate().all(|(k, s)| match s[0] {
+                        2 => (s[1] as usize) < q,
+                        3 | 4 => (s[1] as usize) < k && (s[2] as usize) < k,
+                        5 => (s[1] as usize) < k,
+                        _ => false,
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn build_body(d: &Dump, body: &Body, anchor: Anchor) -> Result<Built, String> {
-    build_body_shared(d, body, anchor, SHARED, true)
+    build_body_inner(d, body, anchor, SHARED, true, true)
 }
 
 pub(super) fn build_body_aligned(d: &Dump, body: &Body, anchor: Anchor, align_parity: bool) -> Result<Built, String> {
-    build_body_shared(d, body, anchor, SHARED, align_parity)
+    build_body_inner(d, body, anchor, SHARED, align_parity, false)
 }
 
+#[cfg(test)]
 pub(super) fn build_body_shared(d: &Dump, body: &Body, anchor: Anchor, shared: usize, align_parity: bool) -> Result<Built, String> {
+    build_body_inner(d, body, anchor, shared, align_parity, true)
+}
+
+fn build_body_inner<'a>(d: &'a Dump, body: &Body, anchor: Anchor, shared: usize, align_parity: bool, keep_surf: bool) -> Result<Built, String> {
     let cells = &d.cells[body.start as usize..(body.start + body.count) as usize];
+    // Each box drawn (fitted, or refused and compiled) as its level and index on each axis, with
+    // the least and most levels among them; in chunks on all threads where there are many.
+    let place = |chunk: &'a [Cell]| -> Result<(Vec<_>, [u32; 3], [u32; 3]), String> {
+        let mut local = Vec::with_capacity(chunk.len());
+        let mut c_min = [u32::MAX; 3];
+        let mut c_max = [0u32; 3];
+        for c in chunk {
+            if d.programs[c.program as usize].closed != 3 && !d.compiled.contains_key(&c.program) {
+                continue;
+            }
+            let mut lv = [0; 3];
+            let mut idx = [0; 3];
+            for k in 0..3 {
+                (lv[k], idx[k]) = locate(body.lo[k], body.hi[k], c.lo[k], c.hi[k]).ok_or("a box is not one of its body's halvings")?;
+                c_min[k] = c_min[k].min(lv[k]);
+                c_max[k] = c_max[k].max(lv[k]);
+            }
+            local.push((lv, idx, c));
+        }
+        Ok((local, c_min, c_max))
+    };
+    let chunks: Vec<_> = if cells.len() >= 8192 { cells.par_chunks(4096).map(place).collect::<Result<_, String>>()? } else { vec![place(cells)?] };
     let mut placed = Vec::with_capacity(cells.len());
     let mut cell_lv = [u32::MAX; 3];
     let mut max_lv = [0u32; 3];
-    for c in cells {
-        if d.programs[c.program as usize].closed != 3 && !d.compiled.contains_key(&c.program) {
-            continue;
-        }
-        let mut lv = [0; 3];
-        let mut idx = [0; 3];
+    for (local, c_min, c_max) in chunks {
         for k in 0..3 {
-            (lv[k], idx[k]) = locate(body.lo[k], body.hi[k], c.lo[k], c.hi[k]).ok_or("a box is not one of its body's halvings")?;
-            cell_lv[k] = cell_lv[k].min(lv[k]);
-            max_lv[k] = max_lv[k].max(lv[k]);
+            cell_lv[k] = cell_lv[k].min(c_min[k]);
+            max_lv[k] = max_lv[k].max(c_max[k]);
         }
-        placed.push((lv, idx, c));
+        placed.extend(local);
     }
     if placed.is_empty() {
         cell_lv = [0; 3];
@@ -503,8 +702,7 @@ pub(super) fn build_body_shared(d: &Dump, body: &Body, anchor: Anchor, shared: u
     let ids: Vec<u32> = (0..bricks.len() as u32).collect();
     let made = Making { d, bricks: &bricks, lo, unit, la, whole, shared }.node(depth - 1, [0; 3], &ids);
     let Lay { tree, progs, aidx, surf: surf_f64, curved, .. } = made;
-    let surf: Vec<f32> = surf_f64.iter().map(|&v| v as f32).collect();
-    let root = 0;
+    let surf: Vec<f32> = if keep_surf { surf_f64.iter().map(|&v| v as f32).collect() } else { Vec::new() };
     if curved {
         return Err("a surface p + k sqrt(q) whose p is not a plane: the rule for its sign does not hold".into());
     }
@@ -513,5 +711,5 @@ pub(super) fn build_body_shared(d: &Dump, body: &Body, anchor: Anchor, shared: u
     let pad = f32::from_bits(big.to_bits() + 1) - big;
     let marched = bricks.iter().filter(|b| b.refused).count();
     let refused = cells.len() - placed.len();
-    Ok(Built { tree, progs, aidx, surf, surf_f64, root, depth, la, anchor: whole, n, unit, lo, pad, boxes: bricks.len(), marched, refused })
+    Ok(Built { tree, progs, aidx, surf, surf_f64, root: 0, depth, la, anchor: whole, n, unit, lo, pad, boxes: bricks.len(), marched, refused })
 }

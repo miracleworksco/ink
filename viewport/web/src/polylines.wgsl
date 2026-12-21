@@ -64,6 +64,10 @@ fn vs(
 
   var o: Out;
   o.pos = vec4f(dot(v, view.right.xyz) / view.right.w, dot(v, view.up.xyz) / view.up.w, view.win.w, dot(v, view.fwd.xyz));
+  if view.win.z > 0.0 {
+    // Reversed depth with a constant homogeneous divisor.
+    o.pos = vec4f(o.pos.xy, view.win.z * view.win.z / (max(0.0, o.pos.w) + view.win.z), view.win.z);
+  }
   o.rel = v;
   o.n = normalize(side * m.x + across * m.y);
   o.color = mix(c0.xyz, c1.xyz, t_end);
@@ -101,7 +105,7 @@ fn fs(o: Out) -> @location(0) vec4f {
   let v_t = select(1e30, bitcast<f32>(veil[8u * i + 3u]), v_valid);
   var behind = false;
   if g_valid {
-    behind = length(o.rel) > g_t * SLACK;
+    behind = select(length(o.rel), dot(o.rel, view.fwd.xyz), view.win.z > 0.0) > g_t * SLACK;
   }
   if has_slice {
     if v_exit {
@@ -111,7 +115,7 @@ fn fs(o: Out) -> @location(0) vec4f {
       if behind {
         discard;
       }
-      let d_ray = normalize(o.rel);
+      let d_ray = select(normalize(o.rel), view.fwd.xyz, view.win.z > 0.0);
       let dn_s = dot(d_ray, lit.slice.xyz);
       if lit.slice.w < 0.0 && dn_s > 1e-5 {
         let t_slice_ray = -lit.slice.w / dn_s;
@@ -131,12 +135,12 @@ fn fs(o: Out) -> @location(0) vec4f {
           }
         }
       }
-    } else if !v_valid || length(o.rel) > v_t * SLACK {
+    } else if !v_valid || select(length(o.rel), dot(o.rel, view.fwd.xyz), view.win.z > 0.0) > v_t * SLACK {
       discard;
     }
   }
 
-  let d = normalize(o.rel);
+  let d = select(normalize(o.rel), view.fwd.xyz, view.win.z > 0.0);
   let n = select(n_raw, -n_raw, dot(n_raw, d) > 0.0);
   let l = normalize(-d + 0.35 * view.up.xyz - 0.25 * view.right.xyz);
   let diffuse = max(dot(n, l), 0.0);

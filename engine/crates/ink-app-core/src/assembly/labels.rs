@@ -1,6 +1,6 @@
 //! Reading subsystems, part names and ids from the kernel's instance paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{Assembly, Part, SubsystemInfo, Undrawn, WHOLE, title_case};
@@ -47,8 +47,7 @@ impl Assembly {
             self.subsystems.clear();
             for part in &self.parts {
                 if !self.subsystems.iter().any(|s| s.id == part.subsystem) {
-                    let title = if part.subsystem == WHOLE { if nested { "Other parts".into() } else { self.name.clone() } } else { title_case(&part.subsystem) };
-                    self.subsystems.push(SubsystemInfo { id: part.subsystem.clone(), name: title });
+                    self.subsystems.push(SubsystemInfo { id: part.subsystem.clone(), name: subsystem_title(&part.subsystem, nested, &self.name) });
                 }
             }
         }
@@ -81,11 +80,23 @@ impl Assembly {
                     }
                 }
             }
-            if let Some(i) = self.subsystems.iter().position(|s| s.id == WHOLE) {
-                let top = self.subsystems.remove(i);
-                self.subsystems.push(top);
-            }
+            whole_last(&mut self.subsystems);
         }
+    }
+}
+
+fn subsystem_title(id: &str, nested: bool, model: &str) -> String {
+    match id {
+        WHOLE if nested => "Other parts".into(),
+        WHOLE => model.to_owned(),
+        _ => title_case(id),
+    }
+}
+
+fn whole_last(subsystems: &mut Vec<SubsystemInfo>) {
+    if let Some(i) = subsystems.iter().position(|s| s.id == WHOLE) {
+        let top = subsystems.remove(i);
+        subsystems.push(top);
     }
 }
 
@@ -110,25 +121,25 @@ pub fn from_labels(file: &Path, labels: &[String], time_span: Option<(f64, f64)>
     }
     let nested = words.iter().any(|w| w.len() > 1);
     let mut subsystems: Vec<SubsystemInfo> = Vec::new();
-    let mut parts: Vec<Part> = Vec::new();
-    let mut ids: HashSet<String> = HashSet::new();
+    let mut seen_subs: HashSet<String> = HashSet::new();
+    let mut parts: Vec<Part> = Vec::with_capacity(labels.len());
+    let mut part_index: HashMap<String, usize> = HashMap::with_capacity(labels.len());
     for (k, w) in words.iter().enumerate() {
         let (sub, rest) = match (nested, w.len()) {
             (true, n) if n > 1 => (w[0].to_string(), w[1..].join(".")),
             _ => (WHOLE.to_string(), w.join(".")),
         };
-        if !subsystems.iter().any(|s| s.id == sub) {
-            let title = if sub == WHOLE { if nested { "Other parts".into() } else { name.clone() } } else { title_case(&sub) };
-            subsystems.push(SubsystemInfo { id: sub.clone(), name: title });
+        if seen_subs.insert(sub.clone()) {
+            subsystems.push(SubsystemInfo { id: sub.clone(), name: subsystem_title(&sub, nested, &name) });
         }
         let label = if labels[k].is_empty() { format!("part {k}") } else { labels[k].clone() };
         let mut id = label.clone();
         let mut n = 2;
-        while ids.contains(&id) {
+        while part_index.contains_key(&id) {
             id = format!("{label}#{n}");
             n += 1;
         }
-        ids.insert(id.clone());
+        part_index.insert(id.clone(), k);
         let rest = if rest.is_empty() { label.clone() } else { rest };
         parts.push(Part {
             id,
@@ -148,10 +159,10 @@ pub fn from_labels(file: &Path, labels: &[String], time_span: Option<(f64, f64)>
             product: None,
         });
     }
-    if let Some(i) = subsystems.iter().position(|s| s.id == WHOLE).filter(|_| nested) {
-        let top = subsystems.remove(i);
-        subsystems.push(top);
+    if nested {
+        whole_last(&mut subsystems);
     }
+    let product_indexed_len = parts.len();
     Assembly {
         name,
         file: file.to_path_buf(),
@@ -163,6 +174,9 @@ pub fn from_labels(file: &Path, labels: &[String], time_span: Option<(f64, f64)>
         what: String::new(),
         undrawn: Vec::new(),
         studies: Vec::new(),
+        part_index,
+        product_index: HashMap::new(),
+        product_indexed_len,
     }
 }
 

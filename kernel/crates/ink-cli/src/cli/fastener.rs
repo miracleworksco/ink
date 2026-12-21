@@ -1,8 +1,9 @@
-//! `ink interfere`'s automatic contact for catalog fasteners: a pair that overlaps, has no `(contact ...)`, and has
-//! a catalog screw, nut or flat washer in it gets the strictly bounded zone of [`ink::fastener`] (the rules shared
-//! with the verify plugin), and holds if its overlap is proven to lie inside it. Only a pair still relative to each
-//! other gets one: the zone rides on the fastener, placed as it is. Over a motion that means a pair riding one
-//! rigid carrier, asked once in that carrier's frame (`ink::lang::motion::carried`).
+//! `ink interfere`'s automatic contact for catalog fasteners: a pair that overlaps or is too close to call, has no
+//! `(contact ...)`, and has a catalog screw, nut or flat washer in it gets the strictly bounded zone of
+//! [`ink::fastener`] (the rules shared with the verify plugin), and holds if its overlap is proven to lie inside
+//! it. Only a pair still relative to each other gets one: the zone rides on the fastener, placed as it is. Over a
+//! motion that means a pair riding one rigid carrier, asked once in that carrier's frame
+//! (`ink::lang::motion::carried`).
 
 use crate::*;
 use ink::claims::{Check, ClaimOptions, Status};
@@ -60,8 +61,9 @@ fn witness(check: &Check) -> Option<(V3, f64)> {
 pub(crate) struct Allowed {
     /// Its index in the pairs given.
     pub(crate) pair: usize,
-    /// Its answer before the allowance: the proof that the bare solids overlap. The pair's own answer is now the
-    /// proof that the overlap lies inside the zone, which says nothing of where the solids meet.
+    /// Its answer before the allowance: the proof that the bare solids overlap, or a search that could not tell.
+    /// The pair's own answer is now the proof that any overlap lies inside the zone, which says nothing of where
+    /// the solids meet.
     pub(crate) raw: Check,
     /// Set where the proof was made once in the frame of the rigid carrier both parts ride: what that proof
     /// depends on, and this pair, as one number (`ink::lang::motion::Carried::key`).
@@ -72,8 +74,9 @@ pub(crate) struct Allowed {
 }
 
 impl Allowed {
-    /// The overlap the zone allows, as a failing row gives it: a point inside both solids and how deep.
-    pub(crate) fn overlap_json(&self, names: &[String]) -> J {
+    /// The overlap the zone allows, as a failing row gives it: a point inside both solids and how deep. None
+    /// where the bare solids were too close to call: no overlap was found to allow.
+    pub(crate) fn overlap_json(&self, names: &[String]) -> Option<J> {
         let row = ink::lang::answer::check_json(&self.raw, names);
         let mut out = json!({});
         for key in ["witness", "depth", "params", "t"] {
@@ -81,13 +84,13 @@ impl Allowed {
                 out[key] = v.clone();
             }
         }
+        out.get("witness")?;
         if out.get("t").is_none()
-            && out.get("witness").is_some()
             && let Some(t) = self.at_t
         {
             out["t"] = ink::lang::command::n(t);
         }
-        out
+        Some(out)
     }
 }
 
@@ -160,8 +163,9 @@ fn pending(check: &mut Check) {
     check.note = Some(PENDING);
 }
 
-/// Upgrades each overlapping pair of `pairs` that a catalog fastener's automatic zone (module doc) proves clear
-/// outside of to holding, with that proof as its answer. Returns the pairs upgraded, each with the answer it had.
+/// Upgrades each overlapping or undecided pair of `pairs` that a catalog fastener's automatic zone (module doc)
+/// proves clear outside of to holding, with that proof as its answer. Returns the pairs upgraded, each with the
+/// answer it had.
 /// The one place a fastener's contact is allowed: `ink interfere` and `ink require`'s placement both ask it.
 ///
 /// Over a motion, a pair riding one rigid carrier is asked once in that carrier's frame, where nothing it reads
@@ -175,7 +179,10 @@ fn exempt_until(s: &mut Session, items: &[Item], pairs: &mut [Pair], accuracy: f
     let mut done = Vec::new();
     let moment = Ctx { t: s.motion.map_or(s.ctx.t, |m| m.0), t_span: None, ..s.ctx.clone() };
     for (k, p) in pairs.iter_mut().enumerate() {
-        if !p.overlaps() || !p.zones.is_empty() {
+        // A pair too close to call is asked as an overlapping one is: whatever the two share lies inside the zone
+        // or it does not, wherever along the thread the mate sits. One the time limit left undecided stays so.
+        let undecided = p.status() == Status::Unknown;
+        if !(p.overlaps() || undecided) || !p.zones.is_empty() {
             continue;
         }
         let (check, moving) = match &mut p.answer {
@@ -183,15 +190,20 @@ fn exempt_until(s: &mut Session, items: &[Item], pairs: &mut [Pair], accuracy: f
             Answer::Moving { check } => (check, true),
             _ => continue,
         };
+        if undecided && check.stopped() {
+            continue;
+        }
         let decision = if stopped() { None } else { allowance(s, items, &p.items, &moment, check, moving, accuracy) };
         let Some((c, certificate)) = decision else {
-            if stopped() {
+            if stopped() && !undecided {
                 pending(check);
             }
             continue;
         };
         if c.stopped() || (c.status == Status::Unknown && stopped()) {
-            pending(check);
+            if !undecided {
+                pending(check);
+            }
         } else if c.status == Status::Holds
             && let Answer::Still { check: raw, .. } | Answer::Moving { check: raw } = std::mem::replace(&mut p.answer, Answer::Still { check: c, volume: None })
         {

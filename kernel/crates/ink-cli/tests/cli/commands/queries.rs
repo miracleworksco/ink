@@ -324,6 +324,22 @@ fn a_curved_bodys_volume_estimate_is_close() {
 }
 
 #[test]
+fn published_mass_is_exact_when_inertia_is_requested() {
+    let dir = Scratch::new("published-mass-inertia");
+    let m = dir.model(
+        "part.ink",
+        r#"(import "std")
+        (body block (shape (subtract (box 27 45.4 10) (move (cylinder-x 4 50) 0 0 -2) (move (cylinder-z 1.5 5) 10 10 3))) (attr mass 54g))
+        (assembly root (instance b block))"#,
+    );
+    let mass_only = ink(["mass", &m, "--keys", "mass"]);
+    let with_inertia = ink(["mass", &m, "--keys", "mass,center_of_mass,inertia"]);
+    assert!((num(&mass_only["targets"][0]["mass"]) - 54.0).abs() <= 1e-12, "{mass_only}");
+    assert!((num(&with_inertia["targets"][0]["mass"]) - 54.0).abs() <= 1e-12, "{with_inertia}");
+    assert!((num(&with_inertia["total"]["mass"]) - 54.0).abs() <= 1e-12, "{with_inertia}");
+}
+
+#[test]
 fn published_density_carries_the_known_bodys_mass_bounds() {
     let dir = Scratch::new("published-remainder");
     let m = dir.model(
@@ -756,10 +772,10 @@ fn missing_commands_point_to_the_build_that_provides_them() {
         let d = s.ink([cmd]).err();
         assert_eq!(d["error"]["message"], format!("unknown command '{cmd}'"));
         let hint = d["error"]["hint"].as_str().unwrap();
-        assert!(hint.contains("https://ink.build") && !hint.contains("plugins install"), "{hint}");
+        assert!(hint.contains("https://inkbuild.com") && !hint.contains("plugins install"), "{hint}");
         if cmd != "export" {
             let plugin = if matches!(cmd, "draw" | "drawing") { "drawings" } else { cmd };
-            assert_eq!(hint, format!("`ink {cmd}` requires the {plugin} plugin, available at https://ink.build."));
+            assert_eq!(hint, format!("`ink {cmd}` requires the {plugin} plugin, available at https://inkbuild.com."));
         }
     }
     for cmd in ["solve", "flow", "effort", "topology"] {
@@ -768,7 +784,7 @@ fn missing_commands_point_to_the_build_that_provides_them() {
     }
     for topic in ["cnc", "staged-access"] {
         let help = s.ink(["help", topic]).text();
-        assert!(help.contains("Requires the verify plugin, available at https://ink.build."), "{help}");
+        assert!(help.contains("Requires the verify plugin, available at https://inkbuild.com."), "{help}");
     }
 }
 
@@ -1051,4 +1067,185 @@ fn check_press_brake_names_the_segmented_punch_for_a_perpendicular_wall() {
         assert_eq!(mark["angle_deg"], 90.);
         assert_eq!(mark["inside_radius_mm"], 2.);
     }
+}
+
+/// A plain `ink check` answers for the bends of each native sheet it reports. A blank with chamfered corners,
+/// its outline given by name, is planned as one written in place is. A blank the planner cannot read has no
+/// plan, which is no pass: the verdict and the manufacturing coverage both stay open. A finding fails both.
+#[test]
+fn check_press_brake_is_no_pass_without_a_verified_plan() {
+    let s = Scratch::new("check-brake-verdict");
+    let chamfered = "(polygon (vec (vec 4 0) (vec 86 0) (vec 90 4) (vec 90 116) (vec 86 120) (vec 4 120) (vec 0 116) (vec 0 4)))";
+    let clear = "(move (circle-2d 2.5) 45 20 0) (move (circle-2d 2.5) 45 100 0)";
+    let sheet = |outline: &str, holes: &str| {
+        let m = s.model(
+            "bracket.ink",
+            &format!(
+                "(import \"std\")\n(def outline {outline})\n\
+                 (def S (sheet outline (vec {holes}) 2 0.4 (vec (sheet-bend (vec 0 60) (vec 90 60) 90 2))))\n\
+                 (body bracket (shape (sheet-folded S)) (attr material \"aluminum-5052\"))\n\
+                 (body bracket-flat (shape (sheet-flat S)) (mark bend (sheet-bend-lines S)) (attr material \"aluminum-5052\"))\n"
+            ),
+        );
+        let d = ink(["check", &m]);
+        let code = s.ink(["check", &m, "--require-proven"]).run().code;
+        (d, code)
+    };
+    let brake = |d: &Value| d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "press_brake").map(|b| b["reason"].clone());
+
+    let (d, code) = sheet(chamfered, clear);
+    let part = &d["press_brake"]["parts"]["bracket"];
+    assert!(part["issues"] == json!([]) && part["steps"].as_array().is_some_and(|s| s.len() == 1), "{}", pretty(part));
+    assert!(d["verdict"] == "passed" && d["coverage"]["manufacturing"] == json!({"state": "passed", "reason": "press_brake"}) && code == Some(0), "{}", pretty(&d));
+
+    let (d, code) = sheet("(move (rounded-rect-2d 90 120 6) 45 60 0)", clear);
+    let part = &d["press_brake"]["parts"]["bracket"];
+    assert!(part["steps"] == json!([]) && part["issues"][0].as_str().is_some_and(|i| i.starts_with("Unverified:")), "{}", pretty(part));
+    assert!(d["verdict"] == "incomplete" && brake(&d) == Some(json!("unknown")) && code == Some(3), "{}", pretty(&d));
+    assert_eq!(d["coverage"]["manufacturing"], json!({"state": "incomplete", "reason": "press_brake"}), "{}", pretty(&d));
+    assert!(d["coverage_line"].as_str().unwrap().starts_with("incomplete: manufacturing"), "{}", pretty(&d));
+
+    // A hole on the bend line is a finding, not a gap in what was read.
+    let (d, code) = sheet(chamfered, "(move (circle-2d 2.5) 45 64 0)");
+    let issues = &d["press_brake"]["parts"]["bracket"]["issues"];
+    assert!(issues.as_array().is_some_and(|i| !i.is_empty()), "{}", pretty(&d));
+    assert!(d["verdict"] == "failed" && brake(&d) == Some(json!("failed")) && code == Some(3), "{}", pretty(&d));
+    assert_eq!(d["coverage"]["manufacturing"], json!({"state": "failed", "reason": "press_brake"}), "{}", pretty(&d));
+    // Its blocker says the finding.
+    let detail = brake_detail(&d);
+    assert!(detail.starts_with("bracket: ") && issues.as_array().unwrap().iter().any(|i| detail == format!("bracket: {}", i.as_str().unwrap())), "{detail}: {}", pretty(&d));
+}
+
+fn brake_detail(d: &Value) -> String {
+    d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "press_brake").and_then(|b| b["detail"].as_str()).unwrap_or_default().to_string()
+}
+
+/// A bend whose strokes the planner can neither clear nor prove colliding (the V die's shoulder under a skewed
+/// flange) leaves the plan open, not failed: the witness lines that say so are no finding. Beside a part with a
+/// finding, the check fails on the finding alone, and each blocker says its part's words.
+#[test]
+fn check_press_brake_is_incomplete_where_clearance_is_unresolved() {
+    let s = Scratch::new("check-brake-unresolved");
+    let skew = r#"(import "std")
+        (def skew (sheet (polygon (vec (vec 0 0) (vec 30 0) (vec 33.41054 5.52982) (vec 48.58946 0.47018) (vec 55 0) (vec 100 0)
+                                       (vec 100 30) (vec 65 30) (vec 56.58946 24.47018) (vec 41.41054 29.52982) (vec 35 30) (vec 0 30)))
+                         (vec (move (circle-2d 2.5) 80 15 0)) 2 0.4
+                         (vec (sheet-bend (vec 50 30) (vec 40 0) 90 2))))
+        (body skew-flat (shape (sheet-flat skew)) (mark bend (sheet-bend-lines skew)))
+"#;
+    let d = ink(["check", &s.model("skew.ink", skew)]);
+    let issues = d["press_brake"]["parts"]["skew-flat"]["issues"].as_array().cloned().unwrap_or_default();
+    assert!(issues[0].as_str().is_some_and(|i| i.starts_with("Unverified:")) && issues[1].as_str().is_some_and(|i| i.contains(": clearance unresolved,")), "{}", pretty(&d));
+    assert!(d["verdict"] == "incomplete" && d["blockers"][0]["reason"] == "unknown", "{}", pretty(&d));
+    assert_eq!(d["coverage"]["manufacturing"], json!({"state": "incomplete", "reason": "press_brake"}), "{}", pretty(&d));
+    assert_eq!(brake_detail(&d), format!("skew-flat: {} ({})", issues[0].as_str().unwrap(), issues[1].as_str().unwrap()));
+
+    let hemmed = format!(
+        "{skew}(def hem (sheet (polygon (vec (vec 0 0) (vec 64.82743 0) (vec 64.82743 30) (vec 0 30))) (vec) 2 0.4 (vec (sheet-bend (vec 50 30) (vec 50 0) 180 1))))\n(body hemmed (shape (sheet-folded hem)))\n"
+    );
+    let d = ink(["check", &s.model("both.ink", &hemmed)]);
+    let blockers: Vec<_> = d["blockers"].as_array().unwrap().iter().filter(|b| b["check"] == "press_brake").collect();
+    assert!(d["verdict"] == "failed" && blockers.len() == 2, "{}", pretty(&d));
+    let finding = d["press_brake"]["parts"]["hemmed"]["issues"][0].as_str().unwrap();
+    assert!(!finding.starts_with("Unverified:"), "{}", pretty(&d));
+    for (reason, subject, detail) in
+        [("failed", "hemmed", format!("hemmed: {finding}")), ("unknown", "skew-flat", format!("skew-flat: {} ({})", issues[0].as_str().unwrap(), issues[1].as_str().unwrap()))]
+    {
+        let b = blockers.iter().find(|b| b["reason"] == reason).unwrap_or_else(|| panic!("{reason}: {}", pretty(&d)));
+        assert!(b["subject"] == json!([subject]) && b["detail"] == detail, "{}", pretty(b));
+    }
+}
+
+#[test]
+fn check_exposes_declared_param_units() {
+    let s = Scratch::new("param-units");
+    let sub = s.model("sub.ink", "(param tilt 0deg)\n(body b (shape (box 10 10 10)))\n");
+    let m = s.model(
+        "units.ink",
+        r#"(import "std")
+        (import "sub.ink")
+        (param theta 0deg)
+        (param phi 0rad)
+        (param phi_one 1rad)
+        (param width 10mm)
+        (param span 1in)
+        (param reach 0.5m)
+        (param hot 212degF)
+        (param lean -20deg)
+        (param bare 5)
+        (param weird (* 1mm 1s))
+        (def swing (ranged 0deg 90deg))
+        (body pin (shape (box width width 5)))
+        (assembly root
+          (instance p pin (at) (slide x (* 30 (sin theta)))))"#,
+    );
+    let _ = sub;
+    let d = s.ink(["check", &m, "--load", "--imports"]).cwd(&s).ok();
+    let params = d["params"].as_array().unwrap();
+    let find = |name: &str| params.iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("missing param {name}: {}", pretty(&d)));
+
+    assert_eq!(find("theta")["unit"], "deg", "{}", pretty(find("theta")));
+    assert_eq!(find("theta")["default"], 0.0);
+    // `unit` names the units the reported numbers are in (the quantity's canonical unit), not the
+    // unit the model happened to write: 1rad reports 57.3 deg, never 57.3 "rad".
+    assert_eq!(find("phi")["unit"], "deg", "{}", pretty(find("phi")));
+    assert_eq!(find("phi")["default"], 0.0);
+    assert_eq!(find("phi_one")["unit"], "deg", "{}", pretty(find("phi_one")));
+    assert!((find("phi_one")["default"].as_f64().unwrap() - 180.0 / std::f64::consts::PI).abs() < 1e-6);
+    assert_eq!(find("width")["unit"], "mm", "{}", pretty(find("width")));
+    assert_eq!(find("width")["default"], 10.0);
+    assert_eq!(find("span")["unit"], "mm", "{}", pretty(find("span")));
+    assert_eq!(find("span")["default"], 25.4);
+    assert_eq!(find("reach")["unit"], "mm", "{}", pretty(find("reach")));
+    assert_eq!(find("reach")["default"], 500.0);
+    assert_eq!(find("hot")["unit"], "degC", "{}", pretty(find("hot")));
+    assert!((find("hot")["default"].as_f64().unwrap() - 100.0).abs() < 1e-9, "{}", pretty(find("hot")));
+    assert_eq!(find("lean")["unit"], "deg", "{}", pretty(find("lean")));
+    assert_eq!(find("lean")["default"], -20.0);
+    assert!(find("bare").get("unit").is_none(), "unitless param must omit unit: {}", pretty(find("bare")));
+    assert!(find("weird").get("unit").is_none(), "unknown compound quantity must omit unit: {}", pretty(find("weird")));
+    assert_eq!(find("tilt")["unit"], "deg", "imported param must report unit: {}", pretty(find("tilt")));
+
+    let ranged = params.iter().find(|p| p["ranged"] == json!([0.0, 90.0])).unwrap_or_else(|| panic!("missing ranged param: {}", pretty(&d)));
+    assert_eq!(ranged["unit"], "deg", "ranged param must report unit: {}", pretty(ranged));
+
+    // Confirm degree-typed param evaluates (* 30 (sin theta)) in degrees (10.26), not radians (27.39).
+    let at20 = s.ink(["check", &m, "--load", "--param", "theta=20deg"]).cwd(&s).ok();
+    let joint_val = at20["assemblies"][0]["instances"][0]["joint"]["value"].as_f64().unwrap();
+    assert!((joint_val - 30.0 * 20.0_f64.to_radians().sin()).abs() < 1e-6, "got {joint_val}: {}", pretty(&at20));
+    let theta20 = at20["params"].as_array().unwrap().iter().find(|p| p["name"] == "theta").unwrap();
+    assert_eq!(theta20["unit"], "deg");
+    assert_eq!(theta20["value"], 20.0);
+}
+
+#[test]
+fn check_reports_canonical_units_on_numeric_defs() {
+    let s = Scratch::new("def-units");
+    s.model("sub.ink", "(def tilt 30deg)");
+    let m = s.model(
+        "units.ink",
+        r#"(import "std")
+        (import "sub.ink")
+        (def phi 1rad)
+        (def span 1in)
+        (def hot 100degF)
+        (def bare 30)
+        (def weird (* 1mm 1s))
+        (param a 0)
+        (body pin (shape (box 5 5 5)))
+        (assembly root
+          (instance p pin (at) (slide x (* a (cos tilt)))))"#,
+    );
+    let d = s.ink(["check", &m, "--load", "--imports", "--param", "a=20"]).cwd(&s).ok();
+    let defs = d["defs"].as_array().unwrap();
+    let find = |name: &str| defs.iter().find(|v| v["name"] == name).unwrap_or_else(|| panic!("missing def {name}: {}", pretty(&d)));
+    for (name, value, unit) in [("tilt", 30.0, "deg"), ("phi", 1.0_f64.to_degrees(), "deg"), ("span", 25.4, "mm"), ("hot", (100.0 - 32.0) * 5.0 / 9.0, "degC")] {
+        let def = find(name);
+        assert_eq!(def["unit"], unit, "{def}");
+        assert!((def["value"].as_f64().unwrap() - value).abs() < 1e-6, "{def}");
+    }
+    assert_eq!(find("bare"), &json!({"name": "bare", "value": 30.0}));
+    assert!(find("weird").get("unit").is_none());
+    let drive = d["assemblies"][0]["instances"][0]["joint"]["value"].as_f64().unwrap();
+    assert!((drive - 20.0 * 30.0_f64.to_radians().cos()).abs() < 1e-6, "{drive}");
 }

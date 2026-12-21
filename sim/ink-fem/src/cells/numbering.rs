@@ -1,10 +1,11 @@
 //! Numbering cells' nodes, and the pieces their sample masks split into.
 
 use super::{ALL, K, Placed, in_cell, lattice, window};
-use crate::numerics::FxHashMap as FxMap;
 use crate::occupancy::Classified;
+use ink_core::hash::FxMap;
 use ink_core::{V3, grid};
 use ink_kernel::mesh::find;
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 pub(crate) const MAX_DEPTH: u8 = 3;
@@ -37,7 +38,7 @@ pub(crate) fn number_with_barriers(
     depth: u8,
     taken: &[(usize, usize)],
     alone: bool,
-    barriers: Option<(&[bool], &dyn Fn(usize, usize) -> bool)>,
+    barriers: Option<(&[bool], &(dyn Fn(usize, usize) -> bool + Sync))>,
 ) -> Numbering {
     let s = 1i64 << depth;
     let k = K as i64;
@@ -136,86 +137,111 @@ pub(crate) fn number_with_barriers(
         }
         arr
     };
-    for (ci, c) in cells.iter().enumerate() {
-        let own = own_slots(ci);
-        if c.level == 0 && !own || alone && is_taken[ci] {
-            continue;
-        }
-        let (lo, side) = lattice(c, depth);
-        for off in offsets {
-            let nlo: [i64; 3] = [lo[0] + off[0] * side, lo[1] + off[1] * side, lo[2] + off[2] * side];
-            let mut found = None;
-            let mut up = side;
-            while up < s {
-                let at: [i64; 3] = [nlo[0].div_euclid(up) * up, nlo[1].div_euclid(up) * up, nlo[2].div_euclid(up) * up];
-                if let Some(&(a, b)) = child.get(&at) {
-                    if lattice(&cells[a], depth).1 >= up {
-                        found = Some(a..b);
-                    }
-                    break;
-                }
-                up *= 2;
+    let process_chunk = |range: std::ops::Range<usize>| -> (Vec<(u32, u32)>, Vec<(usize, i64, Vec<(usize, f64)>)>) {
+        let mut joins = Vec::new();
+        let mut hangs = Vec::new();
+        for ci in range {
+            let c = &cells[ci];
+            let own = own_slots(ci);
+            if c.level == 0 && !own || alone && is_taken[ci] {
+                continue;
             }
-            let others = match found {
-                Some(r) => r,
-                None if up < s => continue,
-                None => {
-                    let grid_cell: [i64; 3] = [nlo[0].div_euclid(s), nlo[1].div_euclid(s), nlo[2].div_euclid(s)];
-                    let r = cell_range(grid_cell);
-                    if r.is_empty() || cells[r.start].level > 0 {
+            let (lo, side) = lattice(c, depth);
+            for off in offsets {
+                let nlo: [i64; 3] = [lo[0] + off[0] * side, lo[1] + off[1] * side, lo[2] + off[2] * side];
+                let mut found = None;
+                let mut up = side;
+                while up < s {
+                    let at: [i64; 3] = [nlo[0].div_euclid(up) * up, nlo[1].div_euclid(up) * up, nlo[2].div_euclid(up) * up];
+                    if let Some(&(a, b)) = child.get(&at) {
+                        if lattice(&cells[a], depth).1 >= up {
+                            found = Some(a..b);
+                        }
+                        break;
+                    }
+                    up *= 2;
+                }
+                let others = match found {
+                    Some(r) => r,
+                    None if up < s => continue,
+                    None => {
+                        let grid_cell: [i64; 3] = [nlo[0].div_euclid(s), nlo[1].div_euclid(s), nlo[2].div_euclid(s)];
+                        let r = cell_range(grid_cell);
+                        if r.is_empty() || cells[r.start].level > 0 {
+                            continue;
+                        }
+                        r
+                    }
+                };
+                for cj in others.filter(|&cj| !(alone && is_taken[cj])) {
+                    let o = &cells[cj];
+                    let (olo, oside) = lattice(o, depth);
+                    if oside == side {
+                        if !own || own_slots(cj) && cj < ci || !touch(c.mask, o.mask, off) || blocked(ci, cj) {
+                            continue;
+                        }
+                        for j in 0..8 {
+                            let g = corner(ci, j);
+                            let d: [i64; 3] = std::array::from_fn(|a| g[a] - olo[a]);
+                            if d.iter().all(|&v| v == 0 || v == side) {
+                                let j2 = (0..3).map(|a| ((d[a] / side) as usize) << a).sum();
+                                joins.push((slot(ci, j) as u32, slot(cj, j2) as u32));
+                            }
+                        }
                         continue;
                     }
-                    r
-                }
-            };
-            for cj in others.filter(|&cj| !(alone && is_taken[cj])) {
-                let o = &cells[cj];
-                let (olo, oside) = lattice(o, depth);
-                if oside == side {
-                    if !own || own_slots(cj) && cj < ci || !touch(c.mask, o.mask, off) || blocked(ci, cj) {
+                    if !touch(c.mask, window(o.mask, olo, oside, nlo.map(|v| v * k), side), off) || blocked(ci, cj) {
                         continue;
                     }
                     for j in 0..8 {
                         let g = corner(ci, j);
-                        let d: [i64; 3] = std::array::from_fn(|a| g[a] - olo[a]);
-                        if d.iter().all(|&v| v == 0 || v == side) {
-                            let j2 = (0..3).map(|a| ((d[a] / side) as usize) << a).sum();
-                            join(slot(ci, j), slot(cj, j2));
+                        if (0..3).any(|a| g[a] != nlo[a] && g[a] != nlo[a] + side) {
+                            continue;
                         }
-                    }
-                    continue;
-                }
-                if !touch(c.mask, window(o.mask, olo, oside, nlo.map(|v| v * k), side), off) || blocked(ci, cj) {
-                    continue;
-                }
-                for j in 0..8 {
-                    let g = corner(ci, j);
-                    if (0..3).any(|a| g[a] != nlo[a] && g[a] != nlo[a] + side) {
-                        continue;
-                    }
-                    let rel: [i64; 3] = std::array::from_fn(|a| g[a] - olo[a]);
-                    let free: Vec<usize> = (0..3).filter(|&a| rel[a] != 0 && rel[a] != oside).collect();
-                    let at_corner = |b: [i64; 3]| (0..3).map(|a| (b[a] as usize) << a).sum::<usize>();
-                    if free.is_empty() {
-                        join(slot(ci, j), slot(cj, at_corner(rel.map(|v| v / oside))));
-                        continue;
-                    }
-                    let masters: Vec<(usize, f64)> = (0..1usize << free.len())
-                        .map(|m| {
+                        let rel: [i64; 3] = std::array::from_fn(|a| g[a] - olo[a]);
+                        let mut free = [0usize; 3];
+                        let mut nfree = 0usize;
+                        for a in 0..3 {
+                            if rel[a] != 0 && rel[a] != oside {
+                                free[nfree] = a;
+                                nfree += 1;
+                            }
+                        }
+                        let at_corner = |b: [i64; 3]| (0..3).map(|a| (b[a] as usize) << a).sum::<usize>();
+                        if nfree == 0 {
+                            joins.push((slot(ci, j) as u32, slot(cj, at_corner(rel.map(|v| v / oside))) as u32));
+                            continue;
+                        }
+                        let mut masters = Vec::with_capacity(1usize << nfree);
+                        for m in 0..1usize << nfree {
                             let mut b = rel.map(|v| v / oside);
                             let mut w = 1.0;
-                            for (q, &a) in free.iter().enumerate() {
+                            for q in 0..nfree {
+                                let a = free[q];
                                 let t = rel[a] as f64 / oside as f64;
                                 b[a] = (m >> q & 1) as i64;
                                 w *= if b[a] == 1 { t } else { 1.0 - t };
                             }
-                            (slot(cj, at_corner(b)), w)
-                        })
-                        .collect();
-                    hanging.push((slot(ci, j), oside, masters));
+                            masters.push((slot(cj, at_corner(b)), w));
+                        }
+                        hangs.push((slot(ci, j), oside, masters));
+                    }
                 }
             }
         }
+        (joins, hangs)
+    };
+    const NUM_CHUNK: usize = 2048;
+    let parts: Vec<_> = if cells.len() >= 4096 {
+        (0..cells.len().div_ceil(NUM_CHUNK)).into_par_iter().map(|k| process_chunk(k * NUM_CHUNK..((k + 1) * NUM_CHUNK).min(cells.len()))).collect()
+    } else {
+        vec![process_chunk(0..cells.len())]
+    };
+    for (joins, hangs) in parts {
+        for (a, b) in joins {
+            join(a as usize, b as usize);
+        }
+        hanging.extend(hangs);
     }
     // A node joined from hangs on cells of two sizes hangs on the larger alone: re-find the largest
     // until nothing joins (one pass left a node hanging on itself and overflowed the stack).
@@ -391,6 +417,9 @@ pub(crate) fn touching(a: &impl Placed, b: &impl Placed) -> bool {
     let (alo, blo) = (alo.map(|v| v * k), blo.map(|v| v * k));
     if (0..3).any(|x| alo[x] > blo[x] + k * bu || blo[x] > alo[x] + k * au) {
         return false;
+    }
+    if a.mask() == ALL && b.mask() == ALL {
+        return true; // The closed cell boxes intersect and every sample is present.
     }
     samples(a.mask()).any(|p| {
         holds_in(

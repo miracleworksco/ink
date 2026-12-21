@@ -1,6 +1,7 @@
 //! Wire types the engine serves over HTTP and streams as server-sent events.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use ink_agent::viewer_mcp::{BuildStatus, CameraPose, MassSummary, PlaybackAction, Selection, SlicePlane, ViewPreset};
 use ink_app_core::state::MassStatus;
@@ -171,8 +172,8 @@ pub(crate) struct EngineStateDto {
     pub(crate) time_span: [f64; 2],
     pub(crate) t: f64,
     pub(crate) focus: Option<String>,
-    pub(crate) subsystems: Vec<SubsystemDto>,
-    pub(crate) parts: Vec<PartDto>,
+    pub(crate) subsystems: Arc<Vec<SubsystemDto>>,
+    pub(crate) parts: Arc<Vec<PartDto>>,
     pub(crate) studies: Vec<StudyDto>,
     pub(crate) declared_requirements: Vec<DeclaredRequirementDto>,
     pub(crate) checks_meta: Option<ChecksMetaDto>,
@@ -188,8 +189,8 @@ pub(crate) struct EngineStateDto {
     pub(crate) part_colors: BTreeMap<String, [f64; 3]>,
     pub(crate) overlays: Vec<OverlaySummary>,
     pub(crate) selection: Option<Selection>,
-    pub(crate) catalog: Vec<CatalogEntryDto>,
-    pub(crate) examples: Vec<CatalogEntryDto>,
+    pub(crate) catalog: Arc<Vec<CatalogEntryDto>>,
+    pub(crate) examples: Arc<Vec<CatalogEntryDto>>,
     pub(crate) load_ms: Option<u64>,
     pub(crate) boxes: usize,
     pub(crate) bundle_revision: u64,
@@ -197,6 +198,26 @@ pub(crate) struct EngineStateDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) build_progress: Option<BuildProgressDto>,
     pub(crate) mcp_url: String,
+    #[serde(skip)]
+    #[cfg_attr(test, schemars(skip))]
+    pub(crate) sse_json: OnceLock<Arc<String>>,
+}
+
+impl EngineStateDto {
+    /// Serializes `{"type":"state","state":<self>}` once and caches it on this DTO so every
+    /// connected SSE subscriber shares the same buffer without re-running serde.
+    pub(crate) fn sse_event_json(&self) -> Arc<String> {
+        self.sse_json.get_or_init(|| state_event(&serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string()))).clone()
+    }
+
+    /// Pre-populates the cached SSE event payload from an already-serialized state JSON slice.
+    pub(crate) fn seed_sse_json(&self, state_json: &str) {
+        let _ = self.sse_json.get_or_init(|| state_event(state_json));
+    }
+}
+
+fn state_event(state_json: &str) -> Arc<String> {
+    Arc::new(format!(r#"{{"type":"state","state":{state_json}}}"#))
 }
 
 /// Seeking is the time argument of viewer_inspect, never a fourth viewer_playback action.
@@ -218,7 +239,7 @@ pub(crate) enum PlaybackIntent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum EngineEvent {
     State {
-        state: Box<EngineStateDto>,
+        state: Arc<EngineStateDto>,
     },
     CameraCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,7 +316,7 @@ mod schema {
     use super::*;
     use schemars::{JsonSchema, generate::SchemaSettings};
 
-    /// Motion report status from ink-verify/src/poses/pair.rs (Verdict::judge).
+    /// Motion verification verdict status.
     /// This is a verify result, separate from the checks and build status in /state.
     #[derive(JsonSchema)]
     #[schemars(rename_all = "snake_case")]

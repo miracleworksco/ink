@@ -480,7 +480,7 @@ pub(super) fn walk_checked(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f
             return None;
         }
         let r = if bmin == b { rmin } else { eval_interval_sign(t, ctx, b) };
-        if r.lo > 0.0 || touched(t, lat.shape, lat.local, &near.cell, ctx, &b, r) || flush_mouth_air(t, lat.shape, lat.local, &near.cell, ctx, &b, r) {
+        if r.lo > 0.0 || touched(t, lat.shape, lat.local, &near.cell, ctx, &b, r) || flush_mouth_air_hint(t, lat.shape, lat.local, &near.cell, ctx, &b, r, near.can_flush_mouth) {
             return None;
         }
     }
@@ -523,6 +523,7 @@ pub(super) fn walk_checked(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f
             local: lat.local,
             cell: near.cell,
             mono_dir: near.mono_dir,
+            can_flush_mouth: near.can_flush_mouth,
             ctx,
             floor: floor / DEEP,
             tol,
@@ -533,10 +534,10 @@ pub(super) fn walk_checked(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f
             lose: &lose,
             thin: &thin,
         };
-        return match deep.sort(&read) {
+        return match deep.sort(&read, None, false) {
             Err(x) => Some(x),
-            Ok(true) => deep.split(&b),
-            Ok(false) => {
+            Ok((true, anchor)) => deep.split(&b, anchor),
+            Ok((false, anchor)) => {
                 // `b` was already checked for interval/touched/empty/corners and `points(&b, 4)` had no
                 // solid points outside `band`: only check `c` (missed by the 4x4 grid) and Lipschitz before splitting.
                 let vc = eval::eval_point(t, ctx, c);
@@ -544,7 +545,24 @@ pub(super) fn walk_checked(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f
                     Some(c)
                 } else {
                     let bottom = !(0..3).any(|a| w[a] > deep.floor * (1.0 + 1e-9) && b[a].lo < c[a] && c[a] < b[a].hi);
-                    if bottom || (vc > 0.0 && vc >= interval::lipschitz(&eval::eval_interval_grad(t, ctx, b)) * 0.5 * interval::norm(w)) { None } else { deep.split(&b) }
+                    if bottom {
+                        return None;
+                    }
+                    let v_min = v.iter().copied().fold(f64::INFINITY, f64::min);
+                    if vc > 0.0 || v_min > 0.0 {
+                        let g_b = eval::eval_interval_grad(t, ctx, b);
+                        if vc > 0.0 && vc >= interval::lipschitz(&g_b) * 0.5 * interval::norm(w) {
+                            return None;
+                        }
+                        if v_min > 0.0 && g_b.d.iter().all(|d| d.lo.is_finite() && d.hi.is_finite()) {
+                            let sub_bound = interval::mul_up(0.125_000_000_001, interval::sum_up((0..3).map(|a| interval::mul_up(interval::mag(g_b.d[a]), w[a]))));
+                            if v_min > sub_bound {
+                                return None;
+                            }
+                            return deep.split_pruned(&b, anchor, &v, sub_bound);
+                        }
+                    }
+                    deep.split(&b, anchor)
                 }
             }
         };
@@ -621,7 +639,71 @@ pub(super) fn touched_with(
 ///
 /// Even a partially coincident slice may touch a real face. Thicken it along each flat
 /// axis into a tiny 3D slab so a slice lying on a real solid face or thin skin is never cleared.
+/// Conservative check whether `tape` has at least two faces (same op classification as
+/// `ink_core::sign::faces`) whose interval bounds cross zero over `cell`. When false,
+/// `none_inside_where_faces_meet` is guaranteed false for every sub-box `b3 ⊆ cell`.
+pub(super) fn can_flush_mouth_in_cell(tape: &Tape, ctx: &Ctx, cell: [interval::I; 3]) -> bool {
+    use ink_core::graph::{BinOp, UnOp};
+    use ink_core::tape::Op;
+    let ssa = &tape.ssa;
+    let Some(root) = ssa.len().checked_sub(1) else { return false };
+    let mut ways = vec![0u8; ssa.len()];
+    ways[root] = 1;
+    let mut faces: Vec<usize> = Vec::new();
+    for (i, ins) in ssa.iter().enumerate().rev() {
+        let way = ways[i];
+        if way == 0 {
+            continue;
+        }
+        match ins.op {
+            Op::Bin(BinOp::Max | BinOp::Min | BinOp::Emax) => {
+                ways[ins.a as usize] |= way;
+                ways[ins.b as usize] |= way;
+            }
+            Op::Tag(_) | Op::Lipschitz | Op::Real | Op::Read => ways[ins.a as usize] |= way,
+            Op::Un(UnOp::Neg) => ways[ins.a as usize] |= ((way & 1) << 1) | ((way & 2) >> 1),
+            Op::Const(_) => {}
+            _ => {
+                if way & 1 != 0 {
+                    faces.push(i);
+                }
+                if way & 2 != 0 {
+                    faces.push(i);
+                }
+            }
+        }
+    }
+    if faces.len() < 2 {
+        return false;
+    }
+    let vals = eval::eval_interval_every(tape, ctx, cell);
+    let mut crossing = 0usize;
+    for f in faces {
+        let v = vals[f];
+        if !v.is_finite() || (v.lo <= 0.0 && 0.0 <= v.hi) {
+            crossing += 1;
+            if crossing >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn flush_mouth_air(tape: &Tape, full: &Tape, local: Option<&crate::octree::Local>, within: &[interval::I; 3], ctx: &Ctx, b: &[interval::I; 3], r: interval::I) -> bool {
+    flush_mouth_air_hint(tape, full, local, within, ctx, b, r, true)
+}
+
+pub(super) fn flush_mouth_air_hint(
+    tape: &Tape,
+    full: &Tape,
+    local: Option<&crate::octree::Local>,
+    within: &[interval::I; 3],
+    ctx: &Ctx,
+    b: &[interval::I; 3],
+    r: interval::I,
+    can_flush_in_cell: bool,
+) -> bool {
     use interval::I;
     if r.hi < 0.0 || !b.iter().all(|x| x.is_finite()) {
         return false;
@@ -638,10 +720,51 @@ pub(super) fn flush_mouth_air(tape: &Tape, full: &Tape, local: Option<&crate::oc
         if !b3.iter().all(|x| x.is_finite() && x.lo < x.hi) {
             return false;
         }
-        let grown_local = if (0..3).all(|k| b3[k].lo >= within[k].lo && b3[k].hi <= within[k].hi) { None } else { local.map(|l| l.tape_over(&b3)) };
+        let in_within = (0..3).all(|k| b3[k].lo >= within[k].lo && b3[k].hi <= within[k].hi);
+        // If `r.lo < 0.0` and `b3 ⊆ within`, `r3.lo <= r.lo < 0.0`, so `flush_mouth_air_3d` can
+        // only succeed via `none_inside_where_faces_meet`, which needs >= 2 zero-crossing faces.
+        if r.lo < 0.0 && in_within && !can_flush_in_cell {
+            return false;
+        }
+        // Any point in `b` lies in `b3`: refute before thickening/interval-evaluating `b3`.
+        let mid: V3 = std::array::from_fn(|a| b[a].mid());
+        if eval::eval_point(tape, ctx, mid) < 0.0 {
+            return false;
+        }
+        let mut bc = [[0.0; 3]; 4];
+        let mut nbc = 0usize;
+        let xs = [b[0].lo, b[0].hi];
+        let ys = [b[1].lo, b[1].hi];
+        let zs = [b[2].lo, b[2].hi];
+        let xn = if b[0].lo < b[0].hi { 2 } else { 1 };
+        let yn = if b[1].lo < b[1].hi { 2 } else { 1 };
+        let zn = if b[2].lo < b[2].hi { 2 } else { 1 };
+        if xn * yn * zn <= 4 {
+            for &z in &zs[..zn] {
+                for &y in &ys[..yn] {
+                    for &x in &xs[..xn] {
+                        bc[nbc] = [x, y, z];
+                        nbc += 1;
+                    }
+                }
+            }
+            for &p in &bc[..nbc] {
+                if eval::eval_point(tape, ctx, p) < 0.0 {
+                    return false;
+                }
+            }
+        }
+        let grown_local = if in_within { None } else { local.map(|l| l.tape_over(&b3)) };
         let t3: &Tape = grown_local.as_deref().unwrap_or_else(|| tape_for(tape, full, within, &b3));
         let r3 = eval_interval_sign(t3, ctx, b3);
         return r3.hi > 0.0 && flush_mouth_air_3d(t3, ctx, b3, r3);
+    }
+    if r.lo < 0.0 && !can_flush_in_cell && (0..3).all(|k| b[k].lo >= within[k].lo && b[k].hi <= within[k].hi) {
+        return false;
+    }
+    let mid: V3 = std::array::from_fn(|a| b[a].mid());
+    if eval::eval_point(tape, ctx, mid) < 0.0 {
+        return false;
     }
     flush_mouth_air_3d(tape, ctx, *b, r)
 }

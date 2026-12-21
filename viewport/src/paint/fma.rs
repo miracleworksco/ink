@@ -1,3 +1,4 @@
+use super::prune::{alike, ordered};
 use crate::compiled::{Step, plain};
 use crate::repeat::bound;
 use ink_core::interval::{self, I};
@@ -152,8 +153,10 @@ pub(super) unsafe fn eval_prune_fma(code: &[Step], lo: [f32; 3], hi: [f32; 3], v
     let n = code.len();
     v.resize(n, I::point(0.0));
     err.resize(n, 0.0);
-    rep.clear();
-    rep.extend(0..n as u32);
+    rep.resize(n, 0);
+    for (i, r) in rep.iter_mut().enumerate() {
+        *r = i as u32;
+    }
     for (k, s) in code.iter().enumerate() {
         let (a, b, c) = (s.a as usize, s.b as usize, s.c as usize);
         let (r, e, take) = match s.op {
@@ -212,9 +215,9 @@ pub(super) unsafe fn eval_prune_fma(code: &[Step], lo: [f32; 3], hi: [f32; 3], v
             }
             19 => {
                 let (va, vb, ea, eb) = (v[a], v[b], err[a], err[b]);
-                let take = if va.hi + ea <= vb.lo - eb {
+                let take = if ordered(va.hi + ea, vb.lo - eb) {
                     Some(a)
-                } else if vb.hi + eb <= va.lo - ea {
+                } else if ordered(vb.hi + eb, va.lo - ea) {
                     Some(b)
                 } else {
                     None
@@ -223,9 +226,9 @@ pub(super) unsafe fn eval_prune_fma(code: &[Step], lo: [f32; 3], hi: [f32; 3], v
             }
             20 => {
                 let (va, vb, ea, eb) = (v[a], v[b], err[a], err[b]);
-                let take = if va.lo - ea >= vb.hi + eb {
+                let take = if ordered(vb.hi + eb, va.lo - ea) {
                     Some(a)
-                } else if vb.lo - eb >= va.hi + ea {
+                } else if ordered(va.hi + ea, vb.lo - eb) {
                     Some(b)
                 } else {
                     None
@@ -233,9 +236,7 @@ pub(super) unsafe fn eval_prune_fma(code: &[Step], lo: [f32; 3], hi: [f32; 3], v
                 (I::new(va.lo.max(vb.lo), va.hi.max(vb.hi)), ea.max(eb), take)
             }
             24 => {
-                let (x, y) = (code[rep[b] as usize], code[rep[c] as usize]);
-                let alike = rep[b] == rep[c] || x.op == 0 && y.op == 0 && plain(x.v).to_bits() == plain(y.v).to_bits();
-                let take = if alike || v[a].hi + err[a] < 0.0 {
+                let take = if alike(code, rep[b], rep[c]) || v[a].hi + err[a] < 0.0 {
                     Some(b)
                 } else if v[a].lo - err[a] >= 0.0 {
                     Some(c)

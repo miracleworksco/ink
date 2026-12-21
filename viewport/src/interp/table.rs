@@ -123,19 +123,38 @@ fn programs(jobs: &[Job<'_>], dir: Option<&std::path::Path>) -> Vec<Result<Vec<u
             .u64(cfg!(target_endian = "little") as u64)
             .done()
     });
-    let mut h = Keyed::new("programs");
-    h.bytes(schema).u64(jobs.len() as u64);
-    for &(f, _, paint, all) in jobs {
+    let hash_job = |h: &mut Keyed, &(f, _, paint, all): &Job<'_>| {
         h.u64(all as u64).bytes(paint.map_or(&[], |roots| bytemuck::bytes_of(roots)));
         h.code(&f.code).bytes(&f.kinds).bytes(bytemuck::cast_slice(&f.frontier));
-        // Piece membership is computed on the original, unfolded expression.
-        match f.given() {
-            std::borrow::Cow::Borrowed(_) => {
-                h.u64(0);
-            }
-            std::borrow::Cow::Owned(code) => {
-                h.code(&code);
-            }
+        // Piece membership is computed on the original, unfolded expression; given `f.code`,
+        // `f.folded` uniquely determines `f.given()` without cloning or re-hashing `f.code`.
+        // Paint and whole-formula (`all`) jobs never partition into pieces, so `f.folded`
+        // cannot affect their compiled code (and disk-cached paint leaves drop `f.folded`).
+        if paint.is_none() && !all {
+            f.hash_folded(h);
+        }
+    };
+    let mut h = Keyed::new("programs");
+    h.bytes(schema).u64(jobs.len() as u64);
+    const PAR_HASH_MIN: usize = 32;
+    const PAR_HASH_CHUNK: usize = 64;
+    if jobs.len() >= PAR_HASH_MIN {
+        let digests: Vec<Key> = jobs
+            .par_chunks(PAR_HASH_CHUNK)
+            .map(|chunk| {
+                let mut ch = Keyed::new("programs-chunk");
+                for job in chunk {
+                    hash_job(&mut ch, job);
+                }
+                ch.done()
+            })
+            .collect();
+        for d in &digests {
+            h.bytes(d);
+        }
+    } else {
+        for job in jobs {
+            hash_job(&mut h, job);
         }
     }
     let file = Blob::new(dir, h.done());

@@ -24,12 +24,18 @@ pub(super) fn lower_parts(
     fit_keys: &[Option<cache::Key>],
     made_of: &[Option<Arc<Made>>],
     mut body_keys: Vec<Option<(cache::Key, bool)>>,
+    mut lowered_still: Vec<Option<Arc<Vec<crate::fit::Step>>>>,
     cx: &OpenCtx,
 ) -> Result<LoweredParts, String> {
+    enum Pending<'a> {
+        Fitted { k: usize, refused: Option<&'a cache::Refused>, paint_maps: Vec<Vec<u32>> },
+        Made { k: usize, m: &'a Made, map: Vec<u32>, paint_maps: Option<Vec<Vec<u32>>> },
+    }
     let mut grids: Vec<Arc<GridData>> = Vec::new();
-    let mut grid_list: Vec<Grid> = Vec::new();
     let mut pending = Vec::new();
     let mut seen_fitted_refused: std::collections::HashSet<*const Fitted> = std::collections::HashSet::new();
+    // Collect grids sequentially first to preserve exact grid index assignment, then perform all
+    // tape lowering, paint merging, and leaf conversion in parallel.
     for (k, m) in made_of.iter().enumerate() {
         cx.check()?;
         let Some(m) = m else {
@@ -39,53 +45,92 @@ pub(super) fn lower_parts(
                 _ => None,
             };
             if matches!(fitted[k].as_deref(), Some(Fitted::Fitted { .. })) && (refused.is_some() || !b.paint.is_empty()) {
-                let paint = (!b.paint.is_empty()).then(|| {
-                    let left: Vec<(usize, Program)> = b.paint.iter().map(|(c, t)| (*c, renamed(&Program::from_tape(t, &cx.all), &file_grids(&t.grids, &mut grids)))).collect();
-                    let (p, roots) = merge(&left);
-                    (steps(&p), roots)
-                });
-                let (shape, own) = match refused {
-                    Some(r) => (steps(&r.whole), r.own.iter().map(steps).collect()),
-                    None => (steps(&Program { code: vec![program::Node { op: 0, a: 0, b: 0, c: 0, v: 1.0 }] }), Vec::new()),
-                };
-                pending.push((k, shape, own, paint, Vec::new(), refused.map_or_else(Vec::new, |r| r.sets.clone())));
+                let paint_maps = b.paint.iter().map(|(_, t)| file_grids(&t.grids, &mut grids)).collect();
+                pending.push(Pending::Fitted { k, refused, paint_maps });
             }
             continue;
         };
         let map = file_grids(&m.grids, &mut grids);
-        let shape = steps(&renamed(&m.whole, &map));
-        let named: HashMap<u64, u32> = m.own.iter().enumerate().map(|(j, o)| (o.0, j as u32 + 1)).collect();
-        let own: Vec<Vec<Step>> = m.own.iter().map(|o| if map.is_empty() { steps(&o.1) } else { steps(&renamed(&o.1, &map)) }).collect();
-        let paint = m.paint.as_ref().map(|channels| {
-            let left: Vec<(usize, Program)> = channels.iter().map(|(c, p, g)| (*c, renamed(p, &file_grids(g, &mut grids)))).collect();
-            let (p, roots) = merge(&left);
-            (steps(&p), roots)
-        });
-        let windows: Vec<Vec<_>> =
-            m.leaves.iter().map(|w| w.iter().map(|l| (l.lo, l.hi, l.slope, l.mask, l.hash.and_then(|h| named.get(&h).copied()).unwrap_or(0))).collect()).collect();
-        pending.push((k, shape, own, paint, windows, m.sets.clone()));
+        let paint_maps = m.paint.as_ref().map(|channels| channels.iter().map(|(_, _, g)| file_grids(g, &mut grids)).collect());
+        pending.push(Pending::Made { k, m, map, paint_maps });
     }
+    let mut grid_list: Vec<Grid> = Vec::with_capacity(grids.len());
     for g in &grids {
         let d = g.dims();
         grid_list.push(Grid::new(g.origin(), g.h(), [d[0] as u32, d[1] as u32, d[2] as u32], g.values().to_vec()));
     }
     let grid_list = Arc::new(grid_list);
+    let shape_steps_for = |k: usize, b: &Source| -> Vec<Step> {
+        if let Some(pre) = lowered_still.get(k).and_then(|o| o.as_deref()) {
+            pre.iter().map(|s| Step { op: s.op as u32, a: s.a, b: s.b, c: s.c, v: s.v }).collect()
+        } else {
+            steps(&Program::from_tape(&b.tape, &cx.all))
+        }
+    };
     let (mut parts, paints): (Vec<Part>, Vec<_>) = pending
         .into_par_iter()
-        .map(|(k, shape, own, paint, windows, sets)| {
+        .map(|item| {
             let read = |code| {
                 cx.check()?;
                 Changing::read(code, grid_list.clone())
             };
-            let b = &bodies[k];
-            let lo = b.lo.map(|v| v as f32);
-            let hi = b.hi.map(|v| v as f32);
-            let formula = read(shape)?;
-            let paint = paint.map(|(p, roots)| read(p).map(|f| (f, roots, lo, hi, steps(&Program::from_tape(&b.tape, &cx.all))))).transpose()?;
-            let own = own.into_par_iter().map(read).collect::<Result<Vec<_>, _>>()?;
-            let named = windows.iter().map(|w| w.iter().map(|l| l.4).collect()).collect();
-            let windows = windows.into_iter().map(|w| w.into_iter().map(|l| (l.0.map(|v| v as f32), l.1.map(|v| v as f32), l.2 as f32, l.3)).collect()).collect();
-            Ok((Part { body: k as u32, name: b.name.clone(), lo, hi, formula, paint: None, own, named, windows, sets }, paint))
+            match item {
+                Pending::Fitted { k, refused, paint_maps } => {
+                    let b = &bodies[k];
+                    let lo = b.lo.map(|v| v as f32);
+                    let hi = b.hi.map(|v| v as f32);
+                    let paint = (!b.paint.is_empty())
+                        .then(|| {
+                            let left: Vec<(usize, Program)> = b.paint.iter().zip(&paint_maps).map(|((c, t), gm)| (*c, renamed_owned(Program::from_tape(t, &cx.all), gm))).collect();
+                            let (p, roots) = merge(&left);
+                            read(steps(&p)).map(|f| (f, roots, lo, hi, shape_steps_for(k, b)))
+                        })
+                        .transpose()?;
+                    let (shape, own_progs) = match refused {
+                        Some(r) => (steps(&r.whole), r.own.iter().map(steps).collect()),
+                        None => (vec![Step { op: 0, a: 0, b: 0, c: 0, v: 1.0 }], Vec::new()),
+                    };
+                    let formula = read(shape)?;
+                    let own = own_progs.into_par_iter().map(read).collect::<Result<Vec<_>, _>>()?;
+                    let sets = refused.map_or_else(Vec::new, |r| r.sets.clone());
+                    Ok((Part { body: k as u32, name: b.name.clone(), lo, hi, formula, paint: None, own, named: Vec::new(), windows: Vec::new(), sets }, paint))
+                }
+                Pending::Made { k, m, map, paint_maps } => {
+                    let b = &bodies[k];
+                    let lo = b.lo.map(|v| v as f32);
+                    let hi = b.hi.map(|v| v as f32);
+                    let shape = if map.is_empty() { steps(&m.whole) } else { steps(&renamed(&m.whole, &map)) };
+                    let formula = read(shape)?;
+                    let paint = m
+                        .paint
+                        .as_ref()
+                        .zip(paint_maps.as_ref())
+                        .map(|(channels, gms)| {
+                            let left: Vec<(usize, Program)> =
+                                channels.iter().zip(gms).map(|((c, p, _), gm)| (*c, if gm.is_empty() { p.clone() } else { renamed(p, gm) })).collect();
+                            let (p, roots) = merge(&left);
+                            read(steps(&p)).map(|f| (f, roots, lo, hi, shape_steps_for(k, b)))
+                        })
+                        .transpose()?;
+                    let own = m.own.par_iter().map(|o| read(if map.is_empty() { steps(&o.1) } else { steps(&renamed(&o.1, &map)) })).collect::<Result<Vec<_>, _>>()?;
+                    let mut named_map: HashMap<u64, u32, ink_core::hash::MixHash> = HashMap::with_capacity_and_hasher(m.own.len(), ink_core::hash::MixHash::default());
+                    for (j, o) in m.own.iter().enumerate() {
+                        named_map.insert(o.0, j as u32 + 1);
+                    }
+                    let convert_win = |w: &Vec<super::Leaf>| {
+                        let mut wn = Vec::with_capacity(w.len());
+                        let mut wb = Vec::with_capacity(w.len());
+                        for l in w {
+                            wn.push(l.hash.and_then(|h| named_map.get(&h).copied()).unwrap_or(0));
+                            wb.push((l.lo.map(|v| v as f32), l.hi.map(|v| v as f32), l.slope as f32, l.mask));
+                        }
+                        (wn, wb)
+                    };
+                    let (named, windows): (Vec<_>, Vec<_>) =
+                        if m.leaves.len() >= 16 { m.leaves.par_iter().map(convert_win).unzip() } else { m.leaves.iter().map(convert_win).unzip() };
+                    Ok((Part { body: k as u32, name: b.name.clone(), lo, hi, formula, paint: None, own, named, windows, sets: m.sets.clone() }, paint))
+                }
+            }
         })
         .collect::<Result<Vec<_>, String>>()?
         .into_iter()
@@ -94,6 +139,7 @@ pub(super) fn lower_parts(
     let has_paint: Vec<bool> = bodies.iter().map(|b| !b.paint.is_empty()).collect();
     // All shape and paint tapes have now been lowered into `parts`/`paints`; drop them before
     // `paints_kept` allocates paint split trees so peak RSS stays bounded.
+    lowered_still.clear();
     let dummy = dummy_tape();
     for b in bodies.iter_mut() {
         b.tape = dummy.clone();
@@ -170,7 +216,13 @@ fn file_grids(tape_grids: &[Arc<GridData>], list: &mut Vec<Arc<GridData>>) -> Ve
 }
 
 fn renamed(p: &Program, map: &[u32]) -> Program {
-    let mut q = p.clone();
+    renamed_owned(p.clone(), map)
+}
+
+fn renamed_owned(mut q: Program, map: &[u32]) -> Program {
+    if map.is_empty() {
+        return q;
+    }
     for n in &mut q.code {
         if n.op == 25 {
             let (g, m) = program::grid_of(n.v);
@@ -181,8 +233,9 @@ fn renamed(p: &Program, map: &[u32]) -> Program {
 }
 
 fn merge(left: &[(usize, Program)]) -> (Program, [i32; 6]) {
-    let mut out = Program { code: vec![] };
-    let mut seen: HashMap<(u8, usize, usize, usize, u64), usize> = HashMap::new();
+    let cap: usize = left.iter().map(|(_, p)| p.code.len()).sum();
+    let mut out = Program { code: Vec::with_capacity(cap) };
+    let mut seen: HashMap<(u8, usize, usize, usize, u64), usize, ink_core::hash::MixHash> = HashMap::with_capacity_and_hasher(cap, ink_core::hash::MixHash::default());
     let mut roots = [-1i32; 6];
     for (k, p) in left {
         let mut map: Vec<usize> = Vec::with_capacity(p.code.len());

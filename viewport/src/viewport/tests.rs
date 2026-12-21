@@ -3,6 +3,14 @@ use crate::frame;
 use crate::viewer::draw::InstanceMode;
 use crate::viewer::nav as nv;
 
+/// The GPU lock held, and a device on this machine's GPU; None where it has none.
+fn test_gpu() -> Option<(std::sync::MutexGuard<'static, ()>, Arc<Gpu>)> {
+    let lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let gpu = Gpu::new(&instance, None).ok()?;
+    Some((lock, Arc::new(gpu)))
+}
+
 #[test]
 fn look_at_puts_the_eye_where_asked_and_keeps_the_target() {
     let near = |a: [f64; 3], b: [f64; 3], tol: f64| (0..3).all(|k| (a[k] - b[k]).abs() <= tol);
@@ -59,10 +67,8 @@ fn render_scale_and_dpi_that_are_not_numbers_are_ignored() {
     assert_eq!(render_scale(0.5), Some(0.5));
     assert_eq!(render_scale(7.0), Some(1.0));
     assert_eq!(render_scale(0.0), Some(1e-3));
-    let _gpu = crate::gpu_test_lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(gpu) = Gpu::new(&instance, None) else { return };
-    let mut vp = Viewport::new_in_memory(Arc::new(gpu), wgpu::TextureFormat::Rgba8Unorm, (64, 48), f64::NAN);
+    let Some((_lock, gpu)) = test_gpu() else { return };
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 48), f64::NAN);
     assert_eq!(vp.v.scale, 1.0);
     vp.input(Input::RenderScale(0.5));
     vp.input(Input::RenderScale(f64::NAN));
@@ -77,10 +83,7 @@ fn render_scale_and_dpi_that_are_not_numbers_are_ignored() {
 
 #[test]
 fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
-    let _gpu = crate::gpu_test_lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(gpu) = Gpu::new(&instance, None) else { return };
-    let gpu = Arc::new(gpu);
+    let Some((_lock, gpu)) = test_gpu() else { return };
     let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
     let (stopped, cancellations) = mpsc::channel();
     let worker = |id| {
@@ -129,10 +132,7 @@ fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
 
 #[test]
 fn dropping_a_viewport_detaches_an_open_stuck_in_the_kernel() {
-    let _gpu = crate::gpu_test_lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(gpu) = Gpu::new(&instance, None) else { return };
-    let gpu = Arc::new(gpu);
+    let Some((_lock, gpu)) = test_gpu() else { return };
     let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
     let (started, ready) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
@@ -159,10 +159,7 @@ fn dropping_a_viewport_detaches_an_open_stuck_in_the_kernel() {
 #[test]
 fn a_veil_pick_has_its_own_certainty_and_uses_the_veil_stride() {
     use wgpu::util::DeviceExt;
-    let _gpu = crate::gpu_test_lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(gpu) = Gpu::new(&instance, None) else { return };
-    let gpu = Arc::new(gpu);
+    let Some((_lock, gpu)) = test_gpu() else { return };
     let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (2, 1), 1.0);
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/assembly.ink");
     vp.load_ink_with(&file, OpenOptions { fit_in_background: false, ..Default::default() }).unwrap();
@@ -252,9 +249,7 @@ fn a_path_matches_itself_and_what_is_under_it() {
 
 #[test]
 fn background_refine_stops_when_budget_makes_no_progress() {
-    let _gpu = crate::gpu_test_lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(gpu) = Gpu::new(&instance, None).map(Arc::new) else { return };
+    let Some((_lock, gpu)) = test_gpu() else { return };
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
     let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
     let opts = OpenOptions { fit: true, fit_in_background: true, fit_seconds: 1e-9, grid: 40.0, fit_grid: 40.0, ..Default::default() };
@@ -272,4 +267,19 @@ fn background_refine_stops_when_budget_makes_no_progress() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(refined_events, 1, "zero-progress budget pass must settle after one refine");
+}
+
+#[test]
+fn set_camera_rejects_infinite_and_nan_distance() {
+    let Some((_lock, gpu)) = test_gpu() else { return };
+    let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
+    vp.load_ink_with(&file, OpenOptions { fit_in_background: false, ..Default::default() }).unwrap();
+    let before = vp.camera().unwrap();
+    for bad_dist in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -5.0] {
+        vp.set_camera(CameraPose { distance: bad_dist, ..before });
+        let after = vp.camera().unwrap();
+        assert_eq!(after.target, before.target, "distance {bad_dist} should be rejected");
+        assert!(after.eye().iter().all(|v| v.is_finite()), "distance {bad_dist} produced non-finite eye");
+    }
 }

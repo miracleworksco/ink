@@ -109,7 +109,7 @@ impl MarkupSnapshotStore {
             if let Some(res) = rx.borrow().clone() {
                 break res.map_err(anyhow::Error::msg)?;
             }
-            if !rx.has_changed().is_ok_and(|_| true) && rx.borrow().is_none() {
+            if rx.has_changed().is_err() && rx.borrow().is_none() {
                 anyhow::bail!("markup snapshot encoder ended unexpectedly");
             }
             if std::time::Instant::now() >= deadline {

@@ -437,3 +437,31 @@ fn frc_gusseted_2x1_elevator_joint_passes_check_mass_and_interfere() {
     let m1x1 = run(&s, &["mass", &spec_model, "--target", "wcp1023"])["total"]["mass"].as_f64().unwrap();
     assert!((m1x1 - 847.7).abs() < 8.0, "47in 1x1x0.125 grid tube mass={m1x1}g, expected ~847.7g");
 }
+
+#[test]
+fn cable_clearance_reports_a_world_witness_for_a_routed_wire() {
+    let s = sc("cable-gap");
+    let file = s.model(
+        "cable-gap.ink",
+        r#"(import "std")
+        (def loom (wire-bundle (cable-port (vec 0 0 -20) (vec 0 0 1) 2 (vec 1 0 0))
+                               (cable-port (vec 0 0 20) (vec 0 0 -1) 2 (vec 1 0 0))
+                               inf 3 1 0.2 6 (vec "blue")))
+        (body jacket (shape (cable-shape loom)))
+        (body band (shape (box 2 8 6)))
+        (body former (shape (subtract (box 6 6 6) (cable-shape loom))))
+        (assembly root (instance former former) (instance motor-a jacket (at (move 10 20 30)))
+          (instance belt band (at (move 14 20 30)) (slide y 0)))"#,
+    );
+    let result = s.ink(["check", &file, "--cable-clearance", "4"]).any();
+    assert_eq!(result["verdict"], "failed", "{result}");
+    assert_eq!(result["cable_clearance"]["cables"].as_array().unwrap().len(), 1);
+    let f = &result["cable_clearance"]["findings"][0];
+    assert_eq!(f["cable"], "root/motor-a");
+    assert_eq!(f["hazard"], "root/belt");
+    assert_eq!(f["required_mm"], 4.);
+    assert!((f["clearance_mm"].as_f64().unwrap() - 2.).abs() < 0.001);
+    let p = nums(&f["hazard_point_mm"]);
+    assert!((p[0] - 13.).abs() < 0.001 && (p[1] - 20.).abs() < 0.05 && (27.0..=33.0).contains(&p[2]), "{result}");
+    assert_eq!(s.ink(["check", &file, "--cable-clearance", "1.9"]).any()["verdict"], "passed");
+}

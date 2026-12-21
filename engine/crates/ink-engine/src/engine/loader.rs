@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ink_agent::viewer_mcp::{BuildStatus, ViewerBuildingError};
-use ink_app_core::{catalog, model_mass};
+use ink_app_core::model_mass;
+use ink_app_core::state::MassStatus;
 use ink_viewport::ink_open::{OpenFailure, OpenProgress, OpenStage};
+use ink_viewport::viewer::watch;
 
 use crate::dto::{BuildProgressDto, EvidenceState};
 use crate::engine::Engine;
@@ -15,6 +17,10 @@ use crate::inner::EngineInner;
 use crate::load::{LoadedGeometry, load_ink_exact, load_progressive};
 
 const PREVIEW_SECONDS: f64 = 0.15;
+/// Warm live-edit reloads already display the previous exact scene on screen; give typical
+/// single-body refits enough time to finish exact in one hop (avoiding a proxy flash, double
+/// build, and full `Scene` rebuild) while still falling back to progressive previews on heavy edits.
+const RELOAD_PREVIEW_SECONDS: f64 = 0.75;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -41,7 +47,9 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, path: &Path, target: Optio
     g.assembly = loaded.assembly;
     g.studies = loaded.studies;
     g.part_bounds = loaded.part_bounds;
+    g.sync_assembly_dtos();
     g.watched = loaded.watched;
+    g.in_flight_stamps = None;
     g.boxes = loaded.boxes;
     g.load_ms = Some(loaded.load_ms);
     g.show(loaded.shown);
@@ -67,13 +75,12 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, path: &Path, target: Optio
     if !g.evidence_defer.is_zero() && engine.events.receiver_count() > 0 {
         g.checks_state = if g.model_checks.enabled() { EvidenceState::Pending } else { EvidenceState::Unavailable };
         g.mass_retried = false;
-        let t = if g.shown.as_ref().is_some_and(|s| !s.shape_reads_time()) { g.assembly.time_span.0 } else { g.t };
         g.mass_status = if !g.model_mass.enabled() {
-            ink_app_core::state::MassStatus::NoCli
-        } else if model_mass::ask(&g.assembly, t).is_some() {
-            ink_app_core::state::MassStatus::Weighing
+            MassStatus::NoCli
+        } else if model_mass::ask(&g.assembly, g.mass_time()).is_some() {
+            MassStatus::Weighing
         } else {
-            ink_app_core::state::MassStatus::Nothing
+            MassStatus::Nothing
         };
         g.deferred_evidence = Some((loaded.path, Instant::now() + g.evidence_defer));
     } else {
@@ -84,11 +91,15 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, path: &Path, target: Optio
 }
 
 impl EngineInner {
+    /// Anchor rigid centres at an actual motion sample, even on a reload
+    /// with the playhead between frames.
+    fn mass_time(&self) -> f64 {
+        if self.shown.as_ref().is_some_and(|s| !s.shape_reads_time()) { self.assembly.time_span.0 } else { self.t }
+    }
+
     pub(super) fn start_mass(&mut self) {
         self.mass_retried = false;
-        // Anchor rigid centres at an actual motion sample, even on a reload
-        // with the playhead between frames.
-        let t = if self.shown.as_ref().is_some_and(|s| !s.shape_reads_time()) { self.assembly.time_span.0 } else { self.t };
+        let t = self.mass_time();
         self.mass_status = model_mass::weigh(&mut self.model_mass, &self.assembly, t);
     }
 }
@@ -100,14 +111,30 @@ impl Engine {
         if self.try_reopen_fast(&path, target.as_deref()) {
             return;
         }
-        let _ = self.spawn_open(path, target, None, None, PREVIEW_SECONDS, None);
+        let _ = self.spawn_open_tracked(path, target, None, None, PREVIEW_SECONDS, None, None, &[]);
     }
 
     /// Reloads `path` after the watcher already observed a disk change: immediately evicts the
     /// stale `Recent` entry so the loader thread can take ownership of the previous `Scene` without
     /// cloning or re-checking `reopen()`.
+    #[cfg(test)]
     pub(crate) fn start_reload(&self, path: PathBuf, target: Option<String>, generation: u64) {
-        let _ = self.spawn_open(path, target, None, Some(generation), PREVIEW_SECONDS, None);
+        self.start_reload_with_stamps(path, target, generation, None, &[]);
+    }
+
+    /// Reloads `path` with observed disk stamps (for mid-load invalidation) and the list of
+    /// modified paths (so any cached `Recent` model watching an edited helper is also evicted).
+    pub(crate) fn start_reload_with_stamps(
+        &self,
+        path: PathBuf,
+        target: Option<String>,
+        generation: u64,
+        in_flight_stamps: Option<Vec<(PathBuf, watch::Stamp)>>,
+        changed_paths: &[PathBuf],
+    ) {
+        let has_scene = self.inner.lock().unwrap().shown.is_some();
+        let preview_seconds = if has_scene { RELOAD_PREVIEW_SECONDS } else { PREVIEW_SECONDS };
+        let _ = self.spawn_open_tracked(path, target, None, Some(generation), preview_seconds, None, in_flight_stamps, changed_paths);
     }
 
     #[cfg(test)]
@@ -117,27 +144,22 @@ impl Engine {
         }
         // Synchronous test clients expect the same revision count on restart,
         // independent of how long the scheduler pauses the worker.
-        self.spawn_open(path, target, None, None, 120., None).unwrap().join().unwrap();
+        self.spawn_open_tracked(path, target, None, None, 120., None, None, &[]).unwrap().join().unwrap();
     }
 
     /// Spawns a loader thread with an optional test hook (`before_load` runs once `Building` is
     /// broadcast and before the model is read).
     #[cfg(test)]
-    pub(crate) fn start_open_with_hook(&self, path: PathBuf, target: Option<String>, before_load: Option<Box<dyn FnOnce() + Send>>) -> std::thread::JoinHandle<()> {
-        self.spawn_open(path, target, before_load, None, PREVIEW_SECONDS, None).unwrap()
+    pub(crate) fn start_open_with_hook(&self, path: PathBuf, target: Option<String>, before_load: Option<Hook>) -> std::thread::JoinHandle<()> {
+        self.spawn_open_tracked(path, target, before_load, None, PREVIEW_SECONDS, None, None, &[]).unwrap()
     }
 
     /// Fast warm-reopen path: if `(path, target)` is in `Recent` and all of its watched files are
     /// unchanged on disk, installs the cached geometry immediately without spawning a loader thread.
     fn try_reopen_fast(&self, path: &Path, target: Option<&str>) -> bool {
-        let t0 = Instant::now();
-        let Some(mut kept) = self.inner.lock().unwrap().recent.get(path, target) else {
+        let Some(kept) = self.reopen(path, target) else {
             return false;
         };
-        if !kept.unchanged() {
-            self.inner.lock().unwrap().recent.forget(path, target);
-            return false;
-        }
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(prev) = g.cancel_load.take() {
@@ -149,12 +171,11 @@ impl Engine {
             g.build_progress = None;
             g.file = Some(path.to_path_buf());
             g.target = target.map(str::to_string);
-            g.reopened += 1;
-            kept.load_ms = t0.elapsed().as_millis() as u64;
             apply_loaded(self, &mut g, path, target, kept);
         }
         self.broadcast_state();
         self.build_notify.notify_waiters();
+        self.watch_notify.notify_one();
         true
     }
 
@@ -179,6 +200,7 @@ impl Engine {
     }
 
     /// Ignore a watch result if another open won the race while the poller was checking disk.
+    #[cfg(test)]
     pub(super) fn spawn_open(
         &self,
         path: PathBuf,
@@ -186,7 +208,22 @@ impl Engine {
         before_load: Option<Hook>,
         reload: Option<u64>,
         seconds: f64,
+        after_preview: Option<Hook>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        self.spawn_open_tracked(path, target, before_load, reload, seconds, after_preview, None, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_open_tracked(
+        &self,
+        path: PathBuf,
+        target: Option<String>,
+        before_load: Option<Hook>,
+        reload: Option<u64>,
+        seconds: f64,
         mut after_preview: Option<Hook>,
+        in_flight_stamps: Option<Vec<(PathBuf, watch::Stamp)>>,
+        changed_paths: &[PathBuf],
     ) -> Option<std::thread::JoinHandle<()>> {
         let skip_reopen = reload.is_some();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -202,33 +239,75 @@ impl Engine {
                 prev.store(true, Ordering::Relaxed);
             }
             if skip_reopen {
-                g.recent.forget(&path, target_for_load.as_deref());
+                g.recent.forget_matching(&path, changed_paths);
             }
             g.begin_load();
+            g.in_flight_stamps = in_flight_stamps;
             g.loading = true;
             g.build_started = Some(build_started);
             g.build_progress = Some(BuildProgressDto { phase: "parsing", done: 0, total: 0, elapsed_ms: 0 });
             g.file = Some(path.clone());
             g.target = target;
             g.build = BuildStatus::Building;
-            let need_catalog = !g.catalog.iter().any(|m| m.path == path);
+            // Only refresh the project catalog on explicit opens of unlisted files (never on live
+            // reloads, and always after geometry loading finishes so directory scans never add latency).
+            let need_catalog = !skip_reopen && !g.catalog.iter().any(|m| m.path == path);
             let refresh_catalog_for = need_catalog.then(|| g.project.clone());
             (g.load_gen, g.shown.clone(), g.watched.clone(), refresh_catalog_for)
         };
         self.build_notify.notify_waiters();
         self.broadcast_state();
+        self.watch_notify.notify_one();
 
         let engine = self.clone();
         let cache = self.body_cache.clone();
-        let worker = std::thread::Builder::new()
+        let err_engine = self.clone();
+        let err_path = path.clone();
+        let spawned = std::thread::Builder::new()
             .name("ink-open".into())
             // `ink_open` spawns its own 256 MiB scoped thread for deep SDF evaluation.
             .stack_size(8 << 20)
             .spawn(move || {
+                // If anything in the loader unwinds unexpectedly, never leave `loading = true`
+                // and `BuildStatus::Building` wedged forever.
+                struct LoadPanicGuard {
+                    engine: Engine,
+                    generation: u64,
+                    cancel: Arc<AtomicBool>,
+                    disarmed: bool,
+                }
+                impl Drop for LoadPanicGuard {
+                    fn drop(&mut self) {
+                        if self.disarmed {
+                            return;
+                        }
+                        let mut changed = false;
+                        if let Ok(mut g) = self.engine.inner.lock()
+                            && g.load_gen == self.generation
+                            && !self.cancel.load(Ordering::Acquire)
+                        {
+                            g.loading = false;
+                            g.refining = false;
+                            g.build_started = None;
+                            g.build_progress = None;
+                            g.clear_evidence(&self.engine.events);
+                            g.studies = Arc::default();
+                            let msg = "internal error while building model".to_string();
+                            g.last_build_error = Some(msg.clone());
+                            g.build = BuildStatus::Failed { message: msg };
+                            changed = true;
+                        }
+                        if changed {
+                            self.engine.broadcast_state();
+                        }
+                        self.engine.build_notify.notify_waiters();
+                    }
+                }
+                let mut panic_guard = LoadPanicGuard { engine: engine.clone(), generation, cancel: cancel.clone(), disarmed: false };
+
                 if let Some(hook) = before_load {
                     hook();
                 }
-                let fresh_catalog = refresh_catalog_for.as_deref().map(catalog::list_project_models);
                 let last_emit = Mutex::new((build_started, "parsing", 0usize, 0usize));
                 let on_progress = |p: OpenProgress| {
                     if cancel.load(Ordering::Relaxed) {
@@ -284,7 +363,7 @@ impl Engine {
                 let target = target_for_load.as_deref();
                 let res = match (!skip_reopen).then(|| engine.reopen(&path, target)).flatten() {
                     Some(loaded) => Ok(loaded),
-                    None => load_progressive(&path, target, &cache, &cancel, prev.as_deref(), &prev_watched, &on_progress, seconds, |loaded| {
+                    None => load_progressive(&path, target, &cache, &cancel, prev.as_ref(), &prev_watched, &on_progress, seconds, |loaded| {
                         let shown = {
                             let mut g = engine.inner.lock().unwrap();
                             if g.load_gen != generation || cancel.load(Ordering::Relaxed) {
@@ -299,6 +378,7 @@ impl Engine {
                             engine.broadcast_locked(&mut g);
                             g.shown.clone().unwrap()
                         };
+                        engine.watch_notify.notify_one();
                         if let Some(rt) = &tokio_handle
                             && engine.events.receiver_count() > 0
                         {
@@ -311,18 +391,24 @@ impl Engine {
                     }),
                 };
                 drop(prev);
+                let fallback_failed_watched = if matches!(&res, Err(OpenFailure { files, .. }) if files.is_empty()) && !cancel.load(Ordering::Relaxed) {
+                    // Degrade existing Content::Key watches to Content::Any with fresh disk stamps
+                    // so undoing back to last-good bytes still triggers a recovery reload.
+                    let mut entries: Vec<watch::Entry> = prev_watched.iter().map(|(p, ..)| (p.clone(), watch::Loaded::Verified(watch::stamp(p)), watch::Content::Any)).collect();
+                    if !entries.iter().any(|(p, ..)| p == &path) {
+                        entries.insert(0, (path.clone(), watch::Loaded::Verified(watch::stamp(&path)), watch::Content::Any));
+                    }
+                    Some(entries)
+                } else {
+                    None
+                };
                 let mut changed = false;
                 let mut prewarm = None;
                 {
                     let mut g = engine.inner.lock().unwrap();
-                    if let (Some(proj), Some(fresh)) = (refresh_catalog_for.as_deref(), fresh_catalog)
-                        && g.project == proj
-                        && fresh != g.catalog
-                    {
-                        g.catalog = fresh;
-                    }
                     if g.load_gen == generation && !cancel.load(Ordering::Relaxed) {
                         g.loading = false;
+                        g.in_flight_stamps = None;
                         g.build_started = None;
                         g.build_progress = None;
                         match res {
@@ -341,7 +427,11 @@ impl Engine {
                                 // A preview already installed its watches. Before that first frame
                                 // use this attempt's reads, including imports that don't exist yet.
                                 if !g.refining {
-                                    g.watched = Arc::new(files);
+                                    if !files.is_empty() {
+                                        g.watched = Arc::new(files);
+                                    } else if let Some(fallback) = fallback_failed_watched {
+                                        g.watched = Arc::new(fallback);
+                                    }
                                 }
                                 g.refining = false;
                             }
@@ -349,19 +439,44 @@ impl Engine {
                         changed = true;
                     }
                 }
+                panic_guard.disarmed = true;
                 if changed {
                     engine.broadcast_state();
                 }
                 engine.build_notify.notify_waiters();
+                engine.watch_notify.notify_one();
                 // Pre-encode the bundle or INKD delta, as the last client read one, while connected
                 // clients process the SSE state event and request `/bundle`, freeing `GeoPatch`
                 // memory right away.
                 if let (Some(rt), Some(revision)) = (tokio_handle, prewarm) {
                     engine.queue_warm(&rt, generation, revision);
                 }
-            })
-            .expect("spawn ink-open thread");
-        Some(worker)
+                // Refresh project catalog off the load critical path after the scene is published.
+                if let Some(project) = refresh_catalog_for {
+                    engine.refresh_catalog(project);
+                }
+            });
+        match spawned {
+            Ok(worker) => Some(worker),
+            Err(err) => {
+                let msg = format!("failed to spawn loader thread for {}: {err}", err_path.display());
+                eprintln!("[ink-engine] {msg}");
+                {
+                    let mut g = err_engine.inner.lock().unwrap();
+                    if g.load_gen == generation {
+                        g.loading = false;
+                        g.refining = false;
+                        g.build_started = None;
+                        g.build_progress = None;
+                        g.last_build_error = Some(msg.clone());
+                        g.build = BuildStatus::Failed { message: msg };
+                    }
+                }
+                err_engine.broadcast_state();
+                err_engine.build_notify.notify_waiters();
+                None
+            }
+        }
     }
 
     /// `path` opened for `target` lately, fitted whole, and every file it read unchanged: shown

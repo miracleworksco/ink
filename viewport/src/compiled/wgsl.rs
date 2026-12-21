@@ -46,7 +46,8 @@ impl Changing {
             }
         }
         let jop = |j: u32| -> String { if jumpy[j as usize] { format!("j{j}") } else { "vec2f(0.0)".into() } };
-        let constant = |j: u32| (self.kinds[j as usize] == 0).then(|| self.code[j as usize].v);
+        // (A whole constant power below 64: `pow` as repeated products.)
+        let powi = |j: u32| (self.kinds[j as usize] == 0).then(|| self.code[j as usize].v).filter(|k| *k == k.floor() && k.abs() < 64.0).map(|k| k as i32);
         let step = |i: usize, mode: u32, ind: &str| -> String {
             let s = &self.code[i];
             let n = arity(s.op);
@@ -78,9 +79,9 @@ impl Changing {
                     19 => format!("iv_min({a}, {b})"),
                     20 => format!("iv_max({a}, {b})"),
                     21 => format!("iv_atan2({a}, {b})"),
-                    22 => match constant(s.b) {
-                        Some(k) if k == k.floor() && k.abs() < 64.0 => format!("iv_powi({a}, {})", k as i32),
-                        _ => format!("iv_pow({a}, {b})"),
+                    22 => match powi(s.b) {
+                        Some(k) => format!("iv_powi({a}, {k})"),
+                        None => format!("iv_pow({a}, {b})"),
                     },
                     23 => format!("iv_emax({a}, {b})"),
                     24 => format!("iv_select({a}, {b}, {c})"),
@@ -112,9 +113,9 @@ impl Changing {
                         19 => format!("dr_min({a}, {qa}, {b}, {qb})"),
                         20 => format!("dr_min(iv_neg({a}), {qa}, iv_neg({b}), {qb})"),
                         21 => format!("dr_atan2({a}, {qa}, {b}, {qb})"),
-                        22 => match constant(s.b) {
-                            Some(k) if k == k.floor() && k.abs() < 64.0 => format!("dr_powi({a}, {qa}, {})", k as i32),
-                            _ => format!("dr_pow({a}, {qa}, {b}, {qb}, r{i})"),
+                        22 => match powi(s.b) {
+                            Some(k) => format!("dr_powi({a}, {qa}, {k})"),
+                            None => format!("dr_pow({a}, {qa}, {b}, {qb}, r{i})"),
                         },
                         23 => format!("dr_emax({qa}, {qb})"),
                         25 => {

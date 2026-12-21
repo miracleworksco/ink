@@ -169,7 +169,7 @@ fn reference(f: &Changing, t: f64, p: [f32; 3], pieces: u32) -> f32 {
     r
 }
 
-fn values(f: &Changing, t: f64, p: [f32; 3]) -> Vec<f32> {
+pub(crate) fn values(f: &Changing, t: f64, p: [f32; 3]) -> Vec<f32> {
     let at: std::collections::HashMap<u32, usize> = f.frontier.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let m = f.moment(t);
     let mut v = vec![0f32; f.code.len()];

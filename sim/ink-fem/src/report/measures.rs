@@ -37,6 +37,7 @@ pub struct Footprint {
     pub pressure: Option<[f64; 3]>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Gather {
     lo: V3,
     hi: V3,

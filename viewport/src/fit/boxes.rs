@@ -345,7 +345,7 @@ pub fn fit_cell_with(
     if axes != 0b111 {
         if shortened {
             if let Some((max_depth, cached)) = AxisMemo::build_cached(axes, lo, hi, fin) {
-                if prog_axes != 0b111 && prog_axes == axes {
+                if prog_axes == axes {
                     memo.put_prog(prog_id, prog_axes, lo, hi, max_depth, cached.clone());
                 } else if prog_axes != 0b111
                     && let Some((pmd, pcached)) = AxisMemo::build_cached(prog_axes, lo, hi, fin)

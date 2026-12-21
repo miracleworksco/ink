@@ -40,15 +40,11 @@ impl SliceAxis {
         }
     }
 
-    pub fn from_normal(n: [f64; 3]) -> Option<(SliceAxis, f64)> {
-        for axis in Self::ALL {
+    pub fn from_normal(n: [f64; 3]) -> Option<SliceAxis> {
+        Self::ALL.into_iter().find(|axis| {
             let i = axis.index();
-            let rest_zero = (0..3).filter(|&k| k != i).all(|k| n[k] == 0.0);
-            if rest_zero && n[i].abs() == 1.0 {
-                return Some((axis, n[i].signum()));
-            }
-        }
-        None
+            n[i].abs() == 1.0 && (0..3).all(|k| k == i || n[k] == 0.0)
+        })
     }
 }
 
@@ -75,8 +71,7 @@ impl AppCore {
     }
 
     pub(super) fn force_moment(&self) -> Option<f64> {
-        let (lo, hi) = self.state.assembly.time_span;
-        (lo.is_finite() && hi.is_finite() && hi > lo).then(|| if self.state.time.is_finite() { self.state.time.clamp(lo, hi) } else { lo })
+        self.state.assembly.moment(self.state.time)
     }
 
     pub(crate) fn sync_forces(&mut self) {
@@ -271,10 +266,10 @@ impl AppCore {
     }
 
     pub fn slice_axis(&self) -> Option<SliceAxis> {
-        self.slice_plane().and_then(|p| SliceAxis::from_normal(p.normal).map(|(a, _)| a))
+        self.slice_plane().and_then(|p| SliceAxis::from_normal(p.normal))
     }
 
-    pub fn slice_span(&self, axis: SliceAxis) -> (f64, f64) {
+    fn slice_span(&self, axis: SliceAxis) -> (f64, f64) {
         let i = axis.index();
         if let Some((lo, hi)) = self.state.assembly.bounds {
             let (a, b) = (f64::from(lo[i]), f64::from(hi[i]));
@@ -287,7 +282,7 @@ impl AppCore {
 
     pub fn slice_slider_range(&self) -> Option<((f64, f64), f64)> {
         let plane = self.slice_plane()?;
-        let (axis, _) = SliceAxis::from_normal(plane.normal)?;
+        let axis = SliceAxis::from_normal(plane.normal)?;
         let offset = plane.origin[axis.index()];
         let (lo, hi) = self.slice_span(axis);
         Some(((lo.min(offset), hi.max(offset)), offset))
@@ -317,7 +312,7 @@ impl AppCore {
             return;
         }
         let Some(plane) = self.slice_plane() else { return };
-        let Some((axis, _)) = SliceAxis::from_normal(plane.normal) else { return };
+        let Some(axis) = SliceAxis::from_normal(plane.normal) else { return };
         let mut origin = plane.origin;
         origin[axis.index()] = offset;
         self.set_slice_plane(Some(SlicePlane { origin, normal: plane.normal }));

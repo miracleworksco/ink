@@ -241,7 +241,7 @@ export class ArrowOverlay {
   }
 
   /** The arrows drawn into the first `tw` x `th` of `dispTex` (`dispTexSize` its texture's) from `v`, depth-tested against `gbuf`. */
-  encode(enc: GPUCommandEncoder, dispTex: GPUTexture, dispTexSize: [number, number], gbuf: GPUBuffer, tw: number, th: number, v: ArrowView): void {
+  encode(enc: GPUCommandEncoder, dispTex: GPUTexture, dispTexSize: [number, number], gbuf: GPUBuffer, tw: number, th: number, v: ArrowView, orthoDistance = 0): void {
     const { eye, r, u, f0, lensScale, aspect, srcW, srcH, jx, jy } = v;
     const n = this.all.length;
     if (n === 0 || !this.pipes) return;
@@ -363,7 +363,7 @@ export class ArrowOverlay {
     this.device.queue.writeBuffer(this.instBuf, 0, instData);
 
     const viewData = new Float32Array(20);
-    viewData.set([tw, th, 0, ARROW_NEAR], 0);
+    viewData.set([tw, th, orthoDistance, ARROW_NEAR], 0);
     viewData.set([r[0], r[1], r[2], aspect * lensScale], 4);
     viewData.set([u[0], u[1], u[2], lensScale], 8);
     viewData.set([f0[0], f0[1], f0[2], 0], 12);

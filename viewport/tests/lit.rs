@@ -1095,7 +1095,7 @@ fn a_tree_as_deep_as_the_stack_is_walked_whole() {
     eprintln!("{name}: {MOST_PLACED} placed bodies against one: {hits} hits, {eye_differ} eye pixels differ");
     assert!(hits > 1000, "{name}: the body is not in the picture ({hits} hits)");
     assert!(eye_differ == 0, "{name}: {eye_differ} eye pixels differ of {}", seen[0].len());
-    let text = ink_viewport::frame::lit_passes(true).remove(0).1;
+    let text = ink_viewport::frame::lit_passes_hi(true, false).remove(0).1;
     assert!(text.contains(&format!("const TREE_STACK: u32 = {TLAS_DEPTH}u;")) && text.contains("stack: array<u32, TREE_STACK>,"), "the walk's stack is not TLAS_DEPTH entries");
     m.dump.instances = vec![one; MOST_PLACED + 1];
     let stores = vec![None; m.dump.bodies.len()];

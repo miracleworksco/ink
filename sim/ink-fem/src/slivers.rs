@@ -5,7 +5,7 @@ use crate::tape::Tape;
 use ink_core::{V3, interval};
 use std::sync::Arc;
 
-pub(super) use crate::numerics::FxHashMap;
+pub(super) use ink_core::hash::FxMap;
 
 mod follow;
 mod found;
@@ -17,7 +17,7 @@ mod tests;
 mod walk;
 
 pub(crate) use follow::Follow;
-pub(crate) use found::{Found, material_found};
+pub(crate) use found::{Found, material_at, material_found};
 #[cfg(test)]
 pub(crate) use joins::joins;
 pub(crate) use joins::{changes_connection, joins_with};

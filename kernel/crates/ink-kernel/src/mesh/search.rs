@@ -3,9 +3,10 @@ use super::build::{CellSet, Cells};
 use super::proof::{CROSSED, FOUND, INSIDE, PROVEN, proven, resolve_untried};
 use super::report::Ran;
 use super::samples::Samples;
-use crate::octree::{Cell, CellHash, Grid};
+use crate::octree::{Cell, Grid};
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_grads, eval_interval};
+use ink_core::hash::MixHash;
 use ink_core::interval::I;
 use ink_core::sign::inside;
 use ink_core::tape::{Pass, Tape};
@@ -42,7 +43,7 @@ pub(super) fn search(
     finest: f64,
     cells: &Cells,
     failing: &mut CellSet,
-    untried_cells: &mut HashMap<[i64; 3], (usize, u16), CellHash>,
+    untried_cells: &mut HashMap<[i64; 3], (usize, u16), MixHash>,
     ran: &Ran,
 ) -> (Vec<([i64; 3], V3, bool, f64)>, f64, f64, HashMap<(u32, u16), f64>) {
     let h = grid.h;
@@ -136,15 +137,9 @@ pub(super) fn search(
                             Some((alo, ahi)) => (std::array::from_fn(|a| alo[a].min(lo[a])), std::array::from_fn(|a| ahi[a].max(hi[a]))),
                         });
                     }
-                    let mut per_hit: Vec<Option<(u32, u32, V3)>> = vec![None; g.len()];
-                    let mut pending_hits: Vec<Vec<(u32, u32, V3)>> = vec![Vec::new(); g.len()];
-                    let mut per_next: Vec<Vec<(V3, V3, u32, u32, bool)>> = vec![Vec::new(); g.len()];
-                    let mut need: Vec<(usize, u16)> = Vec::new();
-                    for sid in 0..SUB_BLOCKS {
-                        if sub_parts[sid].is_empty() {
-                            continue;
-                        }
-                        let (ulo, uhi) = sub_boxes[sid].unwrap();
+                    let active_subs: Vec<(usize, (V3, V3), Vec<usize>)> =
+                        sub_parts.into_iter().zip(sub_boxes).enumerate().filter_map(|(sid, (qs, bx))| (!qs.is_empty()).then(|| (sid, bx.unwrap(), qs))).collect();
+                    let run_sub = |(_, (ulo, uhi), qs): &(usize, (V3, V3), Vec<usize>)| {
                         let bx: [I; 3] = std::array::from_fn(|a| I::new(ulo[a], uhi[a]));
                         let mut ch = vec![ink_core::tape::BOTH; brick_tape.len()];
                         eval_interval(&brick_tape, ctx, bx, Some(&mut ch));
@@ -157,46 +152,63 @@ pub(super) fn search(
                             ran.boxes.fetch_add(brick_tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
                             brick_tape.clone()
                         };
-                        let qs = &sub_parts[sid];
                         let at: Vec<V3> = qs.iter().flat_map(|&q| lattice_points(g[q].0, g[q].1)).collect();
                         let mut v = Vec::new();
                         let samples = Samples::new(&tape, whole, ctx, bx, Some(ran)).with_padded(&brick_tape, held);
                         ran.boxes.fetch_add(8 * qs.len() * tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
                         let open = samples.drawn(&at, &mut v);
                         let open: HashSet<_> = open.into_iter().map(|p| p.map(f64::to_bits)).collect();
-                        let shows = |i: usize| v[i] != 0.0 || !open.contains(&at[i].map(f64::to_bits));
-                        for (idx, &q) in qs.iter().enumerate() {
+                        let eval_q = |(idx, &q): (usize, &usize)| {
                             let (lo, hi, bi, oi) = g[q];
                             let side = b.open[oi as usize].1 & INSIDE != 0;
+                            let mut hit_q = None;
+                            let mut phits_q = Vec::new();
+                            let mut next_q = Vec::new();
+                            let mut need_q = Vec::new();
                             let mut confirmed_hit = false;
                             for i in 0..27 {
-                                if inside(v[27 * idx + i]) != side && shows(27 * idx + i) {
-                                    let p = at[27 * idx + i];
+                                let vi = 27 * idx + i;
+                                if inside(v[vi]) != side && (v[vi] != 0.0 || !open.contains(&at[vi].map(f64::to_bits))) {
+                                    let p = at[vi];
                                     if known_covered(p, p) {
                                         continue;
                                     }
-                                    if collect_untried(p, p, &mut need) {
-                                        pending_hits[q].push((bi, oi, p));
+                                    if collect_untried(p, p, &mut need_q) {
+                                        phits_q.push((bi, oi, p));
                                     } else {
-                                        per_hit[q] = Some((bi, oi, p));
+                                        hit_q = Some((bi, oi, p));
                                         confirmed_hit = true;
                                         break;
                                     }
                                 }
                             }
-                            if confirmed_hit {
-                                continue;
-                            }
-                            let mid: V3 = std::array::from_fn(|a| I::new(lo[a], hi[a]).mid());
-                            for o in 0..8 {
-                                let pick = |a: usize, x: [V3; 2]| x[(o >> a) & 1][a];
-                                let (clo, chi): (V3, V3) = (std::array::from_fn(|a| pick(a, [lo, mid])), std::array::from_fn(|a| pick(a, [mid, hi])));
-                                if known_covered(clo, chi) || proven(&tape, ctx, grid, clo, chi, side) {
-                                    continue;
+                            if !confirmed_hit {
+                                let mid: V3 = std::array::from_fn(|a| I::new(lo[a], hi[a]).mid());
+                                for o in 0..8 {
+                                    let pick = |a: usize, x: [V3; 2]| x[(o >> a) & 1][a];
+                                    let (clo, chi): (V3, V3) = (std::array::from_fn(|a| pick(a, [lo, mid])), std::array::from_fn(|a| pick(a, [mid, hi])));
+                                    if known_covered(clo, chi) || proven(&tape, ctx, grid, clo, chi, side) {
+                                        continue;
+                                    }
+                                    let has_untried = collect_untried(clo, chi, &mut need_q);
+                                    next_q.push((clo, chi, bi, oi, has_untried));
                                 }
-                                let has_untried = collect_untried(clo, chi, &mut need);
-                                per_next[q].push((clo, chi, bi, oi, has_untried));
                             }
+                            (q, hit_q, phits_q, next_q, need_q)
+                        };
+                        if qs.len() >= 16 { qs.par_iter().enumerate().map(eval_q).collect::<Vec<_>>() } else { qs.iter().enumerate().map(eval_q).collect::<Vec<_>>() }
+                    };
+                    let sub_results: Vec<_> = if active_subs.len() > 1 { active_subs.par_iter().map(run_sub).collect() } else { active_subs.iter().map(run_sub).collect() };
+                    let mut per_hit: Vec<Option<(u32, u32, V3)>> = vec![None; g.len()];
+                    let mut pending_hits: Vec<Vec<(u32, u32, V3)>> = vec![Vec::new(); g.len()];
+                    let mut per_next: Vec<Vec<(V3, V3, u32, u32, bool)>> = vec![Vec::new(); g.len()];
+                    let mut need: Vec<(usize, u16)> = Vec::new();
+                    for sub in sub_results {
+                        for (q, h, ph, nx, nd) in sub {
+                            per_hit[q] = h;
+                            pending_hits[q] = ph;
+                            per_next[q] = nx;
+                            need.extend(nd);
                         }
                     }
                     (per_hit, pending_hits, per_next, need)

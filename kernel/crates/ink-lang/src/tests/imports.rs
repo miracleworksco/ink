@@ -80,7 +80,7 @@ fn a_json_file_is_read_once_and_shared() {
         v => panic!("{n}: {v:?}"),
     };
     let all = [data("p.table"), data("q.table"), data("p.row"), data("q.row"), data("q.first")];
-    assert!(all.iter().all(|x| Arc::ptr_eq(&x.root, &all[0].root)));
+    assert!(all.iter().all(|x| x.same_backing(&all[0])));
     assert_eq!(all[3].value()["d"], 3);
     assert_eq!(all[4].value()["k"], 1);
     assert!(matches!(d.def("q.d"), Some(Value::Field(f, _)) if d.g.as_const(*f) == Some(3.0)));

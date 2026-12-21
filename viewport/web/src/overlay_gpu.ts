@@ -21,7 +21,10 @@ const POLY_SEGMENTS = 16;
 const NO_MASK = 0xffffffff;
 
 function pathMatches(path: string, query: string): boolean {
-  const q = query.replace(/\/+$/, '');
+  // (Trailing slashes trimmed by hand: `/\/+$/` backtracks quadratically on a long run of them.)
+  let end = query.length;
+  while (end > 0 && query[end - 1] === '/') end--;
+  const q = query.slice(0, end);
   if (!q) return true;
   if (!path.startsWith(q)) return false;
   return path.length === q.length || path[q.length] === '/';
@@ -389,7 +392,8 @@ export class SimOverlayGpu {
         const entries = Object.entries(s.part_values);
         for (let i = 0; i < nParts; i++) {
           const path = this.partPaths[i];
-          if (path in s.part_values) {
+          // (Its own keys alone: a part named `constructor` or `toString` is no inherited function's.)
+          if (Object.hasOwn(s.part_values, path)) {
             partF32[i] = s.part_values[path];
           } else {
             const found = entries.find(([k]) => pathMatches(path, k));
@@ -590,6 +594,7 @@ export class SimOverlayGpu {
     jy: number,
     darkStudio: boolean,
     timeS: number,
+    orthoDistance = 0,
   ): void {
     if (this.dirtyGpu) this.rebuildCpuAndBuffers();
     if (!this.hasPostOverlay()) return;
@@ -672,7 +677,7 @@ export class SimOverlayGpu {
         this.polyView,
         0,
         new Float32Array([
-          tw, th, 0, 1e-3,
+          tw, th, orthoDistance, 1e-3,
           r[0], r[1], r[2], aspect * lensScale,
           u[0], u[1], u[2], lensScale,
           f0[0], f0[1], f0[2], timeS,

@@ -6,7 +6,7 @@ use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval_plain_in};
 use ink_core::interval::I;
 use ink_core::tape::Tape;
-use ink_kernel::mesh::{Limit, Mesh, Unresolved, mesh_whole};
+use ink_kernel::mesh::{Limit, Mesh, Unresolved, mesh_whole_with_local};
 use ink_kernel::octree::Local;
 use std::sync::Arc;
 
@@ -86,23 +86,50 @@ const SOUGHT: usize = 4;
 
 /// Triangles across which a paint steps stay as sampled and are cut along the step (`cut_paint`).
 pub fn mesh(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> Viewed {
+    mesh_with(tape, paint, ctx, lo, hi, how, true, true, false).0
+}
+
+/// As `mesh`, skipping corner normals and/or beneath-surface paint points when the caller does not
+/// use them (STL, uniform-color 3MF, print-check), and optionally measuring mesh-to-field deviation
+/// on the same warmed `Local` octree.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_with(
+    tape: &Arc<Tape>,
+    paint: &[Arc<Tape>],
+    ctx: &Ctx,
+    lo: V3,
+    hi: V3,
+    how: How,
+    want_normals: bool,
+    want_paint_at: bool,
+    measure: bool,
+) -> (Viewed, Option<crate::simplify::Deviation>) {
     let tapes: Vec<&Tape> = std::iter::once(&**tape).chain(paint.iter().map(|t| &**t)).collect();
     let (key, ctx) = ink_kernel::cache::ask_region(crate::code(), "seen mesh", &tapes, ctx, (lo, hi), |fp| {
         fp.f64(how.res).f64(how.limit.bricks as f64).f64(how.limit.search).f64(how.tol.unwrap_or(-1.0)).f64(how.tol_per_res);
         fp.f64(how.bend.unwrap_or(-1.0)).f64(how.export as u8 as f64);
+        if !want_normals || !want_paint_at {
+            fp.word(u64::from(want_normals) | (u64::from(want_paint_at) << 1));
+        }
     });
     if let Some(v) = key.and_then(|k| ink_kernel::cache::load::<Viewed>(KIND, k)) {
         HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ink_kernel::cache::served();
-        return Viewed { cached: true, ..v };
+        let v = Viewed { cached: true, ..v };
+        let dev = measure.then(|| {
+            let local = Local::new(tape, &ctx, lo, 8.0 * v.res).with_bounds(hi);
+            let step = if v.tol > 0.0 { v.tol } else { v.res / 30.0 } / 4.0;
+            crate::simplify::deviation_local(&local, &v.mesh(), v.res, step, 2.0 * v.res)
+        });
+        return (v, dev);
     }
     MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let v = make(tape, paint, &ctx, lo, hi, how);
+    let (v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure);
     ink_kernel::cache::computed();
     if let Some(k) = key {
         ink_kernel::cache::store(KIND, k, &v);
     }
-    v
+    (v, dev)
 }
 
 const AREA_SAMPLES: f64 = 1000.0;
@@ -141,6 +168,22 @@ pub fn make(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, ho
 
 /// `make`, and the paint reads it cost (`Paint::reads`).
 fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> (Viewed, [usize; 3]) {
+    let (v, reads, _) = made_with(tape, paint, ctx, lo, hi, how, true, true, false);
+    (v, reads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn made_with(
+    tape: &Arc<Tape>,
+    paint: &[Arc<Tape>],
+    ctx: &Ctx,
+    lo: V3,
+    hi: V3,
+    how: How,
+    want_normals: bool,
+    want_paint_at: bool,
+    measure: bool,
+) -> (Viewed, [usize; 3], Option<crate::simplify::Deviation>) {
     let (mut h, mut limit) = (how.res, how.limit);
     assert!(paint.iter().all(|t| t.outputs().len() == 1), "each paint channel must be a single-output tape");
     // With no paint, the field: never read.
@@ -150,8 +193,8 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
     let fits = std::sync::atomic::AtomicUsize::new(0);
     let even = |b| paint_fits(paint_local.as_ref(), ctx, b, &fits);
     let even = how.bend.is_none().then_some(&even as &ink_kernel::mesh::Even<'_>);
-    let (fine, mut unresolved) = loop {
-        match mesh_whole(tape, ctx, lo, hi, h, limit, how.tol.unwrap_or(how.tol_per_res * h), even) {
+    let (fine, mut unresolved, local) = loop {
+        match mesh_whole_with_local(tape, ctx, lo, hi, h, limit, how.tol.unwrap_or(how.tol_per_res * h), even) {
             Some(m) => break m,
             None => (h, limit.search) = (2.0 * h, 0.25 * limit.search),
         }
@@ -161,7 +204,7 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
     }
     let tol = how.tol.unwrap_or(how.tol_per_res * h);
     let uniform_triangles = fine.tris.len();
-    let local = Local::new(tape, ctx, lo, 8.0 * h).with_bounds(hi);
+    let (work0, blocks0) = (local.work(), local.blocks_work());
     let field = |p: &[V3]| local.eval(p);
     let under = |p: &[V3]| beneath(&local, p, BENEATH_PER_RES * h);
     let paint = Paint { tapes: paint, many: &many, bounds: paint_local.as_ref(), ctx, under: &under, origin: lo, hi, size: 8.0 * h, reads: Default::default(), fits: &fits };
@@ -179,9 +222,17 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
     sides.counted(&paint);
     let moved = simple.moved.iter().fold(0.0f64, |a, &d| a.max(d));
     let (m, at, corners) = cut.closed(simple, &paint, &at);
-    let dense = |p: &[V3]| local.dense(p, SOUGHT);
-    let normals = corner_normals(&m, &field, &|p: &[V3]| local.grads(p), &dense, &creased(&local, ctx, &m.verts, tol.max(h * f64::EPSILON)), h);
-    let paint_at = under(&at);
+    let normals = if want_normals {
+        let dense = |p: &[V3]| local.dense(p, SOUGHT);
+        corner_normals(&m, &field, &|p: &[V3]| local.grads(p), &dense, &creased(&local, ctx, &m.verts, tol.max(h * f64::EPSILON)), h)
+    } else {
+        Vec::new()
+    };
+    let paint_at = if want_paint_at || !paint.tapes.is_empty() { under(&at) } else { at };
+    let deviation = measure.then(|| {
+        let step = if tol > 0.0 { tol } else { h / 30.0 } / 4.0;
+        crate::simplify::deviation_local(&local, &m, h, step, 2.0 * h)
+    });
     let mut reads = paint.reads.get();
     reads[2] += fits.load(std::sync::atomic::Ordering::Relaxed) + paint_local.as_ref().map_or(0, |l| l.blocks_work());
     let v = Viewed {
@@ -194,12 +245,12 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
         tol,
         uniform_triangles,
         paint_work: reads[1] + reads[2],
-        field_work: local.work() + local.blocks_work(),
+        field_work: (local.work() - work0) + (local.blocks_work() - blocks0),
         moved,
         unresolved,
         cached: false,
     };
-    (v, reads)
+    (v, reads, deviation)
 }
 
 /// Whether no paint changes by a step over b, the instructions spent added to `work`.

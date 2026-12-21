@@ -1,4 +1,5 @@
 use super::*;
+use ink_core::v3::det3;
 
 pub(super) fn relabel(g: &mut ink_core::graph::Graph, f: u32, m: &[[f64; 3]; 3]) -> u32 {
     let xyz = [Var::X, Var::Y, Var::Z];
@@ -175,10 +176,6 @@ pub(super) struct NearTurn {
     pub(super) l: [f64; 2],
     pub(super) c: [f64; 3],
     pub(super) delta: f64,
-}
-
-fn det3(a: &[[f64; 3]; 3]) -> f64 {
-    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
 }
 
 fn inv_transpose(a: &[[f64; 3]; 3], d: f64) -> [[f64; 3]; 3] {

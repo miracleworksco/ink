@@ -86,7 +86,7 @@ impl Shade {
     }
 
     pub(crate) fn set_selected(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, passes: Option<&Passes>, instances: &[u32]) {
-        let words = instances.last().map_or(1, |&i| i as usize / 32 + 1);
+        let words = instances.iter().max().map_or(1, |&i| i as usize / 32 + 1);
         let mut mask = vec![0u32; words.max(self.selected.size() as usize / 4)];
         for &i in instances {
             mask[i as usize / 32] |= 1 << (i % 32);

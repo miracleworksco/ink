@@ -17,7 +17,7 @@ mod solid;
 mod tests;
 
 pub use analysis::{Analysis, Mesh, Shell, analyze, edge_counts, find};
-pub use build::{mesh, mesh_checked, mesh_in_time, mesh_whole};
+pub use build::{mesh, mesh_checked, mesh_in_time, mesh_whole, mesh_whole_with_local};
 pub use flat::Even;
 pub use report::{BRICK_TRIANGLES, Limit, MAX_REGIONS, Region, Unresolved};
 pub use solid::crossing;

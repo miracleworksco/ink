@@ -24,16 +24,30 @@ mod engine;
 mod http;
 mod inner;
 mod load;
+mod spacemouse_bridge;
 
 use crate::engine::Engine;
 use crate::http::{
-    handle_bundle, handle_camera, handle_cancel_solve, handle_clear_overlays, handle_delete_overlay, handle_diagnostics, handle_events, handle_examples, handle_focus_witness,
-    handle_get_overlay, handle_health, handle_inspect, handle_open, handle_post_overlay, handle_project, handle_select, handle_snapshot_bundle, handle_snapshot_reply,
-    handle_solve_overlay, handle_state, json_err,
+    handle_bundle_with_headers, handle_camera, handle_cancel_solve, handle_clear_overlays, handle_delete_overlay, handle_diagnostics, handle_events, handle_examples,
+    handle_focus_witness, handle_get_overlay, handle_health, handle_inspect, handle_open, handle_post_overlay, handle_project, handle_select, handle_snapshot_bundle,
+    handle_snapshot_reply, handle_solve_overlay, handle_state_with_headers, json_err,
 };
 
 /// How long requests in flight (an open event stream among them) may run on once stdin closes.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+// The shared normalizer probes the first four bytes after a verbatim prefix
+// for "UNC\\". On a drive path the fourth byte can be inside a UTF-8 character.
+fn clean_path(path: &std::path::Path) -> PathBuf {
+    if let Some(raw) = path.to_str()
+        && let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix("//?/"))
+        && rest.len() >= 4
+        && !rest.is_char_boundary(4)
+    {
+        return if matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) { PathBuf::from(rest) } else { path.to_owned() };
+    }
+    ink_viewport::ink_open::clean_path(path)
+}
 
 struct CliArgs {
     project: PathBuf,
@@ -43,17 +57,19 @@ struct CliArgs {
     exit_on_stdin_eof: bool,
 }
 
-const USAGE: &str = "usage: ink engine [--project DIR] [--model FILE] [--port N] [--token T] [--exit-on-stdin-eof] [--version]
+const USAGE: &str = "usage: ink engine [--project DIR] [--model FILE] [--port N] [--token T] [--exit-on-stdin-eof] [--spacemouse-bridge] [--version]
 Runs the live engine daemon until stopped, and prints one ready JSON line (its ports and token) once it listens.
   --project DIR         the project folder to serve (default: the current folder)
   --model FILE          a .ink file to open at start
   --port N              the HTTP port (default: any free port)
   --token T             the bearer token clients must send (default: a fresh random one)
-  --exit-on-stdin-eof   stop when stdin closes, so the engine ends with the process that started it";
+  --exit-on-stdin-eof   stop when stdin closes, so the engine ends with the process that started it
+  --spacemouse-bridge   run only the native focus-gated SpaceMouse stdio bridge for desktop hosts";
 
-/// What the arguments ask for: the daemon, or words printed without starting one.
+/// What the arguments ask for: the daemon, the SpaceMouse bridge, or words printed without starting one.
 enum Asked {
     Serve(CliArgs),
+    SpaceMouseBridge,
     Help,
     Version,
 }
@@ -62,12 +78,14 @@ enum Asked {
 fn parse_args(args: &[String]) -> Result<Asked, String> {
     let mut args = args.iter().cloned();
     let mut a = CliArgs { project: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), model: None, port: 0, token: String::new(), exit_on_stdin_eof: false };
+    let mut spacemouse_bridge = false;
     while let Some(arg) = args.next() {
         // A value is no option: `--project --help` asks for help, and is no project named `--help`.
         let mut value = || args.next().filter(|v| !v.starts_with('-')).ok_or_else(|| format!("{arg} takes a value"));
         match arg.as_str() {
             "--help" | "-h" | "help" => return Ok(Asked::Help),
             "--version" | "-V" => return Ok(Asked::Version),
+            "--spacemouse-bridge" => spacemouse_bridge = true,
             "--project" => a.project = PathBuf::from(value()?),
             "--model" => a.model = Some(PathBuf::from(value()?)),
             "--port" => a.port = value()?.parse().map_err(|_| "--port takes a number from 0 to 65535".to_string())?,
@@ -75,6 +93,9 @@ fn parse_args(args: &[String]) -> Result<Asked, String> {
             "--exit-on-stdin-eof" => a.exit_on_stdin_eof = true,
             _ => return Err(format!("unknown argument '{arg}'")),
         }
+    }
+    if spacemouse_bridge {
+        return Ok(Asked::SpaceMouseBridge);
     }
     if a.token.is_empty() {
         a.token = uuid::Uuid::new_v4().simple().to_string();
@@ -89,6 +110,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let started = Instant::now();
     let args = match parse_args(args) {
         Ok(Asked::Serve(args)) => args,
+        Ok(Asked::SpaceMouseBridge) => return spacemouse_bridge::run(),
         Ok(Asked::Help) => {
             println!("{USAGE}");
             return 0;
@@ -128,7 +150,7 @@ fn run_daemon(serve: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result
 }
 
 async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
-    let project_clean = ink_viewport::ink_open::clean_path(&args.project);
+    let project_clean = clean_path(&args.project);
     eprintln!(
         "[ink-engine] starting version={} pid={} os={} arch={} project={}",
         env!("CARGO_PKG_VERSION"),
@@ -140,8 +162,27 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
     if !project_clean.is_dir() {
         eprintln!("[ink-engine] warn project_dir_missing path={}", project_clean.display());
     }
-    let ink_cli = find_ink().map(|p| ink_viewport::ink_open::clean_path(&p));
-    let engine = Engine::new(project_clean.clone(), ink_cli.clone());
+    let ink_cli = find_ink().map(|p| clean_path(&p));
+    let engine = Engine::new(project_clean, ink_cli);
+    let result = serve_http(args, started, &engine).await;
+    // Watchers, MCP and blocking loads can all outlive HTTP. Disconnect the workers
+    // here so their child guards run before process exit, even on startup failure.
+    let workers = {
+        use ink_app_core::model_checks::{ModelChecks, Requirements};
+        use ink_app_core::model_mass::ModelMass;
+        let mut g = engine.inner.lock().unwrap();
+        g.clear_loaded_model(&engine.events);
+        (
+            std::mem::replace(&mut g.model_checks, ModelChecks::new(None)),
+            std::mem::replace(&mut g.requirements, Requirements::new(None)),
+            std::mem::replace(&mut g.model_mass, ModelMass::new(None)),
+        )
+    };
+    drop(workers);
+    result
+}
+
+async fn serve_http(args: CliArgs, started: Instant, engine: &Engine) -> anyhow::Result<()> {
     // Local loopback daemon: default prewarm to plain frames (matching local browser viewers)
     // and defer background `ink check`/`ink mass` subprocesses until after the first 3D frame.
     {
@@ -149,7 +190,21 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
         g.reads = crate::load::Reads { plain: true, keeps_motion: true };
         g.evidence_defer = Duration::from_millis(2500);
     }
-    let engine_instance_id = engine.inner.lock().unwrap().instance_id.clone();
+    let (engine_instance_id, project_clean, ink_cli) = {
+        let g = engine.inner.lock().unwrap();
+        (g.instance_id.clone(), g.project.clone(), g.ink_cli_path.clone())
+    };
+
+    // Kick off the initial `--model` load before MCP/HTTP server setup so parsing and body
+    // fitting overlap with socket binding on cold startup.
+    if let Some(model) = args.model {
+        let resolved = engine.resolve_path(&model.to_string_lossy());
+        if resolved.is_file() {
+            engine.start_open(resolved, None);
+        } else {
+            eprintln!("[ink-engine] warn initial_model_missing path={}", resolved.display());
+        }
+    }
 
     let mcp = match ViewerMcpServer::start(Arc::new(engine.clone())).await {
         Ok(server) => server,
@@ -161,32 +216,16 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
     engine.set_mcp_url(mcp.url().to_string());
     eprintln!("[ink-engine] mcp_ready url={}", mcp.url());
 
-    if let Some(model) = args.model {
-        let resolved = engine.resolve_path(&model.to_string_lossy());
-        if resolved.is_file() {
-            engine.start_open(resolved, None);
-        } else {
-            eprintln!("[ink-engine] warn initial_model_missing path={}", resolved.display());
-        }
-    }
-
-    // Poll watched files, checks, and mass in the background (100 ms keeps live edits snappy).
-    let poller = engine.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tick.tick().await;
-            poller.poll_background();
-        }
-    });
+    // Event-driven OS file watcher + burst-save coalescer (with adaptive fallback polling).
+    tokio::spawn(crate::engine::watcher::run_watch_loop(engine.clone()));
 
     let expected_auth = format!("Bearer {}", args.token);
     let api = Router::new()
-        .route("/state", get(handle_state))
+        .route("/state", get(handle_state_with_headers))
         .route("/checks/require", post(http::handle_require))
         .route("/diagnostics", get(handle_diagnostics))
         .route("/examples", get(handle_examples))
-        .route("/bundle", get(handle_bundle))
+        .route("/bundle", get(handle_bundle_with_headers))
         .route("/events", get(handle_events))
         .route("/project", post(handle_project))
         .route("/open", post(handle_open))
@@ -242,8 +281,11 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
         "inkCli": ink_cli.map(|p| p.to_string_lossy().into_owned()),
         "project": project_clean.to_string_lossy(),
     });
-    println!("{ready}");
-    let _ = std::io::stdout().flush();
+    {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{ready}")?;
+        stdout.flush()?;
+    }
 
     if args.exit_on_stdin_eof {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -258,16 +300,19 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
             }
             let _ = shutdown_tx.send(());
         })?;
-        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut stopping_rx = engine.shutdown.subscribe();
+        let stopping = engine.clone();
         let served = axum::serve(listener, api).with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
-            let _ = stopping_tx.send(());
+            // Wake in-flight /checks/require so its child is reaped during the drain.
+            stopping.inner.lock().unwrap().ink_cli_path = None;
+            stopping.build_notify.notify_waiters();
+            stopping.shutdown.send_replace(true);
         });
-        // A viewer's open event stream (/events) never ends by itself, and a graceful
-        // shutdown would wait on it for ever: once stdin closes, what is in flight has
-        // SHUTDOWN_GRACE to finish, then the engine stops with the process that started it.
+        // Close event streams immediately. Other in-flight requests still get
+        // the full grace period, including streams stalled by a slow reader.
         let grace = async {
-            match stopping_rx.await {
+            match stopping_rx.changed().await {
                 Ok(()) => tokio::time::sleep(SHUTDOWN_GRACE).await,
                 Err(_) => std::future::pending().await,
             }
@@ -324,6 +369,7 @@ mod tests {
             assert!(matches!(asked(help), Ok(Asked::Help)), "{help:?}");
         }
         assert!(matches!(asked(&["--version"]), Ok(Asked::Version)));
+        assert!(matches!(asked(&["--spacemouse-bridge"]), Ok(Asked::SpaceMouseBridge)));
         for (bad, why) in [
             (&["--hlep"][..], "unknown argument '--hlep'"),
             (&["model.ink"], "unknown argument 'model.ink'"),

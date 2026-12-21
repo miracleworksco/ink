@@ -9,12 +9,12 @@ use crate::GRAIN;
 use crate::cells::SimCell;
 use crate::multigrid::{Transfer, color_cells};
 use crate::numerics::{PAR_DOFS, dot};
-use bsr::{ExteriorBsr3, build_exterior_bsr3};
-pub(crate) use bsr::{chunked_rows, incident_cells, rows};
+pub(crate) use bsr::{BsrIncidence, chunked_rows, incident_of, rows};
+use bsr::{ExteriorBsr3, ExteriorCsr1, build_all_bsr3_with_incidence, build_exterior_bsr3, build_exterior_csr1, update_bsr3_vals};
 use kernels::{by_columns, dispatch_by_columns_24};
 use rayon::prelude::*;
 use std::sync::OnceLock;
-use stencil::{InteriorStencil, build_interior_stencil};
+use stencil::{InteriorStencil, InteriorStencil1, build_interior_stencil, build_interior_stencil1};
 
 pub(crate) const PAR_CELLS: usize = 512;
 
@@ -44,20 +44,30 @@ pub(crate) fn simd_tier() -> Simd {
     })
 }
 
-/// The hybrid operator: a 27-point stencil at uniform interior nodes, assembled 3x3 blocks elsewhere.
-pub(crate) struct FastOp {
-    stencil: Option<InteriorStencil>,
-    bsr: ExteriorBsr3,
+/// The hybrid operator: a 27-point stencil at uniform interior nodes, assembled 3x3 blocks (or scalar CSR) elsewhere.
+enum FastOp {
+    Dof3 { stencil: Option<InteriorStencil>, bsr: ExteriorBsr3 },
+    Dof1 { stencil: Option<InteriorStencil1>, csr: ExteriorCsr1 },
 }
 
-fn build_fast_op(sys: &System, nodes: usize) -> FastOp {
+fn build_fast_op3(sys: &System, nodes: usize) -> FastOp {
     let stencil = if !sys.k_ref.is_empty() && nodes >= 64 { build_interior_stencil(sys, nodes) } else { None };
     let (stencil, is_interior) = match stencil {
         Some((st, mask)) => (Some(st), mask),
         None => (None, vec![false; nodes]),
     };
     let bsr = build_exterior_bsr3(sys, nodes, &is_interior);
-    FastOp { stencil, bsr }
+    FastOp::Dof3 { stencil, bsr }
+}
+
+fn build_fast_op1(sys: &System, nodes: usize) -> FastOp {
+    let stencil = if !sys.k_ref.is_empty() && nodes >= 64 { build_interior_stencil1(sys, nodes) } else { None };
+    let (stencil, is_interior) = match stencil {
+        Some((st, mask)) => (Some(st), mask),
+        None => (None, vec![false; nodes]),
+    };
+    let csr = build_exterior_csr1(sys, nodes, &is_interior);
+    FastOp::Dof1 { stencil, csr }
 }
 
 pub(crate) fn cells_at(cells: &[SimCell], cell_at: &[u32], dims: [i64; 3], idx: [i64; 3]) -> std::ops::Range<usize> {
@@ -95,7 +105,7 @@ pub(crate) struct System {
     pub(crate) hang: Vec<Vec<(u32, f64)>>,
     pub(crate) scale: i64,
     pub(crate) across: Option<DofMatrix>,
-    pub(crate) fast: Option<FastOp>,
+    fast: Option<FastOp>,
 }
 
 /// A system's terms `w g g^T`, read as the list of `(w, g)` they are. A support's release is zero but
@@ -144,6 +154,28 @@ impl Terms {
     /// Each term with the dofs it is not zero at, where those are few.
     pub(super) fn each(&self) -> impl Iterator<Item = (f64, &[f64], Option<&[u32]>)> {
         self.all.iter().zip(&self.at).map(|((w, g), at)| (*w, &g[..], at.as_deref()))
+    }
+
+    /// Marks every node with a nonzero entry in any low-rank term.
+    pub(crate) fn touched_nodes(&self, nodes: usize, ndof: usize) -> Vec<bool> {
+        let mut touched = vec![false; nodes];
+        for (_, g, at) in self.each() {
+            match at {
+                Some(idx) => {
+                    for &dof in idx {
+                        touched[dof as usize / ndof] = true;
+                    }
+                }
+                None => {
+                    for (dof, &v) in g.iter().enumerate() {
+                        if v != 0.0 {
+                            touched[dof / ndof] = true;
+                        }
+                    }
+                }
+            }
+        }
+        touched
     }
 }
 
@@ -315,19 +347,58 @@ impl System {
 
     pub(crate) fn rebuild_fast_op(&mut self) {
         self.fast = None;
-        if self.ndof == 3 && !self.cells.is_empty() && self.ndofs >= 32 * 3 && (!self.colors.is_empty() || !self.runs.is_empty() || !self.loose.is_empty()) {
-            self.fast = Some(build_fast_op(self, self.ndofs / 3));
+        let has_work = !self.cells.is_empty() && (!self.colors.is_empty() || !self.runs.is_empty() || !self.loose.is_empty());
+        if !has_work {
+            return;
         }
+        if self.ndof == 3 && self.ndofs >= 32 * 3 {
+            self.fast = Some(build_fast_op3(self, self.ndofs / 3));
+        } else if self.ndof == 1 && self.ndofs >= 32 {
+            self.fast = Some(build_fast_op1(self, self.ndofs));
+        }
+    }
+
+    /// Builds an all-BSR `FastOp` and returns its incidence so subsequent redesign iterations can
+    /// refresh `vals` in place via `update_bsr_fast_op`.
+    pub(crate) fn init_redesign_fast_op(&mut self) -> Option<BsrIncidence> {
+        self.fast = None;
+        if self.ndof == 3 && !self.cells.is_empty() && self.ndofs >= 32 * 3 {
+            let (bsr, inc) = build_all_bsr3_with_incidence(self, self.ndofs / 3);
+            self.fast = Some(FastOp::Dof3 { stencil: None, bsr });
+            return Some(inc);
+        }
+        None
+    }
+
+    /// Refreshes the values of an all-BSR `FastOp` in place without rebuilding its sparsity pattern.
+    pub(crate) fn update_bsr_fast_op(&mut self, inc: &BsrIncidence) {
+        if let Some(mut fast) = self.fast.take() {
+            if let FastOp::Dof3 { bsr, .. } = &mut fast {
+                update_bsr3_vals(bsr, self, inc);
+            }
+            self.fast = Some(fast);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn k_cut_all_mut(&mut self) -> &mut [f64] {
+        &mut self.k_cut
     }
 
     /// The assembled row of node `n` where it is not an interior stencil node: its row index.
     pub(crate) fn exterior_row_of(&self, n: u32) -> Option<usize> {
-        self.fast.as_ref()?.bsr.row_of(n)
+        match self.fast.as_ref()? {
+            FastOp::Dof3 { bsr, .. } => bsr.row_of(n),
+            FastOp::Dof1 { .. } => None,
+        }
     }
 
     /// Exterior row `r`'s column nodes (ascending) and their 3x3 blocks of `K` (cells' terms alone), column-major.
     pub(crate) fn exterior_row(&self, r: usize) -> (&[u32], &[f64]) {
-        self.fast.as_ref().expect("an exterior row is read from the fast operator").bsr.row(r)
+        match self.fast.as_ref().expect("an exterior row is read from the fast operator") {
+            FastOp::Dof3 { bsr, .. } => bsr.row(r),
+            FastOp::Dof1 { .. } => unreachable!("exterior_row is only used for 3-DOF systems"),
+        }
     }
 
     #[inline]
@@ -346,12 +417,68 @@ impl System {
         }
     }
 
-    #[inline]
-    pub(crate) fn k_cut_mut(&mut self, cut: u32) -> &mut [f64] {
-        self.fast = None;
-        let stride = self.ne * self.ne;
-        let off = cut as usize * stride;
-        &mut self.k_cut[off..off + stride]
+    /// Adds a column-major element matrix delta (`ne * ne`) to cut cell `cell_idx`'s `k_cut` and
+    /// updates `ExteriorBsr3` in place when possible (avoiding a full `rebuild_fast_op`). Returns
+    /// `false` if `self.fast` had to be invalidated (caller must call `rebuild_fast_op`).
+    pub(crate) fn add_cut_cell_delta(&mut self, cell_idx: usize, delta_col: &[f64]) -> bool {
+        let c = &self.cells[cell_idx];
+        if c.cut == u32::MAX || self.ndof != 3 || delta_col.len() != 576 {
+            self.fast = None;
+            return false;
+        }
+        let stride = 576;
+        let off = c.cut as usize * stride;
+        for (dst, &d) in self.k_cut[off..off + stride].iter_mut().zip(delta_col) {
+            *dst += d;
+        }
+        let Some(mut fast) = self.fast.take() else {
+            return false;
+        };
+        let ok = match &mut fast {
+            FastOp::Dof3 { bsr, .. } => {
+                let scale = c.mult;
+                let mut ok = true;
+                if !self.hangs(c) {
+                    'plain: for a in 0..8 {
+                        let ga = c.nodes[a];
+                        for b in 0..8 {
+                            let gb = c.nodes[b];
+                            let blk: [f64; 9] = std::array::from_fn(|i| scale * delta_col[(b * 3 + i / 3) * 24 + a * 3 + i % 3]);
+                            if blk.iter().any(|&v| v != 0.0) && !bsr.add_block(ga, gb, &blk) {
+                                ok = false;
+                                break 'plain;
+                            }
+                        }
+                    }
+                } else {
+                    let mut single_a = [(0u32, 1.0)];
+                    let mut single_b = [(0u32, 1.0)];
+                    'hang: for a in 0..8 {
+                        let ma = self.node_masters(c.nodes[a], &mut single_a);
+                        for &(ga, wa) in ma {
+                            let swa = scale * wa;
+                            for b in 0..8 {
+                                let mb = self.node_masters(c.nodes[b], &mut single_b);
+                                for &(gb, wb) in mb {
+                                    let sw = swa * wb;
+                                    let blk: [f64; 9] = std::array::from_fn(|i| sw * delta_col[(b * 3 + i / 3) * 24 + a * 3 + i % 3]);
+                                    if blk.iter().any(|&v| v != 0.0) && !bsr.add_block(ga, gb, &blk) {
+                                        ok = false;
+                                        break 'hang;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ok
+            }
+            FastOp::Dof1 { .. } => false,
+        };
+        if ok {
+            self.fast = Some(fast);
+        }
+        ok
     }
 
     pub(crate) fn fold(&self, v: &mut [f64], nd: usize) {
@@ -494,6 +621,11 @@ impl System {
             }
         }
         diag
+    }
+
+    #[inline]
+    pub(crate) fn has_fast_op(&self) -> bool {
+        self.fast.is_some()
     }
 
     #[inline]

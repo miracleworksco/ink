@@ -4,9 +4,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::clean_path;
 use axum::body::Bytes;
 use ink_agent::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
 use ink_app_core::answers;
@@ -16,7 +17,6 @@ use ink_app_core::model_checks::{ModelChecks, Requirements};
 use ink_app_core::model_mass::ModelMass;
 use ink_app_core::state::{CheckRun, CheckStatus, CheckTarget, MassStatus, PartMass, mass_summary};
 use ink_viewport::SimOverlay;
-use ink_viewport::ink_open::clean_path;
 use ink_viewport::viewer::watch;
 use tokio::sync::{broadcast, oneshot};
 
@@ -88,6 +88,24 @@ impl<T> PendingCommand<T> {
     }
 }
 
+/// An overlay paired with its lazily-encoded `.inkv` binary payload so repeated
+/// `GET /overlay/{id}` fetches never re-compress the scalar/vector volume.
+pub(crate) struct StoredOverlay {
+    pub(crate) version: u64,
+    pub(crate) overlay: SimOverlay,
+    pub(crate) inkv: Arc<OnceLock<Result<Bytes, String>>>,
+}
+
+impl StoredOverlay {
+    pub(crate) fn new(version: u64, overlay: SimOverlay, pre_encoded: Option<Bytes>) -> Self {
+        let inkv = Arc::new(OnceLock::new());
+        if let Some(bytes) = pre_encoded {
+            let _ = inkv.set(Ok(bytes));
+        }
+        Self { version, overlay, inkv }
+    }
+}
+
 pub(crate) struct EngineInner {
     pub(crate) pending_camera: Option<PendingCommand<CameraPose>>,
     pub(crate) pending_playback: Option<PendingCommand<(bool, f64)>>,
@@ -112,6 +130,9 @@ pub(crate) struct EngineInner {
     pub(crate) studies: Arc<Vec<StudyDto>>,
     pub(crate) part_bounds: Arc<PartBounds>,
     pub(crate) watched: Arc<Vec<watch::Entry>>,
+    /// Disk stamps observed when the currently running reload launched so a newer save arriving
+    /// while `loading == true` can immediately supersede the obsolete in-flight build.
+    pub(crate) in_flight_stamps: Option<Vec<(PathBuf, watch::Stamp)>>,
     pub(crate) case_files: Arc<Vec<watch::Entry>>,
     pub(crate) case_revision: u64,
     pub(crate) build: BuildStatus,
@@ -123,7 +144,8 @@ pub(crate) struct EngineInner {
     pub(crate) ghosting: bool,
     pub(crate) keep_parts: Vec<String>,
     pub(crate) part_colors: BTreeMap<String, [f64; 3]>,
-    pub(crate) overlays: Vec<SimOverlay>,
+    pub(crate) overlays: Vec<StoredOverlay>,
+    pub(crate) overlay_version: u64,
     pub(crate) focused_witness: Option<(String, String)>,
     pub(crate) selection: Option<Pick>,
     pub(crate) checks: Vec<CheckRun>,
@@ -135,6 +157,14 @@ pub(crate) struct EngineInner {
     pub(crate) mass_status: MassStatus,
     pub(crate) catalog: Vec<CatalogModel>,
     pub(crate) examples: Vec<CatalogModel>,
+    pub(crate) parts_base_dto: Arc<Vec<PartDto>>,
+    pub(crate) parts_weighed_dto: Option<(usize, Arc<Vec<PartDto>>)>,
+    pub(crate) subsystems_dto: Arc<Vec<SubsystemDto>>,
+    pub(crate) catalog_dto: Arc<Vec<CatalogEntryDto>>,
+    pub(crate) examples_dto: Arc<Vec<CatalogEntryDto>>,
+    pub(crate) state_etag_gen: u64,
+    pub(crate) cached_state_json: Option<(u64, usize, Option<String>, Bytes)>,
+    #[cfg(test)]
     pub(crate) catalog_poll_tick: u8,
     pub(crate) load_ms: Option<u64>,
     pub(crate) boxes: usize,
@@ -167,12 +197,14 @@ pub(crate) struct EngineInner {
 }
 
 impl EngineInner {
-    pub(crate) fn new(project: PathBuf, ink_cli: Option<PathBuf>, mcp_url: String) -> Self {
+    pub(crate) fn new(project: PathBuf, ink_cli: Option<PathBuf>) -> Self {
         let project = clean_path(&project);
         let ink_cli = ink_cli.map(|p| clean_path(&p));
         let binary_path = std::env::current_exe().ok().map(|p| clean_path(&p));
         let catalog = catalog::list_project_models(&project);
         let examples = catalog::list_examples(&[project.as_path()]);
+        let catalog_dto = Arc::new(Self::build_catalog_dto(&catalog));
+        let examples_dto = Arc::new(Self::build_catalog_dto(&examples));
         Self {
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             revision: 1,
@@ -189,6 +221,7 @@ impl EngineInner {
             studies: Arc::default(),
             part_bounds: Arc::new(HashMap::new()),
             watched: Arc::new(Vec::new()),
+            in_flight_stamps: None,
             case_files: Arc::default(),
             case_revision: 0,
             build: BuildStatus::Empty,
@@ -201,6 +234,7 @@ impl EngineInner {
             keep_parts: Vec::new(),
             part_colors: BTreeMap::new(),
             overlays: Vec::new(),
+            overlay_version: 0,
             focused_witness: None,
             selection: None,
             checks: Vec::new(),
@@ -212,6 +246,14 @@ impl EngineInner {
             mass_status: MassStatus::Nothing,
             catalog,
             examples,
+            parts_base_dto: Arc::default(),
+            parts_weighed_dto: None,
+            subsystems_dto: Arc::default(),
+            catalog_dto,
+            examples_dto,
+            state_etag_gen: 1,
+            cached_state_json: None,
+            #[cfg(test)]
             catalog_poll_tick: 0,
             load_ms: None,
             boxes: 0,
@@ -223,7 +265,7 @@ impl EngineInner {
             build_wait_budget: Duration::from_secs(90),
             snapshot_capture_timeout: Duration::from_secs(30),
             cancel_load: None,
-            mcp_url,
+            mcp_url: String::new(),
             model_checks: ModelChecks::new(ink_cli.clone()),
             requirements: Requirements::new(ink_cli.clone()),
             model_mass: ModelMass::new(ink_cli.clone()),
@@ -269,7 +311,7 @@ impl EngineInner {
         }
     }
 
-    pub(crate) fn visible_overlays(&self) -> &[SimOverlay] {
+    pub(crate) fn visible_overlays(&self) -> &[StoredOverlay] {
         if self.loading { &[] } else { &self.overlays }
     }
 
@@ -364,14 +406,44 @@ impl EngineInner {
             selection: self.selected(),
             products: answers::products(&self.assembly, self.focus.as_deref(), self.masses()),
             mass,
-            overlays: self.visible_overlays().iter().filter_map(|o| serde_json::to_value(o.summary()).ok()).collect(),
+            overlays: self.visible_overlays().iter().filter_map(|o| serde_json::to_value(o.overlay.summary()).ok()).collect(),
             notes,
         }
     }
 
-    /// The viewport's state. It sends no products or notes, so they are not built.
-    pub(crate) fn snapshot_dto(&self) -> EngineStateDto {
-        let parts = self
+    pub(crate) fn build_catalog_dto(models: &[CatalogModel]) -> Vec<CatalogEntryDto> {
+        models.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect()
+    }
+
+    pub(crate) fn invalidate_state_cache(&mut self) {
+        self.state_etag_gen = self.state_etag_gen.wrapping_add(1);
+        self.cached_state_json = None;
+    }
+
+    /// Strong HTTP ETag for the current settled `/state` payload (`None` while `build_progress`
+    /// is streaming live elapsed times).
+    pub(crate) fn state_etag(&self) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        if self.build_progress.is_some() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.focus.hash(&mut h);
+        Some(format!("\"{}-s{}-m{}-{:x}\"", self.instance_id, self.state_etag_gen, self.part_masses.len(), h.finish()))
+    }
+
+    pub(crate) fn sync_catalog_dto(&mut self) {
+        self.catalog_dto = Arc::new(Self::build_catalog_dto(&self.catalog));
+        self.invalidate_state_cache();
+    }
+
+    pub(crate) fn sync_examples_dto(&mut self) {
+        self.examples_dto = Arc::new(Self::build_catalog_dto(&self.examples));
+        self.invalidate_state_cache();
+    }
+
+    pub(crate) fn sync_assembly_dtos(&mut self) {
+        let parts: Vec<PartDto> = self
             .assembly
             .parts
             .iter()
@@ -386,7 +458,7 @@ impl EngineInner {
                     sku: p.sku.clone(),
                     material: p.material.clone(),
                     density_kg_m3: p.density_kg_m3,
-                    mass_g: if self.loading { None } else { self.part_masses.get(&p.id).map(|m| m.mass_g) },
+                    mass_g: None,
                     color: p.color,
                     lo,
                     hi,
@@ -400,6 +472,60 @@ impl EngineInner {
                 }
             })
             .collect();
+        self.parts_base_dto = Arc::new(parts);
+        self.parts_weighed_dto = None;
+        self.subsystems_dto = Arc::new(self.assembly.subsystems.iter().map(|s| SubsystemDto { id: s.id.clone(), name: s.name.clone() }).collect());
+        self.invalidate_state_cache();
+    }
+
+    fn weighed_parts(&self) -> Arc<Vec<PartDto>> {
+        let mut weighed = (*self.parts_base_dto).clone();
+        for part in &mut weighed {
+            part.mass_g = self.part_masses.get(&part.id).map(|m| m.mass_g);
+        }
+        Arc::new(weighed)
+    }
+
+    pub(crate) fn sync_part_masses_dto(&mut self) {
+        self.parts_weighed_dto = (!self.part_masses.is_empty()).then(|| (self.part_masses.len(), self.weighed_parts()));
+        self.invalidate_state_cache();
+    }
+
+    fn parts_dto(&self) -> Arc<Vec<PartDto>> {
+        if self.loading || self.part_masses.is_empty() {
+            return self.parts_base_dto.clone();
+        }
+        if let Some((len, ref weighed)) = self.parts_weighed_dto
+            && len == self.part_masses.len()
+        {
+            return weighed.clone();
+        }
+        // Fallback when `part_masses` was mutated directly outside `sync_part_masses_dto`.
+        self.weighed_parts()
+    }
+
+    /// The cached `GET /state` JSON while `build_progress` is absent and state generation, focus,
+    /// and weighed part count are unchanged.
+    pub(crate) fn cached_state(&self) -> Option<&Bytes> {
+        let (etag_gen, masses_len, focus, bytes) = self.cached_state_json.as_ref()?;
+        (self.build_progress.is_none() && *etag_gen == self.state_etag_gen && *masses_len == self.part_masses.len() && *focus == self.focus).then_some(bytes)
+    }
+
+    /// Serialized `GET /state` JSON, cached (`cached_state`).
+    pub(crate) fn state_json_bytes(&mut self) -> Result<Bytes, serde_json::Error> {
+        if let Some(bytes) = self.cached_state() {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&self.snapshot_dto())?);
+        if self.build_progress.is_none() {
+            self.cached_state_json = Some((self.state_etag_gen, self.part_masses.len(), self.focus.clone(), bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    /// The viewport's state. It sends no products or notes, so they are not built.
+    pub(crate) fn snapshot_dto(&self) -> EngineStateDto {
+        let parts = self.parts_dto();
         let checks: &[CheckRun] = if self.loading { &[] } else { &self.checks };
         let checks = checks
             .iter()
@@ -425,8 +551,6 @@ impl EngineInner {
                 },
             })
             .collect();
-        let catalog = self.catalog.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect();
-        let examples = self.examples.iter().map(|c| CatalogEntryDto { name: c.name.clone(), path: c.path.to_string_lossy().into_owned() }).collect();
         let build_progress = self.build_progress.clone().map(|mut p| {
             if let Some(started) = self.build_started {
                 p.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -449,7 +573,7 @@ impl EngineInner {
             time_span: [self.assembly.time_span.0, self.assembly.time_span.1],
             t: self.t,
             focus: self.focus.clone(),
-            subsystems: self.assembly.subsystems.iter().map(|s| SubsystemDto { id: s.id.clone(), name: s.name.clone() }).collect(),
+            subsystems: self.subsystems_dto.clone(),
             parts,
             studies: if self.loading { Vec::new() } else { self.studies.as_ref().clone() },
             declared_requirements: if self.loading { Vec::new() } else { self.declared_requirements.clone() },
@@ -468,21 +592,20 @@ impl EngineInner {
             ghosting: self.ghosting,
             keep_parts: self.keep_parts.clone(),
             part_colors: self.part_colors.clone(),
-            overlays: self.visible_overlays().iter().map(SimOverlay::summary).collect(),
+            overlays: self.visible_overlays().iter().map(|o| o.overlay.summary()).collect(),
             selection: self.selected(),
-            catalog,
-            examples,
+            catalog: self.catalog_dto.clone(),
+            examples: self.examples_dto.clone(),
             load_ms: self.load_ms,
             boxes: self.boxes,
             bundle_revision: self.shown.as_ref().map_or(0, |shown| shown.revision),
             refining: self.refining,
             build_progress,
             mcp_url: self.mcp_url.clone(),
+            sse_json: OnceLock::new(),
         }
     }
-}
 
-impl EngineInner {
     /// A revision belongs to one bundle for this engine instance, even across project switches.
     pub(crate) fn show(&mut self, mut shown: Shown) {
         self.bundle_revision = self.bundle_revision.wrapping_add(1);
@@ -490,11 +613,13 @@ impl EngineInner {
         self.shown = Some(Arc::new(shown));
     }
 
-    pub(crate) fn upsert_overlay(&mut self, overlay: SimOverlay) {
-        if let Some(slot) = self.overlays.iter_mut().find(|o| o.id == overlay.id) {
-            *slot = overlay;
+    pub(crate) fn upsert_overlay(&mut self, overlay: SimOverlay, pre_encoded: Option<Bytes>) {
+        self.overlay_version = self.overlay_version.wrapping_add(1);
+        let entry = StoredOverlay::new(self.overlay_version, overlay, pre_encoded);
+        if let Some(slot) = self.overlays.iter_mut().find(|o| o.overlay.id == entry.overlay.id) {
+            *slot = entry;
         } else {
-            self.overlays.push(overlay);
+            self.overlays.push(entry);
         }
     }
 
@@ -523,6 +648,7 @@ impl EngineInner {
         self.checks.clear();
         self.set_check_metadata(None);
         self.part_masses.clear();
+        self.parts_weighed_dto = None;
         self.unbounded_parts.clear();
         self.checks_state = EvidenceState::Unavailable;
         self.mass_status = MassStatus::Nothing;
@@ -548,6 +674,7 @@ impl EngineInner {
 
     pub(crate) fn begin_load(&mut self) {
         self.refining = false;
+        self.in_flight_stamps = None;
         self.deferred_evidence = None;
         self.model_checks.stop();
         self.model_mass.stop();
@@ -561,6 +688,8 @@ impl EngineInner {
         self.pending_camera = None;
         self.pending_playback = None;
         self.playhead_reads.clear();
+        self.pending_snapshots.clear();
+        self.snapshot_bundles.clear();
     }
 
     /// Clears the loaded model and scene state (e.g. when switching to a project that does not own
@@ -575,13 +704,12 @@ impl EngineInner {
         self.build_started = None;
         self.shown = None;
         self.recent.clear();
-        self.pending_snapshots = HashMap::new();
-        self.snapshot_bundles = HashMap::new();
         self.file = None;
         self.target = None;
         self.assembly = Arc::new(Assembly::empty());
         self.studies = Arc::default();
         self.part_bounds = Arc::new(HashMap::new());
+        self.sync_assembly_dtos();
         self.watched = Arc::new(Vec::new());
         self.build = BuildStatus::Empty;
         self.last_build_error = None;

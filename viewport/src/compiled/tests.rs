@@ -36,6 +36,16 @@ fn a_formula_of_shared_steps_is_made_without_its_pieces() {
 }
 
 #[test]
+fn a_formula_read_from_disk_never_reads_ahead() {
+    let s = |op, a, b| Step { op, a, b, c: 0, v: 0.0 };
+    let read = |code| Changing::read(code, Arc::new(Vec::new()));
+    assert!(read(vec![s(1, 0, 0), s(15, 0, 2), s(2, 0, 0)]).is_err(), "a later step");
+    assert!(read(vec![s(1, 0, 0), s(19, 1, 0)]).is_err(), "itself");
+    assert!(read(vec![s(5, 9, 0)]).is_err(), "past the end");
+    assert!(read(vec![s(1, 0, 0), s(15, 0, 0)]).is_ok());
+}
+
+#[test]
 fn a_step_of_constants_is_its_value() {
     let s = |op, a, b, c, v| Step { op, a, b, c, v };
     let given = vec![s(3, 0, 0, 0, 0.0), s(0, 0, 0, 0, 2.0), s(0, 0, 0, 0, 3.0), s(17, 1, 2, 0, 0.0), s(9, 3, 0, 0, 0.0), s(16, 0, 4, 0, 0.0)];

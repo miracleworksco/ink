@@ -12,7 +12,7 @@ use crate::eval::{Ctx, eval_interval, eval_points};
 use crate::occupancy::{Classified, SECANT_STEPS, at_xi, center};
 use crate::octree::{Cell, descend};
 use crate::report::{NamedMessage, Subject};
-use crate::slivers::{Found, material_found};
+use crate::slivers::{Found, material_at, material_found};
 use crate::tape::Tape;
 use crate::{Boundary, Refinement, RegionSel};
 use crate::{memory, slivers};
@@ -268,7 +268,7 @@ pub(super) const LOST_FLOOR: f64 = 512.0;
 /// A point of material in `b`, halving to `floor` the box whose middle reads least first
 /// (depth-first took 12.7 s for a foil, best-first 0.05 s), pruned by interval and Lipschitz bounds.
 pub(super) fn material_in(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f64) -> Option<V3> {
-    material_found(tape, ctx, b, floor, false, usize::MAX).at()
+    material_at(tape, ctx, b, floor, false)
 }
 
 /// A point of each piece of material strictly inside `b`, where the field is below zero: `b` is

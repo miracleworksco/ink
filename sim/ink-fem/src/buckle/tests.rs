@@ -504,7 +504,7 @@ fn a_search_tells_when_its_quotient_puts_the_factor_under_the_checks_top() {
     for (s, factor_under) in [(1.0, true), (1e-5, true), (1e-7, false)] {
         let under = AtomicBool::new(false);
         let mut products = |vs: &[Vec<f64>], _: &mut Vec<Vec<f64>>| (vs.iter().map(|v| v.iter().map(|v| -s * v).collect()).collect(), vs.iter().map(|v| stiffness(v)).collect());
-        let (nu, _, _, _, _) = search_in(m, &mut products, &mut cycle, None, &under);
+        let (nu, _, _, _, _) = search_in(m, &mut products, &mut cycle, None, &[], &under);
         assert_eq!(under.load(Ordering::Relaxed), factor_under, "s {s}: quotient {}", nu[0]);
         assert_eq!(nu[0] < -1.0 / STABLE_TO, factor_under, "s {s}: what it tells is its last quotient's side too ({})", nu[0]);
     }
@@ -527,4 +527,153 @@ fn a_check_given_up_ends_unanswered_and_one_left_to_run_answers_as_before() {
     assert_eq!(steps.get(), 3, "given up after three steps, it takes no fourth");
     assert_eq!(stable_at_in(n, &mut counted, &mut precond, &|_| (), &|| false), stable_at(n, &a, &t, &|_| ()));
     assert_eq!(stable_at(n, &a, &t, &|_| ()), Some(Ok(())));
+}
+
+#[test]
+fn sym3_eigenvalues_matches_dense_sym_eigen() {
+    let cases = [
+        [0.0; 6],
+        [5.0, -3.0, 2.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        [10.0, -4.0, 7.0, 3.5, -2.25, 1.75],
+        [-1e6, 2e5, -3e4, 5e5, -1e5, 4e5],
+        [1e-9, -2e-9, 3e-9, 4e-9, -5e-9, 6e-9],
+    ];
+    for s in cases {
+        let a = [s[0], s[3], s[5], s[3], s[1], s[4], s[5], s[4], s[2]];
+        let got = sym3_eigenvalues(&s);
+        let want = crate::eigen::dense_sym_eigenvalues(&a, 3);
+        let scale = want.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() <= 1e-14 * scale, "{s:?}: got {got:?} vs want {want:?}");
+        }
+    }
+}
+
+#[test]
+fn geometric_op_axis_csr_and_coarsest_kg_match_exact_reference() {
+    use crate::cells::{ALL, SimCell};
+    use crate::element::{combine, element_basis, full_moments};
+    use crate::multigrid::Multigrid;
+    use ink_core::hash::FxMap;
+
+    let basis = element_basis(Physics::Elastic { nu: 0.3 });
+    let k_ref = basis.matrix(Physics::Elastic { nu: 0.3 }, &full_moments(), 1.0);
+    let mut node_map: FxMap<[i64; 3], u32> = FxMap::default();
+    let mut node_idx = Vec::new();
+    let mut get_node = |g: [i64; 3]| -> u32 {
+        *node_map.entry(g).or_insert_with(|| {
+            let id = node_idx.len() as u32;
+            node_idx.push(g);
+            id
+        })
+    };
+    let mut cells = Vec::new();
+    for ix in 0..4i64 {
+        for iy in 0..2i64 {
+            for iz in 0..2i64 {
+                let nodes: [u32; 8] = std::array::from_fn(|k| get_node([ix + (k & 1) as i64, iy + ((k >> 1) & 1) as i64, iz + ((k >> 2) & 1) as i64]));
+                cells.push(SimCell {
+                    idx: [ix, iy, iz],
+                    nodes,
+                    frac: 1.0,
+                    coef: 100.0,
+                    cut: u32::MAX,
+                    tape: None,
+                    mult: 1.0,
+                    nu: 0.3,
+                    mat: 0,
+                    material: None,
+                    mask: ALL,
+                    level: 0,
+                    sub: [0; 3],
+                    lam: None,
+                });
+            }
+        }
+    }
+    let mut sys = System::new(3, cells, vec![k_ref], Vec::new(), node_idx.len(), &[], &[], 1, true);
+    sys.shift = vec![0.0; sys.ndofs];
+    for (ni, &g) in node_idx.iter().enumerate() {
+        if g[0] == 0 {
+            for d in 0..3 {
+                sys.shift[ni * 3 + d] = 1e6;
+            }
+        }
+    }
+
+    let grads = gradient_basis();
+    let full = combine(grads, &full_moments(), 1.0);
+    let mut half_m = full_moments();
+    half_m.iter_mut().for_each(|v| *v *= 0.5);
+    let half = combine(grads, &half_m, 1.0);
+
+    let matrices: Vec<[f64; 64]> = (0..sys.cells.len())
+        .map(|ci| {
+            if ci == 0 {
+                [0.0; 64]
+            } else {
+                let sigma = [-0.2 - 0.03 * ci as f64, 0.05, -0.04, 0.01, -0.02, 0.03];
+                geometric(&full, &sigma, 1.0)
+            }
+        })
+        .collect();
+    let free: Vec<Option<(Box<[[f64; 64]; 3]>, [bool; 3])>> = (0..sys.cells.len())
+        .map(|ci| {
+            if ci % 3 == 1 {
+                let sigma = [-0.2 - 0.03 * ci as f64, 0.05, -0.04, 0.01, -0.02, 0.03];
+                let g_half = geometric(&half, &sigma, 1.0);
+                Some((Box::new([g_half, [0.0; 64], g_half]), [true, false, true]))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Compute exact EBE reference K_G * x on two test vectors.
+    let n = sys.ndofs;
+    let x0: Vec<f64> = (0..n).map(|i| (i as f64 * 0.29).sin()).collect();
+    let x1: Vec<f64> = (0..n).map(|i| (i as f64 * 0.43).cos()).collect();
+    let ebe_kg = |x: &[f64], scale: f64| -> Vec<f64> {
+        let mut y = vec![0.0; n];
+        for (ci, c) in sys.cells.iter().enumerate() {
+            for d in 0..3 {
+                let g = match free[ci].as_ref() {
+                    Some((fg, axes)) if axes[d] => &fg[d],
+                    _ => &matrices[ci],
+                };
+                for a in 0..8 {
+                    let mut acc = 0.0;
+                    for b in 0..8 {
+                        acc += g[b * 8 + a] * x[c.nodes[b] as usize * 3 + d];
+                    }
+                    y[c.nodes[a] as usize * 3 + d] += scale * acc;
+                }
+            }
+        }
+        y
+    };
+
+    let g_op = GeometricOp::build(&sys, &matrices, free.clone());
+    // Overwrite mode (`apply_scaled`) on dirty buffers must match EBE reference exactly.
+    let mut y0 = vec![999.0; n];
+    let mut y1 = vec![-777.0; n];
+    g_op.apply_scaled(&sys, &[&x0, &x1], -2.5, &mut [&mut y0, &mut y1]);
+    let ref0 = ebe_kg(&x0, -2.5);
+    let ref1 = ebe_kg(&x1, -2.5);
+    for (got, want) in [(&y0, &ref0), (&y1, &ref1)] {
+        let scale = want.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        let err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(err <= 1e-13 * scale, "GeometricOp apply_scaled mismatch: {err:e}");
+    }
+
+    // CoarsestKg + shifted_coarsest must yield an SPD V-cycle preconditioner for `K + x K_G`.
+    let mg = Multigrid::build(&sys, &node_idx);
+    let ckg = CoarsestKg::build(&mg, &g_op, &[]);
+    let shifted = ckg.shifted_coarsest(&sys, &mg, 1.0, 0.5).expect("mildly shifted coarsest is SPD");
+    let mut scratch = mg.scratch::<1>(&sys);
+    let mut z = vec![0.0; n];
+    mg.vcycle_into_with_coarsest(&sys, &x0, &mut z, &mut scratch, Some(&shifted));
+    let rz = dot(&x0, &z);
+    assert!(rz > 0.0 && rz.is_finite(), "shifted V-cycle must be SPD: x^T z = {rz:e}");
 }

@@ -149,13 +149,6 @@ pub(super) fn richardson_order_bounds(r1: f64, r2: f64, d1_abs: I, d2_abs: I) ->
     Some((lo, gci_upper))
 }
 
-/// Backwards-compatible wrapper: takes a pre-divided `ratio = |d2| / |d1|`, returns only the
-/// verified lower bound on the Richardson order. Use `richardson_order_bounds` for the sound GCI.
-#[cfg(test)]
-pub(super) fn richardson_order(r1: f64, r2: f64, ratio: f64) -> Option<f64> {
-    richardson_order_bounds(r1, r2, I::point(1.0), I::point(ratio)).map(|(p, _)| p)
-}
-
 /// Roache GCI on grids h, 2h, 4h: 1.25*|d1|/(2^p - 1) floored at 1.25*|d1|, or 3*max(|d1|, |d2|)
 /// for two grids / bounded oscillation. Equivalent to `grid_error_at(x, x2, x4, 2, Some(2), noise)`.
 pub fn grid_error(x: f64, x2: f64, x4: Option<f64>, noise: f64) -> (f64, &'static str) {
@@ -164,7 +157,7 @@ pub fn grid_error(x: f64, x2: f64, x4: Option<f64>, noise: f64) -> (f64, &'stati
 
 /// Roache GCI on grids h1 ≤ h2 (≤ h3) with ratios `r1 = h2/h1`, `r2 = h3/h2` (each ≥ 2). The error
 /// is `Fs * |d1| / (r1^p - 1)` floored at `Fs * |d1|`, where `p` solves the generalized Richardson
-/// equation (`log_r1(d2/d1)` when `r1 = r2 = 2`, else bisection — see `richardson_order`), or
+/// equation (`log_r1(d2/d1)` when `r1 = r2 = 2`, else bisection — see `richardson_order_bounds`), or
 /// `3 * max(|d1|, |d2|)` for two grids / bounded oscillation. `r2` is only read for three grids.
 /// Any resolved same-sign three (both differences finite, nonzero, above the noise floor) runs
 /// through the generalized solver, even when `|d1| > |d2|`: with non-uniform ratios that can still

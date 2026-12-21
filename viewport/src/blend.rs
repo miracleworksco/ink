@@ -1,3 +1,6 @@
+use ink_core::V3;
+use ink_core::v3::{add, cross, det3, dot, scale, sub};
+
 pub fn blend(a: &[f64; 12], b: &[f64; 12], s: f64) -> ([f64; 12], bool) {
     if a == b {
         return (*a, true);
@@ -47,12 +50,11 @@ pub(crate) fn expand_sweep(a: &[f64; 12], b: &[f64; 12], corners: &[V3; 8], lo: 
         std::array::from_fn(|k| blend(a, b, k as f64 / N as f64).0)
     };
     for &p in corners {
-        let at = |x: &[f64; 12]| -> V3 { std::array::from_fn(|r| x[r * 4] * p[0] + x[r * 4 + 1] * p[1] + x[r * 4 + 2] * p[2] + x[r * 4 + 3]) };
-        let points = samples.map(|x| at(&x));
+        let points = samples.map(|x| point_at(&x, p));
         let d = sub(points[N / 2], scale(add(points[0], points[N]), 0.5));
         let pad = dot(d, d).sqrt() * (std::f64::consts::PI / N as f64).powi(2) / 8.0;
         // Also include the stored endpoint, which can differ slightly after f32 rounding.
-        let end = at(b);
+        let end = point_at(b, p);
         for j in 0..3 {
             lo[j] = lo[j].min(end[j]).min(points.iter().map(|q| q[j]).fold(f64::INFINITY, f64::min) - pad);
             hi[j] = hi[j].max(end[j]).max(points.iter().map(|q| q[j]).fold(f64::NEG_INFINITY, f64::max) + pad);
@@ -60,14 +62,12 @@ pub(crate) fn expand_sweep(a: &[f64; 12], b: &[f64; 12], corners: &[V3; 8], lo: 
     }
 }
 
-pub fn swept(a: &[f64; 12], b: &[f64; 12], p: [f64; 3]) -> ([f64; 3], f64) {
-    let at = |x: &[f64; 12]| -> V3 { std::array::from_fn(|r| x[r * 4] * p[0] + x[r * 4 + 1] * p[1] + x[r * 4 + 2] * p[2] + x[r * 4 + 3]) };
-    let (pa, pb) = (at(a), at(b));
-    (scale(add(pa, pb), 0.5), 0.5 * dot(sub(pb, pa), sub(pb, pa)).sqrt())
+/// `p` placed by the 3x4 row-major transform `x`.
+fn point_at(x: &[f64; 12], p: V3) -> V3 {
+    std::array::from_fn(|r| x[r * 4] * p[0] + x[r * 4 + 1] * p[1] + x[r * 4 + 2] * p[2] + x[r * 4 + 3])
 }
 
 type M3 = [[f64; 3]; 3];
-type V3 = [f64; 3];
 
 fn split(x: &[f64; 12]) -> (M3, V3) {
     (std::array::from_fn(|r| std::array::from_fn(|c| x[r * 4 + c])), std::array::from_fn(|r| x[r * 4 + 3]))
@@ -81,9 +81,6 @@ fn transpose(a: &M3) -> M3 {
 fn apply(a: &M3, v: V3) -> V3 {
     std::array::from_fn(|r| (0..3).map(|k| a[r][k] * v[k]).sum())
 }
-fn det3(m: &M3) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-}
 fn inv3(m: &M3) -> Option<M3> {
     let d = det3(m);
     if d.abs() < 1e-12 {
@@ -91,21 +88,6 @@ fn inv3(m: &M3) -> Option<M3> {
     }
     let c = |r: usize, k: usize| m[(r + 1) % 3][(k + 1) % 3] * m[(r + 2) % 3][(k + 2) % 3] - m[(r + 1) % 3][(k + 2) % 3] * m[(r + 2) % 3][(k + 1) % 3];
     Some(std::array::from_fn(|r| std::array::from_fn(|k| c(k, r) / d)))
-}
-fn add(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|k| a[k] + b[k])
-}
-fn sub(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|k| a[k] - b[k])
-}
-fn scale(a: V3, s: f64) -> V3 {
-    a.map(|x| x * s)
-}
-fn dot(a: V3, b: V3) -> f64 {
-    (0..3).map(|k| a[k] * b[k]).sum()
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 fn quaternion(m: &M3) -> (f64, V3) {
     let tr = m[0][0] + m[1][1] + m[2][2];
@@ -142,7 +124,7 @@ fn rotation(axis: V3, angle: f64) -> M3 {
 mod tests {
     use super::*;
 
-    pub fn apart(a: &[f64; 12], b: &[f64; 12], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    fn apart(a: &[f64; 12], b: &[f64; 12], lo: [f64; 3], hi: [f64; 3]) -> f64 {
         let mut most: f64 = 0.0;
         for k in 0..8 {
             let p: [f64; 3] = std::array::from_fn(|j| if k >> j & 1 == 0 { lo[j] } else { hi[j] });
@@ -150,6 +132,12 @@ mod tests {
             most = most.max(g.sqrt());
         }
         most
+    }
+
+    /// The ball `p` stays in from `a` to `b`: the middle of its ends, and half their distance.
+    fn swept(a: &[f64; 12], b: &[f64; 12], p: V3) -> (V3, f64) {
+        let (pa, pb) = (point_at(a, p), point_at(b, p));
+        (scale(add(pa, pb), 0.5), 0.5 * dot(sub(pb, pa), sub(pb, pa)).sqrt())
     }
 
     fn place(r: M3, t: V3) -> [f64; 12] {

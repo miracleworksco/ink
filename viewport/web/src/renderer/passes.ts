@@ -8,7 +8,6 @@ import { type ArrowView } from '../arrows';
 import { MOVING_OVERFLOW_HOLD, type FrameEncoder } from '../frame';
 import { FORMULA_ROUNDS, FORMULA_USED, LEFT_UNFINISHED, packRound } from '../layout';
 import { QUALITY, fitMovingScale, type ResolvedQualityTier } from '../quality';
-import { type Pass } from '../shader_plan';
 import { RendererResources } from './resources';
 import type { Frame } from './types';
 
@@ -30,10 +29,10 @@ export abstract class RendererPasses extends RendererResources {
     if (this.simOverlay.hasPostOverlay()) {
       this.simOverlay.encode(
         enc, dispTex, dispTexSize, tw, th, this.camBuf, this.litBuf, this.gbuf, this.veilBuf, v.eye, v.r, v.u, v.f0, v.lensScale, v.aspect,
-        v.srcW, v.srcH, v.jx, v.jy, STUDIO_PRESETS[this.presetIndex].dark, performance.now() * 1e-3,
+        v.srcW, v.srcH, v.jx, v.jy, STUDIO_PRESETS[this.presetIndex].dark, performance.now() * 1e-3, this.lastOrthoDistance,
       );
     }
-    if (this.arrows.all.length > 0) this.arrows.encode(enc, dispTex, dispTexSize, this.gbuf, tw, th, v);
+    if (this.arrows.all.length > 0) this.arrows.encode(enc, dispTex, dispTexSize, this.gbuf, tw, th, v, this.lastOrthoDistance);
   }
 
   /** The last picture composited again (a selection, arrows or an overlay changed), and shown. */

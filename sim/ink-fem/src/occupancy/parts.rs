@@ -198,23 +198,13 @@ pub(crate) fn glued_gap(t: &Tape, whole: &Arc<Tape>, local: Option<&crate::octre
     let hi: V3 = std::array::from_fn(|a| centre[a] + 1.5 * h);
     let base_block = local.map(|l| l.tape_over(&std::array::from_fn(|a| interval::I::new(lo[a], hi[a]))));
     let block = crate::query::focus(base_block.as_ref().unwrap_or(whole), ctx, lo, hi);
-    let piece = block_pieces(&block, ctx, lo, h);
-    let b = 3.0 * h / FINE as f64;
-    let label = |q: V3| -> u32 {
-        let i: [i64; 3] = std::array::from_fn(|a| ((q[a] - lo[a]) / b).floor() as i64);
-        if i.iter().all(|&v| (0..FINE as i64).contains(&v)) { piece[i[0] as usize + FINE * (i[1] as usize + FINE * i[2] as usize)] } else { 0 }
-    };
-    let seed = |from: V3, d: V3| (0..=(2.0 * s / b).ceil() as usize).map(|k| label(std::array::from_fn(|a| from[a] + 0.5 * b * k as f64 * d[a]))).find(|&l| l != 0);
-    let mut out: Option<(f64, V3)> = None;
+    const ALONG: usize = 192;
+    let mut line = Vec::with_capacity(ALONG);
+    let mut f = Vec::with_capacity(ALONG);
+    let mut candidates: Vec<(V3, V3, V3, f64, V3)> = Vec::new();
     for (p, q, n) in ahead {
-        if let (Some(a), Some(c)) = (seed(p, n.map(|v| -v)), seed(q, n))
-            && a == c
-        {
-            continue;
-        }
-        const ALONG: usize = 192;
-        let line: Vec<V3> = (0..ALONG).map(|k| std::array::from_fn(|a| p[a] + s * (3.0 * (k as f64 + 0.5) / ALONG as f64 - 1.0) * n[a])).collect();
-        let mut f = Vec::new();
+        line.clear();
+        line.extend((0..ALONG).map(|k| std::array::from_fn(|a| p[a] + s * (3.0 * (k as f64 + 0.5) / ALONG as f64 - 1.0) * n[a])));
         eval_points(&block, ctx, &line, &mut f);
         let (mut best, mut run) = ((0, 0), 0);
         for (k, v) in f.iter().enumerate() {
@@ -229,9 +219,29 @@ pub(crate) fn glued_gap(t: &Tape, whole: &Arc<Tape>, local: Option<&crate::octre
         // No air found proves nothing (a hairline passes between any points): a gap of width 0.
         let width = 3.0 * s * best.1 as f64 / ALONG as f64;
         let mid = if best.1 == 0 { std::array::from_fn(|a| 0.5 * (p[a] + q[a])) } else { line[best.0 + best.1 / 2] };
-        if out.is_none_or(|o| width < o.0) {
-            out = Some((width, mid));
+        candidates.push((p, q, n, width, mid));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let piece = block_pieces(&block, ctx, lo, h);
+    let b = 3.0 * h / FINE as f64;
+    let label = |q: V3| -> u32 {
+        let i: [i64; 3] = std::array::from_fn(|a| ((q[a] - lo[a]) / b).floor() as i64);
+        if i.iter().all(|&v| (0..FINE as i64).contains(&v)) { piece[i[0] as usize + FINE * (i[1] as usize + FINE * i[2] as usize)] } else { 0 }
+    };
+    let seed = |from: V3, d: V3| (0..=(2.0 * s / b).ceil() as usize).map(|k| label(std::array::from_fn(|a| from[a] + 0.5 * b * k as f64 * d[a]))).find(|&l| l != 0);
+    let mut out: Option<(f64, V3)> = None;
+    for (p, q, n, width, mid) in candidates {
+        if out.is_some_and(|o| width >= o.0) {
+            continue;
         }
+        if let (Some(a), Some(c)) = (seed(p, n.map(|v| -v)), seed(q, n))
+            && a == c
+        {
+            continue;
+        }
+        out = Some((width, mid));
     }
     out
 }
@@ -251,23 +261,42 @@ pub(crate) fn surface_normals(part: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<Option<
 
 const FINE: usize = 32;
 
-fn block_pieces(tape: &Tape, ctx: &Ctx, lo: V3, h: f64) -> Vec<u32> {
+fn block_pieces(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, h: f64) -> Vec<u32> {
     let b = 3.0 * h / FINE as f64;
     let mut full = vec![false; FINE * FINE * FINE];
-    let mut stack = vec![([0usize; 3], FINE)];
-    while let Some((i, n)) = stack.pop() {
+    let mut stack: Vec<([usize; 3], usize, Arc<Tape>)> = vec![([0usize; 3], FINE, tape.clone())];
+    let mut ch: Vec<u8> = Vec::new();
+    while let Some((i, n, t)) = stack.pop() {
         let bx: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(lo[a] + i[a] as f64 * b, lo[a] + (i[a] + n) as f64 * b));
-        let r = eval_interval(tape, ctx, bx, None);
-        if r.all_inside() || n == 1 && r.may_be_inside() && ink_core::sign::solid(tape, ctx, bx) {
+        let narrow = n >= 4 && t.len() > 24;
+        let r = if narrow {
+            ch.clear();
+            ch.resize(t.len(), ink_core::tape::BOTH);
+            eval_interval(&t, ctx, bx, Some(&mut ch))
+        } else {
+            eval_interval(&t, ctx, bx, None)
+        };
+        let is_solid = if r.all_inside() {
+            true
+        } else if n == 1 && r.may_be_inside() {
+            // `sign::solid` proves the whole voxel is solid (`f <= 0` everywhere), so an air
+            // midpoint immediately refutes it without running cut-level proofs.
+            let mid = std::array::from_fn(|a| lo[a] + (i[a] as f64 + 0.5) * b);
+            ink_core::eval::eval_point(&t, ctx, mid) <= 0.0 && ink_core::sign::solid(&t, ctx, bx)
+        } else {
+            false
+        };
+        if is_solid {
             for z in i[2]..i[2] + n {
                 for y in i[1]..i[1] + n {
                     full[i[0] + FINE * (y + FINE * z)..i[0] + n + FINE * (y + FINE * z)].fill(true);
                 }
             }
         } else if r.may_be_inside() && n > 1 {
+            let child_tape = if narrow { t.narrowed(&ch) } else { t };
             let m = n / 2;
             for k in 0..8 {
-                stack.push(([i[0] + (k & 1) * m, i[1] + (k >> 1 & 1) * m, i[2] + (k >> 2 & 1) * m], m));
+                stack.push(([i[0] + (k & 1) * m, i[1] + (k >> 1 & 1) * m, i[2] + (k >> 2 & 1) * m], m, child_tape.clone()));
             }
         }
     }

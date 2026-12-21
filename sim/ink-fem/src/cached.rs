@@ -1,7 +1,8 @@
 use crate::eval::Ctx;
-use crate::solve::{set_up_from, solve_from};
+use crate::solve::{SampledCells, set_up_from, solve_from_with_hints};
 use crate::{Landing, Report, Setup, SetupRef, Solution, SolveError};
 use ink_kernel::cache;
+use std::sync::Arc;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Cached {
@@ -39,6 +40,17 @@ pub fn solve_cached_checked<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result
 /// `solve_cached_checked` with the tolerance the solve was made to: the setup's, or a tighter stored
 /// solve's that served it.
 pub fn solve_cached_at<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<(Solution, f64), SolveError> {
+    solve_cached_with_hints(s, ctx, None, None).map(|(sol, tol, _)| (sol, tol))
+}
+
+/// Like `solve_cached_at`, accepting optional in-memory `SampledCells` and a warm-start `Solution`
+/// from another grid resolution, and returning freshly sampled cells for caller-side reuse.
+pub fn solve_cached_with_hints<'a>(
+    s: impl Into<SetupRef<'a>>,
+    ctx: &Ctx,
+    cells_in: Option<&SampledCells>,
+    warm: Option<&Solution>,
+) -> Result<(Solution, f64, Option<Arc<SampledCells>>), SolveError> {
     let s = s.into();
     let setup = s.setup;
     let key = s.key(ctx);
@@ -56,13 +68,13 @@ pub fn solve_cached_at<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<(Sol
             // Corners are not stored: attach them as the solve did.
             crate::solve::own_corners(&mut sol, setup, at);
             cache::served();
-            return Ok((sol, tol));
+            return Ok((sol, tol, None));
         }
     }
     let cells = cells_key(s, ctx);
-    let mut sol = match set_up_key(s, ctx).filter(|&(k, _)| cache::enabled() && cache::load::<serde::de::IgnoredAny>("setups", k).is_none()) {
-        Some((k, _)) => solve_from(s, at, Some(&mut |landing| cache::store_if_absent("setups", k, &landing)), cells)?,
-        None => solve_from(s, at, None, cells)?,
+    let (mut sol, sampled) = match set_up_key(s, ctx).filter(|&(k, _)| cache::enabled() && cache::load::<serde::de::IgnoredAny>("setups", k).is_none()) {
+        Some((k, _)) => solve_from_with_hints(s, at, Some(&mut |landing| cache::store_if_absent("setups", k, &landing)), cells, cells_in, warm)?,
+        None => solve_from_with_hints(s, at, None, cells, cells_in, warm)?,
     };
     sol.key = key.as_ref().map(|(k, _)| *k);
     cache::computed();
@@ -74,7 +86,7 @@ pub fn solve_cached_at<'a>(s: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<(Sol
             cache::store(REPORTS, k, &SolvedReport { tol: setup.tol, report: sol.report.clone() });
         }
     }
-    Ok((sol, setup.tol))
+    Ok((sol, setup.tol, sampled))
 }
 
 /// Each stored solve's report (its reactions with it) apart from its fields, by the same key: a

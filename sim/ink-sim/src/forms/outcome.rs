@@ -337,16 +337,6 @@ impl Outcome for SolvedStudy {
         self.measured(metric)
     }
 
-    /// Compliance by Hadamard's formula (minus the strain energy density on load- and support-free
-    /// boundaries): the shape only; params of other inputs are differenced.
-    fn adjoint(&self, metric: &str) -> Option<Adjoint<'_>> {
-        (metric == "compliance" && matches!(self.physics, StudyPhysics::Elastic { .. }) && self.sol.valid().is_ok() && !self.moved).then(|| Adjoint {
-            shape: self.shape,
-            weight: Box::new(|p| -self.sol.energy_density(p).unwrap_or(0.0)),
-            uncovered: self.inputs.clone(),
-        })
-    }
-
     fn undecided(&self, result: &str) -> Option<String> {
         if let Some(why) = self.dropped_material().or_else(|| self.sol.report.incomplete.first().map(|e| e.reason(&self.sol.report))) {
             return Some(why);

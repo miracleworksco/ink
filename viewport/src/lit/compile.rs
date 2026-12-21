@@ -385,7 +385,6 @@ pub(super) fn with_spill_binding(mut bindings: Vec<u32>, text: &str) -> Vec<u32>
     bindings
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn formula_march(device: &wgpu::Device, checked: bool, build: frame::Build, changing: &str, (march, stage): (Cross, u32), group: Option<u32>, kept: bool) -> Pass {
     let text = frame::lit_formula_march_group(build, changing, march, stage, group);
     let b = with_spill_binding(geo_bindings(vec![0, 2, 4, 5, 7, 20, 40, 41, 42, 49, 50, 52], build.geo_hi), &text);
@@ -465,26 +464,31 @@ pub(super) fn make_pass(device: &wgpu::Device, checked: bool, build: frame::Buil
     pipeline_pass_as(device, checked, entry, text, geo_bindings(bindings, build.geo_hi), kept)
 }
 
-/// The clear walls' pass: compiles `sheets_tiled` eagerly (used on every `Set::Rows` frame) and,
-/// for a resting pass, defers the listed-pixel retry entry (`sheets`) until a retry round needs it.
-pub(super) fn sheets_pass(device: &wgpu::Device, checked: bool, build: frame::Build, moving: bool, text: Option<SheetText>) -> Pass {
-    let (changing, march, marches) = (text.map(|t| t.0), text.map_or(Cross::Proof, |t| t.1), text.is_some_and(|t| t.2));
+/// The clear walls' text (`moving`: in singles) and whether its pipelines are kept.
+fn sheets_text(build: frame::Build, moving: bool, text: Option<SheetText>) -> (String, bool) {
+    let changing = text.map(|t| t.0);
     let kept = changing.is_none_or(crate::interp::is_wgsl);
-    let text = frame::lit_sheets(build, moving, changing, march, marches);
-    let tiled_b = with_spill_binding(geo_bindings([&SCENE_B[..], &[25, 40, 42]].concat(), build.geo_hi), &text);
-    let listed = (!moving).then(|| {
-        let listed_b = with_spill_binding(geo_bindings([&SCENE_B[..], &[25, 40, 41, 42]].concat(), build.geo_hi), &text);
-        LazyPass::new("sheets", text.clone(), listed_b, kept)
-    });
-    Pass { pipeline: frame::pipeline(device, "sheets_tiled", &text, checked, None, kept), bindings: tiled_b, group: Default::default(), listed }
+    (frame::lit_sheets(build, moving, changing, text.map_or(Cross::Proof, |t| t.1), text.is_some_and(|t| t.2)), kept)
+}
+
+/// The bindings of a clear walls' entry of `text` that reads `more` past the scene's.
+fn sheets_bindings(build: frame::Build, text: &str, more: &[u32]) -> Vec<u32> {
+    with_spill_binding(geo_bindings([&SCENE_B[..], more].concat(), build.geo_hi), text)
+}
+
+/// The resting clear walls' pass: compiles `sheets_tiled` eagerly (used on every `Set::Rows` frame)
+/// and defers the listed-pixel retry entry (`sheets`) until a retry round needs it.
+pub(super) fn sheets_pass(device: &wgpu::Device, checked: bool, build: frame::Build, text: Option<SheetText>) -> Pass {
+    let (text, kept) = sheets_text(build, false, text);
+    let (bindings, listed_b) = (sheets_bindings(build, &text, &[25, 40, 42]), sheets_bindings(build, &text, &[25, 40, 41, 42]));
+    let listed = Some(LazyPass::new("sheets", text.clone(), listed_b, kept));
+    Pass { pipeline: frame::pipeline(device, "sheets_tiled", &text, checked, None, kept), bindings, group: Default::default(), listed }
 }
 
 /// Lazy descriptor for a moving clear-walls pass (`sheets_tiled` in `FAST_F32`).
 pub(super) fn sheets_fast_lazy(build: frame::Build, text: Option<SheetText>) -> LazyPass {
-    let (changing, march, marches) = (text.map(|t| t.0), text.map_or(Cross::Proof, |t| t.1), text.is_some_and(|t| t.2));
-    let kept = changing.is_none_or(crate::interp::is_wgsl);
-    let text = frame::lit_sheets(build, true, changing, march, marches);
-    let bindings = with_spill_binding(geo_bindings([&SCENE_B[..], &[25, 40, 42]].concat(), build.geo_hi), &text);
+    let (text, kept) = sheets_text(build, true, text);
+    let bindings = sheets_bindings(build, &text, &[25, 40, 42]);
     LazyPass::new("sheets_tiled", text, bindings, kept)
 }
 
@@ -528,24 +532,26 @@ pub(super) fn walk_passes(
     sheets: Option<SheetText>,
     defer_sheets: bool,
 ) -> Walk {
-    let with = |more: &[u32]| [&SCENE_B[..], more].concat();
-    let lamp_text = lamp_text();
-    let pass = |build: frame::Build, entry: &str, own: &str, bindings: Vec<u32>| {
-        if parked {
-            let b = geo_bindings([bindings, vec![49, 50, 52]].concat(), build.geo_hi);
-            return pipeline_pass(device, checked, entry, frame::lit_parked_with(build, own), b);
-        }
-        make_pass(device, checked, build, entry, own, bindings, changing, march)
-    };
-    let eye_b = with(&[&pre::EYE_BINDINGS[..], &[40, 41, 42]].concat());
     let sheets_cell = std::cell::OnceCell::new();
     if !defer_sheets {
-        let _ = sheets_cell.set(sheets_pass(device, checked, build, false, sheets.or(changing.filter(|_| !parked).map(|c| (c, march, true)))));
+        let _ = sheets_cell.set(sheets_pass(device, checked, build, sheets.or(changing.filter(|_| !parked).map(|c| (c, march, true)))));
     }
     Walk {
-        eye: pass(build, "eye", &frame::eye_text(), eye_b),
+        eye: walk_pass(device, checked, build, "eye", &frame::eye_text(), changing, march, parked),
         sheets: sheets_cell,
-        lamp: pass(build, "lamp", &lamp_text, with(&[40, 41, 42])),
+        lamp: walk_pass(device, checked, build, "lamp", &lamp_text(), changing, march, parked),
         moving_eye: moving_eye_lazy(build, changing, march, parked),
     }
+}
+
+/// The eye's or the lamp's pass of a walk (`entry`: "eye" also reads the guesses, `pre::EYE_BINDINGS`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn walk_pass(device: &wgpu::Device, checked: bool, build: frame::Build, entry: &str, own: &str, changing: Option<&str>, march: Cross, parked: bool) -> Pass {
+    let seeds: &[u32] = if entry == "eye" { &pre::EYE_BINDINGS } else { &[] };
+    let bindings = [&SCENE_B[..], seeds, &[40, 41, 42]].concat();
+    if parked {
+        let b = geo_bindings([bindings, vec![49, 50, 52]].concat(), build.geo_hi);
+        return pipeline_pass(device, checked, entry, frame::lit_parked_with(build, own), b);
+    }
+    make_pass(device, checked, build, entry, own, bindings, changing, march)
 }

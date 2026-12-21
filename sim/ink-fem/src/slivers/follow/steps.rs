@@ -10,7 +10,7 @@ impl<'a> Follow<'a> {
     /// end there (`ends`); material leaving a point they lead on from more ways, that none of
     /// them meets, is not followed.
     pub(crate) fn from(&mut self, start: V3, seen: &dyn Fn(V3) -> bool) {
-        self.walk(start, seen, false);
+        self.walk(start, seen, false, false);
     }
 
     /// Follows all the material at `start`, which must be followed from there, as a tie is taken
@@ -23,28 +23,32 @@ impl<'a> Follow<'a> {
         if self.probed {
             self.out.short.get_or_insert(start);
         }
-        self.walk(start, seen, true);
+        self.walk(start, seen, true, false);
     }
 
-    fn walk(&mut self, start: V3, seen: &dyn Fn(V3) -> bool, all: bool) {
+    /// `prechecked`: `start` is one `keep_probe_starts` kept, so not turned back as air or held.
+    pub(super) fn walk(&mut self, start: V3, seen: &dyn Fn(V3) -> bool, all: bool, prechecked: bool) {
         // A walk already short is told so whatever else it follows.
         if self.out.short.is_some() {
             return;
         }
         let stride = STRIDE * self.s;
+        let (tb, tape) = self.over_with_box(start);
         let mut f = Vec::new();
-        eval_points(self.shape, self.ctx, &[start], &mut f);
-        if f[0] > 0.0 || seen(start) && thick((self.shape, EVERYWHERE), self.shape, None, self.ctx, &[start], THICK * self.s)[0] {
-            if all {
-                self.out.short.get_or_insert(start);
+        if !prechecked {
+            eval_points(&tape, self.ctx, &[start], &mut f);
+            if f[0] > 0.0 || seen(start) && thick((&tape, tb), self.shape, self.local, self.ctx, &[start], THICK * self.s)[0] {
+                if all {
+                    self.out.short.get_or_insert(start);
+                }
+                return;
             }
+        }
+        // A step from material already followed is not followed again (`from`).
+        if !all && self.has_met_unheld(&tape, start, stride) {
             return;
         }
-        let tape = self.over(start);
         let met: Vec<u32> = self.near(start, stride).into_iter().filter(|&q| self.joined(&tape, start, self.out.at[q as usize], stride)).collect();
-        if !all && met.iter().any(|&q| !self.out.held[q as usize]) {
-            return;
-        }
         if self.left == 0 {
             self.out.short.get_or_insert(start);
             return;
@@ -63,7 +67,7 @@ impl<'a> Follow<'a> {
                 return;
             }
             self.left -= 1;
-            let tape = self.over(p);
+            let (tb, tape) = self.over_with_box(p);
             let ways = Self::ways(&eval::eval_grads(&tape, self.ctx, &[p])[0]);
             let whole: Vec<V3> = ways.iter().map(|w| v3::add(p, v3::scale(*w, stride))).collect();
             eval_points(&tape, self.ctx, &whole, &mut f);
@@ -104,9 +108,9 @@ impl<'a> Follow<'a> {
                 to.extend(self.around(&tape, p, &leads, stride / f64::from(1u32 << SHORTER)));
             }
             for q in to {
-                self.lead(&tape, i, q, BESIDE * far(&q).min(stride), false, seen, &mut queue);
+                self.lead(&tape, tb, i, q, BESIDE * far(&q).min(stride), false, seen, &mut queue);
             }
-            if all && !self.leave(&tape, i, seen, &mut queue) {
+            if all && !self.leave(&tape, tb, i, seen, &mut queue) {
                 self.out.short.get_or_insert(p);
                 return;
             }
@@ -116,16 +120,28 @@ impl<'a> Follow<'a> {
         }
         // A point the probes lead on from nowhere, or back only the one way: that every probe
         // missed does not say the material ends there. Its end is shown, or it is not followed.
-        for i in tried {
-            let to = &self.next[i as usize];
-            if to.len() > 1 {
-                continue;
+        let endpoints: Vec<(V3, Option<V3>, Arc<Tape>)> = tried
+            .into_iter()
+            .filter_map(|i| {
+                let to = &self.next[i as usize];
+                if to.len() > 1 {
+                    return None;
+                }
+                let (p, toward) = (self.out.at[i as usize], to.first().map(|&j| self.out.at[j as usize]));
+                let tape = self.over(p);
+                Some((p, toward, tape))
+            })
+            .collect();
+        if endpoints.len() >= 4 {
+            if let Some((p, _, _)) = endpoints.par_iter().find_first(|(p, toward, tape)| !self.ends(tape, *p, *toward, stride)) {
+                self.out.short.get_or_insert(*p);
             }
-            let (p, toward) = (self.out.at[i as usize], to.first().map(|&j| self.out.at[j as usize]));
-            let tape = self.over(p);
-            if !self.ends(&tape, p, toward, stride) {
-                self.out.short.get_or_insert(p);
-                return;
+        } else {
+            for (p, toward, tape) in endpoints {
+                if !self.ends(&tape, p, toward, stride) {
+                    self.out.short.get_or_insert(p);
+                    return;
+                }
             }
         }
     }
@@ -134,7 +150,7 @@ impl<'a> Follow<'a> {
     /// (`leaving`): that every probe from a point missed does not say no material leaves it there,
     /// as a rod thinner than the shortest step off a sheet's edge. `false` where it may leave
     /// somewhere no point of it is found.
-    fn leave(&mut self, tape: &Arc<Tape>, i: u32, seen: &dyn Fn(V3) -> bool, queue: &mut std::collections::VecDeque<u32>) -> bool {
+    fn leave(&mut self, tape: &Arc<Tape>, tb: [interval::I; 3], i: u32, seen: &dyn Fn(V3) -> bool, queue: &mut std::collections::VecDeque<u32>) -> bool {
         let (p, stride) = (self.out.at[i as usize], STRIDE * self.s);
         let far = |q: &V3| v3::norm(v3::sub(*q, p));
         let toward: Vec<V3> = self.next[i as usize].iter().map(|&j| self.out.at[j as usize]).filter(|&q| self.joined(tape, p, q, stride)).collect();
@@ -154,7 +170,7 @@ impl<'a> Follow<'a> {
             // the exact walk distance `||c - p|| + ||r - c||` so shortest-path endpoint labels
             // in `ties.rs` are never altered by triangle-inequality shortening.
             if let Some(r) = self.met_ahead(tape, i, c, BESIDE * stride, true) {
-                let held = seen(c) && thick((tape, EVERYWHERE), tape, None, self.ctx, &[c], THICK * self.s)[0];
+                let held = seen(c) && thick((tape, tb), self.shape, self.local, self.ctx, &[c], THICK * self.s)[0];
                 let j = self.waypoint(c, held);
                 self.step(i, j);
                 self.step(j, r);
@@ -179,18 +195,18 @@ impl<'a> Follow<'a> {
             // through `c` (`p -> c -> q` or `p -> c -> q -> r`) so the walk never shortens the
             // path through the box exit.
             if q == c {
-                self.lead(tape, i, c, 0.0, true, seen, queue);
+                self.lead(tape, tb, i, c, 0.0, true, seen, queue);
             } else {
-                let held_c = seen(c) && thick((tape, EVERYWHERE), tape, None, self.ctx, &[c], THICK * self.s)[0];
+                let held_c = seen(c) && thick((tape, tb), self.shape, self.local, self.ctx, &[c], THICK * self.s)[0];
                 let jc = self.waypoint(c, held_c);
                 self.step(i, jc);
                 if let Some(r) = self.met_ahead(tape, i, q, BESIDE * stride, true) {
-                    let held_q = seen(q) && thick((tape, EVERYWHERE), tape, None, self.ctx, &[q], THICK * self.s)[0];
+                    let held_q = seen(q) && thick((tape, tb), self.shape, self.local, self.ctx, &[q], THICK * self.s)[0];
                     let jq = self.waypoint(q, held_q);
                     self.step(jc, jq);
                     self.step(jq, r);
                 } else {
-                    self.lead(tape, jc, q, 0.0, true, seen, queue);
+                    self.lead(tape, tb, jc, q, 0.0, true, seen, queue);
                 }
             }
         }
@@ -199,12 +215,12 @@ impl<'a> Follow<'a> {
 
     /// Joins point `i` to the material at `q`: to a point already followed beside it, ahead of `i`
     /// (`met_ahead`), else to a new point there, to be followed unless the cells hold it.
-    fn lead(&mut self, tape: &Tape, i: u32, q: V3, reach: f64, certified: bool, seen: &dyn Fn(V3) -> bool, queue: &mut std::collections::VecDeque<u32>) {
+    fn lead(&mut self, tape: &Tape, tb: [interval::I; 3], i: u32, q: V3, reach: f64, certified: bool, seen: &dyn Fn(V3) -> bool, queue: &mut std::collections::VecDeque<u32>) {
         if let Some(r) = self.met_ahead(tape, i, q, reach, certified) {
             self.step(i, r);
             return;
         }
-        let held = seen(q) && thick((tape, EVERYWHERE), tape, None, self.ctx, &[q], THICK * self.s)[0];
+        let held = seen(q) && thick((tape, tb), self.shape, self.local, self.ctx, &[q], THICK * self.s)[0];
         let j = self.reach(q, held);
         self.step(i, j);
         if !held {

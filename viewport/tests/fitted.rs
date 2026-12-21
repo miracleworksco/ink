@@ -1,22 +1,12 @@
 //! Skipped (said on stderr) where this machine shows no GPU. One test per program: shaders are counted per process.
-use ink_viewport::{Event, Gpu, Image, OpenOptions, SharedGpu, Viewport};
+use ink_viewport::{Event, Image, OpenOptions, Viewport};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn host_gpu() -> Option<Arc<Gpu>> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    let instance = wgpu::Instance::new(desc);
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).ok()?;
-    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-        return None;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&Gpu::device_descriptor(&adapter))).ok()?;
-    Some(Arc::new(Gpu::from_shared(SharedGpu { device, queue, adapter: Some(adapter), info: None, pipeline_cache: None })))
-}
+#[path = "support/host.rs"]
+mod host;
+use host::host_gpu;
 
 const W: u32 = 480;
 const H: u32 = 300;

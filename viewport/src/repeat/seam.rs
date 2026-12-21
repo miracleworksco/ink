@@ -305,11 +305,12 @@ pub(crate) fn slope(p: &Program, lo: [f64; 3], hi: [f64; 3]) -> f64 {
     let code: Vec<Step> = p.code.iter().map(|n| Step { op: n.op, a: n.a as u32, b: n.b as u32, c: n.c as u32, v: n.v }).collect();
     let roots = [code.len() as u32 - 1];
     let n = code.len();
+    let need = vec![true; n];
     let outcomes = |decide: bool| {
         let mut m = Maker {
             code: &code,
             roots: &roots,
-            need: vec![true; n],
+            need: &need,
             lo,
             hi,
             out: Vec::new(),
@@ -320,9 +321,14 @@ pub(crate) fn slope(p: &Program, lo: [f64; 3], hi: [f64; 3]) -> f64 {
             decide,
             left: 4,
             wide: false,
+            prove_seams: false,
+            max_leaves: None,
+            leaf_set: Vec::new(),
+            aborted: false,
             changed: false,
         };
-        let tree = m.run(State { id: vec![0; n], val: Vec::new() }, 0);
+        let mut st = State { id: vec![0; n], val: Vec::new() };
+        let tree = m.run(&mut st, 0);
         let mut found = Vec::new();
         tree.leaves(&mut found);
         let found: Vec<u32> = found.iter().map(|r| r[0]).collect();

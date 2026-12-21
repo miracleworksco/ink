@@ -80,7 +80,7 @@ impl BuiltBody {
             return Ok(b);
         }
         let built = super::body::build_body_aligned(d, body, anchor, align)?;
-        let packed = Self::pack(&built, d, body)?;
+        let packed = Self::pack(&built, d, body);
         if let Some(file) = blob {
             file.save(&packed.encode());
         }

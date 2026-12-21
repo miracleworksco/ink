@@ -193,11 +193,8 @@ impl Markup {
     }
 
     pub fn clear_all(&mut self) -> bool {
-        let had = self.active || !self.strokes.is_empty() || self.current.is_some();
-        self.active = false;
-        self.strokes.clear();
-        self.current = None;
-        had
+        let was_active = std::mem::take(&mut self.active);
+        self.clear_strokes() || was_active
     }
 
     pub fn hit_part_names(&self) -> Vec<&str> {
@@ -256,11 +253,6 @@ impl Markup {
         ))
     }
 
-    pub fn composite_onto(&self, rgba: &mut Rgba) {
-        let src = (rgba.width, rgba.height);
-        self.composite_onto_fitted(rgba, src);
-    }
-
     pub fn composite_onto_fitted(&self, rgba: &mut Rgba, src_size: (u32, u32)) {
         let strokes: Vec<&MarkupStroke> = self.all_strokes().collect();
         if strokes.is_empty() || rgba.width == 0 || rgba.height == 0 || src_size.0 == 0 || src_size.1 == 0 {
@@ -304,41 +296,31 @@ impl Markup {
         };
 
         for stroke in strokes {
-            match stroke.tool {
-                MarkupTool::Pen => match stroke.points.as_slice() {
-                    [] => {}
-                    [only] => {
-                        if let Some(p) = to_out(*only) {
-                            push_clipped(p, p, dot_r);
+            match (stroke.tool, stroke.points.as_slice()) {
+                (_, []) => {}
+                (_, [only]) => {
+                    if let Some(p) = to_out(*only) {
+                        push_clipped(p, p, dot_r);
+                    }
+                }
+                (MarkupTool::Pen, pts) => {
+                    for pair in pts.windows(2) {
+                        if let (Some(a), Some(b)) = (to_out(pair[0]), to_out(pair[1])) {
+                            push_clipped(a, b, half_w);
                         }
                     }
-                    pts => {
-                        for pair in pts.windows(2) {
-                            if let (Some(a), Some(b)) = (to_out(pair[0]), to_out(pair[1])) {
-                                push_clipped(a, b, half_w);
-                            }
+                }
+                (MarkupTool::Arrow, [start, .., end]) => {
+                    if let Some((n_left, n_right)) = arrow_wings_norm(*start, *end) {
+                        if let (Some(oa), Some(ob), Some(ol), Some(or)) = (to_out(*start), to_out(*end), to_out(n_left), to_out(n_right)) {
+                            push_clipped(oa, ob, half_w);
+                            push_clipped(ob, ol, half_w);
+                            push_clipped(ob, or, half_w);
                         }
+                    } else if let Some(oa) = to_out(*start) {
+                        push_clipped(oa, oa, dot_r);
                     }
-                },
-                MarkupTool::Arrow => match stroke.points.as_slice() {
-                    [] => {}
-                    [only] => {
-                        if let Some(p) = to_out(*only) {
-                            push_clipped(p, p, dot_r);
-                        }
-                    }
-                    [start, .., end] => {
-                        if let Some((n_left, n_right)) = arrow_wings_norm(*start, *end) {
-                            if let (Some(oa), Some(ob), Some(ol), Some(or)) = (to_out(*start), to_out(*end), to_out(n_left), to_out(n_right)) {
-                                push_clipped(oa, ob, half_w);
-                                push_clipped(ob, ol, half_w);
-                                push_clipped(ob, or, half_w);
-                            }
-                        } else if let Some(oa) = to_out(*start) {
-                            push_clipped(oa, oa, dot_r);
-                        }
-                    }
-                },
+                }
             }
         }
         if prims.is_empty() {
@@ -465,27 +447,23 @@ pub fn sample_pick_coords(stroke: &MarkupStroke, size: (u32, u32)) -> Vec<(f32, 
             out.push((x, y));
         }
     };
+    let push_ring = |out: &mut Vec<(f32, f32)>, p: (f32, f32), r: f32| {
+        push_in_bounds(out, p);
+        for (ox, oy) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
+            push_in_bounds(out, (p.0 + ox, p.1 + oy));
+        }
+    };
 
     match stroke.tool {
         MarkupTool::Arrow => {
             let start_n = stroke.points[0];
             let end_n = *stroke.points.last().unwrap();
             let target_n = if stroke.points.len() >= 2 && arrow_wings_norm(start_n, end_n).is_some() { end_n } else { start_n };
-            let target = from_markup_coord(target_n, w, h);
-            push_in_bounds(&mut out, target);
-            let r = (h * 0.008).clamp(4.0, 10.0);
-            for (ox, oy) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
-                push_in_bounds(&mut out, (target.0 + ox, target.1 + oy));
-            }
+            push_ring(&mut out, from_markup_coord(target_n, w, h), (h * 0.008).clamp(4.0, 10.0));
         }
         MarkupTool::Pen => {
             if stroke.points.len() == 1 {
-                let p = from_markup_coord(stroke.points[0], w, h);
-                push_in_bounds(&mut out, p);
-                let r = (h * 0.006).clamp(3.0, 8.0);
-                for (ox, oy) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
-                    push_in_bounds(&mut out, (p.0 + ox, p.1 + oy));
-                }
+                push_ring(&mut out, from_markup_coord(stroke.points[0], w, h), (h * 0.006).clamp(3.0, 8.0));
                 return out;
             }
             let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -698,7 +676,7 @@ mod tests {
         m.finish((400, 400), |_, _| None);
 
         let mut img = blank(400, 400);
-        m.composite_onto(&mut img);
+        m.composite_onto_fitted(&mut img, (400, 400));
         let i = (100 * 400 + 200) * 4;
         assert!(img.pixels[i] > 200 && img.pixels[i + 1] < 100 && img.pixels[i + 2] < 100);
         let c = (10 * 400 + 10) * 4;
@@ -729,7 +707,7 @@ mod tests {
         }
         assert!(m.total_points() <= MAX_TOTAL_POINTS, "total vertices bounded: {}", m.total_points());
         let mut img = blank(1600, 900);
-        m.composite_onto(&mut img);
+        m.composite_onto_fitted(&mut img, (1600, 900));
         assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 100), "worst-case strokes must still composite visibly");
     }
 

@@ -1051,3 +1051,128 @@ fn comoving_pair_across_two_mounted_drives_is_proved_once_in_carrier() {
     let pairs_drift = plan_drift.run(&mut v_drift, None, &|_| None).unwrap();
     assert_eq!(pairs_drift[cc_drift].status(), Status::Fails, "drifting camera clashing into cradle must fail");
 }
+
+#[test]
+fn cable_routing_lifts_a_ribbon_over_all_three_wires() {
+    let source = r##"(import "std")
+        (def power (wire-bundle (cable-port (vec -50 0 0) (vec 1 0 0) 5 (vec 0 1 0))
+                                (cable-port (vec 50 0 0) (vec -1 0 0) 5 (vec 0 1 0))
+                                inf 2.5 .8 .35 8 (vec "#C82D26" "#1E2024" "#1E2024")))
+        (def flex (ribbon-cable (cable-port (vec 0 -50 0) (vec 0 1 0) 4 (vec 1 0 0))
+                               (cable-port (vec 0 50 0) (vec 0 -1 0) 4 (vec 1 0 0))
+                               (cable-shape power) 12 .48 .5 10 "#DFD6C7"))
+        (body ffc (shape (cable-shape flex)))
+        (for i (range 3) (body wire-$i (shape (nth (cable-shapes power) i))))
+        (assembly root (instance ribbon ffc) (for i (range 3) (instance wire-$i wire-$i)))"##;
+    for (model, collisions) in [(source.replace("(cable-shape power)", "inf"), 3), (source.to_string(), 0)] {
+        let (mut v, plan) = planned(&model, None);
+        let plan = plan.unwrap();
+        assert!(plan.unbounded_items.is_empty() && plan.unsolved_items.is_empty() && !plan.planning_incomplete);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        assert!(pairs.iter().all(|p| p.status() != Status::Unknown));
+        assert_eq!(pairs.iter().filter(|p| p.overlaps()).count(), collisions);
+    }
+}
+
+#[test]
+fn riding_banded_with_contact_zone_proves_clear_and_catches_penetration_and_carrier_allowance() {
+    // Two parts riding on a rotating rigid carrier, with a manufacturing allowance on the pin
+    // and a contact zone covering their intentional interface.
+    let run_case = |r_nom: f64, tol: f64| {
+        let src = format!(
+            r#"(import "std")
+(t-span 0 2s)
+(param r {r_nom})
+(body plate (shape (box 20 20 4)))
+(body pin (shape (cylinder-z r 12)))
+(assembly stage
+  (instance p plate)
+  (instance b pin)
+  (contact p b (box 10 10 4.5)))
+(assembly root
+  (instance s stage (at (move 15 0 0)) (turn z (* 90deg/s t))))"#
+        );
+        let (mut v, _) = planned(&src, Some((0.0, 2.0)));
+        let k = v.doc.param_index("r").unwrap();
+        v.doc.allowances.push((k, tol));
+        let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+        let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+        let banded_carried = plan.banded_still.len() == 1 && plan.banded_still[0].carried.is_some();
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        (banded_carried, pairs)
+    };
+
+    // Positive control: pin radius 4 +/- 0.05 stays strictly inside the 10x10 contact zone.
+    let (carried, pairs) = run_case(4.0, 0.05);
+    assert!(carried, "riding allowance-banded pair with local zone must enter banded_still with carried=Some");
+    assert_eq!(pairs.len(), 1);
+    let Answer::Still { check, .. } = &pairs[0].answer else { panic!("expected carrier-reduced Still answer") };
+    assert!(check.holds_guaranteed(), "clear riding banded pair must hold guaranteed: {check:?}");
+
+    // Negative control 1: nominal pin clears the contact zone, but +1.5 mm allowance exceeds
+    // x = 5.0 outside the zone — must NEVER be proven clear.
+    let (_, pairs_band) = run_case(4.0, 1.5);
+    assert_ne!(pairs_band[0].status(), Status::Holds, "allowance-induced overlap outside zone must NOT hold");
+
+    // Negative control 2: 0.2 mm sliver outside the contact zone across the entire allowance band must FAIL.
+    let (_, pairs_sl) = run_case(5.3, 0.05);
+    assert_eq!(pairs_sl[0].status(), Status::Fails, "sliver overlap outside contact zone must FAIL");
+}
+
+#[test]
+fn ranged_first_catches_sliver_collision_strictly_between_moments() {
+    // A block pulses briefly into a stationary post ONLY in a narrow window around t = 0.531 s,
+    // missing t = 0, t = 1, and every 1/16 s uniform sample. `Plan::run` (ranged_first = true)
+    // must NEVER falsely prove it clear.
+    let src = r#"(import "std")
+(t-span 0 1s)
+(body post (shape (box 2 2 2)))
+(body arm (shape (box 2 2 2)))
+(assembly root
+  (instance p post (at (move 0 0 0)))
+  (instance a arm (at (move (- 2.5 (* 0.8 (exp (neg (square (/ (- (/ t 1s) 0.531) 0.015)))))) 0 0))))"#;
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].status(), Status::Fails, "between-moments sliver collision must FAIL, never Holds");
+}
+
+#[test]
+fn banded_moving_wait_proves_clear_and_catches_allowance_corner_clash() {
+    // A moving block sweeps past a stationary toleranced block (exercises WaitMode::Banded).
+    let run_case = |gap: f64, tol: f64| {
+        let src = format!(
+            r#"(import "std")
+(t-span 0 1s)
+(param w 4)
+(body fixed (shape (box w 4 4)))
+(body mover (shape (box 4 4 4)))
+(assembly root
+  (instance a fixed)
+  (instance b mover (at (move (- {gap} (* 3 (square (square (- (* 2 (/ t 1s)) 1))))) (* 14 (- (/ t 1s) 0.5)) 0))))"#
+        );
+        let (mut v, _) = planned(&src, Some((0.0, 1.0)));
+        let k = v.doc.param_index("w").unwrap();
+        v.doc.allowances.push((k, tol));
+        let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+        let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+        plan.run(&mut v, None, &|_| None).unwrap()
+    };
+
+    // Positive control: worst-case allowance leaves 0.4 mm clearance across the whole sweep.
+    let pairs_ok = run_case(4.6, 0.2);
+    assert_eq!(pairs_ok.len(), 1);
+    let Answer::Moving { check } = &pairs_ok[0].answer else { panic!("expected Moving answer") };
+    assert!(check.holds_guaranteed(), "clear banded moving pair must be proven clear: {check:?}");
+
+    // Negative control 1: nominal gap is clear (+0.1 mm), but upper allowance expands fixed
+    // by +0.3 mm (half-width +0.15 mm) causing penetration at t = 0.5 s — must NEVER hold.
+    let pairs_corner = run_case(4.1, 0.3);
+    assert_eq!(pairs_corner.len(), 1);
+    assert_ne!(pairs_corner[0].status(), Status::Holds, "allowance-corner mid-motion overlap must NOT hold");
+
+    // Negative control 2: penetrates across the whole allowance band at t = 0.5 s — must FAIL.
+    let pairs_hit = run_case(3.7, 0.1);
+    assert_eq!(pairs_hit.len(), 1);
+    assert_eq!(pairs_hit[0].status(), Status::Fails, "solid mid-motion overlap must FAIL");
+}

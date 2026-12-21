@@ -348,10 +348,16 @@ pub struct ScalarSummary {
 pub fn focus_camera_pose(focus: &FocusTarget, current: Option<CameraPose>, model_radius: f64) -> CameraPose {
     let fov = current.map(|c| c.fov).filter(|f| (CameraPose::FOV_MIN..=CameraPose::FOV_MAX).contains(f)).unwrap_or(35.0);
     let half_tan = (0.5 * fov).to_radians().tan().max(1e-3);
-    let r = f64::from(focus.radius_mm).abs().max(0.5);
-    let min_focus = (model_radius * 0.04).max(2.0);
+    let r = if focus.radius_mm.is_finite() { f64::from(focus.radius_mm).abs().max(0.5) } else { 0.5 };
+    let mr = if model_radius.is_finite() && model_radius > 0.0 { model_radius } else { 50.0 };
+    let min_focus = (mr * 0.04).max(2.0);
     let distance = (r / (0.28 * half_tan)).max(min_focus);
-    let target = focus.target_mm.map(f64::from);
+    let target = if focus.target_mm.iter().all(|v| v.is_finite()) {
+        focus.target_mm.map(f64::from)
+    } else {
+        current.filter(|c| c.target.iter().all(|v| v.is_finite())).map_or([0.0; 3], |c| c.target)
+    };
+    let fallback_angles = current.filter(|c| c.yaw.is_finite() && c.pitch.is_finite()).map_or((-55.0, 30.0), |c| (c.yaw, c.pitch));
 
     let (yaw, pitch) = if let Some(dir) = focus.direction {
         let d = dir.map(f64::from);
@@ -363,10 +369,10 @@ pub fn focus_camera_pose(focus: &FocusTarget, current: Option<CameraPose>, model
             let pitch = u[2].atan2(flat).to_degrees().clamp(-89.5, 89.5);
             (yaw, pitch)
         } else {
-            current.map_or((-55.0, 30.0), |c| (c.yaw, c.pitch))
+            fallback_angles
         }
     } else {
-        current.map_or((-55.0, 30.0), |c| (c.yaw, c.pitch))
+        fallback_angles
     };
 
     CameraPose { target, yaw, pitch, distance, fov }
@@ -383,5 +389,16 @@ mod tests {
         assert_eq!(pose.target, [10.0, 20.0, 30.0]);
         assert!(pose.distance > 20.0 && pose.distance < 100.0);
         assert_eq!((pose.yaw, pose.pitch), (-55.0, 30.0));
+    }
+
+    #[test]
+    fn focus_camera_pose_sanitizes_non_finite_inputs() {
+        let focus = FocusTarget { target_mm: [f32::NAN, 1.0, f32::INFINITY], radius_mm: f32::NAN, direction: Some([f32::NAN, 0.0, 0.0]) };
+        let bad_current = CameraPose { target: [f64::NAN; 3], yaw: f64::INFINITY, pitch: f64::NAN, distance: f64::INFINITY, fov: f64::NAN };
+        let pose = focus_camera_pose(&focus, Some(bad_current), f64::NAN);
+        assert!(pose.target.iter().all(|v| v.is_finite()));
+        assert!(pose.yaw.is_finite() && pose.pitch.is_finite());
+        assert!(pose.distance.is_finite() && pose.distance > 0.0);
+        assert!(pose.fov.is_finite() && pose.fov > 0.0);
     }
 }

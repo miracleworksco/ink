@@ -27,15 +27,6 @@ fn from_vp_camera(c: VpCameraPose) -> CameraPose {
     CameraPose { eye: c.eye(), target: c.target, up: [0.0, 0.0, 1.0], projection: Projection::Perspective, fov_deg: Some(c.fov) }
 }
 
-fn to_vp_camera(c: &CameraPose) -> VpCameraPose {
-    let dx = c.eye[0] - c.target[0];
-    let dy = c.eye[1] - c.target[1];
-    let dz = c.eye[2] - c.target[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-    let horiz = (dx * dx + dy * dy).sqrt();
-    VpCameraPose { target: c.target, yaw: dy.atan2(dx).to_degrees(), pitch: dz.atan2(horiz).to_degrees(), distance: dist, fov: c.fov_deg.unwrap_or(30.0) }
-}
-
 /// Resolved `(part_id, [r, g, b])` override list in application order.
 pub type PartColorList = Vec<(String, [f64; 3])>;
 
@@ -80,13 +71,7 @@ pub fn inspect_colors(req: &InspectRequest, shown: Option<&crate::assembly::Asse
             .then_with(|| a.norm.cmp(b.norm))
             .then_with(|| a.query.cmp(b.query))
     });
-    let mut resolved = Vec::new();
-    for m in matched {
-        for id in m.ids {
-            resolved.push((id, m.rgb));
-        }
-    }
-    Ok(Some(resolved))
+    Ok(Some(matched.into_iter().flat_map(|m| m.ids.into_iter().map(move |id| (id, m.rgb))).collect()))
 }
 
 /// A model that built, with how many of its checks pass and fail.
@@ -96,7 +81,7 @@ pub fn built(checks: &[CheckRun]) -> BuildStatus {
 }
 
 /// A catalog product drawn as several bodies or with bodies the view does not draw, with its mass.
-pub fn product(a: &Assembly, masses: &HashMap<String, PartMass>, id: &str) -> Option<Product> {
+fn product(a: &Assembly, masses: &HashMap<String, PartMass>, id: &str) -> Option<Product> {
     product_of(a, masses, a.part(id)?.product.as_ref()?, a.unit(id))
 }
 
@@ -343,10 +328,7 @@ impl AppCore {
         ViewerState {
             file,
             target: self.has_model().then(|| s.assembly.name.clone()),
-            focus: match &s.scope {
-                Scope::Project => None,
-                Scope::Subsystem(id) => Some(id.clone()),
-            },
+            focus: s.scope_id().map(str::to_owned),
             subsystems: s.subsystems.iter().map(|x| x.id.clone()).collect(),
             camera: self.backend.camera().map(from_vp_camera),
             playing: None,
@@ -385,7 +367,11 @@ impl AppCore {
 
     fn agent_camera(&mut self, req: &CameraRequest) -> anyhow::Result<CameraPose> {
         if let Some(pose) = &req.pose {
-            self.backend.fly_camera(to_vp_camera(pose));
+            // No fov keeps the lens the view has.
+            let fov = pose.fov_deg.or_else(|| self.backend.camera().map(|c| c.fov)).unwrap_or(30.0);
+            let to = VpCameraPose::look_at(pose.eye, pose.target, fov)
+                .ok_or_else(|| anyhow::anyhow!("camera eye and target must differ, and fov_deg be within {}..={} degrees", VpCameraPose::FOV_MIN, VpCameraPose::FOV_MAX))?;
+            self.backend.fly_camera(to);
             self.view = None;
             self.clear_markup_strokes();
         } else {

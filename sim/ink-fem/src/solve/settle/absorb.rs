@@ -20,12 +20,36 @@ pub(super) fn absorb_slivers(st: &Study, classified: &mut Vec<Classified>, slive
     if slivers.is_empty() {
         return (Slivers::default(), took);
     }
-    let mut pieces = std::collections::HashMap::<_, u32>::new();
-    for c in classified.iter().chain(&slivers) {
-        *pieces.entry(key(c)).or_default() += 1;
+    let mut sliver_pieces = ink_core::hash::FxMap::<([i64; 3], u8, [u16; 3]), u32>::default();
+    for c in &slivers {
+        *sliver_pieces.entry(key(c)).or_default() += 1;
     }
-    let whole: std::collections::HashMap<_, _> =
-        classified.iter().enumerate().filter(|(_, c)| pieces[&key(c)] == 1 && c.lam.is_none() && !c.unconfirmed_material).map(|(i, c)| (key(c), i)).collect();
+    let pieces_count = |k: ([i64; 3], u8, [u16; 3])| -> u32 {
+        let mut n = sliver_pieces.get(&k).copied().unwrap_or(0);
+        for i in in_cell(classified, dims, k.0) {
+            if key(&classified[i]) == k {
+                n += 1;
+            }
+        }
+        n
+    };
+    let whole_at = |k: ([i64; 3], u8, [u16; 3])| -> Option<usize> {
+        if sliver_pieces.contains_key(&k) {
+            return None;
+        }
+        let mut hit = None;
+        for i in in_cell(classified, dims, k.0) {
+            if key(&classified[i]) == k {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(i);
+            }
+        }
+        let i = hit?;
+        let c = &classified[i];
+        (c.lam.is_none() && !c.unconfirmed_material).then_some(i)
+    };
     let reached = |c: &Classified| -> bool {
         let (ctr, size) = place(grid, c);
         let b = cell_box(ctr, size);
@@ -89,7 +113,7 @@ pub(super) fn absorb_slivers(st: &Study, classified: &mut Vec<Classified>, slive
                 })
             };
             let can_keep = sl.thin & MATERIAL == 0;
-            let host = if pieces[&key(sl)] == 1 {
+            let host = if pieces_count(key(sl)) == 1 {
                 let reached_sliver = reached(sl);
                 let n = 1i64 << sl.level;
                 let g: [i64; 3] = std::array::from_fn(|a| sl.idx[a] * n + i64::from(sl.sub[a]));
@@ -101,7 +125,7 @@ pub(super) fn absorb_slivers(st: &Study, classified: &mut Vec<Classified>, slive
                             return None;
                         }
                         let p: [i64; 3] = std::array::from_fn(|a| g[a] + o[a]);
-                        let i = *whole.get(&(p.map(|v| v.div_euclid(n)), sl.level, p.map(|v| v.rem_euclid(n) as u16)))?;
+                        let i = whole_at((p.map(|v| v.div_euclid(n)), sl.level, p.map(|v| v.rem_euclid(n) as u16)))?;
                         let c = &classified[i];
                         if !same(c.coef, sl.coef) || !same(c.nu, sl.nu) || !material().1 {
                             return None;
@@ -161,7 +185,7 @@ pub(super) fn absorb_slivers(st: &Study, classified: &mut Vec<Classified>, slive
     }
     if !kept.is_empty() {
         classified.extend(kept.into_iter().map(|(c, _)| c));
-        classified.sort_by_key(|c| st.order(c));
+        classified.par_sort_by_key(|c| st.order(c));
     }
     let volume = left.iter().map(|c| c.frac * place(grid, c).1.powi(3)).sum();
     (Slivers { taken, left, volume, unalike, apart: None }, took)

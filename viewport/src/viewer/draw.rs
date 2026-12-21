@@ -15,12 +15,12 @@ mod band;
 mod clock;
 mod gpu;
 mod modes;
-pub use band::{Drew, FIRST, ROUNDS, TOP, WORK, ladder, with_pool};
+pub use band::{Drew, WORK};
 pub(crate) use band::{PendingBand, PictureDraw, counts_fit};
-pub use clock::{Clock, believable};
-pub use gpu::{Gpu, PIPELINE_CACHE_MOST, SharedGpu, pipeline_cache_file};
-pub use modes::{GHOSTED, InstanceMode, shown_room, shown_trees};
-use modes::{effective_colors, is_leaf, shown_irec};
+pub use clock::Clock;
+pub use gpu::{Gpu, SharedGpu};
+pub use modes::{GHOSTED, InstanceMode};
+use modes::{effective_colors, is_leaf, shown_irec, shown_room, shown_trees};
 
 pub struct Model {
     scene: Scene,
@@ -291,6 +291,10 @@ impl Model {
         (self.cam, self.jitter) = (cam, shift.jitter);
         let yaw = *self.lamp_yaw.get_or_insert(pose.yaw);
         self.light = lighting(&self.passes, &self.shot, self.studio, (self.scene.lo, self.scene.hi), yaw as f32);
+        if self.passes.studio_preset().is_some() && look == Look::Real && shift.sample > 1 {
+            let [x, y, z, _] = self.light.sun;
+            self.light.sun[..3].copy_from_slice(&soft_light_dir([x, y, z], shift.sample));
+        }
         if let Some((o, n)) = self.slice {
             let h: f64 = (0..3).map(|k| (pose.eye[k] - o[k]) * n[k]).sum();
             if h.is_finite() {
@@ -363,6 +367,36 @@ pub fn jitter(k: u32) -> (f64, f64) {
         r
     }
     if k <= 1 { (0.0, 0.0) } else { (halton(k - 1, 2) - 0.5, halton(k - 1, 3) - 0.5) }
+}
+
+/// Studio softbox penumbra jitter across resting samples (mirrors `web/src/jitter.ts` `softLightDir`).
+/// Sample 1 uses the exact key-light direction so frame 1 at rest matches moving frames with zero pop.
+pub fn soft_light_dir(base: [f32; 3], sample: u32) -> [f32; 3] {
+    const R2_G: f64 = 1.324717957244746;
+    const CONE_RAD: f64 = 0.052;
+    if sample <= 1 {
+        return base;
+    }
+    let n = (sample - 1) as f64;
+    let u = (n / R2_G).fract();
+    let v = (n / (R2_G * R2_G)).fract();
+    let ramp = (n / 6.0).min(1.0);
+    let r = u.sqrt() * (CONE_RAD * ramp).tan();
+    let phi = std::f64::consts::TAU * v;
+    let b0 = [base[0] as f64, base[1] as f64, base[2] as f64];
+    let up = if b0[2].abs() > 0.99 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let tx = up[1] * b0[2] - up[2] * b0[1];
+    let ty = up[2] * b0[0] - up[0] * b0[2];
+    let tz = up[0] * b0[1] - up[1] * b0[0];
+    let tl = (tx * tx + ty * ty + tz * tz).sqrt();
+    let t = [tx / tl, ty / tl, tz / tl];
+    let bt = [b0[1] * t[2] - b0[2] * t[1], b0[2] * t[0] - b0[0] * t[2], b0[0] * t[1] - b0[1] * t[0]];
+    let (cp, sp) = (phi.cos(), phi.sin());
+    let dx = b0[0] + r * (cp * t[0] + sp * bt[0]);
+    let dy = b0[1] + r * (cp * t[1] + sp * bt[1]);
+    let dz = b0[2] + r * (cp * t[2] + sp * bt[2]);
+    let dl = (dx * dx + dy * dy + dz * dz).sqrt();
+    [(dx / dl) as f32, (dy / dl) as f32, (dz / dl) as f32]
 }
 
 #[cfg(test)]

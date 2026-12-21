@@ -148,6 +148,19 @@ impl Moving {
         self.text(at, grids_at, fence_at, Some(&Group::default()), &|_| true, false)
     }
 
+    /// Like `wgsl_paint`, returning `None` without building megabytes of discarded WGSL when
+    /// `max_bytes` is exceeded.
+    pub fn wgsl_paint_bounded(&self, at: u32, grids_at: u32, fence_at: u32, max_bytes: Option<usize>) -> Option<String> {
+        if let Some(limit) = max_bytes {
+            // Conservative lower bound: every spatial step emits at least `  let v0 = p.x;\n` (16 B).
+            let min_paint_bytes: usize = self.parts.iter().filter_map(|p| p.paint.as_ref()).map(|q| q.f.paint_steps().saturating_mul(14)).sum();
+            if PRELUDE.len().saturating_add(min_paint_bytes) > limit {
+                return None;
+            }
+        }
+        self.text_bounded(at, grids_at, fence_at, Some(&Group::default()), &|_| true, false, max_bytes)
+    }
+
     pub fn wgsl_clear(&self, at: u32, grids_at: u32, fence_at: u32, g: &Group, painted: &[usize]) -> String {
         self.text(at, grids_at, fence_at, Some(g), &|k| painted.contains(&k), false)
     }
@@ -261,9 +274,26 @@ impl Moving {
     }
 
     fn text(&self, at: u32, grids_at: u32, fence_at: u32, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool) -> String {
+        self.text_bounded(at, grids_at, fence_at, group, paints, sampled, None).expect("unbounded WGSL")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_bounded(
+        &self,
+        at: u32,
+        grids_at: u32,
+        fence_at: u32,
+        group: Option<&Group>,
+        paints: &dyn Fn(usize) -> bool,
+        sampled: bool,
+        max_bytes: Option<usize>,
+    ) -> Option<String> {
         let mut out = format!("fn fence_word() -> u32 {{\n  return geo_word({fence_at}u);\n}}\n{PRELUDE}");
         if !self.grids.is_empty() {
             out += &crate::grids::wgsl(grids_at);
+        }
+        if max_bytes.is_some_and(|limit| out.len() > limit) {
+            return None;
         }
         let mut base = at;
         let mut ids = Vec::new();
@@ -284,6 +314,9 @@ impl Moving {
                 let b = base;
                 if paints(k) {
                     out += &q.f.wgsl_paint(&format!("paint{k}"), &q.roots, &|j| format!("bitcast<f32>(geo_word({}u))", b + j as u32));
+                    if max_bytes.is_some_and(|limit| out.len() > limit) {
+                        return None;
+                    }
                 }
                 base += q.f.moment_frontier(Some(&q.roots)).count() as u32;
             }
@@ -328,49 +361,47 @@ impl Moving {
                 out += &format!("    default: {{ return {none}; }}\n  }}\n}}\n");
             }
         }
-        let whole_count: usize = self.parts.iter().map(|p| 1 + p.own.len()).sum();
         // Only the proving marches look up the whole body. Repeating the entire scene's
         // variant table in every sampling group dwarfs the group after a partial refit.
         if sampled || group.is_some_and(|g| g.code.is_empty() && g.mine.is_empty()) {
             out += "fn changing_whole(k: u32) -> vec2u {\n  return vec2u(k, 0u);\n}\n";
-        } else if whole_count <= 1024 {
-            out += "fn changing_whole(k: u32) -> vec2u {\n  switch k {\n";
-            for p in &self.parts {
-                let all = p.formula.steps(u32::MAX);
-                for j in 0..1 + p.own.len() as u32 {
-                    out += &format!("    case {}u: {{ return vec2u({}u, {all}u); }}\n", p.first + j, p.first);
-                }
-            }
-            out += "    default: { return vec2u(k, 0u); }\n  }\n}\n";
         } else {
-            // Split into <= 1024-case buckets so strict WGSL parsers (Chrome Tint, max 16,383 cases) accept large assemblies.
-            let mut entries: Vec<(u32, u32, usize)> = Vec::with_capacity(whole_count);
-            for p in &self.parts {
-                let all = p.formula.steps(u32::MAX);
-                for j in 0..1 + p.own.len() as u32 {
-                    entries.push((p.first + j, p.first, all));
+            let entries: Vec<(u32, u32, usize)> = self
+                .parts
+                .iter()
+                .flat_map(|p| {
+                    let all = p.formula.steps(u32::MAX);
+                    (0..1 + p.own.len() as u32).map(move |j| (p.first + j, p.first, all))
+                })
+                .collect();
+            let switch = |name: &str, bucket: Option<u32>| {
+                let mut f = format!("fn {name}(k: u32) -> vec2u {{\n  switch k {{\n");
+                for &(id, first, all) in entries.iter().filter(|(id, _, _)| bucket.is_none_or(|b| id / 1024 == b)) {
+                    f += &format!("    case {id}u: {{ return vec2u({first}u, {all}u); }}\n");
                 }
-            }
-            let mut buckets: Vec<u32> = entries.iter().map(|(id, _, _)| id / 1024).collect();
-            buckets.sort_unstable();
-            buckets.dedup();
-            for &b in &buckets {
-                out += &format!("fn changing_whole_{b}(k: u32) -> vec2u {{\n  switch k {{\n");
-                for &(id, first, all) in entries.iter().filter(|(id, _, _)| id / 1024 == b) {
-                    out += &format!("    case {id}u: {{ return vec2u({first}u, {all}u); }}\n");
+                f + "    default: { return vec2u(k, 0u); }\n  }\n}\n"
+            };
+            if entries.len() <= 1024 {
+                out += &switch("changing_whole", None);
+            } else {
+                // Split into <= 1024-case buckets so strict WGSL parsers (Chrome Tint, max 16,383 cases) accept large assemblies.
+                let mut buckets: Vec<u32> = entries.iter().map(|(id, _, _)| id / 1024).collect();
+                buckets.sort_unstable();
+                buckets.dedup();
+                for &b in &buckets {
+                    out += &switch(&format!("changing_whole_{b}"), Some(b));
+                }
+                out += "fn changing_whole(k: u32) -> vec2u {\n  switch k / 1024u {\n";
+                for &b in &buckets {
+                    out += &format!("    case {b}u: {{ return changing_whole_{b}(k); }}\n");
                 }
                 out += "    default: { return vec2u(k, 0u); }\n  }\n}\n";
             }
-            out += "fn changing_whole(k: u32) -> vec2u {\n  switch k / 1024u {\n";
-            for &b in &buckets {
-                out += &format!("    case {b}u: {{ return changing_whole_{b}(k); }}\n");
-            }
-            out += "    default: { return vec2u(k, 0u); }\n  }\n}\n";
         }
         let painted: Vec<(usize, usize)> =
             self.parts.iter().enumerate().filter(|&(k, _)| paints(k)).filter_map(|(k, p)| p.paint.as_ref().map(|q| (k, q.f.paint_steps()))).collect();
         out += &paint_switch(&painted);
-        out
+        if max_bytes.is_some_and(|limit| out.len() > limit) { None } else { Some(out) }
     }
 }
 
@@ -572,6 +603,15 @@ mod group_tests {
     use super::*;
     use crate::compiled::Step;
 
+    /// A chain of `n` steps: x, then `n - 1` negations.
+    fn chain(n: usize) -> Changing {
+        let mut c = vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }];
+        for k in 1..n {
+            c.push(Step { op: 5, a: k as u32 - 1, b: 0, c: 0, v: 0.0 });
+        }
+        Changing::new(c)
+    }
+
     #[test]
     fn a_records_steps_are_never_fewer() {
         let mut n = 0usize;
@@ -594,20 +634,13 @@ mod group_tests {
 
     #[test]
     fn formulas_are_grouped_within_a_budget() {
-        let f = |n: usize| {
-            let mut c = vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }];
-            for k in 1..n {
-                c.push(Step { op: 5, a: k as u32 - 1, b: 0, c: 0, v: 0.0 });
-            }
-            Changing::new(c)
-        };
         let part = |first: u32, whole: usize, own: &[usize]| MovingPart {
             body: first,
             bodies: vec![first],
-            formula: f(whole),
+            formula: chain(whole),
             name: format!("p{first}"),
             paint: None,
-            own: own.iter().map(|&n| f(n)).collect(),
+            own: own.iter().map(|&n| chain(n)).collect(),
             first,
         };
         let web = Moving { t0: 0.0, t1: 1.0, parts: vec![part(0, SHADER_STEPS + 1, &[]), part(1, 30, &[])], grids: Default::default(), boxed: vec![] };
@@ -642,20 +675,13 @@ mod group_tests {
 
     #[test]
     fn formulas_no_box_names_are_left_out_and_the_largest_interpreted() {
-        let f = |n: usize| {
-            let mut c = vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }];
-            for k in 1..n {
-                c.push(Step { op: 5, a: k as u32 - 1, b: 0, c: 0, v: 0.0 });
-            }
-            Changing::new(c)
-        };
         let part = |first: u32, whole: usize, own: usize| MovingPart {
             body: first,
             bodies: Vec::new(),
-            formula: f(whole),
+            formula: chain(whole),
             name: format!("p{first}"),
             paint: None,
-            own: (0..own).map(|j| f(10 + j)).collect(),
+            own: (0..own).map(|j| chain(10 + j)).collect(),
             first,
         };
         // p0: a whole past one shader that no box names, its variants named;

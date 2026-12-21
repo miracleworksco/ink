@@ -45,7 +45,14 @@ pub(crate) struct ProvenBox {
     pub(crate) region: (V3, V3),
 }
 
-pub struct Search(pub(super) std::sync::Arc<Tape>, pub(super) Ctx, pub(super) (V3, V3), pub(super) ink_kernel::ranged::ProofOptions);
+pub struct Search {
+    pub(super) tape: std::sync::Arc<Tape>,
+    pub(super) except: Option<ink_kernel::query::Except>,
+    pub(super) ctx: Ctx,
+    pub(super) region: (V3, V3),
+    pub(super) reach_pending: Option<(std::sync::Arc<Tape>, (V3, V3))>,
+    pub(super) opts: ink_kernel::ranged::ProofOptions,
+}
 
 pub struct Upgrade {
     pub start: Box<dyn FnOnce(&mut ModelView) -> Result<Later, InkError>>,
@@ -56,22 +63,41 @@ pub enum Later {
     Wait(Search, Box<dyn FnOnce(&mut ModelView, Found) -> Result<Option<Check>, InkError>>),
 }
 
-pub type Found = ink_kernel::ranged::Proof;
+pub struct Found {
+    pub proof: Option<ink_kernel::ranged::Proof>,
+    pub whole: Option<bool>,
+}
+
+impl Found {
+    pub fn disproven(&self) -> bool {
+        self.proof.as_ref().is_some_and(|p| p.disproven())
+    }
+}
 
 impl Search {
     pub fn key(&self) -> Option<u128> {
-        let Search(tape, ctx, (lo, hi), opts) = self;
-        ink_kernel::ranged::prove_key(tape, None, ctx, *lo, *hi, opts)
+        let region = self.reach_pending.as_ref().map_or(self.region, |(_, w)| *w);
+        ink_kernel::ranged::prove_key(&self.tape, self.except.as_ref(), &self.ctx, region.0, region.1, &self.opts)
     }
 
     pub fn run(&self) -> Found {
-        let Search(tape, ctx, (lo, hi), opts) = self;
-        ink_kernel::ranged::prove(tape, ctx, *lo, *hi, opts)
+        if let Some((rt, window)) = &self.reach_pending {
+            let r = crate::reach_of(rt, *window, &self.ctx);
+            if r.stopped {
+                return Found { proof: None, whole: Some(false) };
+            }
+            let tape = ink_kernel::query::focus(&self.tape, &self.ctx, r.lo, r.hi);
+            let except = self.except.as_ref().map(|e| ink_kernel::query::Except { a: ink_kernel::query::focus(&e.a, &self.ctx, r.lo, r.hi), b: e.b.clone() });
+            let proof = ink_kernel::ranged::prove_except(&tape, except.as_ref(), &self.ctx, r.lo, r.hi, &self.opts);
+            return Found { proof: Some(proof), whole: Some(r.whole) };
+        }
+        let proof = ink_kernel::ranged::prove_except(&self.tape, self.except.as_ref(), &self.ctx, self.region.0, self.region.1, &self.opts);
+        Found { proof: Some(proof), whole: None }
     }
 
     #[cfg(test)]
     pub(crate) fn region(&self) -> (V3, V3) {
-        self.2
+        self.region
     }
 }
 

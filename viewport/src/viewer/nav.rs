@@ -35,7 +35,23 @@ pub const CAP_DT: f64 = 0.05;
 
 pub fn cap_speeds(a: [f64; 6], rotate: bool) -> [f64; 6] {
     let on = [true, true, true, rotate, false, rotate];
-    std::array::from_fn(|k| if on[k] { ((a[k].abs() - CAP.dead) / (1.0 - CAP.dead)).clamp(0.0, 1.0).powf(CAP.power) * a[k].signum() } else { 0.0 })
+    std::array::from_fn(|k| if on[k] && a[k].is_finite() { ((a[k].abs() - CAP.dead) / (1.0 - CAP.dead)).clamp(0.0, 1.0).powf(CAP.power) * a[k].signum() } else { 0.0 })
+}
+
+fn sanitize_bounds(lo: V, hi: V) -> (V, f64) {
+    if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+        return ([0.0; 3], 1.0);
+    }
+    let lo_n = std::array::from_fn(|k| lo[k].min(hi[k]));
+    let hi_n = std::array::from_fn(|k| lo[k].max(hi[k]));
+    let middle = mul(add(lo_n, hi_n), 0.5);
+    let r = 0.5 * len(sub(hi_n, lo_n));
+    let radius = if r.is_finite() && r > 0.0 { r } else { 1.0 };
+    (middle, radius)
+}
+
+fn finite_pose(p: Pose) -> bool {
+    p.eye.iter().all(|v| v.is_finite()) && p.yaw.is_finite() && p.pitch.is_finite()
 }
 
 pub fn lens_scale() -> f64 {
@@ -61,7 +77,7 @@ impl Pose {
         let (y, p) = (self.yaw.to_radians(), self.pitch.to_radians());
         let f = [-p.cos() * y.cos(), -p.cos() * y.sin(), -p.sin()];
         let n = (f[0] * f[0] + f[1] * f[1]).sqrt();
-        let r = [f[1] / n, -f[0] / n, 0.0];
+        let r = if n > 1e-12 { [f[1] / n, -f[0] / n, 0.0] } else { [-y.sin(), y.cos(), 0.0] };
         let u = [r[1] * f[2], -r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
         (r, u, f)
     }
@@ -104,8 +120,14 @@ impl Pose {
     }
 
     pub fn zoomed(&self, point: V, k: f64, near: f64, middle: V, far: f64) -> Pose {
+        if !(k.is_finite() && k > 0.0 && point.iter().chain(&middle).all(|v| v.is_finite())) {
+            return *self;
+        }
         let v = sub(self.eye, point);
         let d = len(v);
+        if !(d.is_finite() && d > 0.0) {
+            return *self;
+        }
         let mut k = k;
         if k < 1.0 {
             k = k.max((near / d).min(1.0));
@@ -113,16 +135,20 @@ impl Pose {
             let m = sub(point, middle);
             let (a, b, c) = (dot(v, v), dot(v, m), dot(m, m) - far * far);
             let disc = b * b - a * c;
-            let most = if disc > 0.0 { (-b + disc.sqrt()) / a } else { 1.0 };
+            let most = if disc > 0.0 && a > 0.0 { (-b + disc.sqrt()) / a } else { 1.0 };
             k = k.min(most.max(1.0));
         }
         Pose { eye: add(point, mul(v, k)), ..*self }
     }
 
     pub fn fitted(&self, l: &Lens, middle: V, radius: f64) -> Pose {
-        let half = (l.scale * (l.w / l.h).min(1.0)).atan();
+        let w = if l.w.is_finite() && l.w > 0.0 { l.w } else { 1.0 };
+        let h = if l.h.is_finite() && l.h > 0.0 { l.h } else { 1.0 };
+        let scale = if l.scale.is_finite() && l.scale > 0.0 { l.scale } else { lens_scale() };
+        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 1.0 };
+        let half = (scale * (w / h).min(1.0)).atan();
         let (_, _, f) = self.axes();
-        Pose { eye: sub(middle, mul(f, radius / half.sin() * 1.05)), ..*self }
+        Pose { eye: sub(middle, mul(f, radius / half.sin().max(1e-6) * 1.05)), ..*self }
     }
 }
 
@@ -178,8 +204,9 @@ pub struct Nav {
 
 impl Nav {
     pub fn new(lo: V, hi: V, w: f64, h: f64) -> Nav {
-        let middle = mul(add(lo, hi), 0.5);
-        let radius = 0.5 * len(sub(hi, lo));
+        let (middle, radius) = sanitize_bounds(lo, hi);
+        let w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
         let lens = Lens { w, h, scale: lens_scale() };
         let pose = Pose { eye: middle, yaw: -55.0, pitch: 30.0 }.fitted(&lens, middle, radius);
         Nav {
@@ -201,8 +228,10 @@ impl Nav {
     }
 
     pub fn bounds(&mut self, lo: V, hi: V) {
-        self.middle = mul(add(lo, hi), 0.5);
-        self.radius = 0.5 * len(sub(hi, lo));
+        if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+            return;
+        }
+        (self.middle, self.radius) = sanitize_bounds(lo, hi);
     }
 
     pub fn point(&self, hit: Option<V>) -> V {
@@ -219,8 +248,10 @@ impl Nav {
     }
 
     pub fn resize(&mut self, w: f64, h: f64) {
-        self.lens.w = w;
-        self.lens.h = h;
+        if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
+            self.lens.w = w;
+            self.lens.h = h;
+        }
     }
 
     pub fn press(&mut self, slide: bool, hit: Option<V>) {
@@ -236,11 +267,15 @@ impl Nav {
     }
 
     pub fn cursor_to(&mut self, x: f64, y: f64) -> bool {
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
         let (dx, dy) = (x - self.cursor.0, y - self.cursor.1);
         self.cursor = (x, y);
+        let dpi = if self.dpi.is_finite() && self.dpi > 0.0 { self.dpi } else { 1.0 };
         match self.hold {
             Hold::Nothing => return false,
-            Hold::Turn(p) => self.pose = self.pose.turned(p, -dx * TURN_DEG_PER_PX / self.dpi, dy * TURN_DEG_PER_PX / self.dpi),
+            Hold::Turn(p) => self.pose = self.pose.turned(p, -dx * TURN_DEG_PER_PX / dpi, dy * TURN_DEG_PER_PX / dpi),
             Hold::Slide(depth) => self.pose = self.pose.slid(&self.lens, depth, dx, dy),
         }
         true
@@ -251,6 +286,9 @@ impl Nav {
     }
 
     pub fn wheel(&mut self, notches: f64, again: bool, hit: Option<V>) {
+        if !notches.is_finite() {
+            return;
+        }
         self.fly = None;
         let left = self.zoom.map_or(0.0, |z| z.1);
         let p = match self.zoom {
@@ -307,6 +345,9 @@ impl Nav {
     }
 
     pub fn view(&mut self, yaw: f64, pitch: f64, hit: Option<V>) {
+        if !(yaw.is_finite() && pitch.is_finite()) {
+            return;
+        }
         let p = self.point_at(self.centre(), hit);
         let mut to = Pose { yaw, pitch: pitch.clamp(-STEEPEST, STEEPEST), ..self.pose };
         // Measuring the distance again from a rotated eye can change its last bit.
@@ -331,6 +372,9 @@ impl Nav {
     }
 
     pub fn put(&mut self, pose: Pose, about: V) {
+        if !(finite_pose(pose) && about.iter().all(|v| v.is_finite())) {
+            return;
+        }
         (self.zoom, self.fly) = (None, None);
         self.pose = Pose { pitch: pose.pitch.clamp(-STEEPEST, STEEPEST), ..pose };
         self.about = about;
@@ -342,6 +386,9 @@ impl Nav {
 
     /// Whether this starts a new flight. Repeating a destination keeps the original arrival time.
     pub(super) fn fly_with_lens(&mut self, to: Pose, about: V, scale: f64) -> bool {
+        if !(finite_pose(to) && about.iter().all(|v| v.is_finite()) && scale.is_finite() && scale > 0.0) {
+            return false;
+        }
         self.zoom = None;
         let from = Framing { pose: self.pose, about: self.about, scale: self.lens.scale };
         let pose = Pose { pitch: to.pitch.clamp(-STEEPEST, STEEPEST), ..to };
@@ -381,6 +428,9 @@ impl Nav {
     }
 
     pub fn tick(&mut self, dt: f64) -> bool {
+        if !(dt.is_finite() && dt > 0.0) {
+            return false;
+        }
         let mut moved = false;
         if let Some((p, left)) = self.zoom {
             let take = left * (1.0 - (-dt / ZOOM_TAU).exp());
@@ -730,5 +780,53 @@ mod tests {
         let c = n.pose.project(&l, p);
         close(c.0, 0.5 * l.w, 1e-6);
         close(c.1, 0.5 * l.h, 1e-6);
+    }
+
+    #[test]
+    fn non_finite_and_degenerate_inputs_never_poison_camera_state() {
+        // NaN, Inf, zero-volume, and zero-size viewport bounds stay finite.
+        for (lo, hi, w, h) in [
+            ([f64::NAN; 3], [10.0; 3], 800.0, 600.0),
+            ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3], 0.0, -5.0),
+            ([5.0; 3], [5.0; 3], f64::NAN, 600.0),
+            ([10.0; 3], [-10.0; 3], 800.0, 600.0),
+        ] {
+            let n = Nav::new(lo, hi, w, h);
+            assert!(n.pose.eye.iter().all(|v| v.is_finite()), "{:?}", n.pose);
+            assert!(n.radius.is_finite() && n.radius > 0.0, "radius {}", n.radius);
+            assert!(n.lens.w.is_finite() && n.lens.w > 0.0 && n.lens.h.is_finite() && n.lens.h > 0.0);
+        }
+
+        // Exact ±90 deg pitch must produce an orthonormal finite basis (no 0/0 NaN).
+        for pitch in [-90.0, 90.0] {
+            let (r, u, f) = Pose { eye: [0.0; 3], yaw: 35.0, pitch }.axes();
+            for v in [r, u, f] {
+                assert!(v.iter().all(|x| x.is_finite()), "pitch {pitch}: {v:?}");
+                close(len(v), 1.0, 1e-12);
+            }
+            close(dot(r, f), 0.0, 1e-12);
+            close(dot(u, f), 0.0, 1e-12);
+        }
+
+        // Zooming at zero distance or with non-finite k leaves pose intact.
+        let p = Pose { eye: [1.0, 2.0, 3.0], yaw: 0.0, pitch: 0.0 };
+        assert_eq!(p.zoomed([1.0, 2.0, 3.0], 0.5, NEAR, [0.0; 3], 100.0), p);
+        assert_eq!(p.zoomed([0.0; 3], f64::NAN, NEAR, [0.0; 3], 100.0), p);
+        assert_eq!(p.zoomed([0.0; 3], -1.0, NEAR, [0.0; 3], 100.0), p);
+
+        // Non-finite interactions and negative/NaN ticks are ignored cleanly.
+        let mut n = Nav::new([-10.0; 3], [10.0; 3], 800.0, 600.0);
+        let before = n.pose;
+        assert!(!n.cursor_to(f64::NAN, 10.0));
+        n.wheel(f64::INFINITY, true, None);
+        n.view(f64::NAN, 0.0, None);
+        n.put(Pose { eye: [f64::INFINITY, 0.0, 0.0], yaw: 0.0, pitch: 0.0 }, [0.0; 3]);
+        n.cap_to([f64::NAN, f64::INFINITY, 0.0, 0.0, 0.0, 0.0], None);
+        n.bounds([f64::NAN; 3], [10.0; 3]);
+        n.resize(0.0, f64::NAN);
+        assert!(!n.tick(-0.1));
+        assert!(!n.tick(f64::NAN));
+        assert_eq!(n.pose, before);
+        assert_eq!((n.lens.w, n.lens.h), (800.0, 600.0));
     }
 }

@@ -37,12 +37,7 @@ pub(crate) fn seg_fold(len: usize, block: &[u32], blocks: usize, value: impl Fn(
     acc
 }
 
-/// Ordered dot product: summed in fixed 8192-value chunks, then their
-/// totals in index order, so the result is independent of the thread pool.
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let parts: Vec<f64> = a.par_iter().zip(b).map(|(p, q)| p * q).fold_chunks(8192, || -0.0, |sum, x| sum + x).collect();
-    parts.iter().sum()
-}
+pub(crate) use ink_core::sum::dot;
 
 /// Per block, the sum of a[i] b[i] over its rows.
 fn seg_dot(a: &[f64], b: &[f64], block: &[u32], blocks: usize) -> Vec<f64> {

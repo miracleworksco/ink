@@ -150,6 +150,16 @@ impl Ctx {
         c
     }
 
+    /// Updates a single non-derived ranged parameter span and its midpoint in place.
+    /// Caller must ensure `!self.p_spans.has_derivations()`.
+    pub fn set_param_span_in_place(&mut self, k: u32, span: (f64, f64)) {
+        debug_assert!(!self.p_spans.has_derivations());
+        if let Some(s) = self.p_spans.list.iter_mut().find(|s| s.k == k) {
+            s.span = span;
+            self.params[k as usize] = span_mid(span);
+        }
+    }
+
     pub fn with_band(&self, k: u32, band: (f64, f64)) -> Ctx {
         let mut c = self.clone();
         let s = ParamSpan { k, span: band, band, derived: false };
@@ -194,6 +204,12 @@ impl Ctx {
         for d in &ds.0 {
             d.derive(self);
         }
+    }
+}
+
+impl ParamSpans {
+    pub fn has_derivations(&self) -> bool {
+        !self.derive.0.is_empty() || self.list.iter().any(|s| s.derived)
     }
 }
 

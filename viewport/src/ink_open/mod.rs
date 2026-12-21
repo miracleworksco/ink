@@ -182,39 +182,6 @@ pub fn open_cached(path: &Path, o: &Options, cache: Option<&BodyCache>) -> Resul
     open_unless(path, o, cache, FitNow::All, None)
 }
 
-pub fn open_cached_unless(path: &Path, o: &Options, cache: Option<&BodyCache>, cancel: Option<&AtomicBool>) -> Result<Opened, String> {
-    open_unless(path, o, cache, FitNow::All, cancel)
-}
-
-pub fn open_cached_unless_with_progress(
-    path: &Path,
-    o: &Options,
-    cache: Option<&BodyCache>,
-    cancel: Option<&AtomicBool>,
-    on_progress: Option<&(dyn Fn(OpenProgress) + Sync)>,
-) -> Result<Opened, String> {
-    open_unless_tracking_progress(path, o, cache, FitNow::All, cancel, on_progress, None).map_err(|e| e.message)
-}
-
-/// Fast progressive preview open: reuses all cached fitted bodies, fits as many remaining still
-/// bodies as complete within `preview_seconds`, and substitutes lightweight 1-box AABB proxies
-/// (never saved to `cache`) for still-pending bodies so callers get a tiny, formula-free bundle
-/// immediately while running a full exact fit in the background.
-pub fn open_preview_cached(path: &Path, o: &Options, cache: Option<&BodyCache>, preview_seconds: f64, cancel: Option<&AtomicBool>) -> Result<Opened, String> {
-    open_unless(path, o, cache, FitNow::PreviewFor(preview_seconds), cancel)
-}
-
-pub fn open_preview_cached_with_progress(
-    path: &Path,
-    o: &Options,
-    cache: Option<&BodyCache>,
-    preview_seconds: f64,
-    cancel: Option<&AtomicBool>,
-    on_progress: Option<&(dyn Fn(OpenProgress) + Sync)>,
-) -> Result<Opened, String> {
-    open_unless_tracking_progress(path, o, cache, FitNow::PreviewFor(preview_seconds), cancel, on_progress, None).map_err(|e| e.message)
-}
-
 /// Fit once from one source snapshot. When the inline budget expires, publish the
 /// still frame before finishing the pending bodies and motion on the same loader.
 pub fn open_progressive(
@@ -429,7 +396,7 @@ fn open_loaded(
                  motion: Option<(motion::MotionInputs, Option<&ink::lang::Doc>)>|
      -> Result<Opened, String> {
         let Layout { lo: scene_lo, hi: scene_hi, size, cell } = *at;
-        let fit_pass::FitPassResult { mut fitted, mut fit_keys, unfit, fit_mm, fit_s, mut fit_later, mut counts, compiled_done } = pass;
+        let fit_pass::FitPassResult { mut fitted, mut fit_keys, lowered_still, unfit, fit_mm, fit_s, mut fit_later, mut counts, compiled_done } = pass;
         let proxies = is_preview && (fit_later > 0 || unsettled > 0);
         let refine::FormulaBoxes { made_of, body_keys, box_mm } =
             refine::build_formula_boxes(bodies, &mut fitted, &mut fit_keys, &mut fit_later, &mut counts, &compiled_done, proxies, size, cell, fit_mm, &cx)?;
@@ -441,7 +408,7 @@ fn open_loaded(
                 }
             }
         }
-        let parts::LoweredParts { parts, grids: grid_list, cut_variants, keys } = parts::lower_parts(bodies, &fitted, &fit_keys, &made_of, body_keys, &cx)?;
+        let parts::LoweredParts { parts, grids: grid_list, cut_variants, keys } = parts::lower_parts(bodies, &fitted, &fit_keys, &made_of, body_keys, lowered_still, &cx)?;
         let boxes_s = began.elapsed().as_secs_f64();
 
         let mut notes: Vec<String> = unsolved.note("the shapes and paints that read a solve on t").into_iter().collect();
@@ -622,7 +589,7 @@ impl Layout {
 /// What a fit is made by, in its key (cache.rs `Layers`): bumped whenever the fitter's output for a
 /// given formula, box and options changes (`fit_version_pins_its_output`), so a fit on disk, in a
 /// project or a prebaked pack, is never one an older fitter made.
-const FIT_VERSION: &str = "fitted-v5";
+const FIT_VERSION: &str = "fitted-v6";
 
 /// The coarsest cell an assembly is fitted in at `fit_grid` (`fit_top`), unless it is under a
 /// quarter or over four times `fit_grid` x this across: at 800, any from 100 mm to 3.2 m.

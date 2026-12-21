@@ -166,4 +166,34 @@ describe('SimOverlay web codec & utilities', () => {
     expect(dispatches).toEqual([[2, 2, 1]]);
     gpu.destroy();
   });
+
+  test("a part named for an object's built-in (constructor, toString) still takes its overlay value", async () => {
+    (globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+    (globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 64, STORAGE: 128, COPY_DST: 8 };
+    const written = new Map<string, Float32Array>();
+    const device = {
+      createBindGroupLayout: () => ({}),
+      createBuffer: ({ label }: { label: string }) => ({ label, destroy: () => {} }),
+      createShaderModule: ({ label }: { label: string }) => ({ label }),
+      createPipelineLayout: () => ({}),
+      createComputePipelineAsync: async ({ label }: { label: string }) => ({ label }),
+      createRenderPipelineAsync: async ({ label }: { label: string }) => ({ label }),
+      createBindGroup: () => ({}),
+      queue: {
+        writeBuffer: (b: { label: string }, _at: number, data: ArrayBuffer, offset: number, size: number) =>
+          written.set(b.label, new Float32Array(data.slice(offset, offset + size))),
+      },
+    } as unknown as GPUDevice;
+    const gpu = new SimOverlayGpu(device);
+    gpu.setPartPaths(['constructor', 'toString', 'arm']);
+    gpu.setOverlays(
+      [{ id: 'heat', title: 'T', scalar: { units: 'K', min: 0, max: 10, colormap: 'viridis', part_values: { 'constructor/': 7, toString: 3, arm: 1 } } }],
+      () => {},
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    gpu.encodeScalar({ beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }) } as unknown as GPUCommandEncoder,
+      ...(Array(5).fill({}) as [GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer]), 64, 8, 8);
+    expect(Array.from(written.get('sim-pvals')!)).toEqual([7, 3, 1]);
+    gpu.destroy();
+  });
 });

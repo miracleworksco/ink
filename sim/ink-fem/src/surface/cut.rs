@@ -249,11 +249,31 @@ pub(super) fn finest(v: &mut Vec<([i64; 3], u8)>) {
 }
 
 pub(crate) fn part_surface(shape: &Arc<Tape>, local: Option<&crate::octree::Local>, ctx: &Ctx, grid: &Grid, lo: V3, hi: V3, split: &[([i64; 3], u8)]) -> Vec<Facet> {
+    part_surface_filtered(shape, local, ctx, grid, lo, hi, split, None)
+}
+
+/// Like `part_surface`, optionally restricting meshing to spatial blocks where at least one tape
+/// in `regions` may reach `<= 1e-9 * h` (exact interval filter: skips meshing the rest of the part).
+pub(crate) fn part_surface_filtered(
+    shape: &Arc<Tape>,
+    local: Option<&crate::octree::Local>,
+    ctx: &Ctx,
+    grid: &Grid,
+    lo: V3,
+    hi: V3,
+    split: &[([i64; 3], u8)],
+    regions: Option<&[&Tape]>,
+) -> Vec<Facet> {
     let h = grid.h;
     let index = |p: V3| -> [i64; 3] { std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64) };
     // A facet belongs to the cell holding the material just under its centroid, so one on a cell face is one cell's.
     let owner = |f: &Facet| index(std::array::from_fn(|a| f.at[a] - 1e-6 * h * f.normal[a]));
     let is_split = |i: [i64; 3]| split.binary_search_by(|c| c.0.cmp(&i)).is_ok();
+    let region_touches = |blo: V3, bhi: V3, pad: f64| -> bool {
+        let Some(regs) = regions else { return true };
+        let b: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(blo[a] - pad, bhi[a] + pad));
+        regs.iter().any(|t| !(eval_interval(t, ctx, b, None).lo > 1e-9 * h))
+    };
     let pieces = |f: &Facet, keep: &dyn Fn([i64; 3]) -> bool| -> Vec<Facet> {
         let a = index(std::array::from_fn(|k| f.corners[0][k].min(f.corners[1][k]).min(f.corners[2][k]) - 1e-6 * h));
         let b = index(std::array::from_fn(|k| f.corners[0][k].max(f.corners[1][k]).max(f.corners[2][k]) + 1e-6 * h));
@@ -303,6 +323,9 @@ pub(crate) fn part_surface(shape: &Arc<Tape>, local: Option<&crate::octree::Loca
         let step = h / f64::from(1u32 << level);
         let lo: V3 = std::array::from_fn(|a| cells.iter().map(|c| grid.pos(c.1)[a]).fold(f64::INFINITY, f64::min) - step);
         let hi: V3 = std::array::from_fn(|a| cells.iter().map(|c| grid.pos(c.1)[a] + h).fold(f64::NEG_INFINITY, f64::max) + step);
+        if !region_touches(lo, hi, 2.0 * step) {
+            return Vec::new();
+        }
         let ours = |i: [i64; 3]| cells.binary_search_by(|c| c.1.cmp(&i)).is_ok();
         let block_shape = if let Some(loc) = local {
             let h_mesh = 0.5 * step;

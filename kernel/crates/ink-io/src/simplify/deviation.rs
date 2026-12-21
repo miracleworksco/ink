@@ -11,6 +11,8 @@ use rayon::prelude::*;
 type Grads<'a> = &'a (dyn Fn(&[V3]) -> Vec<[f64; 4]> + Sync);
 /// The field's range over a box.
 type Boxed<'a> = &'a (dyn Fn([I; 3]) -> I + Sync);
+/// Batched finiteness check for boxes (`boxed(b).is_finite()`).
+type Finite<'a> = &'a (dyn Fn(&[[I; 3]]) -> Vec<bool> + Sync);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Deviation {
@@ -28,6 +30,16 @@ pub struct Deviation {
 /// bracket, so a pole is none. Not a bound: the mesh can stray between
 /// samples, and missed features far from it are not seen.
 pub fn deviation(field: Field, grads: Grads, boxed: Boxed, m: &Mesh, spacing: f64, step: f64, reach: f64) -> Deviation {
+    let finite = |boxes: &[[I; 3]]| boxes.par_iter().map(|&b| boxed(b).is_finite()).collect();
+    deviation_in(field, grads, boxed, &finite, m, spacing, step, reach)
+}
+
+/// `deviation` backed by a `Local` octree, reusing cached per-block finiteness bounds.
+pub fn deviation_local(local: &ink_kernel::octree::Local, m: &Mesh, spacing: f64, step: f64, reach: f64) -> Deviation {
+    deviation_in(&|p: &[V3]| local.eval(p), &|p: &[V3]| local.grads(p), &|b| local.eval_box(b), &|bs| local.boxes_are_finite(bs), m, spacing, step, reach)
+}
+
+fn deviation_in(field: Field, grads: Grads, boxed: Boxed, finite: Finite, m: &Mesh, spacing: f64, step: f64, reach: f64) -> Deviation {
     let area: Vec<V3> = m.tris.par_iter().map(|t| normal(t.map(|i| m.verts[i as usize]))).collect();
     // Angle-weighted vertex normals lean to neither large nor small triangles.
     let mut vn = vec![[0.0; 3]; m.verts.len()];
@@ -104,7 +116,7 @@ pub fn deviation(field: Field, grads: Grads, boxed: Boxed, m: &Mesh, spacing: f6
                 })
             })
             .collect();
-        let c = deviation_of(field, grads, boxed, &chunk, step, reach);
+        let c = deviation_of_in(field, grads, boxed, finite, &chunk, step, reach, d.max);
         d.beyond += c.beyond;
         d.first_beyond = d.first_beyond.or(c.first_beyond);
         if c.max > d.max {
@@ -114,38 +126,135 @@ pub fn deviation(field: Field, grads: Grads, boxed: Boxed, m: &Mesh, spacing: f6
     d
 }
 
+#[cfg(test)]
 pub(super) fn deviation_of(field: Field, grads: Grads, boxed: Boxed, samples: &[(V3, V3)], step: f64, reach: f64) -> Deviation {
+    let finite = |boxes: &[[I; 3]]| boxes.par_iter().map(|&b| boxed(b).is_finite()).collect();
+    deviation_of_in(field, grads, boxed, &finite, samples, step, reach, 0.0)
+}
+
+fn deviation_of_in(field: Field, grads: Grads, boxed: Boxed, finite: Finite, samples: &[(V3, V3)], step: f64, reach: f64, mut floor: f64) -> Deviation {
     if !step.is_normal() || step < 0.0 || !reach.is_finite() || reach <= 0.0 {
         return Deviation { max: 0.0, at: [0.0; 3], beyond: samples.len(), first_beyond: samples.first().map(|s| s.0) };
     }
     let f0 = field(&samples.par_iter().map(|s| s.0).collect::<Vec<_>>());
     let mut best: Vec<Option<f64>> = vec![None; samples.len()];
-    let normals: Vec<(usize, V3)> = (0..samples.len()).filter(|&i| f0[i].is_finite()).map(|i| (i, samples[i].1)).collect();
-    let search = |rays: &[(usize, V3)], best: &mut [Option<f64>]| crossings(field, boxed, samples, &f0, rays, step, reach, best);
-    search(&normals, &mut best);
-    // The normal can run along a face the sample lies just off, or, from an
-    // exact zero, along a tangent to a crossing elsewhere. A normal hit off
-    // the zero says nothing of a crossing through it.
-    let far: Vec<usize> = normals.iter().map(|r| r.0).filter(|&i| f0[i] == 0.0 || best[i].is_none_or(|d| d > 4.0 * step)).collect();
-    let g = grads(&far.iter().map(|&i| samples[i].0).collect::<Vec<_>>());
-    let across: Vec<(usize, V3)> = far.iter().zip(&g).filter_map(|(&i, g)| direction([g[1], g[2], g[3]]).map(|u| (i, u))).collect();
-    search(&across, &mut best);
-    // Hits at nonzero samples are now final. More directions can only lower
-    // a zero's distance, so a hit strictly below their maximum cannot affect
-    // the result. Keep ties (the first maximum wins) and every miss.
+    let mut best_ub: Vec<f64> = vec![f64::INFINITY; samples.len()];
+    let mut near_hit: Vec<bool> = vec![false; samples.len()];
+    let mut deferred: Vec<Bracket> = Vec::new();
+
+    let mut normals_nz: Vec<(usize, V3)> = Vec::new();
+    let mut normals_z: Vec<(usize, V3)> = Vec::new();
+    for (i, &f) in f0.iter().enumerate() {
+        if f == 0.0 {
+            normals_z.push((i, samples[i].1));
+        } else if f.is_finite() {
+            normals_nz.push((i, samples[i].1));
+        }
+    }
+
+    // 1. Nonzero samples along their mesh normals. Finite brackets are deferred until we know
+    //    the top upper bounds, avoiding millions of unnecessary bisection steps below `d.max`.
+    crossings(field, boxed, finite, samples, &f0, &normals_nz, step, reach, &mut best, &mut best_ub, &mut deferred, Some(&mut near_hit), 4.0 * step, false, false);
+
+    // 2. Nonzero samples without a normal hit within 4 * step: search along gradient.
+    let far_nz: Vec<usize> = normals_nz.iter().map(|r| r.0).filter(|&i| !near_hit[i] && best[i].is_none_or(|d| d > 4.0 * step) && !(best_ub[i] < floor)).collect();
+    if !far_nz.is_empty() {
+        let g = grads(&far_nz.iter().map(|&i| samples[i].0).collect::<Vec<_>>());
+        let across_nz: Vec<(usize, V3)> = far_nz.iter().zip(&g).filter_map(|(&i, g)| direction([g[1], g[2], g[3]]).map(|u| (i, u))).collect();
+        crossings(field, boxed, finite, samples, &f0, &across_nz, step, reach, &mut best, &mut best_ub, &mut deferred, None, f64::INFINITY, false, true);
+    }
+
+    // 3. Resolve nonzero deferred brackets top-down so `floor` jumps to the true nonzero maximum
+    //    immediately and drops every bracket strictly below it without bisection.
+    resolve_deferred(field, boxed, finite, samples, &mut best, &mut best_ub, &mut deferred, reach, &mut floor);
+
+    // Hits at nonzero samples are now final. More directions can only lower a zero's distance,
+    // so any hit strictly below `effective_floor` cannot affect `d.max`, `d.at`, or `beyond`.
     let settled = best.iter().zip(&f0).filter_map(|(&hit, &f)| hit.filter(|_| f != 0.0)).fold(0.0, f64::max);
-    // Where both miss (a crease, or a tangent normal at an exact zero), try
-    // fixed directions: the 13 lines from a cube's centre through its faces,
-    // edges and corners, (dx, dy, dz) in {-1, 0, 1} with the first nonzero
-    // positive. Each way, they leave no gap wider than 28 degrees, so an
-    // edge's wedge opening wider than 56 degrees holds one of them.
+    let effective_floor = floor.max(settled);
+
+    // 4. Exact-zero samples (`f0[i] == 0.0`).
+    //    When `first < effective_floor`, if `f(p ± first * n)` have opposite finite signs and
+    //    the `[-first, +first]` box is finite, the original local+first search is mathematically
+    //    guaranteed to certify a crossing within `first < effective_floor`, retiring the sample
+    //    in one batch without `zero_neighbors`, `refine`, `grads`, `across`, or `axes`.
+    let first = step.min(reach);
+    let remaining_z: Vec<(usize, V3)> = if !normals_z.is_empty() && first < effective_floor {
+        let pts: Vec<V3> = normals_z
+            .par_iter()
+            .flat_map_iter(|&(i, u)| {
+                let p = samples[i].0;
+                [std::array::from_fn(|c| p[c] + first * u[c]), std::array::from_fn(|c| p[c] - first * u[c])]
+            })
+            .collect();
+        let vals = field(&pts);
+        let t_box = I::new(-first, first);
+        let opp_boxes: Vec<(usize, usize, [I; 3])> = normals_z
+            .par_iter()
+            .zip(vals.par_chunks_exact(2))
+            .enumerate()
+            .filter_map(|(idx, (&(i, u), vp_vm))| {
+                let [vp, vm] = [vp_vm[0], vp_vm[1]];
+                opposite(vm, vp).then(|| {
+                    let p = samples[i].0;
+                    (idx, i, std::array::from_fn(|c| add_o(I::point(p[c]), mul_o(t_box, I::point(u[c])))))
+                })
+            })
+            .collect();
+        let boxes: Vec<[I; 3]> = opp_boxes.par_iter().map(|x| x.2).collect();
+        let ok = finite(&boxes);
+        let mut certified = vec![false; normals_z.len()];
+        for ((idx, i, _), is_ok) in opp_boxes.into_iter().zip(ok) {
+            if is_ok {
+                certified[idx] = true;
+                best_ub[i] = best_ub[i].min(first);
+            }
+        }
+        normals_z.into_par_iter().enumerate().filter_map(|(idx, r)| (!certified[idx]).then_some(r)).collect()
+    } else {
+        normals_z
+    };
+
+    if !remaining_z.is_empty() {
+        crossings(field, boxed, finite, samples, &f0, &remaining_z, step, reach, &mut best, &mut best_ub, &mut deferred, None, f64::INFINITY, true, false);
+        let far_z: Vec<usize> = remaining_z.iter().map(|r| r.0).filter(|&i| !(best_ub[i] < effective_floor) && best[i].is_none_or(|d| d >= effective_floor)).collect();
+        if !far_z.is_empty() {
+            let g = grads(&far_z.iter().map(|&i| samples[i].0).collect::<Vec<_>>());
+            let across_z: Vec<(usize, V3)> = far_z.iter().zip(&g).filter_map(|(&i, g)| direction([g[1], g[2], g[3]]).map(|u| (i, u))).collect();
+            crossings(field, boxed, finite, samples, &f0, &across_z, step, reach, &mut best, &mut best_ub, &mut deferred, None, f64::INFINITY, true, true);
+        }
+        let mut z_floor = effective_floor;
+        resolve_deferred(field, boxed, finite, samples, &mut best, &mut best_ub, &mut deferred, reach, &mut z_floor);
+    }
+
+    // 5. Where both miss (a crease, or a tangent normal at an exact zero), try
+    //    fixed directions: the 13 lines from a cube's centre through its faces,
+    //    edges and corners, (dx, dy, dz) in {-1, 0, 1} with the first nonzero
+    //    positive. Each way, they leave no gap wider than 28 degrees, so an
+    //    edge's wedge opening wider than 56 degrees holds one of them.
     let axes: Vec<V3> = (14..27).filter_map(|k: i32| direction([k / 9, k / 3 % 3, k % 3].map(|c| f64::from(c - 1)))).collect();
-    let open: Vec<(usize, V3)> = far.iter().filter(|&&i| best[i].is_none_or(|d| f0[i] == 0.0 && d >= settled)).flat_map(|&i| axes.iter().map(move |&u| (i, u))).collect();
-    search(&open, &mut best);
-    let open: Vec<usize> = (0..samples.len()).filter(|&i| best[i].is_none()).collect();
-    let mut d = Deviation { max: 0.0, at: [0.0; 3], beyond: open.len(), first_beyond: open.first().map(|&i| samples[i].0) };
-    for (i, b) in best.iter().enumerate() {
-        if let Some(b) = *b
+    let open_rays: Vec<(usize, V3)> = (0..samples.len())
+        .filter(|&i| {
+            f0[i].is_finite()
+                && ((best[i].is_none() && !best_ub[i].is_finite()) || (f0[i] == 0.0 && best[i].is_some_and(|d| d >= effective_floor) && !(best_ub[i] < effective_floor)))
+        })
+        .flat_map(|i| axes.iter().map(move |&u| (i, u)))
+        .collect();
+    if !open_rays.is_empty() {
+        let has_zero = open_rays.iter().any(|&(i, _)| f0[i] == 0.0);
+        crossings(field, boxed, finite, samples, &f0, &open_rays, step, reach, &mut best, &mut best_ub, &mut deferred, None, f64::INFINITY, has_zero, false);
+        let mut a_floor = effective_floor;
+        resolve_deferred(field, boxed, finite, samples, &mut best, &mut best_ub, &mut deferred, reach, &mut a_floor);
+    }
+
+    let mut d = Deviation { max: 0.0, at: [0.0; 3], beyond: 0, first_beyond: None };
+    for i in 0..samples.len() {
+        if best[i].is_none() && !best_ub[i].is_finite() {
+            d.beyond += 1;
+            if d.first_beyond.is_none() {
+                d.first_beyond = Some(samples[i].0);
+            }
+        } else if let Some(b) = best[i]
             && b > d.max
         {
             (d.max, d.at) = (b, samples[i].0);
@@ -165,16 +274,33 @@ struct Bracket {
     /// Successful splits and retries since the last successful split.
     k: usize,
     q: usize,
+    /// Already proven finite over `[a, b]` (monotone under sub-intervals).
+    bounded_ok: bool,
 }
 
 impl Bracket {
-    fn range(&self, samples: &[(V3, V3)], boxed: Boxed, t: I) -> I {
+    #[inline]
+    fn box_for(&self, samples: &[(V3, V3)], t: I) -> [I; 3] {
         let p = samples[self.i].0;
-        boxed(std::array::from_fn(|c| add_o(I::point(p[c]), mul_o(t, I::point(self.u[c])))))
+        std::array::from_fn(|c| add_o(I::point(p[c]), mul_o(t, I::point(self.u[c]))))
+    }
+
+    fn range(&self, samples: &[(V3, V3)], boxed: Boxed, t: I) -> I {
+        boxed(self.box_for(samples, t))
     }
 
     fn bounded(&self, samples: &[(V3, V3)], boxed: Boxed) -> bool {
-        self.range(samples, boxed, I::new(self.a, self.b)).is_finite()
+        self.bounded_ok || self.range(samples, boxed, I::new(self.a, self.b)).is_finite()
+    }
+
+    #[inline]
+    fn upper(&self) -> f64 {
+        self.a.abs().max(self.b.abs())
+    }
+
+    #[inline]
+    fn lower(&self) -> f64 {
+        if self.a * self.b <= 0.0 { 0.0 } else { self.a.abs().min(self.b.abs()) }
     }
 }
 
@@ -242,55 +368,145 @@ fn zero_neighbors(field: Field, rays: &[(usize, V3)], at: impl Fn(usize, f64) ->
 /// Search both sides independently, refining every sign change in the first
 /// successful step before choosing the closest. A non-finite probe breaks
 /// that side's bracket; a rejected bracket does not stop the ray.
-fn crossings(field: Field, boxed: Boxed, samples: &[(V3, V3)], f0: &[f64], rays: &[(usize, V3)], step: f64, reach: f64, best: &mut [Option<f64>]) {
+///
+/// Finite brackets whose side of `defer_split` is unambiguous are deferred into
+/// `deferred` (recording their upper bound in `best_ub`) so `resolve_deferred`
+/// can refine only the highest brackets and skip everything strictly below `d.max`.
+#[allow(clippy::too_many_arguments)]
+fn crossings(
+    field: Field,
+    boxed: Boxed,
+    finite: Finite,
+    samples: &[(V3, V3)],
+    f0: &[f64],
+    rays: &[(usize, V3)],
+    step: f64,
+    reach: f64,
+    best: &mut [Option<f64>],
+    best_ub: &mut [f64],
+    deferred: &mut Vec<Bracket>,
+    mut near_hit: Option<&mut [bool]>,
+    defer_split: f64,
+    run_local: bool,
+    stop_at_best: bool,
+) {
+    if rays.is_empty() {
+        return;
+    }
     let at = |ray: usize, t: f64| -> V3 {
         let (i, u) = rays[ray];
         std::array::from_fn(|c| samples[i].0[c] + t * u[c])
     };
-    let mut last: Vec<[(f64, f64); 2]> = rays.iter().map(|&(i, _)| [(0.0, f0[i]); 2]).collect();
+    let mut active: Vec<(usize, [(f64, f64); 2])> = rays.par_iter().enumerate().map(|(r, &(i, _))| (r, [(0.0, f0[i]); 2])).collect();
     let mut done = vec![false; samples.len()];
     let first = step.min(reach);
     // At a zero, establish the signs close to the sample before a full step
     // can skip over another root. Keep both signs even when they agree.
     let steps = std::iter::successors(Some(first), |&s| larger_offset(s, reach));
-    for (local, dist) in std::iter::once((true, first)).chain(steps.map(|s| (false, s))) {
-        let center = if local { 0.0 } else { dist };
-        let live: Vec<_> = rays.iter().enumerate().filter_map(|(r, &(i, _))| (!done[i] && (!local || f0[i] == 0.0)).then_some((r, center))).collect();
-        if live.is_empty() {
-            if local { continue } else { break }
+    let iter = run_local.then_some((true, first)).into_iter().chain(steps.map(|s| (false, s)));
+    for (local, dist) in iter {
+        active.retain(|&(r, last_r)| {
+            let i = rays[r].0;
+            if done[i] {
+                return false;
+            }
+            if !local && stop_at_best && f0[i] != 0.0 && best_ub[i].is_finite() && last_r[0].0.abs().min(last_r[1].0.abs()) >= best_ub[i] {
+                return false;
+            }
+            true
+        });
+        if active.is_empty() {
+            break;
         }
-        let probes = if local {
-            zero_neighbors(field, rays, at, &live, first)
-        } else {
-            let values = field(&live.par_iter().flat_map_iter(|&(r, s)| [at(r, s), at(r, -s)]).collect::<Vec<_>>());
-            values.as_chunks::<2>().0.iter().map(|&[pos, neg]| [(dist, pos), (-dist, neg)]).collect()
-        };
         let mut found = Vec::new();
         let mut zeros = Vec::new();
-        for ((r, _), pair) in live.into_iter().zip(probes) {
-            let (i, u) = rays[r];
-            let bracket = |a, b, fa| Bracket { i, u, a, b, fa, k: 0, q: 0 };
-            let first_sign = last[r].iter().any(|&(_, f)| f == 0.0);
-            for (side, (t, w)) in pair.into_iter().enumerate() {
-                let (l, fl) = last[r][side];
-                if opposite(w, fl) {
-                    found.push(if side == 0 { bracket(l, t, fl) } else { bracket(t, l, w) });
+        if local {
+            let live: Vec<(usize, f64)> = active.iter().enumerate().filter_map(|(ai, &(r, _))| (f0[rays[r].0] == 0.0).then_some((ai, 0.0))).collect();
+            if live.is_empty() {
+                continue;
+            }
+            let live_rays: Vec<(usize, f64)> = live.iter().map(|&(ai, c)| (active[ai].0, c)).collect();
+            let probes = zero_neighbors(field, rays, at, &live_rays, first);
+            for ((ai, _), pair) in live.into_iter().zip(probes) {
+                let (r, ref mut last_r) = active[ai];
+                let (i, u) = rays[r];
+                let bracket = |a, b, fa| Bracket { i, u, a, b, fa, k: 0, q: 0, bounded_ok: false };
+                let first_sign = last_r.iter().any(|&(_, f)| f == 0.0);
+                for (side, (t, w)) in pair.into_iter().enumerate() {
+                    let (l, fl) = last_r[side];
+                    if opposite(w, fl) {
+                        found.push(if side == 0 { bracket(l, t, fl) } else { bracket(t, l, w) });
+                    }
+                    if w != 0.0 {
+                        last_r[side] = (t, w);
+                    }
                 }
-                if w != 0.0 {
-                    last[r][side] = (t, w);
-                } else if !local {
-                    zeros.push((r, t));
+                let [(p, fp), (m, fm)] = *last_r;
+                if first_sign && opposite(fm, fp) {
+                    found.push(bracket(m, p, fm));
                 }
             }
-            let [(p, fp), (m, fm)] = last[r];
-            if first_sign && opposite(fm, fp) {
-                found.push(bracket(m, p, fm));
+        } else {
+            let pts: Vec<V3> = active.par_iter().flat_map_iter(|&(r, _)| [at(r, dist), at(r, -dist)]).collect();
+            let values = field(&pts);
+            let chunks: Vec<(Vec<Bracket>, Vec<(usize, f64)>)> = active
+                .par_chunks_mut(4096)
+                .zip(values.par_chunks_exact(8192))
+                .map(|(a_chunk, v_chunk)| {
+                    let mut f_loc = Vec::new();
+                    let mut z_loc = Vec::new();
+                    for (&mut (r, ref mut last_r), vp) in a_chunk.iter_mut().zip(v_chunk.as_chunks::<2>().0) {
+                        let [pos, neg] = *vp;
+                        let (i, u) = rays[r];
+                        let bracket = |a, b, fa| Bracket { i, u, a, b, fa, k: 0, q: 0, bounded_ok: false };
+                        let first_sign = last_r.iter().any(|&(_, f)| f == 0.0);
+                        for (side, (t, w)) in [(dist, pos), (-dist, neg)].into_iter().enumerate() {
+                            let (l, fl) = last_r[side];
+                            if opposite(w, fl) {
+                                f_loc.push(if side == 0 { bracket(l, t, fl) } else { bracket(t, l, w) });
+                            }
+                            if w != 0.0 {
+                                last_r[side] = (t, w);
+                            } else {
+                                z_loc.push((r, t));
+                            }
+                        }
+                        let [(p, fp), (m, fm)] = *last_r;
+                        if first_sign && opposite(fm, fp) {
+                            f_loc.push(bracket(m, p, fm));
+                        }
+                    }
+                    (f_loc, z_loc)
+                })
+                .collect();
+            // Handle trailing partial chunk (if `active.len()` is not a multiple of 4096).
+            let done_n = (active.len() / 4096) * 4096;
+            for (f_loc, z_loc) in chunks {
+                found.extend(f_loc);
+                zeros.extend(z_loc);
+            }
+            for (&mut (r, ref mut last_r), vp) in active[done_n..].iter_mut().zip(values[2 * done_n..].as_chunks::<2>().0) {
+                let [pos, neg] = *vp;
+                let (i, u) = rays[r];
+                let bracket = |a, b, fa| Bracket { i, u, a, b, fa, k: 0, q: 0, bounded_ok: false };
+                let first_sign = last_r.iter().any(|&(_, f)| f == 0.0);
+                for (side, (t, w)) in [(dist, pos), (-dist, neg)].into_iter().enumerate() {
+                    let (l, fl) = last_r[side];
+                    if opposite(w, fl) {
+                        found.push(if side == 0 { bracket(l, t, fl) } else { bracket(t, l, w) });
+                    }
+                    if w != 0.0 {
+                        last_r[side] = (t, w);
+                    } else {
+                        zeros.push((r, t));
+                    }
+                }
+                let [(p, fp), (m, fm)] = *last_r;
+                if first_sign && opposite(fm, fp) {
+                    found.push(bracket(m, p, fm));
+                }
             }
         }
-        let mut hit = |i: usize, d: f64| {
-            best[i] = Some(best[i].map_or(d, |x| x.min(d)));
-            done[i] = true;
-        };
         if !zeros.is_empty() {
             let neighbors = zero_neighbors(field, rays, at, &zeros, first);
             for ((r, t), [(b, fb), (a, fa)]) in zeros.into_iter().zip(neighbors) {
@@ -298,7 +514,7 @@ fn crossings(field: Field, boxed: Boxed, samples: &[(V3, V3)], f0: &[f64], rays:
                 if !opposite(fa, fb) {
                     continue;
                 }
-                let bracket = Bracket { i, u, a, b, fa, k: 0, q: 0 };
+                let bracket = Bracket { i, u, a, b, fa, k: 0, q: 0, bounded_ok: false };
                 let (inner, outer, f_outer) = if t > 0.0 { (a, b, fb) } else { (b, a, fa) };
                 let range = bracket.range(samples, boxed, I::new(t.min(outer), t.max(outer)));
                 let on_outer_side = if f_outer > 0.0 { range.lo >= 0.0 } else { range.hi <= 0.0 };
@@ -308,30 +524,141 @@ fn crossings(field: Field, boxed: Boxed, samples: &[(V3, V3)], f0: &[f64], rays:
                 let first_outer = t.abs().next_up().max(t.abs() + spatial_step(at(r, t), u));
                 let at_zero = on_outer_side || (outer.abs() <= first_outer && bracket.range(samples, boxed, I::point(t)) == I::point(0.0));
                 if inner.abs() <= t.abs() && at_zero && bracket.bounded(samples, boxed) {
-                    hit(i, t.abs());
+                    let d = t.abs();
+                    best[i] = Some(best[i].map_or(d, |x| x.min(d)));
+                    best_ub[i] = best_ub[i].min(d);
+                    done[i] = true;
                 } else {
                     found.push(bracket);
                 }
             }
         }
-        for b in refine(field, boxed, samples, found, local) {
-            let distance = b.a.abs().max(b.b.abs());
-            if distance <= reach {
-                hit(b.i, distance);
+        if found.is_empty() {
+            continue;
+        }
+        // Check finiteness once up front in a single batch (O(1) per block on `Local`).
+        // By interval inclusion isotonicity, any sub-bracket of a finite bracket stays finite.
+        let boxes: Vec<[I; 3]> = found.par_iter().map(|b| b.box_for(samples, I::new(b.a, b.b))).collect();
+        let ok = finite(&boxes);
+        let mut immediate = Vec::new();
+        for (mut b, is_ok) in found.into_iter().zip(ok) {
+            b.bounded_ok = is_ok;
+            if local && b.bounded_ok {
+                let distance = b.upper();
+                if distance <= reach {
+                    best[b.i] = Some(best[b.i].map_or(distance, |x| x.min(distance)));
+                    best_ub[b.i] = best_ub[b.i].min(distance);
+                    done[b.i] = true;
+                }
+                continue;
             }
+            let upper = b.upper();
+            let ambiguous_split = b.lower() < defer_split && upper > defer_split;
+            if !local && b.bounded_ok && upper <= reach && !ambiguous_split {
+                if let Some(nh) = near_hit.as_deref_mut()
+                    && upper <= defer_split
+                {
+                    nh[b.i] = true;
+                }
+                best_ub[b.i] = best_ub[b.i].min(upper);
+                done[b.i] = true;
+                deferred.push(b);
+            } else {
+                immediate.push(b);
+            }
+        }
+        if !immediate.is_empty() {
+            for b in refine(field, boxed, finite, samples, immediate) {
+                let distance = b.upper();
+                if distance <= reach {
+                    best[b.i] = Some(best[b.i].map_or(distance, |x| x.min(distance)));
+                    best_ub[b.i] = best_ub[b.i].min(distance);
+                    done[b.i] = true;
+                }
+            }
+        }
+    }
+}
+
+/// Resolve deferred finite brackets top-down by per-sample upper bound.
+/// Once a top octave is refined, `*floor` jumps to the true maximum and all
+/// remaining brackets with `best_ub[i] < *floor` are discarded without bisection.
+#[allow(clippy::too_many_arguments)]
+fn resolve_deferred(
+    field: Field,
+    boxed: Boxed,
+    finite: Finite,
+    samples: &[(V3, V3)],
+    best: &mut [Option<f64>],
+    best_ub: &mut [f64],
+    deferred: &mut Vec<Bracket>,
+    reach: f64,
+    floor: &mut f64,
+) {
+    loop {
+        let mut max_ub = -1.0_f64;
+        for b in deferred.iter() {
+            let ub = best_ub[b.i];
+            if ub >= *floor && ub > max_ub {
+                max_ub = ub;
+            }
+        }
+        if max_ub < *floor {
+            deferred.clear();
+            return;
+        }
+        let cut = if max_ub > 0.0 { (max_ub * 0.5).max(*floor) } else { 0.0 };
+        let mut batch = Vec::new();
+        let mut rest = Vec::new();
+        for b in deferred.drain(..) {
+            let ub = best_ub[b.i];
+            if ub < *floor {
+                continue;
+            }
+            if ub >= cut {
+                batch.push(b);
+            } else {
+                rest.push(b);
+            }
+        }
+        *deferred = rest;
+        let mut touched = Vec::with_capacity(batch.len());
+        for b in &batch {
+            touched.push(b.i);
+        }
+        for b in refine(field, boxed, finite, samples, batch) {
+            let distance = b.upper();
+            if distance <= reach {
+                best[b.i] = Some(best[b.i].map_or(distance, |x| x.min(distance)));
+            }
+        }
+        for i in touched {
+            match best[i] {
+                Some(d) => {
+                    best_ub[i] = d;
+                    if d > *floor {
+                        *floor = d;
+                    }
+                }
+                None => {
+                    best_ub[i] = f64::INFINITY;
+                }
+            }
+        }
+        if cut == 0.0 {
+            deferred.clear();
+            return;
         }
     }
 }
 
 /// Normally eight splits suffice. If the box still includes a possible pole,
 /// continue shrinking the ray bracket. Only a finite range certifies a hit.
-fn refine(field: Field, boxed: Boxed, samples: &[(V3, V3)], mut br: Vec<Bracket>, local: bool) -> Vec<Bracket> {
-    // The probes beside an exact zero are already at floating-point precision:
-    // splitting can map every interior point back onto the zero.
-    let mut out = Vec::new();
-    if local {
-        (out, br) = br.into_par_iter().partition(|b| b.bounded(samples, boxed));
+fn refine(field: Field, boxed: Boxed, finite: Finite, samples: &[(V3, V3)], mut br: Vec<Bracket>) -> Vec<Bracket> {
+    if br.is_empty() {
+        return Vec::new();
     }
+    let mut out = Vec::new();
     for _ in 0..2 * ROUNDS + f64::MANTISSA_DIGITS as usize {
         if br.is_empty() {
             break;
@@ -348,7 +675,7 @@ fn refine(field: Field, boxed: Boxed, samples: &[(V3, V3)], mut br: Vec<Bracket>
                 }
             })
             .collect();
-        let v = field(&br.iter().zip(&mid).map(|(b, &m)| std::array::from_fn(|c| samples[b.i].0[c] + m * b.u[c])).collect::<Vec<_>>());
+        let v = field(&br.par_iter().zip(&mid).map(|(b, &m)| std::array::from_fn(|c| samples[b.i].0[c] + m * b.u[c])).collect::<Vec<_>>());
         let mut next = Vec::new();
         let mut check = Vec::new();
         for (mut b, (m, v)) in br.into_iter().zip(mid.into_iter().zip(v)) {
@@ -374,12 +701,27 @@ fn refine(field: Field, boxed: Boxed, samples: &[(V3, V3)], mut br: Vec<Bracket>
                 b.b = m;
             }
             (b.k, b.q) = (b.k + 1, 0);
-            if b.k >= ROUNDS { check.push(b) } else { next.push(b) }
+            if b.k >= ROUNDS {
+                if b.bounded_ok {
+                    out.push(b);
+                } else {
+                    check.push(b);
+                }
+            } else {
+                next.push(b);
+            }
         }
         if !check.is_empty() {
-            let (hits, retry): (Vec<_>, Vec<_>) = check.into_par_iter().partition(|b| b.bounded(samples, boxed));
-            out.extend(hits);
-            next.extend(retry);
+            let cboxes: Vec<[I; 3]> = check.par_iter().map(|b| b.box_for(samples, I::new(b.a, b.b))).collect();
+            let cok = finite(&cboxes);
+            for (mut b, is_ok) in check.into_iter().zip(cok) {
+                if is_ok {
+                    b.bounded_ok = true;
+                    out.push(b);
+                } else {
+                    next.push(b);
+                }
+            }
         }
         br = next;
     }

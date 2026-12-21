@@ -90,8 +90,16 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
     use rayon::prelude::*;
     let mut out: Vec<Option<ItemBox>> = vec![None; items.len()];
     let over = v.motion.map(|span| Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..v.ctx.clone() });
+    // Prefetch all unique still body shapes in parallel so `v.local(it)` and `v.item_bounds_checked(it)`
+    // hit the view's reach/bounds cache instead of bounding bodies sequentially on one thread.
+    let still_shapes: Vec<u32> =
+        items.iter().zip(motions).filter(|&(_, &m)| m == FieldMotion::Still).filter_map(|(it, _)| it.instance.as_ref().and_then(|(b, _)| v.doc.body(b)).map(|b| b.shape)).collect();
+    if !still_shapes.is_empty() {
+        v.bounds_all(&still_shapes);
+    }
     let mut moving: Vec<(usize, u32, Option<(u32, Sweep)>)> = Vec::new();
     let mut world = Vec::new();
+    let mut local_banded: Vec<(usize, crate::view::Local)> = Vec::new();
     let mut turns: HashMap<Xf, Option<TurnBounds>> = HashMap::new();
     for (k, (it, &motion)) in items.iter().zip(motions).enumerate() {
         // A nominal box can discard a pair before the claim sees its
@@ -104,6 +112,17 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 // Independent allowances can share one context. A solve's
                 // error and guard still belong to its own set of inputs.
                 if motion == FieldMotion::Still && over.is_none() && bands.iter().all(|b| b.1.is_finite()) && v.doc.solves_read(&[f]).is_empty() {
+                    // When the placement itself reads no banded parameter and is
+                    // verified rigid, bound the axis-aligned local shape once per
+                    // unique body over the band and carry its box to world space.
+                    if let Some((_, xf)) = it.instance.as_ref()
+                        && claims::banded_reads(v, &xf.entries()).is_empty()
+                        && let Some(local) = v.local(it)
+                        && v.doc.placed.get(&f).is_some_and(|p| p.shape == local.shape && p.at == *xf)
+                    {
+                        local_banded.push((k, local));
+                        continue;
+                    }
                     world.push((k, at));
                     continue;
                 }
@@ -161,15 +180,44 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
             (0..n).map(|i| (at(i), at(i + 1))).filter(|s| s.0 < s.1 || n == 1).collect()
         };
         let mut own: HashMap<u32, Vec<((f64, f64), Option<(V3, V3)>)>> = HashMap::new();
-        for &s in &bodies {
-            let boxes = spans(v.doc.g.depends_on_t(s))
-                .into_iter()
-                .map(|piece| {
+        let (moving_bodies, static_bodies): (Vec<u32>, Vec<u32>) = bodies.into_iter().partition(|&s| v.doc.g.depends_on_t(s));
+        if !static_bodies.is_empty() {
+            let static_boxes = v.at_point(over.clone(), |v| found(v, &static_bodies));
+            for (s, (w, b)) in static_bodies.into_iter().zip(static_boxes) {
+                own.insert(s, vec![(span, b.filter(|_| w).map(|b| (b.0, b.1)))]);
+            }
+        }
+        if !moving_bodies.is_empty() {
+            let domain = v.doc.domain();
+            let limit = ink_kernel::stop::Limit::current();
+            let g = &v.doc.g;
+            let moving_spans = spans(true);
+            let tapes: Vec<(u32, std::sync::Arc<Tape>)> = moving_bodies.par_iter().map(|&s| (s, std::sync::Arc::new(Tape::new(g, s)))).collect();
+            let jobs: Vec<(usize, (f64, f64))> = (0..tapes.len()).flat_map(|ti| moving_spans.iter().copied().map(move |piece| (ti, piece))).collect();
+            let computed: Vec<(usize, (f64, f64), Option<(V3, V3)>)> = jobs
+                .par_iter()
+                .map(|&(ti, piece)| {
+                    if limit.reached() {
+                        return (ti, piece, None);
+                    }
+                    let tape = &tapes[ti].1;
                     let ctx = Ctx { t: ink_core::eval::span_mid(piece), t_span: Some(piece), ..over.clone() };
-                    (piece, v.at_point(ctx, |v| found(v, &[s]).pop().and_then(|(w, b)| b.filter(|_| w).map(|b| (b.0, b.1)))))
+                    let r = crate::reach_of(tape, domain, &ctx);
+                    if !r.whole || r.stopped || limit.reached() {
+                        return (ti, piece, None);
+                    }
+                    let focused = ink_kernel::query::focus(tape, &ctx, r.lo, r.hi);
+                    let b = ink_kernel::query::bounds_with_limit(&focused, &ctx, r.lo, r.hi, limit).ok().flatten().map(|b| (b.0, b.1));
+                    (ti, piece, b)
                 })
                 .collect();
-            own.insert(s, boxes);
+            let mut per_body: Vec<Vec<((f64, f64), Option<(V3, V3)>)>> = (0..tapes.len()).map(|_| Vec::with_capacity(moving_spans.len())).collect();
+            for (ti, piece, b) in computed {
+                per_body[ti].push((piece, b));
+            }
+            for ((s, _), boxes) in tapes.into_iter().zip(per_body) {
+                own.insert(s, boxes);
+            }
         }
         let (g, ctx) = (&v.doc.g, &v.ctx);
         let pieces: Vec<Option<Vec<((f64, f64), (V3, V3))>>> = moving
@@ -191,6 +239,22 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 }
                 None => world.push((*k, *f)),
             }
+        }
+    }
+    if !local_banded.is_empty() {
+        let mut shapes: Vec<u32> = local_banded.iter().map(|(_, local)| local.shape).collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        let at_shapes: Vec<u32> = shapes.iter().map(|&s| at_moment(v, s)).collect();
+        let boxes = over_bands(v, &shapes, |v, _| Some(found(v, &at_shapes))).unwrap_or_else(|| vec![(false, None); shapes.len()]);
+        let by_shape: HashMap<u32, (bool, Option<(V3, V3, f64)>)> = shapes.into_iter().zip(boxes).collect();
+        for (k, local) in local_banded {
+            let (whole, b) = by_shape[&local.shape];
+            let bounds = b.map(|(lo, hi, h)| {
+                let (wlo, whi) = local.world_box(lo, hi);
+                (wlo, whi, h)
+            });
+            out[k] = Some((bounds, whole, Vec::new()));
         }
     }
     if !world.is_empty() {

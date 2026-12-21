@@ -561,3 +561,54 @@ fn a_foil_against_a_wall_is_followed_to_it_in_as_many_points_as_cover_it() {
 
 /// The stride of a walk of sample 0.25.
 const STRIDE_AT_QUARTER: f64 = 0.0625;
+
+#[test]
+fn each_from_sets_aside_its_starts_as_from_turns_them_back() {
+    use ink_core::graph::{Graph, NodeId, Var};
+    let mut g = Graph::new();
+    let at = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+    let slab = |g: &mut Graph, f: NodeId, lo: f64, hi: f64| {
+        let (l, h) = (g.constant(lo), g.constant(hi));
+        let (under, over) = (g.sub(l, f), g.sub(f, h));
+        g.max(under, over)
+    };
+    let all = |g: &mut Graph, of: &[NodeId], least: bool| of[1..].iter().fold(of[0], |a, &b| if least { g.min(a, b) } else { g.max(a, b) });
+    let boxed = |g: &mut Graph, lo: V3, hi: V3| {
+        let sides: Vec<_> = (0..3).map(|a| slab(g, at[a], lo[a], hi[a])).collect();
+        all(g, &sides, false)
+    };
+    // Thin foil between two blocks + air points + thick-held points (> 256 points to exercise parallel prefilter).
+    let b0 = boxed(&mut g, [-2.0, -2.0, -2.0], [0.0, 2.0, 2.0]);
+    let b1 = boxed(&mut g, [1.0, -2.0, -2.0], [3.0, 2.0, 2.0]);
+    let foil = boxed(&mut g, [-0.1, -0.4, -0.01], [1.1, 0.4, 0.01]);
+    let part = all(&mut g, &[b0, b1, foil], true);
+    let tape = Arc::new(Tape::new(&g, part));
+    let ctx = Ctx::new(0.0, Vec::new());
+    let seen = |p: V3| p[0] <= 0.0 || p[0] >= 1.0;
+
+    let mut pts = Vec::new();
+    for i in 0..320 {
+        let t = i as f64 / 319.0;
+        let x = -0.5 + 2.0 * t; // spans block0 (thick+seen), foil (thin), and block1 (thick+seen)
+        let y = -0.3 + 0.6 * ((i * 37) % 100) as f64 / 100.0;
+        let z = if i % 7 == 0 { 0.5 } else { 0.0 }; // includes air points (z=0.5)
+        pts.push([x, y, z]);
+    }
+
+    let mut seq = Follow::new(&tape, &ctx, 0.25);
+    for &p in &pts {
+        seq.from(p, &seen);
+    }
+    let led_seq = seq.followed();
+
+    let kept = Follow::keep_probe_starts(&tape, None, &ctx, 0.25, &pts, &seen);
+    assert!(!kept.is_empty() && kept.len() < pts.len(), "some starts set aside, some kept: {} of {}", kept.len(), pts.len());
+    let mut fast = Follow::new(&tape, &ctx, 0.25);
+    fast.each_from(&pts, &seen);
+    let led_fast = fast.followed();
+
+    assert_eq!(led_seq.short, led_fast.short);
+    assert_eq!(led_seq.at, led_fast.at);
+    assert_eq!(led_seq.held, led_fast.held);
+    assert_eq!(led_seq.steps, led_fast.steps);
+}

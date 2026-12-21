@@ -30,7 +30,7 @@ pub struct LiveAgentBridge {
     events: mpsc::Receiver<AgentEvent>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, unix))]
     pub(super) ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -42,9 +42,9 @@ impl LiveAgentBridge {
         let (tx_events, events) = mpsc::channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let note = tx_events.clone();
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, unix))]
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, unix))]
         let ends = ended.clone();
         let thread = std::thread::Builder::new().name("ink-agent".into()).spawn(move || {
             let mut out = Out::new(tx_events);
@@ -60,7 +60,7 @@ impl LiveAgentBridge {
                 }
                 Err(e) => out.note(format!("The agent's runtime would not start: {e}")),
             }
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, unix))]
             ends.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let thread = match thread {
@@ -75,7 +75,7 @@ impl LiveAgentBridge {
             events,
             stop: Some(stop),
             thread,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, unix))]
             ended,
         }
     }
@@ -118,6 +118,10 @@ fn app_bot_name(role: &BotRole) -> String {
     }
 }
 
+fn event_bot(partner: &Partner, e: &Acp) -> String {
+    e.session().and_then(|s| partner.bot_for_session(s)).map_or_else(|| LEAD_BOT.into(), |b| app_bot_name(&b.role))
+}
+
 const STARTING: u64 = u64::MAX;
 
 struct InFlight {
@@ -151,7 +155,7 @@ async fn run(
             return refuse(&mut commands, &mut out, &provider.name).await;
         }
     };
-    out.send(AgentEvent::HelperStarted(Helper { id: STARTING, label: format!("Starting {}", provider.name), subsystem: None }));
+    out.send(AgentEvent::HelperStarted(Helper { id: STARTING, label: format!("Starting {}", provider.name) }));
     let mut pending: VecDeque<AgentRequest> = VecDeque::new();
     let launch_fut = AcpClient::launch(&provider, PermissionPolicy::project(&project));
     tokio::pin!(launch_fut);
@@ -270,7 +274,7 @@ async fn run(
                 {
                     continue;
                 }
-                let ev_bot = ev.session().and_then(|s| partner.bot_for_session(s)).map(|b| app_bot_name(&b.role)).unwrap_or_else(|| LEAD_BOT.into());
+                let ev_bot = event_bot(&partner, &ev);
                 partner.apply(&ev);
                 out.agent_in_turn(ev, &ev_bot, &provider.name, false);
             }
@@ -341,7 +345,7 @@ async fn run(
                     _ => {}
                 }
                 partner.apply(&e);
-                let bot = e.session().and_then(|s| partner.bot_for_session(s)).map(|b| app_bot_name(&b.role)).unwrap_or_else(|| LEAD_BOT.into());
+                let bot = event_bot(&partner, &e);
                 let gone = matches!(e, Acp::Disconnected { .. });
                 out.agent_in_turn(e, &bot, &provider.name, active_turn);
                 if gone {

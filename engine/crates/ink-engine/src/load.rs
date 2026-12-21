@@ -22,9 +22,9 @@ use crate::dto::StudyDto;
 /// bodies it built again, unread).
 const MOST_PATCHES: usize = 16;
 
-/// How a client reads `/bundle` (its query, `http::handle_bundle`): `plain` frames, as a reader on
-/// this machine takes them (deflating costs it more than the bytes saved), else gzipped; and
-/// whether it keeps its motion's tables across a delta that says `motion_kept`
+/// How a client reads `/bundle` (its query, `http::handle_bundle_with_headers`): `plain` frames,
+/// as a reader on this machine takes them (deflating costs it more than the bytes saved), else
+/// gzipped; and whether it keeps its motion's tables across a delta that says `motion_kept`
 /// (`bundle::encode_delta`). Each off for a client that does not say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reads {
@@ -161,12 +161,13 @@ impl Shown {
         matches!(*self.delta.lock().unwrap(), Some(DeltaState::Pending { .. }))
     }
 
-    /// Moves the underlying `Scene` into a patching reload when no `Recent` entry shares it and
-    /// no pending delta still needs it; otherwise clones it.
-    fn take_or_clone_scene(&self) -> Option<(Scene, bool)> {
-        let delta_pending = self.has_pending_delta();
-        let can_take = !delta_pending && Arc::strong_count(&self.drawn) == 1;
-        if can_take { self.drawn.scene.write().unwrap().take().map(|s| (s, true)) } else { self.drawn.scene.read().unwrap().clone().map(|s| (s, false)) }
+    /// Moves the underlying `Scene` into a patching reload when no `Recent` entry shares `drawn`,
+    /// no other worker holds this `Arc<Shown>` (only `g.shown` + this worker), and no pending
+    /// delta still needs it; otherwise clones it.
+    fn take_or_clone_scene(prev: &Arc<Shown>) -> Option<(Scene, bool)> {
+        let delta_pending = prev.has_pending_delta();
+        let can_take = !delta_pending && Arc::strong_count(prev) == 2 && Arc::strong_count(&prev.drawn) == 1;
+        if can_take { prev.drawn.scene.write().unwrap().take().map(|s| (s, true)) } else { prev.drawn.scene.read().unwrap().clone().map(|s| (s, false)) }
     }
 
     /// The same scene to show as a revision of its own: sent whole (its bundle encoded once).
@@ -204,28 +205,23 @@ impl LoadedGeometry {
 
     /// The same, to show again (O(1): shares immutable assembly, bounds, watched list, and drawn scene).
     pub(crate) fn again(&self) -> LoadedGeometry {
-        LoadedGeometry {
-            path: self.path.clone(),
-            assembly: self.assembly.clone(),
-            studies: self.studies.clone(),
-            part_bounds: self.part_bounds.clone(),
-            watched: self.watched.clone(),
-            boxes: self.boxes,
-            pending_bodies: self.pending_bodies,
-            load_ms: self.load_ms,
-            shown: self.shown.again(),
-        }
+        PreviewMeta::from_loaded(self).with_shown(self.boxes, self.shown.again())
     }
 
-    /// Every file it read reads as it did (`watch::is_unchanged`, as a live reload asks).
+    /// Every file it read reads as it did (`all_unchanged`).
     pub(crate) fn unchanged(&self) -> bool {
-        !self.watched.is_empty() && self.watched.iter().all(|(p, loaded, content)| watch::is_unchanged(p, *loaded, content))
+        all_unchanged(&self.watched)
     }
+}
+
+/// Some file was read, and every one reads as it did (`watch::is_unchanged`, as a live reload asks).
+pub(crate) fn all_unchanged(watched: &[watch::Entry]) -> bool {
+    !watched.is_empty() && watched.iter().all(|(p, loaded, content)| watch::is_unchanged(p, *loaded, content))
 }
 
 /// Models opened lately, fitted whole: one opened again, every file it read unchanged, is shown
 /// again as it was, not loaded. Each holds its scene and bundle (tens of MB for a large assembly).
-pub(crate) const RECENT: usize = 4;
+const RECENT: usize = 4;
 
 /// The models opened lately, by file and target, the last opened last.
 #[derive(Default)]
@@ -237,7 +233,7 @@ impl Recent {
         if !loaded.exact() {
             return;
         }
-        self.0.retain(|(p, t, _)| !(p == path && t.as_deref() == target));
+        self.forget(path, target);
         if self.0.len() >= RECENT {
             self.0.remove(0);
         }
@@ -258,6 +254,12 @@ impl Recent {
         self.0.retain(|(p, t, _)| !(p == path && t.as_deref() == target));
     }
 
+    /// Evicts every cached entry whose root path or watched dependency list touches `changed`
+    /// (e.g. when an imported helper `.ink` file changes on disk), freeing stale scene buffers.
+    pub(crate) fn forget_matching(&mut self, path: &Path, changed: &[PathBuf]) {
+        self.0.retain(|(p, _, loaded)| p != path && !changed.iter().any(|c| p == c || loaded.watched.iter().any(|(w, ..)| w == c)));
+    }
+
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
@@ -269,7 +271,48 @@ pub(crate) fn load_ink_exact(path: &Path, target: Option<&str>, cache: &BodyCach
     let entry_target = path.canonicalize().ok();
     let opts = OpenOptions { fit_seconds: 0.0, target: target.map(str::to_string), ..Default::default() };
     let opened = ink_open::open_cached(path, &opts, Some(cache))?;
-    finish_opened(path, opened, entry_target.as_deref(), t0, None, None).map_err(|e| e.message)
+    finish_opened(path, opened, entry_target.as_deref(), t0, None, None, None).map_err(|e| e.message)
+}
+
+/// Lightweight metadata carried across progressive preview batches without cloning `Shown`
+/// (which would bump `Arc::strong_count(&shown.drawn)` to 2 and force a full `Scene` clone on
+/// refinement instead of zero-copy handoff).
+struct PreviewMeta {
+    path: PathBuf,
+    assembly: Arc<Assembly>,
+    studies: Arc<Vec<StudyDto>>,
+    part_bounds: Arc<PartBounds>,
+    watched: Arc<Vec<watch::Entry>>,
+    pending_bodies: usize,
+    load_ms: u64,
+}
+
+impl PreviewMeta {
+    fn from_loaded(loaded: &LoadedGeometry) -> Self {
+        Self {
+            path: loaded.path.clone(),
+            assembly: loaded.assembly.clone(),
+            studies: loaded.studies.clone(),
+            part_bounds: loaded.part_bounds.clone(),
+            watched: loaded.watched.clone(),
+            pending_bodies: loaded.pending_bodies,
+            load_ms: loaded.load_ms,
+        }
+    }
+
+    fn with_shown(&self, boxes: usize, shown: Shown) -> LoadedGeometry {
+        LoadedGeometry {
+            path: self.path.clone(),
+            assembly: self.assembly.clone(),
+            studies: self.studies.clone(),
+            part_bounds: self.part_bounds.clone(),
+            watched: self.watched.clone(),
+            boxes,
+            pending_bodies: self.pending_bodies,
+            load_ms: self.load_ms,
+            shown,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +321,7 @@ pub(crate) fn load_progressive(
     target: Option<&str>,
     cache: &BodyCache,
     cancel: &AtomicBool,
-    prev: Option<&Shown>,
+    prev: Option<&Arc<Shown>>,
     prev_watched: &[watch::Entry],
     on_progress: &(dyn Fn(OpenProgress) + Sync),
     seconds: f64,
@@ -287,12 +330,12 @@ pub(crate) fn load_progressive(
     let t0 = SystemTime::now();
     let entry_target = path.canonicalize().ok();
     let opts = OpenOptions { fit_seconds: 0.0, target: target.map(str::to_string), ..Default::default() };
-    let mut preview: Option<(Arc<Shown>, LoadedGeometry)> = None;
+    let mut preview: Option<(Arc<Shown>, PreviewMeta)> = None;
     let opened = ink_open::open_progressive_tracked(path, &opts, cache, seconds, cancel, on_progress, |frame| {
         let loaded = match frame {
-            ink_open::PreviewFrame::First(opened) => finish_opened(path, *opened, entry_target.as_deref(), t0, prev, Some(prev_watched)).map_err(|e| e.message)?,
+            ink_open::PreviewFrame::First(opened) => finish_opened(path, *opened, entry_target.as_deref(), t0, prev, Some(prev_watched), Some(cancel)).map_err(|e| e.message)?,
             ink_open::PreviewFrame::Fitted(batch) => {
-                let Some((base, model)) = &preview else { return Ok(()) };
+                let Some((base, meta)) = &preview else { return Ok(()) };
                 if base.patches + 1 >= MOST_PATCHES || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -315,19 +358,19 @@ pub(crate) fn load_progressive(
                 });
                 let delta = Mutex::new(Some(DeltaState::Pending { base: base.revision, patch, held: d.motion.clone() }));
                 let shown = Shown { revision: 0, delta, patches: base.patches + 1, drawn };
-                LoadedGeometry { boxes, shown, ..model.again() }
+                meta.with_shown(boxes, shown)
             }
         };
-        let model = loaded.again();
+        let meta = PreviewMeta::from_loaded(&loaded);
         let shown = publish(loaded)?;
-        preview = Some((shown, model));
+        preview = Some((shown, meta));
         Ok(())
     })?;
     let (base, watched) = match &preview {
-        Some((shown, model)) => (Some(shown.as_ref()), model.watched.as_slice()),
+        Some((shown, meta)) => (Some(shown), meta.watched.as_slice()),
         None => (prev, prev_watched),
     };
-    finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched))
+    finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched), Some(cancel))
 }
 
 /// Builds the watched file table, reusing verified `Content::Key` stamps from `prev_watched` when
@@ -363,13 +406,25 @@ fn build_watched(
     let mut reused_paths: HashSet<PathBuf> = HashSet::with_capacity(files.len());
     let mut unmatched_files: Vec<(PathBuf, Option<std::fs::Metadata>)> = Vec::new();
     let mut unmatched_keys: Vec<(PathBuf, Option<u128>)> = Vec::new();
+    let mut key_map: Option<HashMap<&Path, Option<u128>>> = None;
     let mut own_covered = false;
 
     for (idx, (f, meta)) in files.into_iter().enumerate() {
         if !seen_paths.insert(f.clone()) {
             continue;
         }
-        let key = file_keys.get(idx).filter(|(kf, _)| kf == &f).or_else(|| file_keys.iter().find(|(kf, _)| kf == &f)).and_then(|(_, k)| *k);
+        let key = if let Some((_, k)) = file_keys.get(idx).filter(|(kf, _)| kf == &f) {
+            *k
+        } else {
+            let map = key_map.get_or_insert_with(|| {
+                let mut m = HashMap::with_capacity(file_keys.len());
+                for (kf, k) in file_keys {
+                    m.entry(kf.as_path()).or_insert(*k);
+                }
+                m
+            });
+            map.get(f.as_path()).copied().flatten()
+        };
         if let Some(k) = key
             && f.file_name().is_none_or(|n| n != "families.json")
             && let Some(&(prev_stamp, prev_key, prev_target)) = prev_map.get(f.as_path())
@@ -408,9 +463,13 @@ fn finish_opened(
     mut opened: Opened,
     entry_target: Option<&Path>,
     t0: SystemTime,
-    prev: Option<&Shown>,
+    prev: Option<&Arc<Shown>>,
     prev_watched: Option<&[watch::Entry]>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<LoadedGeometry, OpenFailure> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(OpenFailure { message: "cancelled".into(), files: Vec::new() });
+    }
     let timing = std::env::var_os("INK_ENGINE_TIMING").is_some();
     let t_finish = Instant::now();
     let studies: Vec<StudyDto> = opened.document_studies.iter().map(|s| StudyDto { name: s.name.clone(), kind: s.kind }).collect();
@@ -444,10 +503,13 @@ fn finish_opened(
     let shape_reads_time = opened.shapes.parts.iter().any(|p| !p.formula.frontier.is_empty() || p.own.iter().any(|f| !f.frontier.is_empty()));
     let keys = opened.keys.clone();
     let t_prev = Instant::now();
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(OpenFailure { message: "cancelled".into(), files: Vec::new() });
+    }
     let prev = prev.filter(|p| p.patches + 1 < MOST_PATCHES && p.drawn.keys.changed(&keys).is_some());
     let mut scene_stolen = false;
     let prev_scene = prev.and_then(|p| {
-        let (scene, stolen) = p.take_or_clone_scene()?;
+        let (scene, stolen) = Shown::take_or_clone_scene(p)?;
         scene_stolen = stolen;
         Some((scene, &p.drawn.keys))
     });
@@ -500,7 +562,7 @@ fn finish_opened(
         .collect();
 
     let raw_bounds: Vec<([f32; 3], [f32; 3])> = placed.iter().map(|p| (p.lo, p.hi)).collect();
-    let mut asm = assembly::from_parts(path, &placed, time_span);
+    let mut asm = assembly::from_placed_parts(path, placed, time_span);
     asm.bounds = (scene.hi[0] >= scene.lo[0]).then_some((scene.lo, scene.hi));
     asm.what = what;
     asm.sources = Some(sources);

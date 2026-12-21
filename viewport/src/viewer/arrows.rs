@@ -191,10 +191,6 @@ impl Arrows {
         }
     }
 
-    pub fn list(&self) -> &[Arrow] {
-        &self.list
-    }
-
     pub fn set(&mut self, arrows: &[Arrow]) -> bool {
         let list = sanitize(arrows);
         if list == self.list {

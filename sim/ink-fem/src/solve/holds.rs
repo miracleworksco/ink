@@ -7,7 +7,7 @@ use crate::eval::{Ctx, eval_interval};
 use crate::hold;
 use crate::occupancy::{Classified, surface_normals, unit_normal, unit_plane};
 use crate::octree::Grid;
-use crate::report::{NamedMessage, Subject, SurfaceMeasure, Warning};
+use crate::report::{Gather, NamedMessage, Subject, SurfaceMeasure, Warning};
 use crate::surface::{
     CUT_DEPTH, Facet, ON_SURFACE, RIM, SHARE_READ, facet_cut_tape, facet_in_cells, facet_samples, lattice_surface, polyhedral_surface, region_facets, six_points, split_cells,
     surface_measure,
@@ -17,7 +17,6 @@ use crate::{Boundary, RegionSel};
 use ink_core::interval::I;
 use ink_core::{V3, v3};
 use rayon::prelude::*;
-use std::collections::HashMap;
 
 use super::SolveError;
 use super::settle::{Cells, surface_cell, surface_cell_or_centre};
@@ -107,6 +106,8 @@ pub(super) struct Surfaces {
     pub(super) pressure: Option<(Vec<Facet>, Vec<V3>)>,
     pub(super) facets: Option<Vec<Facet>>,
     pub(super) samples: Option<Vec<V3>>,
+    /// Samples projected only on facets in blocks that some fix region may touch (with the mask).
+    pub(super) fix_samples: Option<(Vec<V3>, Vec<bool>)>,
     pub(super) measures: Vec<SurfaceMeasure>,
 }
 
@@ -117,7 +118,11 @@ impl Surfaces {
             let points = facet_samples(&facets);
             (facets, points)
         });
-        Surfaces { split: split_cells(&cells.classified, dims), pressure, facets: None, samples: None, measures: Vec::new() }
+        Surfaces { split: split_cells(&cells.classified, dims), pressure, facets: None, samples: None, fix_samples: None, measures: Vec::new() }
+    }
+
+    pub(super) fn facets(&mut self, st: &Study) -> &[Facet] {
+        self.facets.get_or_insert_with(|| st.whole_surface(&self.split))
     }
 
     pub(super) fn sampled(&mut self, st: &Study, exact_pressure: bool) -> (&[Facet], &[V3]) {
@@ -129,30 +134,42 @@ impl Surfaces {
         (facets, samples)
     }
 
-    /// For a setup asked alone, whose surface is read only by its fixes' regions (footprints, a thin
-    /// layer's hold): the part's facets where a fix's region may reach, sampled, the rest left out.
+    /// Samples for fix-only queries (`fix_footprints`, `supports`): reuses `samples` if already
+    /// built, otherwise projects only facets whose `8h` spatial block some non-mirror fix may touch.
+    pub(super) fn sampled_for_fixes(&mut self, st: &Study) -> (&[Facet], &[V3], Option<&[bool]>) {
+        if self.samples.is_some() {
+            let (f, s) = self.sampled(st, false);
+            return (f, s, None);
+        }
+        let regions: Option<Vec<&Tape>> =
+            st.s.fixes.iter().filter(|fx| !matches!(fx.boundary, Boundary::Mirror { .. })).map(|fx| if let RegionSel::Field(t) = &fx.region { Some(&**t) } else { None }).collect();
+        let Some(regions) = regions else {
+            let (f, s) = self.sampled(st, false);
+            return (f, s, None);
+        };
+        let facets = self.facets.get_or_insert_with(|| st.whole_surface(&self.split));
+        let (samples, active) = self.fix_samples.get_or_insert_with(|| {
+            let mask = fix_block_mask(facets, &regions, st.ctx, st.h);
+            let pts = st.sample_faces_where(facets, &mask);
+            (pts, mask)
+        });
+        (facets, samples, Some(active))
+    }
+
+    /// For a setup asked alone (or a modal solve whose fixes need no whole-part surface): the
+    /// part's facets where a fix's region may reach, sampled, the rest left out.
     /// A sample lies within half a step of its facet and its region's corners within 1.5 (`surface_samples`,
     /// `RegionSel::on_surface`), so a block whose box grown by two steps the region's bounds keep
     /// above 1e-9 h (both reads' tie) holds no facet any of them counts. Each kept facet is read as the
     /// whole surface's is, in its order.
     pub(super) fn only_near_fixes(&mut self, st: &Study) {
         let Study { s, ctx, h, .. } = *st;
-        let regions: Option<Vec<&Tape>> = s.fixes.iter().map(|fx| if let RegionSel::Field(t) = &fx.region { Some(&**t) } else { None }).collect();
+        let regions: Option<Vec<&Tape>> =
+            s.fixes.iter().filter(|fx| !matches!(fx.boundary, Boundary::Mirror { .. })).map(|fx| if let RegionSel::Field(t) = &fx.region { Some(&**t) } else { None }).collect();
         let Some(regions) = regions.filter(|_| self.facets.is_none()) else { return };
-        let facets = st.whole_surface(&self.split);
-        let block = 8.0 * h;
-        let key = |f: &Facet| f.at.map(|v| (v / block).floor() as i64);
-        let mut boxes: HashMap<[i64; 3], [(f64, f64); 3]> = HashMap::new();
-        for f in &facets {
-            let grow = 2.0 * f.step;
-            let b = boxes.entry(key(f)).or_insert([(f64::INFINITY, f64::NEG_INFINITY); 3]);
-            for (a, side) in b.iter_mut().enumerate() {
-                *side = f.corners.iter().fold(*side, |(lo, hi), p| (lo.min(p[a] - grow), hi.max(p[a] + grow)));
-            }
-        }
-        let reached: HashMap<[i64; 3], bool> =
-            boxes.into_par_iter().map(|(k, b)| (k, regions.iter().any(|t| !(eval_interval(t, ctx, b.map(|(lo, hi)| I::new(lo, hi)), None).lo > 1e-9 * h)))).collect();
-        let kept: Vec<Facet> = facets.into_iter().filter(|f| reached[&key(f)]).collect();
+        let facets = st.whole_surface_near(&self.split, &regions);
+        let mask = fix_block_mask(&facets, &regions, ctx, h);
+        let kept: Vec<Facet> = facets.into_iter().zip(mask).filter_map(|(f, keep)| keep.then_some(f)).collect();
         self.samples = Some(st.sample_faces(&kept));
         self.facets = Some(kept);
     }
@@ -174,6 +191,25 @@ impl Surfaces {
     }
 }
 
+fn fix_block_mask(facets: &[Facet], regions: &[&Tape], ctx: &Ctx, h: f64) -> Vec<bool> {
+    if facets.is_empty() || regions.is_empty() {
+        return vec![false; facets.len()];
+    }
+    let block = 8.0 * h;
+    let key = |f: &Facet| f.at.map(|v| (v / block).floor() as i64);
+    let mut boxes: ink_core::hash::FxMap<[i64; 3], [(f64, f64); 3]> = ink_core::hash::FxMap::default();
+    for f in facets {
+        let grow = 2.0 * f.step;
+        let b = boxes.entry(key(f)).or_insert([(f64::INFINITY, f64::NEG_INFINITY); 3]);
+        for (a, side) in b.iter_mut().enumerate() {
+            *side = f.corners.iter().fold(*side, |(lo, hi), p| (lo.min(p[a] - grow), hi.max(p[a] + grow)));
+        }
+    }
+    let reached: ink_core::hash::FxMap<[i64; 3], bool> =
+        boxes.into_par_iter().map(|(k, b)| (k, regions.iter().any(|t| !(eval_interval(t, ctx, b.map(|(lo, hi)| I::new(lo, hi)), None).lo > 1e-9 * h)))).collect();
+    facets.iter().map(|f| reached[&key(f)]).collect()
+}
+
 #[derive(Default)]
 pub(super) struct Holds {
     pub(super) clamps: Vec<Clamp>,
@@ -186,6 +222,9 @@ pub(super) struct Holds {
     /// Per fix, the axes whose free motions are shared across a mirror (bit per axis).
     pub(super) shared_free: Vec<u8>,
     pub(super) tables: std::collections::HashMap<usize, CellHolds>,
+    /// Precomputed surface footprints for fixes that already ran `on_surface` during `hold_fixes`
+    /// (`film_fix` / `surface_fix`), so `fix_footprints` avoids recomputing `on_surface`.
+    pub(super) surface_gathers: Vec<Option<Gather>>,
     pub(super) notes: Vec<Warning>,
 }
 
@@ -348,7 +387,7 @@ fn quadrature(pieces: Option<&[Facet]>, fc: &Facet, reg: f64, q: V3) -> Vec<(V3,
 
 pub(super) fn hold_fixes(st: &Study, cells: &Cells, surf: &mut Surfaces) -> Result<Holds, SolveError> {
     let s = st.s;
-    let mut out = Holds { shared_free: vec![0u8; s.fixes.len()], ..Default::default() };
+    let mut out = Holds { shared_free: vec![0u8; s.fixes.len()], surface_gathers: vec![None; s.fixes.len()], ..Default::default() };
     let classified_at = |idx: [i64; 3]| cells.classified_at(st, idx);
     let finest = cells.classified.iter().map(|c| c.level).max().unwrap_or(0);
     let land = Landing { cells: &cells.classified, at: &classified_at, grid: &st.grid, finest };

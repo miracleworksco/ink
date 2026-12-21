@@ -6,7 +6,7 @@ mod published;
 mod stdlib;
 
 pub use measure::weighed;
-pub(crate) use published::Allocation;
+pub(crate) use published::{Allocation, PublishedMass};
 #[cfg(test)]
 use stdlib::library;
 pub use stdlib::{LIB, fluids, instead, lookup, names, refused, which};

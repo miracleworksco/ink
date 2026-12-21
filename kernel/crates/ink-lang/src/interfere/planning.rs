@@ -230,7 +230,16 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         if (!v.doc.allowances.is_empty() || !v.doc.solves.is_empty()) && !claims::banded_reads(v, &pair_inputs[k]).is_empty() {
             plan.boxed[k] = false;
             if !plan.riding[k] {
-                plan.banded_still.push(k);
+                plan.banded_still.push(BandedPair { k, carried: None });
+            } else if plan.facts[k].whole && !plan.facts[k].inexact.any() {
+                let (i, j) = plan.candidates[k];
+                let parts: Option<Vec<(u32, &str)>> =
+                    plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none()).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
+                if let Some(parts) = parts
+                    && let Some(local) = motion::riding::carried_with_zones(v, &plan.items[i], &plan.items[j], &parts)
+                {
+                    plan.banded_still.push(BandedPair { k, carried: Some(local) });
+                }
             }
             continue;
         }

@@ -234,12 +234,7 @@ impl AppCore {
         }
         let paths: Vec<String> = ids.iter().filter_map(|id| self.state.assembly.part(id)).map(|p| p.path.clone()).collect();
         let framed = self.backend.frame_parts(&paths);
-        if framed {
-            self.camera_moved(None);
-        } else {
-            self.bump_scene();
-        }
-        framed
+        self.after_frame(framed)
     }
 
     pub fn toggle_solo_selected(&mut self) {
@@ -248,7 +243,7 @@ impl AppCore {
         self.toggle_solo(ids);
     }
 
-    pub fn toggle_solo(&mut self, ids: Vec<String>) {
+    fn toggle_solo(&mut self, ids: Vec<String>) {
         let next = (self.solo.as_ref() != Some(&ids)).then_some(ids);
         self.set_solo(next);
     }
@@ -258,7 +253,8 @@ impl AppCore {
         self.select(None);
     }
 
-    pub fn show_part(&mut self, name: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn show_part(&mut self, name: &str) -> bool {
         let Some(found) = self.state.assembly.find(name) else { return false };
         self.show_found(found)
     }
@@ -318,8 +314,7 @@ impl AppCore {
         let had = self.state.selection.is_some() || self.solo.is_some();
         self.set_solo(None);
         if had {
-            let change = self.state.select(None, None);
-            self.apply_choice(change);
+            self.select(None);
         } else if self.state.scope != crate::state::Scope::Project {
             let change = self.state.focus(None);
             self.apply_choice(change);
@@ -375,6 +370,10 @@ impl AppCore {
 
     pub fn frame_part(&mut self, path: &str) -> bool {
         let framed = self.backend.focus_part(path);
+        self.after_frame(framed)
+    }
+
+    fn after_frame(&mut self, framed: bool) -> bool {
         if framed {
             self.camera_moved(None);
         } else {

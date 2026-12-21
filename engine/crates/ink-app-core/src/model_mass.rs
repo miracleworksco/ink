@@ -46,9 +46,7 @@ pub fn ask(a: &Assembly, time: f64) -> Option<MassAsk> {
         "every body" => None,
         w => Some(w.strip_prefix("assembly ")?.to_owned()),
     };
-    let (lo, hi) = a.time_span;
-    let time = (lo.is_finite() && hi.is_finite() && hi > lo).then(|| if time.is_finite() { time.clamp(lo, hi) } else { lo });
-    Some(MassAsk { model: a.file.clone(), target, time })
+    Some(MassAsk { model: a.file.clone(), target, time: a.moment(time) })
 }
 
 /// Start weighing what the view drew at `time`, if anything can be weighed.
@@ -82,7 +80,6 @@ pub fn part_masses(run: &MassRun, a: &Assembly) -> (HashMap<String, PartMass>, H
 mod tests {
     use super::*;
     use crate::assembly::{from_labels, test_robot};
-    use crate::runs::wait;
     use ink_agent::mass::TargetMass;
     use std::path::Path;
 
@@ -140,7 +137,7 @@ printf '{"ok":true,"targets":[{"target":"%s","mass":2.5,"center_of_mass":[0,0,1]
         assert!(sh.wait().unwrap().success());
         let mut m = ModelMass::new(Some(ink));
         assert!(m.start(MassAsk { model: model.clone(), target: Some("--printer".into()), time: Some(1.25) }));
-        let done = wait(&mut m).expect("ran");
+        let done = crate::runs::wait(&mut m).expect("ran");
         let run = done.result.unwrap();
         assert_eq!(run.targets[0].target, dir.canonicalize().unwrap().display().to_string());
         assert_eq!(done.asked.model, model);

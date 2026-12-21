@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ink_agent::acp::AgentEvent;
+use ink_agent::acp::{AgentEvent, AgentProvider};
 use ink_agent::viewer_mcp::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -44,9 +44,6 @@ pub fn initial_state() -> ViewerState {
             subsystem: Some("gripper".into()),
             point: Some([12.5, 0.0, 40.0]),
             normal: Some([0.0, 0.0, 1.0]),
-            material: None,
-            density_kg_m3: None,
-            mass_g: None,
             ..Default::default()
         }),
         products: Vec::new(),
@@ -141,6 +138,10 @@ impl ViewerController for FakeViewer {
         *self.state.lock().unwrap() = Some(s.clone());
         Ok(s)
     }
+}
+
+pub fn mock_agent() -> AgentProvider {
+    AgentProvider::new("mock", "Mock", env!("CARGO_BIN_EXE_ink-agent-mock-acp"), &[])
 }
 
 pub async fn until_turn_end(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {

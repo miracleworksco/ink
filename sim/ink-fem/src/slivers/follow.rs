@@ -3,7 +3,7 @@
 mod certify;
 mod steps;
 
-use super::FxHashMap;
+use super::FxMap;
 use super::walk::{convex_below, convex_sublevel};
 use crate::eval::{Ctx, eval_interval, eval_points};
 use crate::occupancy::{unit_normal, unit_plane};
@@ -11,6 +11,7 @@ use crate::tape::Tape;
 pub(super) use certify::pieces;
 use certify::{pieces_of, segment_certified, sphere, term_of, union_terms};
 use ink_core::{V3, eval, interval, v3};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 const STRIDE: f64 = 0.25;
@@ -38,23 +39,85 @@ pub(super) const THICK: f64 = 0.125;
 const DEPTH: usize = 16;
 
 pub(super) fn thick((tape, within): (&Tape, [interval::I; 3]), whole: &Tape, local: Option<&crate::octree::Local>, ctx: &Ctx, pts: &[V3], t: f64) -> Vec<bool> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let inside = |x: &V3| (0..3).all(|a| within[a].lo <= x[a] && x[a] <= within[a].hi);
+    // Fast exact path for chunks where `tape` is affine on `within` (constant finite gradient):
+    // every point shares the exact same unit normal `n`, and if both the first and last depth boxes
+    // are strictly inside `within` and `tape <= 0`, every intermediate depth is `<= 0` by linearity.
+    if pts.len() >= 4 && within.iter().all(|iv| iv.lo.is_finite() && iv.hi.is_finite()) && pts.iter().all(inside) {
+        let g_box = eval::eval_interval_grad(tape, ctx, within);
+        if g_box.l.is_finite() && g_box.d.iter().all(|d| d.lo == d.hi && d.lo.is_finite()) {
+            let grad = [0.0, g_box.d[0].lo, g_box.d[1].lo, g_box.d[2].lo];
+            if let Some(n) = unit_normal(&grad) {
+                let step1 = -t / DEPTH as f64;
+                let stepn = -t;
+                let (mut lo1, mut hi1) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                let (mut lon, mut hin) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                let mut all_in = true;
+                for &p in pts {
+                    let p1 = v3::add(p, v3::scale(n, step1));
+                    let pn = v3::add(p, v3::scale(n, stepn));
+                    if !inside(&p1) || !inside(&pn) {
+                        all_in = false;
+                        break;
+                    }
+                    for a in 0..3 {
+                        lo1[a] = lo1[a].min(p1[a]);
+                        hi1[a] = hi1[a].max(p1[a]);
+                        lon[a] = lon[a].min(pn[a]);
+                        hin[a] = hin[a].max(pn[a]);
+                    }
+                }
+                if all_in {
+                    let bx1: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(lo1[a], hi1[a]));
+                    let bxn: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(lon[a], hin[a]));
+                    if crate::eval::eval_interval_sign(tape, ctx, bx1).hi <= 0.0 && crate::eval::eval_interval_sign(tape, ctx, bxn).hi <= 0.0 {
+                        let mut f0 = Vec::with_capacity(pts.len());
+                        eval_points(tape, ctx, pts, &mut f0);
+                        return f0.into_iter().map(|v| v <= 0.0).collect();
+                    }
+                }
+            }
+        }
+    }
+    let convex_in = pts.len() >= 4 && within.iter().all(|iv| iv.lo.is_finite() && iv.hi.is_finite()) && convex_sublevel(tape, ctx, within);
     let g = eval::eval_grads(tape, ctx, pts);
     let (mut at, mut of): (Vec<V3>, Vec<usize>) = (Vec::new(), Vec::new());
     let run = |e: V3, d: f64, n: usize| (1..=n).map(move |k| v3::scale(e, d * k as f64 / n as f64));
     for (i, (&p, g)) in pts.iter().zip(&g).enumerate() {
         match unit_normal(g) {
+            Some(n) if convex_in => {
+                let p1 = v3::add(p, v3::scale(n, -t / DEPTH as f64));
+                let pn = v3::add(p, v3::scale(n, -t));
+                if inside(&p1) && inside(&pn) {
+                    at.push(p1);
+                    at.push(pn);
+                } else {
+                    at.extend(run(n, -t, DEPTH).map(|d| v3::add(p, d)));
+                }
+            }
             Some(n) => at.extend(run(n, -t, DEPTH).map(|d| v3::add(p, d))),
             None => at.extend((0..6).flat_map(|q| run(std::array::from_fn(|a| f64::from(u8::from(q / 2 == a))), [0.5 * t, -0.5 * t][q % 2], DEPTH / 2)).map(|d| v3::add(p, d))),
         }
         of.resize(at.len(), i);
     }
     let mut thick: Vec<bool> = g.iter().map(|g| g[0] <= 0.0).collect();
-    let inside = |x: &V3| (0..3).all(|a| within[a].lo <= x[a] && x[a] <= within[a].hi);
     let (in_xs, in_is): (Vec<V3>, Vec<usize>) = at.iter().zip(&of).filter(|x| inside(x.0)).map(|(x, i)| (*x, *i)).unzip();
     let mut f = Vec::new();
     if !in_xs.is_empty() {
-        eval_points(tape, ctx, &in_xs, &mut f);
-        in_is.iter().zip(&f).filter(|(_, f)| **f > 0.0).for_each(|(&i, _)| thick[i] = false);
+        let skip_in = in_xs.len() >= 4 && {
+            let bx: [interval::I; 3] = std::array::from_fn(|a| {
+                let (lo, hi) = in_xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[a]), hi.max(p[a])));
+                interval::I::new(lo, hi)
+            });
+            crate::eval::eval_interval_sign(tape, ctx, bx).hi <= 0.0
+        };
+        if !skip_in {
+            eval_points(tape, ctx, &in_xs, &mut f);
+            in_is.iter().zip(&f).filter(|(_, f)| **f > 0.0).for_each(|(&i, _)| thick[i] = false);
+        }
     }
     let (out_xs, out_is): (Vec<V3>, Vec<usize>) = at.iter().zip(&of).filter(|x| !inside(x.0)).map(|(x, i)| (*x, *i)).unzip();
     if !out_xs.is_empty() {
@@ -86,8 +149,9 @@ pub(crate) struct Follow<'a> {
     ctx: &'a Ctx,
     s: f64,
     out: Followed,
-    reached: FxHashMap<[i64; 3], Vec<u32>>,
-    over: FxHashMap<[i64; 3], ([interval::I; 3], Arc<Tape>)>,
+    reached: FxMap<[i64; 3], Vec<u32>>,
+    over: FxMap<[i64; 3], ([interval::I; 3], Arc<Tape>)>,
+    last_over: Option<([i64; 3], [interval::I; 3], Arc<Tape>)>,
     left: usize,
     /// Each point's other points a step joins it to.
     next: Vec<Vec<u32>>,
@@ -95,7 +159,7 @@ pub(crate) struct Follow<'a> {
     probed: bool,
     /// How many parts of boxes' faces the walk has bounded the field on.
     #[cfg(test)]
-    parts: std::cell::Cell<usize>,
+    parts: std::sync::atomic::AtomicUsize,
 }
 
 /// How finely a box's faces are parted to bound the field on them: into this many a side.
@@ -127,8 +191,9 @@ impl<'a> Follow<'a> {
             ctx,
             s,
             out,
-            reached: FxHashMap::default(),
-            over: FxHashMap::default(),
+            reached: FxMap::default(),
+            over: FxMap::default(),
+            last_over: None,
             left: MOST,
             next: Vec::new(),
             probed: false,
@@ -174,7 +239,7 @@ impl<'a> Follow<'a> {
 
     #[cfg(test)]
     pub(super) fn parts(&self) -> usize {
-        self.parts.get()
+        self.parts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn followed(self) -> Followed {
@@ -350,7 +415,7 @@ impl<'a> Follow<'a> {
             .collect();
         while let Some((b, n, face)) = parts.pop() {
             #[cfg(test)]
-            self.parts.set(self.parts.get() + 1);
+            self.parts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if eval::eval_interval_sign(tape, self.ctx, b).lo >= 0.0 {
                 continue;
             }
@@ -416,22 +481,32 @@ impl<'a> Follow<'a> {
     }
 
     fn over(&mut self, p: V3) -> Arc<Tape> {
+        self.over_with_box(p).1
+    }
+
+    pub(super) fn over_with_box(&mut self, p: V3) -> ([interval::I; 3], Arc<Tape>) {
         use interval::{I, add_o, mul_o, sub_o};
         let (side, more) = (BLOCK * self.s, 4.0 * STRIDE * self.s);
         if !(side > 0.0 && side.is_finite() && more.is_finite() && p.iter().all(|v| v.is_finite())) {
-            return self.shape.clone();
+            return (EVERYWHERE, self.shape.clone());
         }
         let need: [I; 3] = std::array::from_fn(|a| I::new(sub_o(I::point(p[a]), I::point(more)).lo, add_o(I::point(p[a]), I::point(more)).hi));
         if !need.iter().all(|iv| iv.is_finite()) {
-            return self.shape.clone();
+            return (EVERYWHERE, self.shape.clone());
         }
         let mut k = [0i64; 3];
         for a in 0..3 {
             let q = (p[a] / side).floor();
             if !(-4.0e18..=4.0e18).contains(&q) {
-                return self.shape.clone();
+                return (EVERYWHERE, self.shape.clone());
             }
             k[a] = q as i64;
+        }
+        if let Some((lk, lb, ref lt)) = self.last_over
+            && lk == k
+            && (0..3).all(|a| lb[a].lo <= need[a].lo && need[a].hi <= lb[a].hi)
+        {
+            return (lb, lt.clone());
         }
         let (shape, local, ctx) = (self.shape, self.local, self.ctx);
         let (b, tape) = self.over.entry(k).or_insert_with(|| {
@@ -451,15 +526,147 @@ impl<'a> Follow<'a> {
             eval_interval(&base, ctx, b, Some(&mut ch));
             (b, base.narrowed(&ch))
         });
-        if (0..3).all(|a| b[a].lo <= need[a].lo && need[a].hi <= b[a].hi) { tape.clone() } else { self.shape.clone() }
+        let (b, tape) = (*b, tape.clone());
+        self.last_over = Some((k, b, tape.clone()));
+        if (0..3).all(|a| b[a].lo <= need[a].lo && need[a].hi <= b[a].hi) { (b, tape) } else { (EVERYWHERE, self.shape.clone()) }
+    }
+
+    /// `from` each of `starts` in turn; past a few hundred, those it would turn back at once (air,
+    /// or held thick) are first set aside together, in parallel, a tape narrowed to each run of them.
+    pub(crate) fn each_from(&mut self, starts: &[V3], seen: &(dyn Fn(V3) -> bool + Sync)) {
+        if starts.len() < 256 {
+            starts.iter().for_each(|&x| self.from(x, seen));
+        } else {
+            Self::keep_probe_starts(self.shape, self.local, self.ctx, self.s, starts, seen).into_iter().for_each(|x| self.walk(x, seen, false, true));
+        }
+    }
+
+    /// The starts `from` does not turn back at once: in material (`f <= 0`) and not held thick
+    /// (`seen && thick`), in order.
+    pub(super) fn keep_probe_starts(shape: &Arc<Tape>, local: Option<&crate::octree::Local<'_>>, ctx: &Ctx, s: f64, pts: &[V3], seen: &(dyn Fn(V3) -> bool + Sync)) -> Vec<V3> {
+        let thick_d = THICK * s;
+        let check_chunk = |chunk: &[V3]| -> Vec<V3> {
+            use interval::{I, add_o, sub_o};
+            let mut valid = true;
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &p in chunk {
+                if !p.iter().all(|v| v.is_finite()) {
+                    valid = false;
+                    break;
+                }
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+            let (bx, tape): ([I; 3], Arc<Tape>) = if valid && thick_d.is_finite() {
+                let b: [I; 3] = std::array::from_fn(|a| I::new(sub_o(I::point(lo[a]), I::point(thick_d)).lo, add_o(I::point(hi[a]), I::point(thick_d)).hi));
+                if b.iter().all(|iv| iv.is_finite()) {
+                    let base = local.map_or_else(|| shape.clone(), |l| l.tape_over(&b));
+                    if base.len() > 32 {
+                        let mut ch = vec![ink_core::tape::BOTH; base.len()];
+                        eval_interval(&base, ctx, b, Some(&mut ch));
+                        (b, base.narrowed(&ch))
+                    } else {
+                        (b, base)
+                    }
+                } else {
+                    (EVERYWHERE, shape.clone())
+                }
+            } else {
+                (EVERYWHERE, shape.clone())
+            };
+            let mut vals = Vec::with_capacity(chunk.len());
+            eval_points(&tape, ctx, chunk, &mut vals);
+            let mut check_thick_idx = Vec::new();
+            let mut check_thick_pts = Vec::new();
+            let mut keep = vec![false; chunk.len()];
+            for (i, (&p, &v)) in chunk.iter().zip(&vals).enumerate() {
+                if v <= 0.0 {
+                    if seen(p) {
+                        check_thick_idx.push(i);
+                        check_thick_pts.push(p);
+                    } else {
+                        keep[i] = true;
+                    }
+                }
+            }
+            if !check_thick_pts.is_empty() {
+                let th = thick((&tape, bx), shape, local, ctx, &check_thick_pts, thick_d);
+                for (&i, &is_thick) in check_thick_idx.iter().zip(&th) {
+                    if !is_thick {
+                        keep[i] = true;
+                    }
+                }
+            }
+            chunk.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect()
+        };
+        pts.par_chunks(128).flat_map_iter(check_chunk).collect()
+    }
+
+    /// Whether `near(p, r)` holds an unheld point joined to `p` (`p` in material), without its
+    /// allocation and sort: the same distance test, so the walk turns back exactly where it would.
+    /// Probes `p`'s own hash cell first.
+    pub(super) fn has_met_unheld(&self, tape: &Tape, p: V3, r: f64) -> bool {
+        if !(p.iter().all(|v| v.is_finite()) && r > 0.0 && r.is_finite()) {
+            return false;
+        }
+        let k = p.map(|v| (v / (STRIDE * self.s)).floor() as i64);
+        let check_bucket = |key: [i64; 3]| -> bool {
+            let Some(bucket) = self.reached.get(&key) else {
+                return false;
+            };
+            bucket.iter().any(|&q| {
+                let at = self.out.at[q as usize];
+                // A point at `p` itself is joined to it: `p` is in material.
+                !self.out.held[q as usize] && v3::norm(v3::sub(at, p)) < r && (at == p || self.joined(tape, p, at, r))
+            })
+        };
+        if check_bucket(k) {
+            return true;
+        }
+        for dz in -1..=1i64 {
+            let Some(kz) = k[2].checked_add(dz) else { continue };
+            for dy in -1..=1i64 {
+                let Some(ky) = k[1].checked_add(dy) else { continue };
+                for dx in -1..=1i64 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let Some(kx) = k[0].checked_add(dx) else { continue };
+                    if check_bucket([kx, ky, kz]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn joined(&self, tape: &Tape, p: V3, q: V3, step: f64) -> bool {
-        let n = ((v3::norm(v3::sub(q, p)) / step * (BETWEEN + 1) as f64).ceil() as usize).max(BETWEEN + 1);
-        let at: Vec<V3> = (1..n).map(|k| v3::add(p, v3::scale(v3::sub(q, p), k as f64 / n as f64))).collect();
-        let mut f = Vec::new();
-        eval_points(tape, self.ctx, &at, &mut f);
-        f.iter().all(|&v| v <= 0.0)
+        let d = v3::sub(q, p);
+        let n = ((v3::norm(d) / step * (BETWEEN + 1) as f64).ceil() as usize).max(BETWEEN + 1);
+        let inv_n = 1.0 / n as f64;
+        thread_local! {
+            static JOIN_F: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let mut f = JOIN_F.try_with(std::cell::Cell::take).unwrap_or_default();
+        let ok = if n - 1 <= 16 {
+            let mut at = [[0.0; 3]; 16];
+            for k in 1..n {
+                let t = k as f64 * inv_n;
+                at[k - 1] = [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t];
+            }
+            eval_points(tape, self.ctx, &at[..n - 1], &mut f);
+            f.iter().all(|&v| v <= 0.0)
+        } else {
+            let at: Vec<V3> = (1..n).map(|k| v3::add(p, v3::scale(d, k as f64 * inv_n))).collect();
+            eval_points(tape, self.ctx, &at, &mut f);
+            f.iter().all(|&v| v <= 0.0)
+        };
+        let _ = JOIN_F.try_with(|c| c.set(f));
+        ok
     }
 
     fn middle(&self, tape: &Tape, q: V3, most: f64) -> V3 {
@@ -571,5 +778,44 @@ impl<'a> Follow<'a> {
         let u = v3::unit(v3::cross(n, std::array::from_fn(|a| f64::from(a == least))));
         let w = v3::cross(n, u);
         (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4).map(|a| v3::add(v3::scale(u, a.cos()), v3::scale(w, a.sin()))).chain([v3::scale(n, -1.0)]).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ink_core::graph;
+
+    #[test]
+    fn thick_affine_and_convex_fast_paths_match_point_sampling() {
+        let ctx = Ctx::new(0.0, Vec::new());
+        let within = [interval::I::new(-5.0, 5.0); 3];
+
+        // Affine half-space: x - 1.0 <= 0.
+        let mut g = graph::Graph::new();
+        let x = g.var(graph::Var::X);
+        let one = g.constant(1.0);
+        let plane_expr = g.sub(x, one);
+        let plane = Tape::new(&g, plane_expr);
+        let pts = [[0.9, 0.0, 0.0], [0.5, 0.2, -0.3], [1.0, 0.0, 0.0], [1.05, 0.1, 0.0], [0.0, 0.0, 0.0]];
+        let got = thick((&plane, within), &plane, None, &ctx, &pts, 0.5);
+        assert_eq!(got, vec![true, true, true, false, true]);
+
+        // Convex sphere: x^2 + y^2 + z^2 - 4.0 <= 0 (radius 2).
+        let mut g2 = graph::Graph::new();
+        let (x, y, z) = (g2.var(graph::Var::X), g2.var(graph::Var::Y), g2.var(graph::Var::Z));
+        let x2 = g2.un(graph::UnOp::Square, x);
+        let y2 = g2.un(graph::UnOp::Square, y);
+        let z2 = g2.un(graph::UnOp::Square, z);
+        let xy2 = g2.add(x2, y2);
+        let r2 = g2.add(xy2, z2);
+        let four = g2.constant(4.0);
+        let sphere_expr = g2.sub(r2, four);
+        let sphere = Tape::new(&g2, sphere_expr);
+        // Point near surface at r = 1.99 with thickness 0.5 stays inside (r = 1.49 >= 0),
+        // while r = 2.05 is outside; thickness 4.5 shoots past the opposite side (r = -2.51 > 2).
+        let spts = [[1.99, 0.0, 0.0], [0.0, 1.99, 0.0], [0.0, 0.0, 1.99], [2.05, 0.0, 0.0]];
+        assert_eq!(thick((&sphere, within), &sphere, None, &ctx, &spts, 0.5), vec![true, true, true, false]);
+        assert_eq!(thick((&sphere, within), &sphere, None, &ctx, &spts, 4.5), vec![false, false, false, false]);
     }
 }

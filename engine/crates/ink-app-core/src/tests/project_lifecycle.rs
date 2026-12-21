@@ -187,7 +187,7 @@ fn switching_the_project_starts_a_new_session_there_and_keeps_the_model() {
         log.borrow_mut().push(dir.to_path_buf());
         Box::new(MockAgent::new(Duration::from_millis(20)))
     });
-    checking(&mut c);
+    checking(&mut c, &seen);
     c.open_path(&away.join("x.ink"));
     tick_until(&mut c, |c| model_checks(c) > 0);
     assert_eq!(c.outside_project_dir(), Some(away.clone()));
@@ -245,7 +245,7 @@ fn switching_the_project_starts_a_new_session_there_and_keeps_the_model() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn switching_the_project_reaps_the_old_agents_process() {
     use ink_agent::acp::AgentProvider;
@@ -260,14 +260,6 @@ fn switching_the_project_reaps_the_old_agents_process() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    let gone = |pid: u32| {
-        let proc = Path::new("/proc").join(pid.to_string());
-        let t = std::time::Instant::now();
-        while proc.exists() && t.elapsed() < Duration::from_millis(500) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        !proc.exists()
-    };
     let seen = Rc::new(RefCell::new(Seen::default()));
     let mut c = AppCore::new(Box::new(Fake(seen)), home.clone(), Vec::new(), |viewer, dir| {
         let script = format!("echo $$ > '{}'; exec sleep 30", dir.join("agent.pid").display());
@@ -277,11 +269,11 @@ fn switching_the_project_reaps_the_old_agents_process() {
     let first = pid(&home);
     c.send("hello while it starts");
     assert!(c.switch_project(&away));
-    assert!(gone(first), "the old agent's process {first} was killed and reaped");
+    assert!(super::reaped(first), "the old agent's process {first} was killed and reaped");
     let second = pid(&away);
-    assert!(Path::new("/proc").join(second.to_string()).exists());
+    assert!(super::process_state(second).is_some());
     drop(c);
-    assert!(gone(second), "closing reaps the new agent's process {second}");
+    assert!(super::reaped(second), "closing reaps the new agent's process {second}");
     let _ = std::fs::remove_dir_all(away);
     let _ = std::fs::remove_dir_all(home);
 }
@@ -289,7 +281,7 @@ fn switching_the_project_reaps_the_old_agents_process() {
 #[test]
 fn opening_another_file_lets_go_of_the_last_at_once() {
     let (mut c, seen) = core("switch");
-    checking(&mut c);
+    checking(&mut c, &seen);
     open(&mut c, "a.ink").unwrap();
     tick_until(&mut c, |c| model_checks(c) > 0);
     c.select(Some("root/arm/beam"));

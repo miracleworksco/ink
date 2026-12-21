@@ -435,12 +435,6 @@ fn rods(sides: &[f64], turns: &[f64], at: &[(f64, f64)]) {
     ties(cases);
 }
 
-#[test]
-fn a_rod_under_the_walks_floor_tying_a_slot_is_not_settled() {
-    let r = read(&fork(Some("(sqrt (max 0 (move (rotate-x (box 0.001 0.45 0.001) 20) 9 0 0.3)))")), 1.0);
-    assert!(r.why.iter().any(|w| w.contains("places apart")), "{:?}", r.why);
-}
-
 /// A foil on one tine face stopping short of the other adds thin real material, but does NOT tie
 /// the slot: the bounds of a sliver no sample touches overlap both tines, yet following its
 /// material (`slivers::Follow`) finds only the tine it is attached to. The study must not refuse

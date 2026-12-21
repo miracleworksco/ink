@@ -232,9 +232,245 @@ pub fn value_span(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOpt
     }
 }
 
+fn tape_has_cases(tape: &Tape) -> bool {
+    use ink_core::graph::UnOp;
+    use ink_core::tape::Op;
+    let mut stack: Vec<&Tape> = vec![tape];
+    while let Some(t) = stack.pop() {
+        if t.ssa.iter().any(|i| matches!(i.op, Op::Select | Op::Un(UnOp::Floor))) {
+            return true;
+        }
+        stack.extend(t.forms.iter().map(|f| f.as_ref()));
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum Axis1D {
+    T,
+    Param { k: u32, band: (f64, f64) },
+}
+
+/// Fast lock-free parallel 1D subdivision when only one scalar axis (`t` or one non-derived
+/// ranged param with no derivations) is spanned. Uses the exact same `span_mid` binary splits,
+/// `eval_interval_scope` / `eval_interval_cases`, and midpoint witness check as `Search<ValueOver>`,
+/// avoiding per-cell `Ctx` clones, tape scans, redundant smears, and `Mutex` contention.
+fn value_span_1d(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, splits: u32, has_cases: bool, axis: Axis1D) -> Option<ValueSpan> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (t0, t1) = match axis {
+        Axis1D::T => ctx.t_span.filter(|s| s.0 < s.1)?,
+        Axis1D::Param { k, .. } => ctx.p_spans.get(k).filter(|s| s.0 < s.1)?,
+    };
+    let origin = at.map(I::point);
+
+    let can_split = |lo: f64, hi: f64| -> Option<f64> {
+        let mid = span_mid((lo, hi));
+        let ok = match axis {
+            Axis1D::T => lo < mid && mid < hi,
+            Axis1D::Param { band, .. } => scope::can_halve((lo, hi), band, splits),
+        };
+        ok.then_some(mid)
+    };
+
+    // Quick root check: most simple requirements settle in 1 evaluation.
+    let iv0 = eval_interval_scope(tape, ctx, origin, None);
+    let b0 = if c.holds_on(iv0) || (!has_cases && iv0.is_finite()) { iv0 } else { eval_interval_cases(tape, ctx, origin) };
+    if c.holds_on(b0) {
+        return Some(ValueSpan::proven((b0.lo, b0.hi), 1, splits));
+    }
+    let mid0 = span_mid((t0, t1));
+    let mut c_mid = ctx.param_mids();
+    match axis {
+        Axis1D::T => {
+            c_mid.t = mid0;
+            c_mid.t_span = None;
+        }
+        Axis1D::Param { k, .. } => c_mid.set_param_span_in_place(k, (mid0, mid0)),
+    }
+    let there0 = eval_interval(tape, &c_mid, origin, None);
+    if c.fails_on(there0) {
+        let v = eval_point(tape, &c_mid, at).max(there0.lo).min(there0.hi);
+        return Some(ValueSpan {
+            status: Status::Disproven,
+            range: (iv0.lo, iv0.hi),
+            witness: Some((At::of(&c_mid), v)),
+            witness_bounds: Some(there0),
+            pieces: 1,
+            ended: None,
+            hunt: None,
+            halvings: splits,
+            on_limit: None,
+        });
+    }
+    can_split(t0, t1)?;
+
+    // Partition [t0, t1] via exact `span_mid` binary splits into enough chunks to saturate all cores.
+    let on_runner = crate::runners::here();
+    let workers = if on_runner { crate::runners::count() } else { rayon::current_num_threads() };
+    let target_chunks = (workers * 8).clamp(8, 256).next_power_of_two();
+    let mut chunks = vec![(t0, t1)];
+    while chunks.len() < target_chunks {
+        let mut next = Vec::with_capacity(chunks.len() * 2);
+        let mut split_any = false;
+        for (lo, hi) in chunks {
+            if let Some(m) = can_split(lo, hi) {
+                next.push((lo, m));
+                next.push((m, hi));
+                split_any = true;
+            } else {
+                next.push((lo, hi));
+            }
+        }
+        chunks = next;
+        if !split_any {
+            break;
+        }
+    }
+
+    enum ChunkOutcome {
+        Proven(I, usize),
+        Found((At, f64, I), usize),
+        Fallback,
+        Stopped,
+        /// Cut short by an earlier chunk's outcome, which is the one reported.
+        Skipped,
+    }
+
+    // The answer is the first chunk's, in order, that does not prove: a chunk never stops for a
+    // later one, so which witness (or fallback) is reported never depends on the threads' timing.
+    let cut = AtomicUsize::new(usize::MAX);
+    let decided = |i: usize| {
+        cut.fetch_min(i, Ordering::Relaxed);
+    };
+    let run_chunk = |i: usize, clo: f64, chi: f64| -> ChunkOutcome {
+        let mut local_ctx = ctx.clone();
+        let mut stack: Vec<(f64, f64)> = Vec::with_capacity(64);
+        stack.push((clo, chi));
+        let mut hull: Option<I> = None;
+        let mut pieces = 0usize;
+        while let Some((lo, hi)) = stack.pop() {
+            if (pieces & 63) == 0 {
+                if cut.load(Ordering::Relaxed) < i {
+                    return ChunkOutcome::Skipped;
+                }
+                if crate::stop::reached() {
+                    decided(i);
+                    return ChunkOutcome::Stopped;
+                }
+            }
+            pieces += 1;
+            let mid = span_mid((lo, hi));
+            match axis {
+                Axis1D::T => {
+                    local_ctx.t = mid;
+                    local_ctx.t_span = Some((lo, hi));
+                }
+                Axis1D::Param { k, .. } => local_ctx.set_param_span_in_place(k, (lo, hi)),
+            }
+            let iv = eval_interval_scope(tape, &local_ctx, origin, None);
+            let bound = if c.holds_on(iv) || (!has_cases && iv.is_finite()) { iv } else { eval_interval_cases(tape, &local_ctx, origin) };
+            if c.holds_on(bound) {
+                hull = Some(hull.map_or(bound, |prev| ink_core::interval::hull(prev, bound)));
+                continue;
+            }
+            match axis {
+                Axis1D::T => local_ctx.t_span = None,
+                Axis1D::Param { k, .. } => local_ctx.set_param_span_in_place(k, (mid, mid)),
+            }
+            let there = eval_interval(tape, &local_ctx, origin, None);
+            if c.fails_on(there) {
+                // The piece's centre, as `scope::middle` gives it: every other ranged param at its mid.
+                let witness_ctx = if local_ctx.p_spans.is_empty() { local_ctx } else { local_ctx.param_mids() };
+                let v = eval_point(tape, &witness_ctx, at).max(there.lo).min(there.hi);
+                decided(i);
+                return ChunkOutcome::Found((At::of(&witness_ctx), v, there), pieces);
+            }
+            if !iv.is_finite() || can_split(lo, hi).is_none() {
+                decided(i);
+                return ChunkOutcome::Fallback;
+            }
+            stack.push((mid, hi));
+            stack.push((lo, mid));
+        }
+        ChunkOutcome::Proven(hull.expect("chunk settled at least one piece"), pieces)
+    };
+    let results: Vec<ChunkOutcome> = if on_runner {
+        let indexed: Vec<(usize, (f64, f64))> = chunks.into_iter().enumerate().collect();
+        crate::runners::each(&indexed, |&(i, (clo, chi))| run_chunk(i, clo, chi))
+    } else {
+        chunks.par_iter().enumerate().map(|(i, &(clo, chi))| run_chunk(i, clo, chi)).collect()
+    };
+
+    let mut pieces = 1usize; // root piece
+    let mut hull: Option<I> = None;
+    let mut first = None;
+    for r in results {
+        match r {
+            ChunkOutcome::Proven(h, n) => {
+                pieces += n;
+                hull = Some(hull.map_or(h, |prev| ink_core::interval::hull(prev, h)));
+            }
+            ChunkOutcome::Skipped => unreachable!("a chunk is skipped only after an earlier one decided"),
+            other => {
+                first = Some(other);
+                break;
+            }
+        }
+    }
+    let unknown = |pieces| ValueSpan {
+        status: Status::Unknown,
+        range: (iv0.lo, iv0.hi),
+        witness: None,
+        witness_bounds: None,
+        pieces,
+        ended: Some(crate::query::Ended::Stopped),
+        hunt: None,
+        halvings: splits,
+        on_limit: None,
+    };
+    match first {
+        Some(ChunkOutcome::Found((w_at, w_v, w_b), n)) => Some(ValueSpan {
+            status: Status::Disproven,
+            range: (iv0.lo, iv0.hi),
+            witness: Some((w_at, w_v)),
+            witness_bounds: Some(w_b),
+            pieces: pieces + n,
+            ended: None,
+            hunt: None,
+            halvings: splits,
+            on_limit: None,
+        }),
+        Some(ChunkOutcome::Stopped) => Some(unknown(pieces)),
+        Some(_) => None,
+        None if crate::stop::reached() => Some(unknown(pieces)),
+        None => {
+            let iv = hull.expect("a proof settled at least one piece");
+            Some(ValueSpan::proven((iv.lo, iv.hi), pieces, splits))
+        }
+    }
+}
+
 fn value_span_now(tape: &Tape, ctx: &Ctx, at: V3, c: Comparison, opts: &ProofOptions) -> ValueSpan {
     assert!(!ctx.p_spans.is_empty() || ctx.t_span.is_some(), "a scope beyond space");
-    let q = ValueOver { tape, at, c, splits: 4 * opts.depth, proven: Mutex::new(None) };
+    let splits = 4 * opts.depth;
+    let spans_t = scope::spans_t(tape, ctx);
+    let read_params = scope::read_params(tape, ctx);
+    let has_cases = tape_has_cases(tape);
+    let fast_axis = if spans_t && read_params.is_empty() {
+        Some(Axis1D::T)
+    } else if !spans_t && read_params.len() == 1 && !ctx.p_spans.has_derivations() {
+        ctx.p_spans.iter().find(|s| s.k == read_params[0] && !s.derived).map(|s| Axis1D::Param { k: s.k, band: s.band })
+    } else {
+        None
+    };
+    if let Some(axis) = fast_axis
+        && let Some(ans) = value_span_1d(tape, ctx, at, c, splits, has_cases, axis)
+    {
+        return ans;
+    }
+    let q = ValueOver { tape, at, c, splits, spans_t, read_params, has_cases, proven: Mutex::new(None) };
     let p = search::Precision { finest: 0.0, splits: q.splits, maps: false, closing: false };
     let mut s = search::Search::new(&q, vec![search::Node { b: at.map(I::point), ctx: Arc::new(ctx.clone()), state: () }], p);
     let mut outcome = s.finish(&q, usize::MAX);
@@ -265,6 +501,9 @@ struct ValueOver<'a> {
     at: V3,
     c: Comparison,
     splits: u32,
+    spans_t: bool,
+    read_params: Vec<u32>,
+    has_cases: bool,
     proven: Mutex<Option<I>>,
 }
 
@@ -275,34 +514,42 @@ impl search::Question for ValueOver<'_> {
     fn test(&self, n: &search::Node<()>) -> search::Test<(), (At, f64, I)> {
         let (piece, origin) = (&*n.ctx, n.b);
         let iv = eval_interval_scope(self.tape, piece, origin, None);
-        let bound = if self.c.holds_on(iv) { iv } else { eval_interval_cases(self.tape, piece, origin) };
+        let bound = if self.c.holds_on(iv) || (!self.has_cases && iv.is_finite()) { iv } else { eval_interval_cases(self.tape, piece, origin) };
         if self.c.holds_on(bound) {
             let mut proven = self.proven.lock().unwrap();
             *proven = Some(proven.map_or(bound, |prev| ink_core::interval::hull(prev, bound)));
             return search::Test::Settled;
         }
-        let spans_t = scope::spans_t(self.tape, piece);
+        let spans_t = self.spans_t && piece.t_span.is_some_and(|s| s.0 < s.1);
         let centre = scope::middle(piece, spans_t);
         let there = eval_interval(self.tape, &centre, origin, None);
         if self.c.fails_on(there) {
             let v = eval_point(self.tape, &centre, self.at).max(there.lo).min(there.hi);
             return search::Test::Found((At::of(&centre), v, there));
         }
-        let t = match piece.t_span.filter(|_| spans_t) {
-            Some(s) => {
-                let v = eval_interval_scope(self.tape, &Ctx { t: span_mid(s), t_span: None, ..piece.clone() }, origin, None);
-                ((iv.hi - iv.lo) - (v.hi - v.lo)).max(f64::MIN_POSITIVE)
-            }
-            None => 0.0,
+        let halvable_params = scope::halvable(&self.read_params, piece, self.splits);
+        let t_halvable = piece.t_span.filter(|s| spans_t && s.0 < span_mid(*s) && span_mid(*s) < s.1);
+        let axes = usize::from(t_halvable.is_some()) + halvable_params.len();
+        let (t, params) = if axes <= 1 {
+            (if t_halvable.is_some() { 1.0 } else { 0.0 }, halvable_params.into_iter().map(|k| (k, 1.0)).collect())
+        } else {
+            let t = match t_halvable {
+                Some(s) => {
+                    let v = eval_interval_scope(self.tape, &Ctx { t: span_mid(s), t_span: None, ..piece.clone() }, origin, None);
+                    ((iv.hi - iv.lo) - (v.hi - v.lo)).max(f64::MIN_POSITIVE)
+                }
+                None => 0.0,
+            };
+            let params = halvable_params
+                .into_iter()
+                .map(|k| {
+                    let m = span_mid(piece.p_spans.get(k).expect("a ranged param"));
+                    let v = eval_interval_scope(self.tape, &piece.with_param(k, (m, m)), origin, None);
+                    (k, ((iv.hi - iv.lo) - (v.hi - v.lo)).max(f64::MIN_POSITIVE))
+                })
+                .collect();
+            (t, params)
         };
-        let params = scope::halvable(&scope::read_params(self.tape, piece), piece, self.splits)
-            .into_iter()
-            .map(|k| {
-                let m = span_mid(piece.p_spans.get(k).expect("a ranged param"));
-                let v = eval_interval_scope(self.tape, &piece.with_param(k, (m, m)), origin, None);
-                (k, ((iv.hi - iv.lo) - (v.hi - v.lo)).max(f64::MIN_POSITIVE))
-            })
-            .collect();
         // Follow an unbounded piece to the pole before subdividing finite
         // neighbours. At machine precision the proof can stop and the
         // witness hunt still visits the other pieces.

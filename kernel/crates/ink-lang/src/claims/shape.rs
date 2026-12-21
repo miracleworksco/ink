@@ -346,3 +346,20 @@ pub fn distance(v: &mut ModelView, fa: u32, fb: u32, opts: ClaimOptions) -> Resu
     let undecided = matches!(found.ended, Some(query::Ended::Finest | query::Ended::Limit)).then(|| found.upper.map_or(far, |u| u.0) - tol);
     Ok(Distance { lower: if proven { found.lower } else { 0.0 }, upper: found.upper, undecided, boxes: found.tested, stopped })
 }
+
+/// Search only up to the requested gap. None means no closer pair exists.
+/// Keep the certified lower bound distinct from the distance of the witness.
+pub(super) fn distance_below(v: &mut ModelView, a: u32, b: u32, margin: f64) -> Option<(f64, Option<(f64, V3, V3)>)> {
+    if v.reach(a).stopped || v.reach(b).stopped || !v.whole(a) || !v.whole(b) {
+        return Some((0., None));
+    }
+    let (Some((al, ah, _)), Some((bl, bh, _))) = (v.bounds(a), v.bounds(b)) else { return None };
+    if (0..3).any(|k| (al[k] - bh[k]).next_down() >= margin || (bl[k] - ah[k]).next_down() >= margin) {
+        return None;
+    }
+    let (ta, tb) = (v.clipped(a), v.clipped(b));
+    let ways = clearance_ways(v, (a, &ta), (b, &tb), margin)?;
+    let tol = 0.0005_f64.min(margin / 16.);
+    let found = query::min_distance(&ways, &v.ctx, margin, None, tol, tol / 4., v.search_boxes);
+    (found.lower < margin).then_some((found.lower, found.upper))
+}

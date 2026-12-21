@@ -15,9 +15,12 @@ use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 
-async fn connect_as(url: &str, token: &str, thread: Option<&str>) -> anyhow::Result<RunningService<RoleClient, ()>> {
-    let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string()).auth_header(token.to_string());
+async fn connect_as(url: &str, token: Option<&str>, thread: Option<&str>) -> anyhow::Result<RunningService<RoleClient, ()>> {
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
     config.retry_config = Arc::new(NeverRetry::default());
+    if let Some(t) = token {
+        config = config.auth_header(t.to_string());
+    }
     if let Some(thread) = thread {
         config.custom_headers.insert(ORIGIN_HEADER.parse().unwrap(), thread.parse().unwrap());
     }
@@ -25,12 +28,7 @@ async fn connect_as(url: &str, token: &str, thread: Option<&str>) -> anyhow::Res
 }
 
 async fn connect(url: &str, token: Option<&str>) -> anyhow::Result<RunningService<RoleClient, ()>> {
-    let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
-    config.retry_config = Arc::new(NeverRetry::default());
-    if let Some(t) = token {
-        config = config.auth_header(t.to_string());
-    }
-    Ok(().serve(StreamableHttpClientTransport::from_config(config)).await?)
+    connect_as(url, token, None).await
 }
 
 async fn call(client: &RunningService<RoleClient, ()>, tool: &'static str, args: Value) -> CallToolResult {
@@ -87,7 +85,6 @@ async fn all_viewer_tools_round_trip() {
     assert_eq!(req.only, Some(vec!["robot/carriage".into()]));
     assert_eq!(req.hide, Some(vec!["robot/bumpers".into()]));
 
-    // Structured building status returns a non-error JSON payload with elapsed_s and hint.
     viewer.set_building_snapshot(Some(ViewerBuildingError::new(42, Some("elevator.ink".into()), Some("root".into()), false)));
     let building_res = call(&client, "viewer_snapshot", json!({})).await;
     assert_ne!(building_res.is_error, Some(true), "building status must not be surfaced as an opaque tool error");
@@ -248,11 +245,11 @@ async fn camera_calls_carry_the_calling_threads_origin() {
     let viewer = FakeViewer::new();
     let server = ViewerMcpServer::start(viewer.clone()).await.unwrap();
     let token = server.token().to_string();
-    let a = Arc::new(connect_as(server.url(), &token, Some("thread-a")).await.unwrap());
-    let b = Arc::new(connect_as(server.url(), &token, Some("thread-b")).await.unwrap());
-    let outside = connect_as(server.url(), &token, None).await.unwrap();
+    let a = Arc::new(connect_as(server.url(), Some(&token), Some("thread-a")).await.unwrap());
+    let b = Arc::new(connect_as(server.url(), Some(&token), Some("thread-b")).await.unwrap());
+    let outside = connect_as(server.url(), Some(&token), None).await.unwrap();
     let delegated = format!("thread:delegated-task:command%3Amcp%3A{}%3Adelegate-task%3A{}", uuid::Uuid::nil(), uuid::Uuid::nil());
-    let child = connect_as(server.url(), &token, Some(&delegated)).await.unwrap();
+    let child = connect_as(server.url(), Some(&token), Some(&delegated)).await.unwrap();
     json_of(&call(&child, "viewer_playback", json!({"action":"pause"})).await);
     assert_eq!(viewer.calls.lock().unwrap().last().unwrap(), &format!("playback Pause Some({delegated:?})"));
 

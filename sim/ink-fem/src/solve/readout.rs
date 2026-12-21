@@ -22,6 +22,7 @@ use super::study::Study;
 use super::{SolveError, flat_normal_hold, thin_normal_restraint};
 
 /// Each facet's centroid, read in the cell holding it if at least half material, else in the one under it.
+#[derive(Default)]
 pub(super) struct SurfaceReads {
     pub(super) points: Vec<(u32, V3)>,
     /// The cell the point lies in, where a value (not a gradient) is read.
@@ -311,8 +312,21 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
     let mut possible_cuts = Vec::new();
     let mut unstated_holds = Vec::new();
     let mut cuts = Vec::new();
-    let planes: Vec<bool> = {
-        let (facets, samples) = surf.sampled(st, false);
+    let planes: Vec<bool> = if ndof != 3 {
+        s.fixes
+            .iter()
+            .enumerate()
+            .map(|(i, fx)| {
+                if matches!(fx.boundary, Boundary::Mirror { .. }) {
+                    cuts.push(i);
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    } else {
+        let (facets, samples, _) = surf.sampled_for_fixes(st);
         let mut held_volume = vec![0.0; s.fixes.len()];
         for cl in clamps.iter() {
             held_volume[cl.fix] += cl.vol;
@@ -325,9 +339,6 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
                 if matches!(fx.boundary, Boundary::Mirror { .. }) {
                     cuts.push(i);
                     return true;
-                }
-                if ndof != 3 {
-                    return false;
                 }
                 if fx.boundary == Boundary::Unspecified && fx.value.iter().all(|v| matches!(v, Held::Number(0.0))) {
                     // Held at zero on one direction and not said to be a support: it may be a symmetry cut;
@@ -368,7 +379,7 @@ pub(super) fn near_support_at(model: &Model, at: &[V3], surf: &mut Surfaces) -> 
             continue;
         }
         let volume: f64 = model.holds.clamps.iter().filter(|cl| cl.fix == k).map(|cl| cl.vol).sum();
-        let (facets, samples) = surf.sampled(st, false);
+        let (facets, samples, _) = surf.sampled_for_fixes(st);
         if !thin_normal_restraint(fx, volume, facets, samples, ctx, h) {
             near.iter_mut().zip(by).for_each(|(n, by)| *n |= by);
         }
@@ -389,27 +400,57 @@ pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -
         g.weigh(ctr, cl.vol);
         g.volume += cl.vol;
     }
-    let (facets, samples) = surf.sampled(st, false);
+    let need_surface =
+        s.fixes.iter().enumerate().any(|(fi, fx)| !matches!(fx.boundary, Boundary::Mirror { .. }) && model.holds.surface_gathers.get(fi).and_then(|g| g.as_ref()).is_none());
+    let active_sub: Option<(Vec<crate::surface::Facet>, Vec<V3>)> = if need_surface {
+        let (facets, samples, active) = surf.sampled_for_fixes(st);
+        active.map(|mask| {
+            let mut fs = Vec::new();
+            let mut ss = Vec::new();
+            for (i, &keep) in mask.iter().enumerate() {
+                if keep {
+                    fs.push(facets[i]);
+                    ss.extend_from_slice(&samples[4 * i..4 * i + 4]);
+                }
+            }
+            (fs, ss)
+        })
+    } else {
+        None
+    };
+    let (use_facets, use_samples): (&[crate::surface::Facet], &[V3]) = if !need_surface {
+        (&[], &[])
+    } else if let Some((fs, ss)) = &active_sub {
+        (fs, ss)
+    } else {
+        (surf.facets.as_deref().unwrap_or(&[]), surf.samples.as_deref().unwrap_or(&[]))
+    };
     s.fixes
         .iter()
         .zip(held)
-        .map(|(fx, held)| {
+        .enumerate()
+        .map(|(fi, (fx, held))| {
             if matches!(fx.boundary, Boundary::Mirror { .. }) {
                 return None;
             }
-            let mut on = Gather::new();
-            for (f, (share, at)) in facets.iter().zip(fx.region.on_surface(ctx, facets, samples, h)) {
-                if share <= 0.0 {
-                    continue;
+            let mut on = if let Some(pre) = model.holds.surface_gathers.get(fi).and_then(|g| g.as_ref()) {
+                pre.clone()
+            } else {
+                let mut on = Gather::new();
+                for (f, (share, at)) in use_facets.iter().zip(fx.region.on_surface(ctx, use_facets, use_samples, h)) {
+                    if share <= 0.0 {
+                        continue;
+                    }
+                    if share >= 1.0 {
+                        f.corners.iter().for_each(|c| on.reach(*c));
+                    } else {
+                        on.reach(at);
+                    }
+                    on.weigh(at, share * f.area);
+                    on.area += share * f.area;
                 }
-                if share >= 1.0 {
-                    f.corners.iter().for_each(|c| on.reach(*c));
-                } else {
-                    on.reach(at);
-                }
-                on.weigh(at, share * f.area);
-                on.area += share * f.area;
-            }
+                on
+            };
             if on.area <= 0.0 {
                 return held.footprint((s.lo, s.hi));
             }
@@ -447,7 +488,7 @@ pub(super) struct Buckled {
 pub(super) fn buckling(
     model: &Model,
     sys: &mut System,
-    mg: Multigrid,
+    mg: Option<Multigrid>,
     u: &[f64],
     res: f64,
     redesigned: bool,
@@ -457,6 +498,7 @@ pub(super) fn buckling(
     cuts: &[usize],
     incomplete: &[Incomplete],
     measures: &[SurfaceMeasure],
+    warm: Option<&crate::Solution>,
     mode_shapes: &mut Vec<Vec<f64>>,
 ) -> Result<Buckled, SolveError> {
     let Study { s, h, .. } = *model.st;
@@ -469,13 +511,19 @@ pub(super) fn buckling(
     let mut parity_sectors = 0;
     let solved = res.is_finite() && res <= s.tol && u.iter().all(|v| v.is_finite());
     if s.modes == 0 && s.transient.is_none() && s.physics.ndof() == 3 && !redesigned && solved {
+        let mut mg = mg.expect("static elastic solve built multigrid");
         let pre = rayon::scope(|_| BucklePrestress::build(sys, u, cell_field, held_geometry, h));
-        let (mut b, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotations.iter().map(|&i| &holds[i]));
+        let warm_mode = warm.filter(|prev| cuts.is_empty() && prev.physics.ndof() == 3 && !prev.mode_shapes.is_empty() && prev.report.modes.is_empty()).map(|prev| {
+            let mut v = vec![0.0; sys.ndofs];
+            prev.interpolate_field_into(&prev.mode_shapes[0], final_pos, &mut v);
+            v
+        });
+        let (mut b, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotations.iter().map(|&i| &holds[i]), warm_mode.as_deref());
         *mode_shapes = shapes;
         parity_sectors = 1;
         // Loads reversed: this solution negated (not for a mirror-cut part, whose sectors each take their own).
         if s.both_ways && cuts.is_empty() {
-            buckle_reversed = Some(buckle_with_prestress(sys, &mg, &pre, -1.0, final_pos, rotations.iter().map(|&i| &holds[i])).0);
+            buckle_reversed = Some(buckle_with_prestress(sys, &mg, &pre, -1.0, final_pos, rotations.iter().map(|&i| &holds[i]), None).0);
         }
         if !cuts.is_empty() {
             modeled_buckle = Some(b.clone());
@@ -487,7 +535,6 @@ pub(super) fn buckling(
             }
             // K and KG commute with each mirror reflection, so their +/-1 subspaces exhaust all displacements:
             // per sector, freeze u and its stresses and flip only the trace penalty; supports stay in every sector.
-            drop(mg);
             sys.lowrank.truncate(support_terms);
             let releases = sys.lowrank.take();
             let mut reversed = vec![false; s.fixes.len()];
@@ -497,26 +544,41 @@ pub(super) fn buckling(
                     mode_shapes.clear();
                     break;
                 }
+                let mut cell_deltas: ink_core::hash::FxMap<usize, [f64; 576]> = ink_core::hash::FxMap::default();
                 for (bit, &fi) in cuts.iter().enumerate() {
                     let flip = mask & (1 << bit) != 0;
                     if flip == reversed[fi] {
                         continue;
                     }
+                    let signs: [f64; 3] = std::array::from_fn(|d| if flip == s.fixes[fi].dofs[d] { -1.0 } else { 1.0 });
                     for &(cell, k) in clamp_cells.iter().filter(|(_, k)| clamps[*k].fix == fi) {
-                        let ke = sys.k_cut_mut(sys.cells[cell].cut);
+                        let dk = cell_deltas.entry(cell).or_insert([0.0; 576]);
+                        let mass = &clamps[k].t.mass;
                         for i in 0..8 {
                             for j in 0..8 {
-                                for d in 0..3 {
-                                    let sign = if flip == s.fixes[fi].dofs[d] { -1.0 } else { 1.0 };
-                                    // Column-major: row i * 3 + d, column j * 3 + d.
-                                    ke[(j * 3 + d) * 24 + i * 3 + d] += sign * clamps[k].t.mass[i * 8 + j];
+                                let mij = mass[i * 8 + j];
+                                if mij != 0.0 {
+                                    for d in 0..3 {
+                                        // Column-major: row i * 3 + d, column j * 3 + d.
+                                        dk[(j * 3 + d) * 24 + i * 3 + d] += signs[d] * mij;
+                                    }
                                 }
                             }
                         }
                     }
                     reversed[fi] = flip;
                 }
-                sys.rebuild_fast_op();
+                let mut deltas: Vec<(usize, [f64; 576])> = cell_deltas.into_iter().collect();
+                deltas.sort_unstable_by_key(|x| x.0);
+                let mut fast_ok = true;
+                for (cell, dk) in &deltas {
+                    if !sys.add_cut_cell_delta(*cell, dk) {
+                        fast_ok = false;
+                    }
+                }
+                if !fast_ok {
+                    sys.rebuild_fast_op();
+                }
                 let mut odd_axes = 0;
                 for &fi in cuts.iter() {
                     if reversed[fi]
@@ -556,8 +618,11 @@ pub(super) fn buckling(
                     .collect();
                 let (rigid, _, rotates) = mechanisms(model, pieces, sys, clamps, &zero, &reversed)?;
                 sys.hold(&rigid);
-                let mg = Multigrid::build(sys, final_idx);
-                let (next, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotates.iter().map(|&i| &rigid[i]));
+                let inc_ok = fast_ok && mg.update_cut_deltas(sys, &deltas);
+                if !inc_ok {
+                    mg = Multigrid::build(sys, final_idx);
+                }
+                let (next, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotates.iter().map(|&i| &rigid[i]), None);
                 parity_sectors += 1;
                 if next.failure.is_some() {
                     b = next;

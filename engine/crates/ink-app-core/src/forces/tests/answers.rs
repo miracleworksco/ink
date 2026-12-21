@@ -388,6 +388,12 @@ fn a_solve_that_fails_after_its_setup_keeps_the_loads_and_says_why() {
     answer.send(Ok(whole("a", Some(8), None))).unwrap();
     assert!(wait_with(&mut f, Some(7)));
     failed(&f, "other versions of the model's files");
+    f.forget();
+    f.shown(&m, None, None, written(&m));
+    through_setup(&mut f);
+    answer.send(Ok(setup("a", Some(7), None))).unwrap();
+    assert!(wait_with(&mut f, Some(7)));
+    failed(&f, "only the setup");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

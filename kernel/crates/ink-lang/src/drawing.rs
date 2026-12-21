@@ -23,10 +23,6 @@ pub(super) struct Drawing {
     pub(super) deferred_mass: bool,
     pub(super) deferred_limits: bool,
     pub(super) relations_asked: bool,
-    pub(super) built_args: Vec<(BuildKey<Env>, String)>,
-    pub(super) json_reads: Vec<JsonRead>,
-    pub(super) par_cache: Option<Arc<crate::par_import::ParCache>>,
-    pub(super) no_par_import: bool,
 }
 
 impl Drawing {

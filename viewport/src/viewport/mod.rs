@@ -592,7 +592,8 @@ impl Viewport {
     }
 }
 
-/// A 3Dconnexion CAD mouse via Linux's joystick interface (nothing elsewhere). `wake` is called on every report.
+/// A 3Dconnexion CAD mouse (Linux evdev with focus-gated EVIOCGRAB + joydev fallback; macOS IOKit with focus-gated device seize).
+/// `wake` is called on every report or connection status change.
 pub struct SpaceMouse {
     shared: Arc<Mutex<viewer::spacemouse::Shared>>,
     was: [f64; 6],
@@ -603,10 +604,28 @@ impl SpaceMouse {
         SpaceMouse { shared: viewer::spacemouse::spawn(wake), was: [0.0; 6] }
     }
 
-    /// Not `focused`: the cap at rest, no buttons.
+    /// Updates window focus immediately, acquiring exclusive device grab while focused and releasing it on blur.
+    pub fn set_focused(&mut self, focused: bool) {
+        if let Ok(s) = self.shared.lock() {
+            s.set_focused(focused);
+        }
+    }
+
+    /// Current native connection and exclusive-grab status.
+    pub fn status(&self) -> viewer::spacemouse::Status {
+        self.shared.lock().map(|s| s.status).unwrap_or_default()
+    }
+
+    /// Whether this platform has a native focus-gated SpaceMouse reader.
+    pub const fn native_supported() -> bool {
+        viewer::spacemouse::native_supported()
+    }
+
+    /// Not `focused`: the cap at rest, no buttons, and exclusive device grab released.
     pub fn inputs(&mut self, focused: bool) -> Vec<Input> {
         let (axes, pressed) = {
             let mut s = self.shared.lock().unwrap();
+            s.set_focused(focused);
             (s.axes, std::mem::take(&mut s.pressed))
         };
         let axes = if focused { axes } else { [0.0; 6] };

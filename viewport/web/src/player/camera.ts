@@ -26,8 +26,17 @@ function sameFraming(a: Framing, b: Framing): boolean {
 /** The camera the user drives (`Renderer` glides it each frame: `glide`). */
 export abstract class PlayerCamera extends Renderer {
   private capRotate = true;
+  private capActive = false;
   private lastView: Framing | null = null;
   protected fitInsets: FitInsets = {};
+
+  setOrthographic(enabled: boolean): void {
+    if (this.orthographic === enabled) return;
+    this.orthographic = enabled;
+    this.histValid = false;
+    this.seedFrom = null;
+    this.markDirty(false);
+  }
 
   getFitInsets(): FitInsets {
     return this.fitInsets;
@@ -66,16 +75,25 @@ export abstract class PlayerCamera extends Renderer {
     this.markDirty(false);
   }
 
+  private presetAngles(view: ViewPresetName): readonly [number, number] {
+    // The perspective presets deliberately tilt a little to show depth.
+    if (this.orthographic && (view === 'top' || view === 'bottom')) {
+      return [VIEW_PRESETS[view][0], view === 'top' ? 90 : -90];
+    }
+    return VIEW_PRESETS[view];
+  }
+
   fitView(home = false, animate = true, view?: ViewPresetName): void {
     if (!this.state) return;
-    const [yaw, pitch] = view ? VIEW_PRESETS[view] : home ? VIEW_PRESETS.iso : [this.pose.yaw, this.pose.pitch];
+    const [yaw, pitch] = view ? this.presetAngles(view) : home ? VIEW_PRESETS.iso : [this.pose.yaw, this.pose.pitch];
     const [lo, hi] = this.state.sweptBounds();
     const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
     this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
   }
 
   setView(preset: ViewPresetName | { yaw: number; pitch: number }, animate = true): void {
-    const [yaw, pitch] = typeof preset === 'string' ? VIEW_PRESETS[preset] : [preset.yaw, preset.pitch];
+    const [yaw, pitch] = typeof preset === 'string' ? this.presetAngles(preset) : [preset.yaw, preset.pitch];
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
     // Measuring the distance again from a rotated eye can change its last bit.
     const view = viewPoseAt(this.pose, this.center, yaw, pitch);
     const last = this.lastView;
@@ -86,8 +104,9 @@ export abstract class PlayerCamera extends Renderer {
     this.lastView = this.fly?.to ?? target;
   }
 
-  getCameraState(): { eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number } {
+  getCameraState(): { orthographic?: boolean; eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number } {
     return {
+      orthographic: this.orthographic,
       eye: [...this.pose.eye] as V3,
       center: [...this.center] as V3,
       yaw: this.pose.yaw,
@@ -99,6 +118,7 @@ export abstract class PlayerCamera extends Renderer {
 
   restoreCameraState(saved: { eye: V3; center: V3; yaw: number; pitch: number; radius: number; time: number }): void {
     this.stopGlide();
+    this.capActive = false;
     this.center = [...saved.center] as V3;
     this.radius = saved.radius;
     this.pose = { eye: [...saved.eye] as V3, yaw: saved.yaw, pitch: saved.pitch };
@@ -113,7 +133,8 @@ export abstract class PlayerCamera extends Renderer {
     const dy = target[1] - eye[1];
     const dz = target[2] - eye[2];
     const len = Math.hypot(dx, dy, dz);
-    if (len < 1e-6) return;
+    // (A pose made of a non-number would keep the camera there: every move after starts from it.)
+    if (!(len >= 1e-6 && len < Infinity)) return;
     const fx = dx / len;
     const fy = dy / len;
     const fz = dz / len;
@@ -134,7 +155,7 @@ export abstract class PlayerCamera extends Renderer {
     }
     if (!Number.isFinite(lo[0]) || !Number.isFinite(hi[0])) return false;
     // Fit in the destination view. A rod seen end-on needs more room side-on.
-    const [yaw, pitch] = view ? VIEW_PRESETS[view] : [this.pose.yaw, this.pose.pitch];
+    const [yaw, pitch] = view ? this.presetAngles(view) : [this.pose.yaw, this.pose.pitch];
     const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
     this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
     return true;
@@ -164,9 +185,15 @@ export abstract class PlayerCamera extends Renderer {
   }
 
   zoom(notches: number): void {
+    if (!Number.isFinite(notches)) return;
     this.fly = null;
     this.zoomLeft += notches * Math.log(1 - 0.2);
     this.markDirty(true);
+  }
+
+  /** Whether the SpaceMouse cap is currently deflecting the camera. */
+  get isSpaceMouseMoving(): boolean {
+    return this.capActive;
   }
 
   /** Apply 3Dconnexion SpaceMouse 6-DOF axes & button actions (mirrors nav.rs `cap_step`). */
@@ -185,34 +212,40 @@ export abstract class PlayerCamera extends Renderer {
     }
     const s = capSpeeds(axes, this.capRotate);
     if (s[0] !== 0 || s[1] !== 0 || s[2] !== 0 || s[3] !== 0 || s[5] !== 0) {
-      const dt = Math.min(Math.max(dtSec, 1 / 240), CAP.maxDt);
+      const dt = Math.min(Math.max(dtSec, 0), CAP.maxDt);
       this.stopGlide();
-      const [r, u] = poseAxes(this.pose);
-      const d = Math.hypot(
-        this.center[0] - this.pose.eye[0],
-        this.center[1] - this.pose.eye[1],
-        this.center[2] - this.pose.eye[2],
-      );
-      const h = 2 * d * getLensScale();
-      const k = -CAP.slide * h * dt;
-      const sx = (r[0] * s[0] - u[0] * s[1]) * k;
-      const sy = (r[1] * s[0] - u[1] * s[1]) * k;
-      const sz = (r[2] * s[0] - u[2] * s[1]) * k;
-      this.center = [this.center[0] + sx, this.center[1] + sy, this.center[2] + sz];
-      this.pose = {
-        ...this.pose,
-        eye: [this.pose.eye[0] + sx, this.pose.eye[1] + sy, this.pose.eye[2] + sz],
-      };
-      this.pose = zoomFactorPose(this.pose, this.center, Math.exp(CAP.zoom * s[2] * dt), this.radius);
-      const radToDeg = 180 / Math.PI;
-      this.pose = turnedPose(
-        this.pose,
-        this.center,
-        CAP.turn * s[5] * dt * radToDeg,
-        CAP.turn * s[3] * dt * radToDeg,
-      );
-      this.markDirty(true);
+      if (dt > 0) {
+        const [r, u] = poseAxes(this.pose);
+        const d = Math.hypot(
+          this.center[0] - this.pose.eye[0],
+          this.center[1] - this.pose.eye[1],
+          this.center[2] - this.pose.eye[2],
+        );
+        const h = 2 * d * getLensScale();
+        const k = -CAP.slide * h * dt;
+        const sx = (r[0] * s[0] - u[0] * s[1]) * k;
+        const sy = (r[1] * s[0] - u[1] * s[1]) * k;
+        const sz = (r[2] * s[0] - u[2] * s[1]) * k;
+        this.center = [this.center[0] + sx, this.center[1] + sy, this.center[2] + sz];
+        this.pose = {
+          ...this.pose,
+          eye: [this.pose.eye[0] + sx, this.pose.eye[1] + sy, this.pose.eye[2] + sz],
+        };
+        this.pose = zoomFactorPose(this.pose, this.center, Math.exp(CAP.zoom * s[2] * dt), this.radius);
+        const radToDeg = 180 / Math.PI;
+        this.pose = turnedPose(
+          this.pose,
+          this.center,
+          CAP.turn * s[5] * dt * radToDeg,
+          CAP.turn * s[3] * dt * radToDeg,
+        );
+      }
+      this.capActive = true;
+      this.markDirty('drag');
       moved = true;
+    } else if (this.capActive) {
+      this.capActive = false;
+      this.endDrag();
     }
     return moved;
   }

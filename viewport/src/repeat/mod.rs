@@ -174,18 +174,19 @@ pub(crate) fn bound(op: u8, a: Bound, b: Bound) -> Bound {
     (r, e)
 }
 
-/// The steps the roots need, as made and their roots.
+/// The steps the roots need, as made.
 pub(crate) struct Collapsed {
     pub code: Vec<Step>,
-    pub roots: Vec<u32>,
 }
 
 #[derive(Default)]
 struct PassBuf {
     out: Vec<Step>,
-    seen: HashMap<(u8, u32, u32, u32, u64), u32, crate::scene::Fast>,
+    seen: HashMap<(u8, u32, u32, u32, u64), u32, ink_core::hash::MixHash>,
     ang: Vec<Ang>,
     turns: Vec<(f64, f64)>,
+    st_id: Vec<u32>,
+    st_val: Vec<Bound>,
 }
 
 impl PassBuf {
@@ -196,12 +197,13 @@ impl PassBuf {
         self.turns.clear();
     }
 
-    fn reclaim(&mut self, m: Maker<'_>) -> Vec<bool> {
+    fn reclaim(&mut self, m: Maker<'_>, st: State) {
         self.out = m.out;
         self.seen = m.seen;
         self.ang = m.ang;
         self.turns = m.turns;
-        m.need
+        self.st_id = st.id;
+        self.st_val = st.val;
     }
 
     fn trim(&mut self) {
@@ -209,6 +211,8 @@ impl PassBuf {
             self.seen = HashMap::default();
             self.out = Vec::new();
             self.ang = Vec::new();
+            self.st_id = Vec::new();
+            self.st_val = Vec::new();
         }
     }
 }
@@ -233,6 +237,15 @@ struct CollapseScratch {
 /// range the index: a constant would make every copy's steps its own, twenty where one
 /// served. A turn is still taken: its steps are a wedge's own, and no atan2, sine or cosine.
 pub(crate) fn collapse(code: &[Step], roots: &[u32], lo: [f64; 3], hi: [f64; 3], cases: usize, shared: bool) -> Option<Collapsed> {
+    let mut out_code = Vec::new();
+    let mut out_roots = Vec::new();
+    collapse_into(code, roots, lo, hi, cases, shared, &mut out_code, &mut out_roots).then_some(Collapsed { code: out_code })
+}
+
+/// Same as `collapse`, writing into caller-provided buffers so hot callers (`paint/prune.rs`)
+/// reuse allocations across tens of thousands of prune probes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collapse_into(code: &[Step], roots: &[u32], lo: [f64; 3], hi: [f64; 3], cases: usize, shared: bool, out_code: &mut Vec<Step>, out_roots: &mut Vec<u32>) -> bool {
     thread_local! {
         static SCRATCH: std::cell::RefCell<CollapseScratch> = std::cell::RefCell::new(CollapseScratch::default());
     }
@@ -252,40 +265,70 @@ pub(crate) fn collapse(code: &[Step], roots: &[u32], lo: [f64; 3], hi: [f64; 3],
             }
         }
         if !floors {
-            return None;
+            return false;
         }
-        let run_pass = |need: Vec<bool>, mut buf: PassBuf, left: usize| {
+        let need: &[bool] = &sc.need;
+        let run_pass = |mut buf: PassBuf, left: usize, prove_seams: bool, max_leaves: Option<usize>| {
             buf.clear();
-            let mut m = Maker { code, roots, need, lo, hi, out: buf.out, seen: buf.seen, ang: buf.ang, turns: buf.turns, shared, decide: true, left, wide: false, changed: false };
-            let tree = m.run(State { id: vec![0; n], val: Vec::with_capacity(n) }, 0);
-            (m, tree)
+            buf.st_id.clear();
+            buf.st_id.resize(n, 0);
+            buf.st_val.clear();
+            let mut st = State { id: buf.st_id, val: buf.st_val };
+            let mut m = Maker {
+                code,
+                roots,
+                need,
+                lo,
+                hi,
+                out: buf.out,
+                seen: buf.seen,
+                ang: buf.ang,
+                turns: buf.turns,
+                shared,
+                decide: true,
+                left,
+                wide: false,
+                prove_seams,
+                max_leaves,
+                leaf_set: Vec::new(),
+                aborted: false,
+                changed: false,
+            };
+            let tree = m.run(&mut st, 0);
+            (m, st, tree)
         };
-        let need_copy = sc.need.clone();
         // (A floor of a few indices or the cut, met: tried at twice the outcomes wanted, as a
         // row's end and the cut are several that come to one.)
-        let (mut m, mut tree) = run_pass(std::mem::take(&mut sc.need), std::mem::take(&mut sc.a), 0);
+        let (mut m, mut st, mut tree) = run_pass(std::mem::take(&mut sc.a), 0, false, None);
         let mut used_b = false;
         if m.wide {
-            let (mut tried, outcomes) = run_pass(need_copy, std::mem::take(&mut sc.b), 2 * cases.max(2));
-            let mut found = Vec::new();
-            outcomes.leaves(&mut found);
-            if found.len() <= cases {
-                tried.changed |= found.len() > 1;
-                sc.need = sc.a.reclaim(m);
-                (m, tree) = (tried, outcomes);
-                used_b = true;
+            let (mut tried, st_b, outcomes) = run_pass(std::mem::take(&mut sc.b), 2 * cases.max(2), cases > 1, Some(cases));
+            if !tried.aborted {
+                let mut found = Vec::new();
+                outcomes.leaves(&mut found);
+                if found.len() <= cases {
+                    tried.changed |= found.len() > 1;
+                    sc.a.reclaim(m, st);
+                    (m, st, tree) = (tried, st_b, outcomes);
+                    used_b = true;
+                } else {
+                    sc.b.reclaim(tried, st_b);
+                }
             } else {
-                sc.b.reclaim(tried);
+                sc.b.reclaim(tried, st_b);
             }
         }
         let result = if !m.changed {
-            None
+            false
         } else {
-            let roots: Vec<u32> = (0..roots.len()).map(|r| m.join(&tree, r)).collect();
+            out_roots.clear();
+            for r in 0..roots.len() {
+                out_roots.push(m.join(&tree, r));
+            }
             let out_len = m.out.len();
             sc.kept.clear();
             sc.kept.resize(out_len, false);
-            roots.iter().for_each(|&r| sc.kept[r as usize] = true);
+            out_roots.iter().for_each(|&r| sc.kept[r as usize] = true);
             for k in (0..out_len).rev() {
                 if sc.kept[k] {
                     let s = m.out[k];
@@ -294,7 +337,8 @@ pub(crate) fn collapse(code: &[Step], roots: &[u32], lo: [f64; 3], hi: [f64; 3],
             }
             sc.to.clear();
             sc.to.resize(out_len, u32::MAX);
-            let mut out = Vec::with_capacity(sc.kept.iter().filter(|&&k| k).count());
+            out_code.clear();
+            out_code.reserve(sc.kept.iter().filter(|&&k| k).count());
             for k in (0..out_len).filter(|&k| sc.kept[k]) {
                 let mut s = m.out[k];
                 if s.op >= 5 {
@@ -306,15 +350,18 @@ pub(crate) fn collapse(code: &[Step], roots: &[u32], lo: [f64; 3], hi: [f64; 3],
                 if s.op >= 24 {
                     s.c = sc.to[s.c as usize];
                 }
-                sc.to[k] = out.len() as u32;
-                out.push(s);
+                sc.to[k] = out_code.len() as u32;
+                out_code.push(s);
             }
-            Some(Collapsed { code: out, roots: roots.iter().map(|&r| sc.to[r as usize]).collect() })
+            for r in out_roots.iter_mut() {
+                *r = sc.to[*r as usize];
+            }
+            true
         };
         if used_b {
-            sc.b.reclaim(m);
+            sc.b.reclaim(m, st);
         } else {
-            sc.need = sc.a.reclaim(m);
+            sc.a.reclaim(m, st);
         }
         // Cap retained scratch so rare huge formulas don't pin memory across threads.
         sc.a.trim();

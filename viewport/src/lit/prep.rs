@@ -232,7 +232,7 @@ impl Passes {
                                 continue;
                             }
                             let p = if st == usize::MAX {
-                                sheets_pass(&device, checked, build, false, sheet_texts.as_ref().map(|t| t.marching(c)))
+                                sheets_pass(&device, checked, build, sheet_texts.as_ref().map(|t| t.marching(c)))
                             } else {
                                 let group = stage_bins[st].as_ref().map(|_| g as u32);
                                 formula_march(&device, checked, build, &stage_texts[st][g], (c, k), group, interp.is_some() && !ranged(c))
@@ -389,11 +389,13 @@ impl Passes {
         Some(Prepared { march: p.march, seconds: p.began.elapsed().as_secs_f64(), switched, faster: false })
     }
 
-    pub fn shaders_of(&self, cross: Cross) -> usize {
+    #[cfg(test)]
+    pub(crate) fn shaders_of(&self, cross: Cross) -> usize {
         self.formula.as_ref().map_or(0, |f| f.marches.iter().filter(|m| m.stage.0 == cross).map(|m| m.passes.len()).sum())
     }
 
-    pub fn passes_made(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn passes_made(&self) -> usize {
         let f = self
             .formula
             .as_ref()
@@ -406,7 +408,8 @@ impl Passes {
         self.interp
     }
 
-    pub fn formula_groups(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn formula_groups(&self) -> usize {
         self.formula.as_ref().map_or(0, |f| f.normals.len())
     }
 

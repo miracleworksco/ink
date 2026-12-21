@@ -1,12 +1,11 @@
 [package]
 name = "ink-agent"
-version = "0.3.4"
+version = "0.3.7"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 publish = false
 description = "Ink's agent side: ACP client, live viewer MCP server, project partner bots. No UI dependencies."
-
 
 [[bin]]
 # A scripted ACP agent the tests launch as a real subprocess.

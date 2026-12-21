@@ -72,15 +72,30 @@ pub fn export_ink(path: &Path, options: &Options, out: &Path) -> Result<ExportSu
 /// A frame's sections gzipped or plain (the module's doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
+    /// Gzipped at the default balanced level (level 6), tuned for `.inkb` share bundles and
+    /// network transfer with zero wire-format change (`INKB` v3, `INKD` v2).
     Gzipped,
+    /// Gzipped at an explicit deflate level (`0..=9`, clamped).
+    GzippedLevel(u32),
+    /// Uncompressed (`INKB` v2, `INKD` v1), for local same-machine IPC.
     Plain,
+}
+
+impl Frame {
+    fn compression(self) -> Option<Compression> {
+        match self {
+            Frame::Plain => None,
+            Frame::Gzipped => Some(Compression::default()),
+            Frame::GzippedLevel(level) => Some(Compression::new(level.min(9))),
+        }
+    }
 }
 
 pub fn encode(name: &str, labels: &[String], s: &Scene, tables: &Tables, motion: Option<&Table>, frame: Frame) -> Result<(Vec<u8>, usize), String> {
     let (manifest, tail_bin, geo_bytes, geo_padded) = bundle_parts_split(name, labels, s, tables, motion);
     let pad = [0u8; 16];
     let slices: [&[u8]; 5] = [bytemuck::cast_slice(&s.meta), bytemuck::cast_slice(&s.tree), bytemuck::cast_slice(&s.surf), &pad[..geo_padded - geo_bytes], &tail_bin];
-    let out = framed_slices(b"INKB", 2, &manifest, &slices, frame)?;
+    let out = framed(b"INKB", 2, &manifest, &slices, frame)?;
     Ok((out, geo_bytes))
 }
 
@@ -141,7 +156,7 @@ fn fixed_manifest(s: &Scene) -> serde_json::Map<String, serde_json::Value> {
                 })
                 .unwrap_or_default()
         },
-        || s.moving.as_ref().map(|m| m.wgsl_paint(s.moment_at, s.grids_at, s.fence_at)).filter(|wgsl| s.interp.is_err() || wgsl.len() <= 128_000),
+        || s.moving.as_ref().and_then(|m| m.wgsl_paint_bounded(s.moment_at, s.grids_at, s.fence_at, s.interp.is_ok().then_some(128_000))),
     );
     let (hybrid_json, compiled_empty) = rayon::join(
         || {
@@ -220,7 +235,7 @@ pub fn encode_delta(
     frame: Frame,
 ) -> Result<Vec<u8>, String> {
     let (manifest, bin) = delta_parts(base_revision, revision, patch, name, labels, s, tables, motion, held)?;
-    framed(b"INKD", 1, &manifest, &bin, frame)
+    framed(b"INKD", 1, &manifest, &[&bin], frame)
 }
 
 /// A delta's manifest and payload (`encode_delta`).
@@ -266,30 +281,28 @@ fn geo_words(s: &Scene) -> usize {
 }
 
 /// `[magic | version | json_len | bin_len | json, padded to 16 | bin]`, each section gzipped
-/// (as the version after `plain`, the plain frame's) or not.
-fn framed(magic: &[u8; 4], plain: u32, manifest: &serde_json::Map<String, serde_json::Value>, bin: &[u8], frame: Frame) -> Result<Vec<u8>, String> {
-    framed_slices(magic, plain, manifest, &[bin], frame)
-}
-
-/// Like `framed`, streaming `slices` directly without materializing a contiguous payload copy.
-fn framed_slices(magic: &[u8; 4], plain: u32, manifest: &serde_json::Map<String, serde_json::Value>, slices: &[&[u8]], frame: Frame) -> Result<Vec<u8>, String> {
+/// (as the version after `plain`, the plain frame's) or not; `bin` is `slices` end to end, never
+/// copied into one.
+fn framed(magic: &[u8; 4], plain: u32, manifest: &serde_json::Map<String, serde_json::Value>, slices: &[&[u8]], frame: Frame) -> Result<Vec<u8>, String> {
     let json_bytes = serde_json::to_vec(manifest).map_err(|e| format!("encoding manifest: {e}"))?;
     let gzipped;
     let gzipped_slice;
-    let (version, json, body_slices): (u32, &[u8], &[&[u8]]) = match frame {
-        Frame::Plain => (plain, &json_bytes[..], slices),
-        Frame::Gzipped => {
-            gzipped = rayon::join(|| gzip_slices(&[&json_bytes]), || gzip_slices(slices));
+    let (version, json, body_slices): (u32, &[u8], &[&[u8]]) = match frame.compression() {
+        None => (plain, &json_bytes[..], slices),
+        Some(level) => {
+            gzipped = rayon::join(|| gzip_slices(&[&json_bytes], level), || gzip_slices(slices, level));
             gzipped_slice = [gzipped.1.as_slice()];
             (plain + 1, &gzipped.0[..], &gzipped_slice)
         }
     };
     let bin_len: usize = body_slices.iter().map(|s| s.len()).sum();
+    let json_len_u32 = u32::try_from(json.len()).map_err(|_| format!("bundle manifest exceeds 4 GiB ({} bytes)", json.len()))?;
+    let bin_len_u32 = u32::try_from(bin_len).map_err(|_| format!("bundle payload exceeds 4 GiB ({bin_len} bytes)"))?;
     let mut out = Vec::with_capacity(16 + json.len() + 16 + bin_len);
     out.extend_from_slice(magic);
     out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(bin_len as u32).to_le_bytes());
+    out.extend_from_slice(&json_len_u32.to_le_bytes());
+    out.extend_from_slice(&bin_len_u32.to_le_bytes());
     out.extend_from_slice(json);
     pad16(&mut out);
     for s in body_slices {
@@ -324,32 +337,54 @@ pub fn decode(bytes: &[u8]) -> Result<([u8; 4], u32, serde_json::Value, Vec<u8>)
     Ok((magic, version, manifest, gunzip(bin_gz)?))
 }
 
-/// The bytes one compressor takes (`gzip`).
-const GZIP_CHUNK: usize = 1 << 20;
+/// The bytes one compressor takes (`gzip`): 256 KiB is 8x the 32 KiB deflate sliding window
+/// (preserving compression ratio within ~0.2% of 1 MiB) while letting 2-15 MB bundles saturate
+/// multi-core CPUs during level-6 encode.
+const GZIP_CHUNK: usize = 256 << 10;
 
-/// `slices` gzipped (RFC 1952) as one member without concatenating them first, each 1 MiB chunk
+/// Group `slices` into zero-copy multi-slice chunks of at most `chunk_size` bytes so tiny
+/// adjacent slices (like 16-byte alignment pads) share a deflate stream instead of emitting
+/// redundant sync-flushed blocks.
+fn chunk_slices<'a>(slices: &[&'a [u8]], chunk_size: usize) -> Vec<Vec<&'a [u8]>> {
+    let mut chunks: Vec<Vec<&'a [u8]>> = Vec::new();
+    let mut cur: Vec<&'a [u8]> = Vec::new();
+    let mut cur_len = 0usize;
+    for &s in slices {
+        let mut rem = s;
+        while !rem.is_empty() {
+            let take = (chunk_size - cur_len).min(rem.len());
+            cur.push(&rem[..take]);
+            cur_len += take;
+            rem = &rem[take..];
+            if cur_len == chunk_size {
+                chunks.push(std::mem::take(&mut cur));
+                cur_len = 0;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// `slices` gzipped (RFC 1952) as one member without concatenating them first, each `GZIP_CHUNK`
 /// deflated in parallel: raw deflate streams ending on a sync flush (byte-aligned, not final)
 /// except the last, their CRCs combined.
-fn gzip_slices(slices: &[&[u8]]) -> Vec<u8> {
-    let level = Compression::fast();
+fn gzip_slices(slices: &[&[u8]], level: Compression) -> Vec<u8> {
     let total_len: usize = slices.iter().map(|s| s.len()).sum();
-    let chunks: Vec<&[u8]> = slices.iter().flat_map(|s| s.chunks(GZIP_CHUNK)).collect();
+    let chunks = chunk_slices(slices, GZIP_CHUNK);
     let n = chunks.len();
-    let deflated: Vec<(Vec<u8>, Crc)> = chunks
-        .into_par_iter()
-        .enumerate()
-        .map(|(i, chunk)| {
-            let mut crc = Crc::new();
-            crc.update(chunk);
-            (deflate(chunk, level, i + 1 == n), crc)
-        })
-        .collect();
+    let deflated: Vec<(Vec<u8>, Crc)> = if n == 0 {
+        vec![deflate_chunk(&[], level, true)]
+    } else if n == 1 {
+        vec![deflate_chunk(&chunks[0], level, true)]
+    } else {
+        chunks.into_par_iter().enumerate().map(|(i, parts)| deflate_chunk(&parts, level, i + 1 == n)).collect()
+    };
     let mut out = Vec::with_capacity(18 + deflated.iter().map(|d| d.0.len()).sum::<usize>());
     // (No name, no time, OS unknown.)
     out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
-    if deflated.is_empty() {
-        out.extend_from_slice(&deflate(&[], level, true));
-    }
     let mut crc = Crc::new();
     for (d, c) in &deflated {
         out.extend_from_slice(d);
@@ -360,20 +395,35 @@ fn gzip_slices(slices: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// `bytes` as raw deflate: the stream ended (`last`), or on a sync flush another may follow.
-fn deflate(bytes: &[u8], level: Compression, last: bool) -> Vec<u8> {
+/// `parts` as one raw deflate stream: ended (`last`), or on a sync flush another may follow.
+fn deflate_chunk(parts: &[&[u8]], level: Compression, last: bool) -> (Vec<u8>, Crc) {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut crc = Crc::new();
     let mut c = Compress::new(level, false);
-    let mut out = Vec::with_capacity(bytes.len() / 2 + 64);
+    let mut out = Vec::with_capacity(total / 2 + 64);
+    let mut fed = 0u64;
+    for &part in parts {
+        crc.update(part);
+        let target = fed + part.len() as u64;
+        while c.total_in() < target {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(4096));
+            }
+            let off = (c.total_in() - fed) as usize;
+            c.compress_vec(&part[off..], &mut out, FlushCompress::None).expect("deflating to memory");
+        }
+        fed = target;
+    }
     let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
     loop {
         if out.len() == out.capacity() {
             out.reserve(out.capacity().max(4096));
         }
-        let status = c.compress_vec(&bytes[c.total_in() as usize..], &mut out, flush).expect("deflating to memory");
+        let status = c.compress_vec(&[], &mut out, flush).expect("deflating to memory");
         // (Flushed once the output kept room: zlib's `deflate` contract.)
         let flushed = if last { status == Status::StreamEnd } else { out.len() < out.capacity() };
-        if c.total_in() as usize == bytes.len() && flushed {
-            return out;
+        if flushed {
+            return (out, crc);
         }
     }
 }
@@ -609,10 +659,7 @@ fn changing_at(
 }
 
 fn pad16(v: &mut Vec<u8>) {
-    let rem = v.len() & 15;
-    if rem != 0 {
-        v.resize(v.len() + (16 - rem), 0);
-    }
+    v.resize(v.len().next_multiple_of(16), 0);
 }
 
 #[cfg(test)]
@@ -625,7 +672,7 @@ mod tests {
         // (Words with long runs and noise: chunks that compress, over three chunk bounds.)
         let bytes: Vec<u8> = (0..(3 * GZIP_CHUNK + 12345) as u32).map(|i| if i % 97 < 60 { (i / 4096) as u8 } else { (i.wrapping_mul(2_654_435_761) >> 13) as u8 }).collect();
         for b in [&bytes[..], &bytes[..10], &[]] {
-            let gz = gzip_slices(&[b]);
+            let gz = gzip_slices(&[b], Compression::default());
             let (mut one, mut many) = (Vec::new(), Vec::new());
             flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut one).unwrap();
             assert_eq!(one, b, "one member: {} bytes", b.len());
@@ -633,7 +680,7 @@ mod tests {
             d.read_to_end(&mut many).unwrap();
             assert_eq!(many, b);
         }
-        assert!(gzip_slices(&[&bytes]).len() < bytes.len() / 2);
+        assert!(gzip_slices(&[&bytes], Compression::default()).len() < bytes.len() / 2);
     }
 
     /// A scene of `tests/ink`, opened.
@@ -815,18 +862,39 @@ mod tests {
         use std::io::Read;
         let big: Vec<u8> = (0..(GZIP_CHUNK + 12345)).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
         let cases: &[&[&[u8]]] = &[&[], &[&[], &[]], &[b"x"], &[b"x", b"", b"y"], &[&big[..GZIP_CHUNK], b"x", b""], &[b"hello ", b"", b"world"], &[&big[..], &[0u8; 12], b"tail"]];
-        for slices in cases {
-            let expected: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
-            let gz = gzip_slices(slices);
-            let mut decoded = Vec::new();
-            let mut stream = &gz[..];
-            flate2::bufread::GzDecoder::new(&mut stream).read_to_end(&mut decoded).unwrap();
-            assert!(stream.is_empty(), "trailing data after the first member");
-            let mut crc = Crc::new();
-            crc.update(&expected);
-            assert_eq!(&gz[gz.len() - 8..gz.len() - 4], &crc.sum().to_le_bytes());
-            assert_eq!(&gz[gz.len() - 4..], &(expected.len() as u32).to_le_bytes());
-            assert_eq!(decoded, expected);
+        for level in [Compression::fast(), Compression::default(), Compression::best()] {
+            for slices in cases {
+                let expected: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
+                let gz = gzip_slices(slices, level);
+                let mut decoded = Vec::new();
+                let mut stream = &gz[..];
+                flate2::bufread::GzDecoder::new(&mut stream).read_to_end(&mut decoded).unwrap();
+                assert!(stream.is_empty(), "trailing data after the first member");
+                let mut crc = Crc::new();
+                crc.update(&expected);
+                assert_eq!(&gz[gz.len() - 8..gz.len() - 4], &crc.sum().to_le_bytes());
+                assert_eq!(&gz[gz.len() - 4..], &(expected.len() as u32).to_le_bytes());
+                assert_eq!(decoded, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn configurable_compression_levels_decode_identically_and_default_beats_fast() {
+        let (s, t, m, labels) = opened("moving.ink");
+        let (plain_bytes, _) = encode("moving", &labels, &s, &t, m.as_ref(), Frame::Plain).unwrap();
+        let (_, _, plain_manifest, plain_bin) = decode(&plain_bytes).unwrap();
+        let (fast_bytes, _) = encode("moving", &labels, &s, &t, m.as_ref(), Frame::GzippedLevel(1)).unwrap();
+        let (default_bytes, _) = encode("moving", &labels, &s, &t, m.as_ref(), Frame::Gzipped).unwrap();
+        let (lvl6_bytes, _) = encode("moving", &labels, &s, &t, m.as_ref(), Frame::GzippedLevel(6)).unwrap();
+        let (clamped_bytes, _) = encode("moving", &labels, &s, &t, m.as_ref(), Frame::GzippedLevel(99)).unwrap();
+        assert_eq!(default_bytes, lvl6_bytes, "Frame::Gzipped defaults to level 6");
+        assert!(default_bytes.len() <= fast_bytes.len(), "level 6 ({}) should be no larger than level 1 ({})", default_bytes.len(), fast_bytes.len());
+        for bytes in [&fast_bytes, &default_bytes, &clamped_bytes] {
+            let (magic, ver, manifest, bin) = decode(bytes).unwrap();
+            assert_eq!((&magic, ver), (b"INKB", 3));
+            assert_eq!(manifest, plain_manifest);
+            assert_eq!(bin, plain_bin);
         }
     }
 }

@@ -29,22 +29,6 @@ pub(super) fn unit(a: P) -> P {
 /// normals without cancellation, even for a nearly semicircular round.
 /// Only coordinate axes take the direct Emax path. A floating-point dot
 /// product can round to zero for non-orthogonal vectors.
-pub(super) fn round_frame(n0: P, n1: P) -> Option<(P, P, f64, f64, f64)> {
-    if n1 == [-n0[1], n0[0]] && (n0[0] == 0.0 || n0[1] == 0.0) {
-        return None;
-    }
-    let b = if dot(n0, n1) < 0.0 {
-        let [x, y] = sub(n0, n1);
-        unit([-y, x])
-    } else {
-        unit(add(n0, n1))
-    };
-    let w = [-b[1], b[0]];
-    let (ca, sa) = (dot(b, n1), dot(w, n1).abs());
-    let scale = ink_core::interval::mul_o(I::point(ink_core::interval::inv_norm_down(&b)), I::point(ink_core::interval::inv_norm_down(&[ca, sa]))).lo.min(1.0);
-    Some((b, w, ca, sa, scale))
-}
-
 pub(super) fn rot(v: P, th: f64) -> P {
     [v[0] * th.cos() - v[1] * th.sin(), v[0] * th.sin() + v[1] * th.cos()]
 }
@@ -101,7 +85,8 @@ pub(super) fn arc_of(a: P, q: P, b: f64) -> Arc {
     let e = sub(q, a);
     let l = norm(e);
     let s = b * l / 2.0; // signed sagitta, positive to the right
-    let r = l * (1.0 + b * b) / (4.0 * b.abs());
+    let ab = b.abs();
+    let r = if ab > 1e150 { (l / 4.0) * (1.0 / ab + ab) } else { l * (1.0 + b * b) / (4.0 * ab) };
     let rn = [e[1] / l, -e[0] / l];
     let apex = add(mul(add(a, q), 0.5), mul(rn, s));
     Arc { c: sub(apex, mul(rn, s.signum() * r)), r }
@@ -110,7 +95,8 @@ pub(super) fn arc_of(a: P, q: P, b: f64) -> Arc {
 pub(super) fn halve(a: P, q: P, b: f64) -> (P, f64) {
     let e = sub(q, a);
     let m = add(mul(add(a, q), 0.5), mul([e[1], -e[0]], b / 2.0));
-    (m, b / (1.0 + (1.0 + b * b).sqrt()))
+    let h = if b.abs() > 1e150 { 1.0_f64.hypot(b) } else { (1.0 + b * b).sqrt() };
+    (m, b / (1.0 + h))
 }
 
 pub(super) const QUARTER: f64 = 0.414_213_562_373_095_1; // tan(pi / 8): a quarter turn's bulge

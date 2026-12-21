@@ -131,18 +131,16 @@ impl ForceView {
             if !tip_px.iter().chain(&tail_px).all(|v| v.is_finite()) {
                 continue;
             }
-            if !screen.is_finite() || screen < 3.0 {
-                // Keep both projected endpoints for <3 px clipped shafts so on_picture sees straddling edges.
-                out.push(ScreenArrow { kind: a.kind, label: label(a), tip: tip_px, tail: tail_px, head_on: true, back: [0.0, -1.0] });
-            } else {
-                out.push(ScreenArrow { kind: a.kind, label: label(a), tip: tip_px, tail: tail_px, head_on: false, back: f(dx / screen, dy / screen) });
-            }
+            // Keep both projected endpoints for <3 px clipped shafts so on_picture sees straddling edges.
+            let head_on = !screen.is_finite() || screen < 3.0;
+            let back = if head_on { [0.0, -1.0] } else { f(dx / screen, dy / screen) };
+            out.push(ScreenArrow { kind: a.kind, label: label(a), tip: tip_px, tail: tail_px, head_on, back });
         }
         out
     }
 }
 
-pub fn label_centre(a: &ScreenArrow, w: f32, h: f32, gap: f32) -> [f32; 2] {
+fn label_centre(a: &ScreenArrow, w: f32, h: f32, gap: f32) -> [f32; 2] {
     let [bx, by] = a.back;
     let reach = gap + 0.5 * w * bx.abs() + 0.5 * h * by.abs();
     let from = if a.head_on { [0.5 * (a.tip[0] + a.tail[0]), 0.5 * (a.tip[1] + a.tail[1]) - 6.0] } else { a.tail };
@@ -579,6 +577,11 @@ impl Forces {
 
     fn took_solve(&mut self, result: Result<Solved, String>, shown_sources: Option<u128>) {
         self.started = None;
+        // A second setup cannot be pending once the final process has exited.
+        let result = match result {
+            Ok(s) if s.reactions == Reactions::Pending => Err("ink solve returned only the setup".into()),
+            other => other,
+        };
         if let Ok(s) = &result {
             self.keep(s, shown_sources);
         }

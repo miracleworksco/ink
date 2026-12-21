@@ -78,9 +78,21 @@ pub struct SimOverlayPass {
     part_vals_len: u32,
     witness_count: u32,
     vectors: Vec<Arrow>,
-    has_animated: bool,
+    /// `animates(overlays)`, kept as they are set (asked before each frame).
+    animated: bool,
     wants_light: bool,
     dirty_gpu: bool,
+}
+
+/// A path's segment from `a` to `b` as it is drawn: its length, none where too short or not finite.
+fn drawn(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+    (d > 1e-6 && d.is_finite()).then_some(d)
+}
+
+/// Whether any visible overlay draws a segment of a path that pulses (`PolylineOverlay::animated`).
+fn animates(overlays: &[SimOverlay]) -> bool {
+    overlays.iter().filter(|o| o.visible).flat_map(|o| &o.polylines).any(|p| p.animated && p.points_mm.windows(2).any(|w| drawn(w[0], w[1]).is_some()))
 }
 
 fn storage(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -153,7 +165,7 @@ impl SimOverlayPass {
             part_vals_len: 0,
             witness_count: 0,
             vectors: Vec::new(),
-            has_animated: false,
+            animated: false,
             wants_light: format.is_srgb(),
             dirty_gpu: false,
         }
@@ -191,8 +203,10 @@ impl SimOverlayPass {
         self.has_surface_pass() || self.has_polylines() || !self.vectors.is_empty()
     }
 
+    /// Whether a visible overlay pulses along a path it draws: the picture then changes with time
+    /// alone, so the viewer shows it again each frame while it does (and never once none does).
     pub fn wants_animation(&self) -> bool {
-        self.has_animated && self.has_polylines()
+        self.animated
     }
 
     pub fn bytes(&self) -> u64 {
@@ -213,6 +227,7 @@ impl SimOverlayPass {
             return false;
         }
         self.overlays = overlays;
+        self.animated = animates(&self.overlays);
         self.dirty_gpu = true;
         if self.overlays.is_empty() {
             self.focused_witness = None;
@@ -220,7 +235,6 @@ impl SimOverlayPass {
             self.scalar_flags = 0;
             self.witness_count = 0;
             self.vectors.clear();
-            self.has_animated = false;
             self.poly.clear();
             self.colorbar.clear();
         }
@@ -287,7 +301,6 @@ impl SimOverlayPass {
     }
 
     fn rebuild_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.active_scalar = None;
         self.scalar_flags = 0;
         self.scalar_origin = [0.0; 3];
         self.scalar_step = [1.0; 3];
@@ -295,7 +308,6 @@ impl SimOverlayPass {
         self.poly.segments.clear();
         self.poly.rewrite();
         self.vectors.clear();
-        self.has_animated = false;
 
         let n_parts = self.part_paths.len();
         let mask_words = n_parts.div_ceil(32).max(1);
@@ -351,7 +363,6 @@ impl SimOverlayPass {
                 if p.points_mm.len() < 2 {
                     continue;
                 }
-                self.has_animated |= p.animated;
                 let use_vals = p.values.len() == p.points_mm.len();
                 let center = if p.colormap == Colormap::Coolwarm && p.min < 0.0 && p.max > 0.0 { 0.0 } else { 0.5 * (p.min + p.max) };
                 let color = |i: usize| if use_vals { colormap_srgb(p.colormap, normalize_scalar(p.values[i], p.min, p.max, p.colormap, center)) } else { p.color };
@@ -363,10 +374,7 @@ impl SimOverlayPass {
                 poly_idx += 1;
                 for (idx, pair) in p.points_mm.windows(2).enumerate() {
                     let (a, b) = (pair[0], pair[1]);
-                    let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
-                    if !(d > 1e-6 && d.is_finite()) {
-                        continue;
-                    }
+                    let Some(d) = drawn(a, b) else { continue };
                     segments.push(Segment { a, b, c0: color(idx), c1: color(idx + 1), radius, s0: arc, s1: arc + d, flags });
                     arc += d;
                 }
@@ -476,5 +484,28 @@ impl SimOverlayPass {
     pub fn draw_colorbar(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass, size: (u32, u32), dpi: f64, dark_studio: bool) {
         let Some((title, scalar)) = &self.active_scalar else { return };
         self.colorbar.draw(device, queue, pass, size, dpi, dark_studio, title, scalar);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(visible: bool, animated: bool, points: serde_json::Value) -> SimOverlay {
+        serde_json::from_value(serde_json::json!({ "id": "flow", "title": "flow", "visible": visible, "polylines": [{ "points_mm": points, "animated": animated }] })).unwrap()
+    }
+
+    /// The viewer draws again at rest only while a pulse it draws moves: none for a hidden
+    /// overlay, a still path, or a path with no segment long enough to draw.
+    #[test]
+    fn only_a_shown_pulsing_path_animates() {
+        let path = serde_json::json!([[0, 0, 0], [5, 0, 0]]);
+        assert!(animates(&[flow(true, true, path.clone())]));
+        assert!(animates(&[flow(false, true, path.clone()), flow(true, true, path.clone())]));
+        assert!(!animates(&[flow(false, true, path.clone())]), "hidden");
+        assert!(!animates(&[flow(true, false, path)]), "still");
+        assert!(!animates(&[flow(true, true, serde_json::json!([[1, 2, 3]]))]), "one point");
+        assert!(!animates(&[flow(true, true, serde_json::json!([[1, 2, 3], [1, 2, 3]]))]), "no length");
+        assert!(!animates(&[]));
     }
 }

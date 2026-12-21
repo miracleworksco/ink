@@ -55,10 +55,10 @@ fn f_dir(slot: u32, lamp: bool) -> vec3f {
 }
 
 fn f_cut(d: vec3f, lamp: bool) -> f32 {
-  if lamp || lit.slice.w >= 0.0 {
+  if lamp {
     return 0.0;
   }
-  return slice_span(vec3f(0.0), d).x;
+  return slice_span(pixel_origin, d).x;
 }
 
 @compute @workgroup_size(64)
@@ -291,6 +291,11 @@ fn settle(slot: u32) {
   var unsure = j.unsure;
   band_from = j.band;
   var refused = !changing_pay(F_SETTLE);
+  // The nearest a box whose march was refused could hit. Its refusal leaves
+  // the pixel unfinished only where that is not past the nearest hit found:
+  // whether a box beyond it marched before a nearer box's hit stopped it
+  // (march_piece's `known`) is down to the GPU's order, the answer is not.
+  var refused_from = 1e30;
   var m = FKey(-3.4e38, -3.4e38, 0u, 0u);
   for (var k = 0u; k < jn; k++) {
     let b = fbox_at(jbase + k);
@@ -299,7 +304,11 @@ fn settle(slot: u32) {
     let c = bitcast<f32>(atomicLoad(&fatom[r]));
     let u = bitcast<f32>(atomicLoad(&fatom[r + 1u]));
     let answer = atomicLoad(&fatom[r + 2u]);
-    refused = refused || (answer & F_REFUSED) != 0u;
+    if (answer & F_REFUSED) != 0u {
+      // (A cap can hit at the cut, before its box entry.)
+      let earliest = select(tin, min(tin, at_cut), (fmem[b + 6u] & F_CAP) != 0u && !lamp);
+      refused_from = min(refused_from, earliest);
+    }
     if c < 3.4e38 && (fmem[b + 6u] & F_CAP) != 0u && (answer & F_STARTED_IN) != 0u && !lamp {
       if u <= 0.0 {
         unsure = min(unsure, at_cut);
@@ -330,6 +339,8 @@ fn settle(slot: u32) {
       }
     }
   }
+  // (A lamp's ray asks whether anything is there: any crossing answers it.)
+  refused = refused || (refused_from < 1e30 && select(refused_from <= min(hit, j.best), !(hit < j.best), lamp));
   if !refused && !lamp && hit < j.best && !cap {
     let wb = fbox_at(jbase + win);
     let wrec = fmem[wb + 6u] & F_REC;

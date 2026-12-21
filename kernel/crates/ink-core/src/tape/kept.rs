@@ -102,7 +102,7 @@ impl Kept {
     }
 
     fn hold(&self, c: u64, tape: Arc<Tape>) -> (Arc<Tape>, usize) {
-        let mut cs = self.contents[self.idx(c)].lock().unwrap();
+        let mut cs = self.contents[self.idx(c)].lock().unwrap_or_else(|e| e.into_inner());
         let list = cs.tapes.entry(c).or_default();
         if let Some(h) = list.iter_mut().find(|h| h.tape.same(&tape)) {
             h.entries += 1;
@@ -117,7 +117,7 @@ impl Kept {
     }
 
     fn release(&self, c: u64, tape: &Arc<Tape>, gone: &mut Vec<Arc<Tape>>) {
-        let mut cs = self.contents[self.idx(c)].lock().unwrap();
+        let mut cs = self.contents[self.idx(c)].lock().unwrap_or_else(|e| e.into_inner());
         let Some(list) = cs.tapes.get_mut(&c) else { return };
         let Some(at) = list.iter().position(|h| Arc::ptr_eq(&h.tape, tape)) else { return };
         list[at].entries -= 1;
@@ -137,7 +137,7 @@ impl Kept {
         (Arc::as_ptr(from) as usize, ask, args).hash(&mut hasher);
         let h = hasher.finish();
         let shard = &self.shards[self.idx(h)];
-        if let Some(e) = find(&shard.entries.read().unwrap(), h, from, ask, args) {
+        if let Some(e) = find(&shard.entries.read().unwrap_or_else(|e| e.into_inner()), h, from, ask, args) {
             if !e.reached.load(Relaxed) {
                 e.reached.store(true, Relaxed);
             }
@@ -153,8 +153,8 @@ impl Kept {
         let single = self.shards.len() == 1;
         let mut released: Vec<(u64, Arc<Tape>)> = Vec::new();
         {
-            let mut q = shard.queue.lock().unwrap();
-            let mut entries = shard.entries.write().unwrap();
+            let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = shard.entries.write().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = find(&entries, h, from, ask, args) {
                 let existing = e.tape.clone();
                 drop(entries);

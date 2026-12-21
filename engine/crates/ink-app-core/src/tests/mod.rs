@@ -22,9 +22,27 @@ use crate::backend::{Captured, Pick, Pointer, Rgba, ViewEvent, ViewportBackend};
 use crate::live_agent::ViewerCall;
 use crate::state::{AgentBridge, MockAgent};
 
+/// The state letter `ps` gives `pid` (`Z` a zombie), or None once it is reaped: alike on Linux and macOS.
+#[cfg(unix)]
+pub(crate) fn process_state(pid: u32) -> Option<char> {
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().chars().next()
+}
+
+/// Waits up to half a second for `pid` to be reaped.
+#[cfg(unix)]
+pub(crate) fn reaped(pid: u32) -> bool {
+    let t = std::time::Instant::now();
+    while process_state(pid).is_some() && t.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    process_state(pid).is_none()
+}
+
 #[derive(Default)]
 struct Seen {
     file: Option<PathBuf>,
+    sources: Option<u128>,
     events: VecDeque<ViewEvent>,
     camera: Option<CameraPose>,
     preset: Option<VpViewPreset>,
@@ -75,7 +93,7 @@ impl ViewportBackend for Fake {
             s.file = Some(path.to_path_buf());
             s.camera = Some(POSE);
             s.slice = None;
-            ViewEvent::Loaded(assembly::Assembly { file: path.to_path_buf(), name: "a".into(), studies: crate::forces::tests::written(path), ..test_robot() })
+            ViewEvent::Loaded(assembly::Assembly { file: path.to_path_buf(), name: "a".into(), sources: s.sources, studies: crate::forces::tests::written(path), ..test_robot() })
         } else {
             ViewEvent::Failed { message: format!("no file {}", path.display()), kept: false }
         };
@@ -254,12 +272,13 @@ fn open(core: &mut AppCore, file: &str) -> anyhow::Result<ink_agent::viewer_mcp:
     r
 }
 
-fn checking(c: &mut AppCore) {
+fn checking(c: &mut AppCore, seen: &RefCell<Seen>) {
     use ink_agent::checks::{CheckOutcome, CheckResult, CheckRun, CheckTarget, parse_ink_check_output};
+    seen.borrow_mut().sources = Some(1);
     let job: crate::runs::Job<PathBuf, CheckRun> = std::sync::Arc::new(|model: PathBuf| -> crate::runs::Running<CheckRun> {
         Box::pin(async move {
             if model.ends_with("b.ink") {
-                return Ok(parse_ink_check_output(r#"{"ok": true, "warnings": []}"#, "", true));
+                return Ok(parse_ink_check_output(r#"{"ok": true, "warnings": [], "sources": "00000000000000000000000000000001"}"#, "", true));
             }
             let r = |id: &str, status, part: Option<&str>| CheckResult {
                 id: id.into(),
@@ -274,7 +293,7 @@ fn checking(c: &mut AppCore) {
                 r("mass:intake", CheckOutcome::Fail, Some("intake")),
                 r("warning:0", CheckOutcome::Warn, Some("root/arm/beam")),
             ];
-            Ok(CheckRun { results, passed: 1, failed: 1, ..Default::default() })
+            Ok(CheckRun { results, passed: 1, failed: 1, sources: Some(1), ..Default::default() })
         })
     });
     c.model_checks = crate::model_checks::ModelChecks::with_job("ink-check", Some(job));

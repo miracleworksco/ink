@@ -3,7 +3,7 @@
 use super::Gpu;
 use crate::lit::{LEFT_BYTES, Passes};
 use crate::readback;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 const PASSES: u32 = 512;
@@ -14,7 +14,7 @@ pub struct Clock {
     resolve: wgpu::Buffer,
     staging: wgpu::Buffer,
     passes: Cell<u32>,
-    names: std::cell::RefCell<Vec<&'static str>>,
+    names: RefCell<Vec<&'static str>>,
     pub each: Vec<(&'static str, f64)>,
     pub broken: Option<String>,
     pub(crate) warning: Option<String>,
@@ -84,15 +84,14 @@ impl Clock {
 
     pub(crate) fn finish_read(&mut self, gpu: &Gpu, bytes: &[u8], wall_ms: f64) -> Option<f64> {
         self.passes.set(0);
-        let mut names = self.names.borrow_mut();
+        let names = std::mem::take(self.names.get_mut());
         self.each.clear();
         let ts = decode_timestamps(bytes);
         if ts.is_empty() {
-            names.clear();
             return None;
         }
         let period = gpu.queue.get_timestamp_period() as f64;
-        let result = match believable(&ts, period, wall_ms) {
+        match believable(&ts, period, wall_ms) {
             Ok(ms) => {
                 let pairs = ts.as_chunks::<2>().0;
                 self.each = names.iter().zip(pairs).map(|(&n, p)| (n, if p[0] == 0 { 0.0 } else { (p[1] - p[0]) as f64 * period * 1e-6 })).collect();
@@ -103,9 +102,7 @@ impl Clock {
                 self.broken = Some(why);
                 None
             }
-        };
-        names.clear();
-        result
+        }
     }
 
     pub(crate) fn finish_single(&mut self, gpu: &Gpu, bytes: &[u8], wall_ms: f64) -> Option<f64> {

@@ -5,12 +5,13 @@ use crate::element::shape_n;
 use crate::eval::{eval_interval, eval_points};
 use crate::numerics::max_nonfinite;
 use crate::occupancy::{Classified, surface_normals};
-use crate::report::{NamedMessage, Subject, Warning};
+use crate::report::{Gather, NamedMessage, Subject, Warning};
 use crate::solve::SolveError;
 use crate::solve::study::Study;
 use crate::surface::{CUT_DEPTH, Facet, carrier, facet_cut_tape, six_points, split_by_hold};
 use crate::tape::Tape;
 use crate::{Boundary, Fix, RegionSel, hold};
+use ink_core::hash::FxMap;
 use ink_core::{V3, eval, interval, v3};
 use rayon::prelude::*;
 
@@ -21,46 +22,115 @@ use super::{Clamp, Holds, Landing, Surfaces, clamp, contact_normal_at, contradic
 pub(super) fn film_fix(st: &Study, land: &Landing<Classified>, surf: &mut Surfaces, fi: usize, out: &mut Holds) -> Result<(), SolveError> {
     let Study { s, ctx, ndof, ne, h, .. } = *st;
     let fx = &s.fixes[fi];
-    let (facets, samples) = surf.sampled(st, false);
-    let w = fx.region.on_surface(ctx, facets, samples, h);
-    let cooled: Vec<(&Facet, (f64, V3))> = facets.iter().zip(&w).filter(|(_, w)| w.0 > 0.0).map(|(fc, &w)| (fc, w)).collect();
-    // A cell's terms are summed as its points land, facet by facet and each in its quadrature's
-    // order: the sums the points give sorted by cell, without holding them all to sort (a heat
-    // sink's four million points, 72 bytes each and half as much again to sort, were most of its
-    // solve's memory), and the facets are landed a batch at a time for the same reason.
+    // `RegionSel::Face::on_surface` only inspects facet centroids and never reads `samples`:
+    // skip projecting 4 samples per facet when the convection region is a named face.
+    let w = if matches!(fx.region, RegionSel::Face { .. }) {
+        let facets = surf.facets(st);
+        fx.region.on_surface(ctx, facets, &[], h)
+    } else {
+        let (facets, samples) = surf.sampled(st, false);
+        fx.region.on_surface(ctx, facets, samples, h)
+    };
+    let facets = surf.facets.as_deref().expect("facets initialized");
+    // Build this fix's surface footprint gather now so `fix_footprints` never repeats `on_surface`.
+    let mut gather = Gather::new();
+    let mut cooled: Vec<(&Facet, (f64, V3))> = Vec::new();
+    for (fc, &(share, at)) in facets.iter().zip(&w) {
+        if share <= 0.0 {
+            continue;
+        }
+        if share >= 1.0 {
+            fc.corners.iter().for_each(|c| gather.reach(*c));
+        } else {
+            gather.reach(at);
+        }
+        gather.weigh(at, share * fc.area);
+        gather.area += share * fc.area;
+        cooled.push((fc, (share, at)));
+    }
+    if fi < out.surface_gathers.len() {
+        out.surface_gathers[fi] = Some(gather);
+    }
+    // `film_points` is only ever retained for cells that also have a rigid field fix (`held.rs`);
+    // skip collecting millions of points when no field fix exists in the study.
+    let need_film_points =
+        s.fixes.iter().any(|f| f.film.is_none() && !matches!(f.boundary, Boundary::Mirror { .. }) && !((f.normal && ndof == 3) || matches!(f.region, RegionSel::Face { .. })));
+    // Process facets in parallel sub-chunks, accumulating each chunk's per-cell 8x8 symmetric mass
+    // and load terms locally, then merge into the final cell map in deterministic chunk order.
     const BATCH: usize = 4096;
+    const SUB_CHUNK: usize = 256;
     let mut sums: std::collections::BTreeMap<usize, ([f64; 64], Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
     let mut covered = Vec::new();
     for batch in cooled.chunks(BATCH) {
-        let per_facet: Vec<(Vec<(usize, V3, f64, f64, V3)>, Option<(Facet, f64)>)> = batch
-            .par_iter()
-            .map(|&(fc, (reg, q))| {
-                let carried = carrier(fc, &s.shape, ctx, h);
-                let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried);
-                let quad = quadrature(pieces.as_deref(), fc, reg, q);
-                let vals = st.values_at(fx, &quad.iter().map(|x| x.0).collect::<Vec<V3>>());
-                let mut on = land.facet(fc, q);
-                let at = quad.iter().zip(vals).filter_map(|(&(p, weight), v)| on.land(p, fc.normal, weight, pieces.is_some()).map(|(ci, xi)| (ci, xi, weight, v[0], p))).collect();
-                (at, on.covered())
+        let sub_results: Vec<(FxMap<usize, ([f64; 64], [f64; 8], [f64; 8])>, Vec<(Facet, f64)>, Vec<(usize, usize, V3)>)> = batch
+            .par_chunks(SUB_CHUNK)
+            .map(|sub| {
+                let mut local: FxMap<usize, ([f64; 64], [f64; 8], [f64; 8])> = FxMap::default();
+                let mut cov_local = Vec::with_capacity(sub.len());
+                let mut fp_local = Vec::new();
+                let mut pts_buf: Vec<V3> = Vec::with_capacity(64);
+                for &(fc, (reg, q)) in sub {
+                    let carried = carrier(fc, &s.shape, ctx, h);
+                    let pieces = region_pieces(st, land, fc, reg, &fx.region, &carried);
+                    let quad = quadrature(pieces.as_deref(), fc, reg, q);
+                    pts_buf.clear();
+                    pts_buf.extend(quad.iter().map(|x| x.0));
+                    let vals = st.values_at(fx, &pts_buf);
+                    let mut on = land.facet(fc, q);
+                    let allow_centre = pieces.is_some();
+                    for (&(p, weight), v) in quad.iter().zip(vals) {
+                        let Some((ci, xi)) = on.land(p, fc.normal, weight, allow_centre) else {
+                            continue;
+                        };
+                        if need_film_points {
+                            fp_local.push((fi, ci, p));
+                        }
+                        let (m, g, g_abs) = local.entry(ci).or_insert_with(|| ([0.0; 64], [0.0; 8], [0.0; 8]));
+                        let n: [f64; 8] = std::array::from_fn(|k| shape_n(k, xi));
+                        let v0 = v[0];
+                        let w_abs = weight.abs();
+                        let v_abs = v0.abs();
+                        for i in 0..8 {
+                            let wn = weight * n[i];
+                            let term = wn * v0;
+                            g[i] += term;
+                            let term_abs = ink_core::interval::mul_dir(ink_core::interval::mul_dir(w_abs, n[i].abs(), true), v_abs, true);
+                            let ta = max_nonfinite(term_abs, term.abs());
+                            g_abs[i] = ink_core::interval::add_dir(g_abs[i], ta, true);
+                            for j in i..8 {
+                                m[i * 8 + j] += wn * n[j];
+                            }
+                        }
+                    }
+                    if let Some(c) = on.covered() {
+                        cov_local.push(c);
+                    }
+                }
+                (local, cov_local, fp_local)
             })
             .collect();
-        for (landed, cov) in per_facet {
-            out.film_points.extend(landed.iter().map(|&(ci, .., p)| (fi, ci, p)));
-            for (ci, xi, w, v, _) in landed {
+        for (local, cov_local, fp_local) in sub_results {
+            if need_film_points {
+                out.film_points.extend(fp_local);
+            }
+            covered.extend(cov_local);
+            for (ci, (lm, lg, lg_abs)) in local {
                 let (m, g, g_abs) = sums.entry(ci).or_insert_with(|| ([0.0; 64], vec![0.0; ne], vec![0.0; ne]));
-                let n: [f64; 8] = std::array::from_fn(|k| shape_n(k, xi));
                 for i in 0..8 {
-                    let term = w * n[i] * v;
-                    g[i * ndof] += term;
-                    let term_abs = ink_core::interval::mul_dir(ink_core::interval::mul_dir(w.abs(), n[i].abs(), true), v.abs(), true);
-                    let ta = max_nonfinite(term_abs, term.abs());
-                    g_abs[i * ndof] = ink_core::interval::add_dir(g_abs[i * ndof], ta, true);
-                    for j in 0..8 {
-                        m[i * 8 + j] += w * n[i] * n[j];
+                    g[i * ndof] += lg[i];
+                    g_abs[i * ndof] = ink_core::interval::add_dir(g_abs[i * ndof], lg_abs[i], true);
+                    for j in i..8 {
+                        m[i * 8 + j] += lm[i * 8 + j];
                     }
                 }
             }
-            covered.extend(cov);
+        }
+    }
+    for (m, _, _) in sums.values_mut() {
+        for i in 0..8 {
+            for j in 0..i {
+                m[i * 8 + j] = m[j * 8 + i];
+            }
         }
     }
     surf.measure(st, land.cells, &fx.name, "convection", Subject::Fix(fi), &covered, &fx.region);

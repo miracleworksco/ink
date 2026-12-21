@@ -227,13 +227,26 @@ async function framedAsync<M extends object>(
   return { manifest, payload };
 }
 
+/** The most one byte of deflate inflates to (RFC 1951: a 258-byte match per 2 bits, about 1032). */
+const DEFLATE_MOST = 1032;
+
+/**
+ * The most one gzip inflates to: 256 MiB, WebGPU's baseline `maxBufferSize`. The largest real
+ * models inflate to far less (2026-12: desktop-cnc's payload 76 MiB, the DIN cabinet's 41 MiB),
+ * while a small hostile file could inflate past what a tab can hold.
+ */
+export const GUNZIP_MOST = 256 << 20;
+
 /**
  * `bytes` inflated (RFC 1952 gzip, one member), by the platform's `DecompressionStream`, into
- * a buffer of the size the gzip's trailer gives.
+ * a buffer of the size the gzip's trailer gives; refused, its stream cancelled, as soon as it
+ * inflates past `GUNZIP_MOST`.
  */
 export async function gunzip(bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const n = bytes.length;
-  const size = n >= 18 ? (bytes[n - 4] | (bytes[n - 3] << 8) | (bytes[n - 2] << 16) | (bytes[n - 1] << 24)) >>> 0 : 0;
+  // (The trailer is the sender's word: never more than deflate's most, 1032 to 1, is taken from it.)
+  const said = n >= 18 ? (bytes[n - 4] | (bytes[n - 3] << 8) | (bytes[n - 2] << 16) | (bytes[n - 1] << 24)) >>> 0 : 0;
+  const size = Math.min(said, n * DEFLATE_MOST, GUNZIP_MOST);
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
   writer.write(bytes as Uint8Array<ArrayBuffer>).then(() => writer.close()).catch(() => {});
@@ -243,9 +256,13 @@ export async function gunzip(bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (at + value.length > GUNZIP_MOST) {
+      reader.cancel().catch(() => {});
+      throw new Error(`gzip inflates past ${GUNZIP_MOST >> 20} MiB: refused`);
+    }
     if (at + value.length > out.length) {
-      // (A trailer's size is modulo 4 GiB.)
-      const grown = new Uint8Array(Math.max(out.length * 2, at + value.length));
+      // (A trailer's size is modulo 4 GiB, and capped above.)
+      const grown = new Uint8Array(Math.min(Math.max(out.length * 2, at + value.length), GUNZIP_MOST));
       grown.set(out.subarray(0, at));
       out = grown;
     }
@@ -263,6 +280,32 @@ function wordRange(offset: number, bytes: number, limit: number): void {
   }
 }
 
+/**
+ * The cross-references a scene's manifest makes (bundle.rs `scene_manifest` writes them in range):
+ * an instance's slot in `shown`, a slot's body, a moving part's slot and bodies, an instance that
+ * moves. A torn or hostile file is refused here rather than failing as it is drawn.
+ */
+function checkScene(m: ChangingManifest): void {
+  const index = (what: string, i: unknown, n: number) => {
+    if (!Number.isInteger(i) || (i as number) < 0 || (i as number) >= n) throw new Error(`Invalid scene: ${what} ${String(i)} of ${n}`);
+  };
+  const slots = m.shown.length;
+  for (const b of m.shown) index('shown body', b, m.bodies.length);
+  for (const inst of m.instances) {
+    index('instance slot', inst.body, slots);
+    if (inst.xf.length !== 12) throw new Error(`Invalid scene: ${inst.xf.length} words in a placement, not 12`);
+  }
+  for (const mp of m.moving_parts) {
+    index('moving part slot', mp.body, slots);
+    for (const b of mp.bodies) index('moving part body', b, m.bodies.length);
+  }
+  if (m.motion) {
+    if (m.motion.times.length === 0) throw new Error('Invalid scene: motion without times');
+    for (const i of m.motion.moving_instances) index('moving instance', i, m.instances.length);
+    for (const g of m.motion.rigid_groups ?? []) for (const i of g) index('rigid group member', i, m.instances.length);
+  }
+}
+
 export function checkGeometry(manifest: SceneManifest, binLen: number): void {
   wordRange(manifest.geo_offset, manifest.geo_bytes, binLen);
   wordRange(manifest.moment_at * 4, manifest.moment_words * 4, manifest.geo_bytes);
@@ -271,6 +314,7 @@ export function checkGeometry(manifest: SceneManifest, binLen: number): void {
 function bundleOf(manifest: SceneManifest, payload: Payload): SceneBundle {
   const { buffer, binOffset } = payload;
   checkGeometry(manifest, payload.binLen);
+  checkScene(manifest);
   return { manifest, buffer, binOffset, ...motionOf(manifest, payload) };
 }
 
@@ -313,6 +357,7 @@ function deltaOf(manifest: DeltaManifest, payload: Payload): SceneDelta {
       manifest.base_geo_words * 4 + manifest.patch_geo_bytes !== manifest.geo_bytes) {
     throw new Error(`A delta's patch at word ${manifest.base_geo_words} does not end its scene's ${manifest.geo_bytes} bytes`);
   }
+  checkScene(manifest);
   const patch = new Uint8Array(buffer, at, manifest.patch_geo_bytes);
   return { manifest, patch, ...motionOf(manifest, payload) };
 }

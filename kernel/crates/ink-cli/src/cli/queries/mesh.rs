@@ -64,10 +64,28 @@ pub struct MeshHow {
     pub seen: bool,
     /// Cut at paint steps, for what shows paint (GLB, 3MF, render); geometry alone (STL, print-check) is not.
     pub paint: bool,
+    /// Cut seams only for spatial RGB color (3MF holds RGB color only, not metallic/roughness/transmission).
+    pub paint_color_only: bool,
+    /// Cut seams only for spatial transmission (the renderer samples colour/finish per pixel).
+    pub paint_transmission_only: bool,
+    /// Only read the first vertex's colour (legend / uniform base when the renderer samples per pixel).
+    pub first_color_only: bool,
 }
 
 impl MeshHow {
-    pub(super) const PRINT: Self = Self { div: 256.0, tol_per_res: 1.0 / 30.0, measure: false, budget: 0.0, by_area: false, finest: 0.0, seen: false, paint: false };
+    pub(super) const PRINT: Self = Self {
+        div: 256.0,
+        tol_per_res: 1.0 / 30.0,
+        measure: false,
+        budget: 0.0,
+        by_area: false,
+        finest: 0.0,
+        seen: false,
+        paint: false,
+        paint_color_only: false,
+        paint_transmission_only: false,
+        first_color_only: false,
+    };
 
     // `cap`: the most triangles a mesh the rescue pays for may sample (Refine::cap); else INFINITY.
     fn limit(&self, at_1: f64, h: f64, cap: f64) -> mesh::Limit {
@@ -114,11 +132,12 @@ pub struct Plan {
 impl Plan {
     // Keep the 3MF targets first so their palette indices stay unchanged. Only spatial paint
     // changes the mesher's inputs. Give those jobs a bare copy for STL, shared across placements.
-    pub(super) fn add_stl(&mut self, s: &Session) {
+    pub(super) fn add_stl(&mut self, s: &Session, color_only: bool) {
         let mut bare = HashMap::new();
         for j in 0..self.jobs.len() {
             let (it, k) = &self.jobs[j];
-            if spatial_paint(s, &it.attrs).next().is_some() {
+            let has_spatial = if color_only { spatial_color(s, &it.attrs).next().is_some() } else { spatial_paint(s, &it.attrs).next().is_some() };
+            if has_spatial {
                 bare.insert(j, self.jobs.len());
                 self.jobs.push((Item { attrs: Default::default(), ..it.clone() }, *k));
                 self.boxes.push(self.boxes[j]);
@@ -327,7 +346,20 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     let plan: Vec<(String, usize, Option<Rigid>, f64)> =
         targets.into_iter().map(|(label, j, place, local)| (label, j, place, local.map_or(0.0, |(l, lo, hi)| l.off(lo, hi, 2.0 * boxes[j].2)))).collect();
     let tapes: Vec<Arc<Tape>> = jobs.iter().zip(&boxes).map(|((it, _), &(lo, hi, h, _))| tape_of(s, it, lo, hi, h)).collect();
-    let paints: Vec<Vec<Arc<Tape>>> = jobs.iter().map(|(it, _)| if how.paint { paint_tapes(s, &it.attrs) } else { Vec::new() }).collect();
+    let paints: Vec<Vec<Arc<Tape>>> = jobs
+        .iter()
+        .map(|(it, _)| {
+            if !how.paint {
+                Vec::new()
+            } else if how.paint_transmission_only {
+                transmission_tapes(s, &it.attrs)
+            } else if how.paint_color_only {
+                color_tapes(s, &it.attrs)
+            } else {
+                paint_tapes(s, &it.attrs)
+            }
+        })
+        .collect();
     let ctx = &s.ctx;
     let labels: Vec<&str> = jobs.iter().map(|(it, _)| it.label.as_str()).collect();
     let free = |j: usize| sized && tol.is_none() && boxes[j].2 < coarsest;
@@ -355,11 +387,13 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         }
         let mut options = seen_how(j, h, cap);
         let origin = if blank && how.by_area { sheet_origin(&tapes[j], ctx, lo, hi, &mut options) } else { lo };
-        let v = drawn(&tapes[j], &paints[j], ctx, origin, hi, options, labels[j]);
+        let want_normals = how.seen;
+        let want_paint_at = how.seen || !paints[j].is_empty();
+        let (v, dev) = drawn_with(&tapes[j], &paints[j], ctx, origin, hi, options, labels[j], want_normals, want_paint_at, how.measure);
         let cost = work(&v);
         let mut m = viewed(v, (lo, hi));
         if how.measure {
-            measure(&m.0, &mut m.2, &tapes[j], ctx, lo);
+            m.2.deviation = dev;
         }
         (m, cost)
     };
@@ -367,7 +401,20 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     if how.seen {
         ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
     }
-    let first: Vec<_> = (0..jobs.len()).into_par_iter().map(|j| mesh(j, boxes[j].2, f64::INFINITY, false)).collect();
+    // Dispatch heaviest jobs first (longest-processing-time-first) to avoid straggler tails,
+    // while placing results back in deterministic job order.
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let wa = (at_1[a] / (boxes[a].2 * boxes[a].2)) * (tapes[a].len().max(1) as f64);
+        let wb = (at_1[b] / (boxes[b].2 * boxes[b].2)) * (tapes[b].len().max(1) as f64);
+        wb.total_cmp(&wa).then(a.cmp(&b))
+    });
+    let ordered: Vec<(usize, (Made, f64))> = order.into_par_iter().map(|j| (j, mesh(j, boxes[j].2, f64::INFINITY, false))).collect();
+    let mut slots: Vec<Option<(Made, f64)>> = (0..jobs.len()).map(|_| None).collect();
+    for (j, res) in ordered {
+        slots[j] = Some(res);
+    }
+    let first: Vec<_> = slots.into_iter().map(Option::unwrap).collect();
     let mut spent: f64 = first.iter().map(|m| m.1).sum();
     let spent_first = spent;
     let mut own: Vec<f64> = first.iter().map(|m| m.1).collect();
@@ -455,16 +502,29 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         rescued: rescue.spent,
     });
     type Shared = (Arc<Mesh>, Arc<Vec<[f32; 3]>>, Arc<Vec<[f32; 3]>>, Arc<Vec<V3>>, Arc<Vec<[u32; 3]>>, Arc<Quality>);
+    let first_only = how.first_color_only;
+    let made: Vec<_> = made
+        .into_par_iter()
+        .enumerate()
+        .map(|(j, (m, normals, q, at, paint))| {
+            let at = match paints[j].is_empty() {
+                true => at,
+                false => inward(&tapes[j], ctx, boxes[j].0, boxes[j].2, &at, &m, &paint, &normals),
+            };
+            (m, normals, q, at, paint)
+        })
+        .collect();
+    let want_colors = how.seen || how.paint;
     let made: Vec<Shared> = made
         .into_iter()
         .zip(&jobs)
-        .enumerate()
-        .map(|(j, ((m, normals, q, at, paint), (it, k)))| {
-            let at = match paints[j].is_empty() {
-                true => at,
-                false => inward(&tapes[j], &s.ctx, boxes[j].0, boxes[j].2, &at, &m, &paint, &normals),
+        .map(|((m, normals, q, at, paint), (it, k))| {
+            let colors = if !want_colors {
+                Vec::new()
+            } else {
+                let sample_at = if first_only { &at[..at.len().min(1)] } else { &at[..] };
+                s.colors(it, sample_at, *k)
             };
-            let colors = s.colors(it, &at, *k);
             (Arc::new(m), Arc::new(colors), Arc::new(normals), Arc::new(at), Arc::new(paint), Arc::new(q))
         })
         .collect();
@@ -591,10 +651,26 @@ fn inward(tape: &Arc<Tape>, ctx: &ink::eval::Ctx, lo: V3, h: f64, at: &[V3], m: 
 }
 
 pub fn drawn(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &ink::eval::Ctx, lo: V3, hi: V3, how: ink::seen::How, label: &str) -> ink::seen::Viewed {
+    drawn_with(tape, paint, ctx, lo, hi, how, label, true, true, false).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drawn_with(
+    tape: &Arc<Tape>,
+    paint: &[Arc<Tape>],
+    ctx: &ink::eval::Ctx,
+    lo: V3,
+    hi: V3,
+    how: ink::seen::How,
+    label: &str,
+    want_normals: bool,
+    want_paint_at: bool,
+    measure: bool,
+) -> (ink::seen::Viewed, Option<ink::simplify::Deviation>) {
     let t = Instant::now();
-    let v = ink::seen::mesh(tape, paint, ctx, lo, hi, how);
+    let (v, dev) = ink::seen::mesh_with(tape, paint, ctx, lo, hi, how, want_normals, want_paint_at, measure);
     reported(&format!("{label} at res {}", measured(how.res)), v.cached, t);
-    v
+    (v, dev)
 }
 
 /// A mesh, its corners' normals, how it was made, and where its paint is read by which corners.
@@ -610,8 +686,26 @@ fn spatial_paint<'a>(s: &'a Session, attrs: &ink::lang::Attrs) -> impl Iterator<
     Look::of(attrs).channels().into_iter().flatten().filter(move |&f| spatial(f))
 }
 
+fn spatial_color<'a>(s: &'a Session, attrs: &ink::lang::Attrs) -> impl Iterator<Item = u32> + 'a {
+    let spatial = move |f: u32| s.doc.g.depends_on(f, |v| matches!(v, ink::graph::Var::X | ink::graph::Var::Y | ink::graph::Var::Z));
+    Look::of(attrs).color.into_iter().flatten().filter(move |&f| spatial(f))
+}
+
 pub fn paint_tapes(s: &Session, attrs: &ink::lang::Attrs) -> Vec<Arc<Tape>> {
     spatial_paint(s, attrs).map(|f| Arc::new(Tape::new(&s.doc.g, f))).collect()
+}
+
+fn color_tapes(s: &Session, attrs: &ink::lang::Attrs) -> Vec<Arc<Tape>> {
+    spatial_color(s, attrs).map(|f| Arc::new(Tape::new(&s.doc.g, f))).collect()
+}
+
+fn transmission_tapes(s: &Session, attrs: &ink::lang::Attrs) -> Vec<Arc<Tape>> {
+    Look::of(attrs)
+        .transmission
+        .filter(|&f| s.doc.g.depends_on(f, |v| matches!(v, ink::graph::Var::X | ink::graph::Var::Y | ink::graph::Var::Z)))
+        .map(|f| Arc::new(Tape::new(&s.doc.g, f)))
+        .into_iter()
+        .collect()
 }
 
 pub fn looks(s: &Session, attrs: &ink::lang::Attrs, verts: &[V3]) -> Vec<[f32; 3]> {
@@ -623,13 +717,6 @@ pub fn looks(s: &Session, attrs: &ink::lang::Attrs, verts: &[V3]) -> Vec<[f32; 3
 pub fn tape_of(s: &mut Session, it: &Item, lo: V3, hi: V3, h: f64) -> Arc<Tape> {
     let f = s.doc.clip(it.shape, [lo[0] - h, lo[1] - h, lo[2] - h], [hi[0] + h, hi[1] + h, hi[2] + h]);
     Arc::new(Tape::new(&s.doc.g, f))
-}
-
-fn measure(m: &Mesh, q: &mut Quality, tape: &Arc<Tape>, ctx: &ink::eval::Ctx, lo: V3) {
-    let h = q.res;
-    let local = ink::octree::Local::new(tape, ctx, lo, 8.0 * h);
-    let step = if q.tol > 0.0 { q.tol } else { h / 30.0 } / 4.0;
-    q.deviation = Some(ink::simplify::deviation(&|p: &[V3]| local.eval(p), &|p: &[V3]| local.grads(p), &|b| local.eval_box(b), m, h, step, 2.0 * h));
 }
 
 pub static REPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

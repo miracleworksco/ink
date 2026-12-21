@@ -313,7 +313,11 @@ fn sol_r4_blocker_3_conservative_ratio_envelope_covers_base_and_finest() {
 
 #[test]
 fn sol_r4_blocker_4_richardson_order_is_overflow_and_nan_safe() {
-    use super::convergence::richardson_order;
+    // The verified lower bound on the order, from a pre-divided `ratio = |d2| / |d1|`.
+    let richardson_order = |r1, r2, ratio| {
+        use ink_core::interval::I;
+        super::convergence::richardson_order_bounds(r1, r2, I::point(1.0), I::point(ratio)).map(|(p, _)| p)
+    };
     let inf = f64::INFINITY;
     let nan = f64::NAN;
     // Non-finite ratios/inputs are refused outright rather than propagating into the bisection.

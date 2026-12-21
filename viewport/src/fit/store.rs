@@ -6,7 +6,9 @@ use super::boxes::Part;
 use super::tree::Built;
 use super::{BodyIn, InCell, Step};
 use crate::ink_open::program::{Node, Program};
-use crate::scene::{self, Dump, Fast};
+use crate::scene::{self, Dump};
+use ink_core::hash::MixHash;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -17,20 +19,50 @@ pub(super) enum Item<'a> {
     Refused,
 }
 
-fn quad_key(p: &Poly) -> Option<[u64; 10]> {
-    (!p.iter().all(|&v| v == 0.0)).then(|| p.map(f64::to_bits))
+#[inline]
+fn poly_zero(p: &Poly) -> bool {
+    p.iter().all(|&v| v == 0.0)
 }
 
-type AtomKey = (u64, Option<[u64; 10]>, Option<[u64; 10]>);
+#[inline]
+fn poly_same_bits(a: &Poly, b: &Poly) -> bool {
+    (0..10).all(|i| a[i].to_bits() == b[i].to_bits())
+}
 
-fn atom_key(f: &Form) -> AtomKey {
-    (f.k.to_bits(), quad_key(&f.p), if f.k != 0.0 { quad_key(&f.q) } else { None })
+fn quad_key(p: &Poly) -> Option<[u64; 10]> {
+    (!poly_zero(p)).then(|| p.map(f64::to_bits))
+}
+
+#[inline]
+fn hash_poly_opt<H: std::hash::Hasher>(p: &Poly, h: &mut H) {
+    if poly_zero(p) {
+        h.write_u8(0);
+    } else {
+        h.write_u8(1);
+        for &v in p {
+            h.write_u64(v.to_bits());
+        }
+    }
+}
+
+#[inline]
+fn same_poly_opt(a: &Poly, b: &Poly) -> bool {
+    match (poly_zero(a), poly_zero(b)) {
+        (true, true) => true,
+        (false, false) => poly_same_bits(a, b),
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_atom(a: &Form, b: &Form) -> bool {
+    a.k.to_bits() == b.k.to_bits() && same_poly_opt(&a.p, &b.p) && (a.k == 0.0 || same_poly_opt(&a.q, &b.q))
 }
 
 impl PartialEq for Item<'_> {
     fn eq(&self, o: &Self) -> bool {
         match (self, o) {
-            (Item::Tree(a), Item::Tree(b)) => a.ops == b.ops && a.atoms.iter().map(atom_key).eq(b.atoms.iter().map(atom_key)),
+            (Item::Tree(a), Item::Tree(b)) => a.ops == b.ops && a.atoms.len() == b.atoms.len() && a.atoms.iter().zip(&b.atoms).all(|(x, y)| same_atom(x, y)),
             (Item::Refused, Item::Refused) => true,
             _ => false,
         }
@@ -46,9 +78,11 @@ impl std::hash::Hash for Item<'_> {
                 h.write(&t.ops);
                 for f in &t.atoms {
                     h.write_u64(f.k.to_bits());
-                    std::hash::Hash::hash(&quad_key(&f.p), h);
+                    hash_poly_opt(&f.p, h);
                     if f.k != 0.0 {
-                        std::hash::Hash::hash(&quad_key(&f.q), h);
+                        hash_poly_opt(&f.q, h);
+                    } else {
+                        h.write_u8(0);
                     }
                 }
             }
@@ -58,7 +92,7 @@ impl std::hash::Hash for Item<'_> {
 }
 
 pub(super) fn built_hash(built: &Built) -> u64 {
-    Fast.hash_one(Item::Tree(built))
+    MixHash::default().hash_one(Item::Tree(built))
 }
 
 /// A cell's slope bound: its formula's there, or where that has none (a box of two copies joined
@@ -113,10 +147,10 @@ pub(super) struct Store {
     atoms: Vec<scene::Atom>,
     atom_idx: Vec<u32>,
     ops: Vec<u8>,
-    qmap: HashMap<[u64; 10], i32, Fast>,
-    amap: HashMap<(i32, i32, u64), u32, Fast>,
+    qmap: HashMap<[u64; 10], i32, MixHash>,
+    amap: HashMap<(i32, i32, u64), u32, MixHash>,
     /// Each tree's programs by its hash (`Item`'s), compared with what is stored (`same`).
-    made: HashMap<u64, Vec<u32>, Fast>,
+    made: HashMap<u64, Vec<u32>, MixHash>,
     refused: Option<u32>,
     pub(super) cells: Vec<scene::Cell>,
 }
@@ -152,14 +186,16 @@ impl Store {
     /// The stored tree `p` is `t`: its ops and its atoms' keys.
     fn same(&self, p: u32, t: &Built) -> bool {
         let g = &self.programs[p as usize];
-        let quad = |q: i32| (q >= 0).then(|| self.quads[q as usize].c.map(f64::to_bits));
+        let matches_quad = |q: i32, poly: &Poly| {
+            if q < 0 { poly_zero(poly) } else { !poly_zero(poly) && poly_same_bits(&self.quads[q as usize].c, poly) }
+        };
         g.closed == 3
             && g.count as usize == t.ops.len()
             && g.qcount as usize == t.atoms.len()
             && self.ops[g.offset as usize..][..t.ops.len()] == t.ops[..]
             && t.atoms.iter().zip(&self.atom_idx[g.qoffset as usize..]).all(|(f, &a)| {
                 let a = &self.atoms[a as usize];
-                atom_key(f) == (a.k.to_bits(), quad(a.p), quad(a.q))
+                f.k.to_bits() == a.k.to_bits() && matches_quad(a.p, &f.p) && if f.k != 0.0 { matches_quad(a.q, &f.q) } else { a.q < 0 }
             })
     }
 
@@ -202,13 +238,30 @@ impl Store {
 
     /// Stores boxes fitted above the cell, in order; how many hold the surface.
     pub(super) fn push_fitted(&mut self, fitted: &[Part]) -> usize {
+        if fitted.len() < 4096 {
+            let mut boxes = 0usize;
+            for part in fitted {
+                let t = &part.built;
+                let program = match t.state {
+                    2 => continue,
+                    0 => self.refused(),
+                    _ => self.tree(t, built_hash(t)),
+                };
+                boxes += 1;
+                self.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
+            }
+            return boxes;
+        }
+        // Pre-hash large exact-fitted arrays in parallel without duplicate HashMap work, then
+        // insert sequentially in exact order for bit-identical program/quad/atom numbering.
+        let hashes: Vec<u64> = fitted.par_iter().map(|part| if part.built.state == 1 { built_hash(&part.built) } else { 0 }).collect();
         let mut boxes = 0usize;
-        for part in fitted {
+        for (part, h) in fitted.iter().zip(hashes) {
             let t = &part.built;
             let program = match t.state {
                 2 => continue,
                 0 => self.refused(),
-                _ => self.tree(t, built_hash(t)),
+                _ => self.tree(t, h),
             };
             boxes += 1;
             self.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
@@ -253,5 +306,58 @@ impl Store {
             atom_idx: self.atom_idx,
             ops: self.ops,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_push_fitted_matches_serial_bit_for_bit() {
+        let body = BodyIn { name: "test".into(), lo: [-1.0; 3], hi: [1.0; 3], programs: Vec::new(), cells: Vec::new(), full: 0, fitted: Vec::new() };
+        let mut fitted = Vec::with_capacity(5000);
+        for i in 0..5000usize {
+            let state = match i % 17 {
+                0 => 2,
+                5 => 0,
+                _ => 1,
+            };
+            let mut f = Form::default();
+            f.p[0] = (i % 64) as f64;
+            f.p[1] = 1.0;
+            if i % 3 == 0 {
+                f.k = 1.0;
+                f.q[4] = 1.0;
+                f.q[5] = 1.0;
+            }
+            let built = if state == 1 { Built { state, why: 0, ops: vec![255, 2], atoms: vec![f] } } else { Built { state, ..Built::default() } };
+            fitted.push(Part { lo: [i as f32, 0.0, 0.0], hi: [i as f32 + 1.0, 1.0, 1.0], built });
+        }
+        let mut par_store = Store::new(&body);
+        let par_boxes = par_store.push_fitted(&fitted);
+        let par_dump = par_store.finish();
+
+        let mut ser_store = Store::new(&body);
+        let mut ser_boxes = 0;
+        for part in &fitted {
+            let t = &part.built;
+            let program = match t.state {
+                2 => continue,
+                0 => ser_store.refused(),
+                _ => ser_store.tree(t, built_hash(t)),
+            };
+            ser_boxes += 1;
+            ser_store.cells.push(scene::Cell { lo: part.lo, hi: part.hi, program, lipschitz: 0.0 });
+        }
+        let ser_dump = ser_store.finish();
+
+        assert_eq!(par_boxes, ser_boxes);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.cells), bytemuck::cast_slice::<_, u8>(&ser_dump.cells));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.programs), bytemuck::cast_slice::<_, u8>(&ser_dump.programs));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.quads), bytemuck::cast_slice::<_, u8>(&ser_dump.quads));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&par_dump.atoms), bytemuck::cast_slice::<_, u8>(&ser_dump.atoms));
+        assert_eq!(par_dump.atom_idx, ser_dump.atom_idx);
+        assert_eq!(par_dump.ops, ser_dump.ops);
     }
 }

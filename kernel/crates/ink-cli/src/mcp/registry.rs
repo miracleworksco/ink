@@ -229,7 +229,7 @@ fn registry() -> Vec<Operation> {
         action: None,
         write: false,
         network: false,
-        summary: "List operations or request an operation ID, syntax, chain, elevator, viewer, verification or export.",
+        summary: "List operations or request an operation ID, syntax, wiring, print, chain, elevator, viewer, verification or export.",
         input: object(json!({"topic":{"type":"string"}}), &[]),
         example: json!({"topic":"syntax"}),
     }];
@@ -301,10 +301,13 @@ pub fn defaults() -> Vec<J> {
         .map(|op| {
             let mut schema = op.input.clone();
             for (key, p) in schema["properties"].as_object_mut().unwrap() {
+                let obj = p.as_object_mut().unwrap();
                 if !matches!(key.as_str(), "strict" | "stage" | "targets" | "world" | "fields") {
-                    p.as_object_mut().unwrap().remove("description");
+                    obj.remove("description");
                 }
-                p.as_object_mut().unwrap().remove("examples");
+                obj.remove("examples");
+                obj.remove("x-unit");
+                obj.remove("default");
             }
             let mut tool = declaration(&op.tool(), op.summary, schema, false, false);
             tool["_meta"] = json!({"ink/operation":op.id});
@@ -317,7 +320,7 @@ pub fn defaults() -> Vec<J> {
         } else {
             "Run a specialist read. Get the operation and input schema from ink_help."
         };
-        let ids: Vec<_> = all().iter().filter(|o| o.write == write).map(|o| &o.id).collect();
+        let ids: Vec<_> = all().iter().filter(|o| o.write == write && (write || !FRONT.contains(&o.id.as_str()))).map(|o| &o.id).collect();
         let schema = object(json!({"operation":{"type":"string","enum":ids},"input":{"type":"object"}}), &["operation", "input"]);
         tools.push(declaration(if write { WRITE } else { RUN }, summary, schema, write, all().iter().any(|o| o.write == write && o.network)));
     }
@@ -369,6 +372,7 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
     let has_file = match cmd {
         "verify" => !matches!(a, "doctor" | "help"),
         "step" => !matches!(a, "guide" | "help"),
+        "print" => matches!(a, "fit" | "slice" | "submit"),
         "drawing" => true,
         "bom" => a != "help",
         "buy" => matches!(a, "plan" | "export"),
@@ -386,7 +390,9 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
     let mut flags = vec![];
     if let Some(s) = spec {
         summary = s.summary;
-        flags.extend(s.flags.iter().copied().filter(|(k, _)| !matches!(*k, "report" | "init-manifest")));
+        // A read never writes: verify's `--report FILE` and `--init-manifest` are left to its write actions,
+        // while an export keeps `--report md|html`, the packet it writes beside its other files.
+        flags.extend(s.flags.iter().copied().filter(|(k, _)| write || !matches!(*k, "report" | "init-manifest")));
     } else if a != "help" {
         let (values, switches) = match (cmd, a) {
             ("shop" | "bench", "remember") => ("note section altitude add-capability remove-capability name profile", ""),
@@ -401,6 +407,11 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
             ("buy", "export") => ("out target bench", "no-bench auto-pcb skip-volume live live-catalog"),
             ("buy", "vendors") => ("", ""),
             ("buy", "preflight" | "quote") => ("vendor dir manifest sku material dims qty color thickness-mm bends", ""),
+            ("print", "fit") => ("machine target", ""),
+            ("print", "slice") => ("machine material intent target gcode gcode-3mf plan report preview-html preview-svg preview-layer", "supports adaptive arachne"),
+            ("print", "submit") => ("printer", "supports"),
+            ("print", "queue" | "status") => ("printer", ""),
+            ("print", _) => ("", ""),
             ("drawing", _) => ("target section out sheet scale thread datum gdt profile-z dxf", ""),
             ("step", "export") => ("args target param t threads schema backend tol vol-tol samples", "freeform no-verify allow-unverified"),
             ("step", "import") => ("args solid tol backend vol-tol samples attr", "assembly no-frames no-verify no-keep-step"),
@@ -437,7 +448,7 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
             }
         };
     }
-    if matches!(cmd, "shop" | "bench" | "bom" | "verify" | "buy" | "drawing") && a != "help" {
+    if matches!(cmd, "shop" | "bench" | "bom" | "verify" | "buy" | "drawing" | "print") && a != "help" {
         props["json"] = json!({"type":"boolean","default":true});
     }
     let needed: &[(&str, &str)] = match (cmd, a) {
@@ -455,6 +466,7 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         ("step", "verify") => &[("args", "model.step")],
         ("step", "export") => &[("args", "model.step")],
         ("step", "import") => &[("args", "model.ink")],
+        ("print", "submit" | "queue" | "status") => &[("printer", "bench")],
         ("drawing", _) => &[("out", "drawings")],
         _ => &[],
     };
@@ -467,6 +479,17 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         }
         example[key] = json!(value);
     }
+    // Inputs the CLI takes in place of one another: exactly one of a model or its BOM; out and/or vendor
+    // carts; an output folder, a package folder, or both files named. Each set alone is enough.
+    let alternatives: Option<(&str, &[&[&str]])> = match (cmd, a) {
+        ("buy", "plan" | "export") if props.get("bom").is_some() => Some(("oneOf", &[&["file"], &["bom"]])),
+        ("bom", "export") if props.get("vendor-csv").is_some() => Some(("anyOf", &[&["out"], &["vendor-csv"]])),
+        ("drawing", _) if props.get("package").is_some() => Some(("anyOf", &[&["out"], &["package"], &["svg", "dxf"]])),
+        _ => None,
+    };
+    if let Some((_, sets)) = alternatives {
+        required.retain(|k| !sets.iter().any(|s| s.contains(k)));
+    }
     if id == "verify.poses" && props.get("t-span").is_some() {
         example["t-span"] = json!("0:1");
     }
@@ -474,6 +497,16 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         example["sku"] = json!("WCP-0995");
         summary = "Offline vendor check. No files are uploaded.";
     }
-    let network = id == "buy.export";
-    Operation { id, cmd, action, write, network, summary, input: object(props, &required), example }
+    if id == "print.slice" {
+        example["gcode"] = json!("model.gcode");
+    }
+    if id == "step.export" && spec.is_none() {
+        summary = "Export certified STEP. Pass freeform=true for twisted ribbons or non-elementary surfaces; threads=nominal|tap-drill for screws.";
+    }
+    let network = matches!(id.as_str(), "buy.export" | "print.discover" | "print.status");
+    let mut input = object(props, &required);
+    if let Some((keyword, sets)) = alternatives {
+        input[keyword] = sets.iter().map(|s| json!({"required": s})).collect();
+    }
+    Operation { id, cmd, action, write, network, summary, input, example }
 }

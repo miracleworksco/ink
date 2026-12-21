@@ -3,8 +3,9 @@
 import { compileMoment } from '../src/nav/moment';
 import { SceneState } from '../src/nav/scene';
 import { describe, expect, test } from 'bun:test';
-import { deflateRawSync, constants } from 'node:zlib';
+import { deflateRawSync, constants, crc32 } from 'node:zlib';
 import {
+  GUNZIP_MOST,
   gunzip,
   parseBundle,
   parseBundleAsync,
@@ -149,6 +150,88 @@ describe('plain and gzipped bundles', () => {
     expect(got.length).toBe(bytes.length);
     expect(Buffer.compare(Buffer.from(got), Buffer.from(bytes))).toBe(0);
     expect((await gunzip(Bun.gzipSync(new Uint8Array(0)))).length).toBe(0);
+  });
+});
+
+describe('a hostile or torn file', () => {
+  test("a gzip trailer's size is a hint: never a buffer larger than its bytes could inflate to", async () => {
+    const gz = Bun.gzipSync(new Uint8Array([1, 2, 3]));
+    // (An 18-byte claim of 4 GiB: the stream refuses the length when it ends, after the buffer is made.)
+    new DataView(gz.buffer, gz.byteOffset).setUint32(gz.length - 4, 0xffffffff, true);
+    const Real = globalThis.Uint8Array;
+    let largest = 0;
+    globalThis.Uint8Array = new Proxy(Real, {
+      construct(target, args, newTarget) {
+        if (typeof args[0] === 'number') largest = Math.max(largest, args[0]);
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    // (Its buffer is made before its first await: only what gunzip itself sizes is counted.)
+    let inflating: Promise<unknown>;
+    try {
+      inflating = gunzip(gz);
+    } finally {
+      globalThis.Uint8Array = Real;
+    }
+    await expect(inflating).rejects.toThrow();
+    expect(largest).toBeLessThanOrEqual(gz.length * 1032);
+  });
+
+  test('a gzip inflating past GUNZIP_MOST is refused as it streams, never buffered past it', async () => {
+    // (One member of MiB-long runs of zeros, each about 1 KiB of sync-flushed deflate, then `tail` zeros.)
+    const mib = new Uint8Array(1 << 20);
+    const run = deflateRawSync(mib, { finishFlush: constants.Z_SYNC_FLUSH });
+    const bomb = (tail: number) => {
+      const runs = GUNZIP_MOST >> 20;
+      let crc = 0;
+      for (let i = 0; i < runs; i++) crc = crc32(mib, crc);
+      crc = crc32(new Uint8Array(tail), crc);
+      const last = deflateRawSync(new Uint8Array(tail), { finishFlush: constants.Z_FINISH });
+      const out = new Uint8Array(10 + runs * run.length + last.length + 8);
+      out.set([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+      for (let i = 0; i < runs; i++) out.set(run, 10 + i * run.length);
+      out.set(last, 10 + runs * run.length);
+      const trailer = new DataView(out.buffer, out.length - 8);
+      trailer.setUint32(0, crc, true);
+      trailer.setUint32(4, GUNZIP_MOST + tail, true);
+      return out;
+    };
+    const Real = globalThis.Uint8Array;
+    let largest = 0;
+    globalThis.Uint8Array = new Proxy(Real, {
+      construct(target, args, newTarget) {
+        if (typeof args[0] === 'number') largest = Math.max(largest, args[0]);
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    try {
+      expect((await gunzip(bomb(0))).length).toBe(GUNZIP_MOST);
+      await expect(gunzip(bomb(1))).rejects.toThrow(/inflates past 256 MiB/);
+    } finally {
+      globalThis.Uint8Array = Real;
+    }
+    expect(largest).toBeLessThanOrEqual(GUNZIP_MOST);
+  });
+
+  test("a manifest's cross-references out of range are refused as it is read, not as it is drawn", async () => {
+    const inst = bundleManifest.instances[0];
+    for (const [change, why] of [
+      [{ instances: [{ ...inst, body: 1 }] }, /instance slot 1 of 1/],
+      [{ instances: [{ ...inst, body: -1 }] }, /instance slot -1/],
+      [{ instances: [{ ...inst, xf: inst.xf.slice(0, 11) }] }, /11 words/],
+      [{ shown: [3] }, /shown body 3 of 1/],
+      [{ moving_parts: [{ body: 2, bodies: [0] }] }, /moving part slot 2/],
+      [{ moving_parts: [{ body: 0, bodies: [0, 5] }] }, /moving part body 5/],
+      [{ motion: { ...motion, moving_instances: [1] } }, /moving instance 1 of 1/],
+      [{ motion: { ...motion, times: [], moment_words: 0 } }, /motion without times/],
+      [{ motion: { ...motion, rigid_groups: [[0, 7]], group_xf_offset: 64, member_rel_offset: 64 } }, /rigid group member 7/],
+    ] as const) {
+      const manifest = { ...bundleManifest, ...change };
+      expect(() => parseBundle(framed('INKB', 2, manifest, payload(), false))).toThrow(why);
+      await expect(parseBundleAsync(framed('INKB', 3, manifest, payload(), true))).rejects.toThrow(why);
+    }
+    const delta = framed('INKD', 2, { ...deltaManifest, instances: [{ ...inst, body: 4 }] }, new Uint8Array(32), true);
+    await expect(parseDeltaAsync(delta)).rejects.toThrow(/instance slot 4/);
   });
 });
 

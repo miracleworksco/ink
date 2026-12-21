@@ -136,71 +136,27 @@ impl Whole {
             if (pm & active) == 0 {
                 continue;
             }
-            let x = &self.p.code[i];
-            v[i] = match x.op {
-                1..=3 => I::new(lo[x.op as usize - 1], hi[x.op as usize - 1]),
-                5..=14 => interval::un(program::un(x.op), v[x.a]),
-                15..=23 => interval::bin(program::bin(x.op), v[x.a], v[x.b]).0,
-                24 => interval::select(v[x.a], v[x.b], v[x.c]).0,
-                25 => {
-                    let (g, m) = program::grid_of(x.v);
-                    self.grids[g as usize].component_bound([v[x.a], v[x.b], v[x.c]], m)
-                }
-                _ => panic!("a step of unknown kind {}", x.op),
-            };
+            v[i] = node_interval(&self.p.code[i], &self.grids, lo, hi, I::point(0.0), v);
         }
         let (op, ref pieces) = self.pieces;
-        let mut rem = active;
-        let mut any_nan = false;
         let mut all_finite = true;
-        while rem != 0 {
-            let k = rem.trailing_zeros() as usize;
-            rem &= rem - 1;
+        for k in bits(active) {
             let iv = v[pieces[k]];
             if iv.lo.is_nan() || iv.hi.is_nan() {
-                any_nan = true;
-                all_finite = false;
-                break;
+                return (self.all_pieces_mask(), false);
             }
-            if !iv.lo.is_finite() || !iv.hi.is_finite() {
-                all_finite = false;
-            }
-        }
-        if any_nan {
-            return (self.all_pieces_mask(), false);
+            all_finite &= iv.lo.is_finite() && iv.hi.is_finite();
         }
         let mut w = 0u32;
         if op == 19 {
-            let mut least = f64::INFINITY;
-            let mut rem = active;
-            while rem != 0 {
-                let k = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                least = least.min(v[pieces[k]].hi);
-            }
-            let mut rem = active;
-            while rem != 0 {
-                let k = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                if v[pieces[k]].lo <= least {
-                    w |= 1u32 << k;
-                }
+            let least = bits(active).map(|k| v[pieces[k]].hi).fold(f64::INFINITY, f64::min);
+            for k in bits(active).filter(|&k| v[pieces[k]].lo <= least) {
+                w |= 1u32 << k;
             }
         } else {
-            let mut most = f64::NEG_INFINITY;
-            let mut rem = active;
-            while rem != 0 {
-                let k = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                most = most.max(v[pieces[k]].lo);
-            }
-            let mut rem = active;
-            while rem != 0 {
-                let k = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                if v[pieces[k]].hi >= most {
-                    w |= 1u32 << k;
-                }
+            let most = bits(active).map(|k| v[pieces[k]].lo).fold(f64::NEG_INFINITY, f64::max);
+            for k in bits(active).filter(|&k| v[pieces[k]].hi >= most) {
+                w |= 1u32 << k;
             }
         }
         (w, all_finite)
@@ -213,21 +169,9 @@ impl Whole {
             is_space[i] = true;
         }
         for (i, x) in self.p.code.iter().enumerate() {
-            if is_space[i] {
-                continue;
+            if !is_space[i] {
+                v[i] = node_interval(x, &self.grids, [0.0; 3], [0.0; 3], t, &v);
             }
-            v[i] = match x.op {
-                0 => I::point(x.v),
-                4 => t,
-                5..=14 => interval::un(program::un(x.op), v[x.a]),
-                15..=23 => interval::bin(program::bin(x.op), v[x.a], v[x.b]).0,
-                24 => interval::select(v[x.a], v[x.b], v[x.c]).0,
-                25 => {
-                    let (g, m) = program::grid_of(x.v);
-                    self.grids[g as usize].component_bound([v[x.a], v[x.b], v[x.c]], m)
-                }
-                _ => panic!("a step of unknown kind {}", x.op),
-            };
         }
         v
     }
@@ -253,6 +197,169 @@ impl Whole {
     }
 }
 
+/// The set bits of `m`, lowest first.
+fn bits(mut m: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (m != 0).then(|| {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            k
+        })
+    })
+}
+
+/// High-bit tag on `Op::Within(id)` nodes emitted by `window_specialize_tape` for non-constant
+/// `t`-dependent subexpressions, so `finalize_cell_with` skips `repeat::slope` identically to
+/// `Op::Var(Var::T)` whenever a simplified sub-tape still reads time.
+const WINDOW_WITHIN_TAG: u64 = 0x5749_4E54_0000_0000;
+const WINDOW_WITHIN_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+
+/// Specialize a timed `Tape` once for a single time window `ctx`: evaluates every non-spatial
+/// (constant / `t`-only) instruction over `ctx` via `eval_interval_every`, replaces each one
+/// with a constant (when singleton) or `Op::Within` enclosure, folds decided `t`-only `Select`
+/// branches, and rebuilds a compact spatial-only `Tape`. Returns `None` if ineligible or if
+/// non-spatial ops are too small a share to pay for rebuilding.
+pub(super) fn window_specialize_tape(t: &Tape, ctx: &Ctx) -> Option<Arc<Tape>> {
+    use ink::graph::{BinOp, Graph, NodeId, UnOp, Var};
+    if ctx.t_span.is_none() || !ctx.p_spans.is_empty() || !t.forms.is_empty() || !t.slopes.is_empty() || !t.grids.is_empty() || !t.opaque.is_empty() || t.ssa.is_empty() {
+        return None;
+    }
+    let n = t.ssa.len();
+    let mut sp = vec![false; n];
+    let mut n_space = 0usize;
+    let mut has_t = false;
+    for (i, ins) in t.ssa.iter().enumerate() {
+        let is_sp = match ins.op {
+            Op::Const(_) | Op::Var(Var::Param(_)) => false,
+            Op::Var(Var::T) => {
+                has_t = true;
+                false
+            }
+            Op::Var(Var::X | Var::Y | Var::Z) => true,
+            Op::Un(_) | Op::Tag(_) | Op::Real => sp[ins.a as usize],
+            Op::Bin(_) => sp[ins.a as usize] || sp[ins.b as usize],
+            Op::Within(_) => {
+                if sp[ins.a as usize] || sp[ins.b as usize] {
+                    return None;
+                }
+                false
+            }
+            Op::Select | Op::Frame => sp[ins.a as usize] || sp[ins.b as usize] || sp[ins.c as usize],
+            Op::Lipschitz => {
+                let f = &t.ssa[ins.c as usize];
+                if !matches!(f.op, Op::Frame)
+                    || !matches!(t.ssa[f.a as usize].op, Op::Var(Var::X))
+                    || !matches!(t.ssa[f.b as usize].op, Op::Var(Var::Y))
+                    || !matches!(t.ssa[f.c as usize].op, Op::Var(Var::Z))
+                {
+                    return None;
+                }
+                sp[ins.a as usize] || sp[ins.b as usize] || sp[ins.c as usize]
+            }
+            Op::CornerReach(..) | Op::Deriv(_) | Op::Grid(..) | Op::Read => return None,
+        };
+        sp[i] = is_sp;
+        if is_sp {
+            n_space += 1;
+        }
+    }
+    if !has_t || n_space * 5 >= n * 4 {
+        return None;
+    }
+    let v = eval_interval_every(t, ctx, [I::point(0.0); 3]);
+    if v.iter().zip(&sp).any(|(iv, &spatial)| !spatial && !iv.is_finite()) {
+        return None;
+    }
+    // Preserve correlated forks if a non-spatial jump straddles inside this window and its
+    // rejoin spans spatial instructions.
+    for &j in &t.jumps {
+        let j = j as usize;
+        if !sp[j] {
+            let r = t.rejoin(j);
+            if r > j && r < n && (j..=r).any(|k| sp[k]) {
+                let ins = &t.ssa[j];
+                let straddles = match ins.op {
+                    Op::Un(UnOp::Floor) => v[j].lo != v[j].hi || !v[j].lo.is_finite(),
+                    Op::Bin(BinOp::Atan2) => {
+                        let (y, x) = (v[ins.a as usize], v[ins.b as usize]);
+                        x.hi < 0.0 && y.lo < 0.0 && y.hi >= 0.0
+                    }
+                    Op::Select => {
+                        let c = v[ins.a as usize];
+                        c.lo < 0.0 && c.hi >= 0.0
+                    }
+                    _ => true,
+                };
+                if straddles {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut g = Graph::new();
+    let mut map: Vec<NodeId> = vec![u32::MAX; n];
+    let get = |idx: usize, g: &mut Graph, map: &mut [NodeId]| -> NodeId {
+        let cur = map[idx];
+        if cur != u32::MAX {
+            return cur;
+        }
+        debug_assert!(!sp[idx]);
+        let iv = v[idx];
+        let id = if iv.lo == iv.hi {
+            let c = g.constant(iv.lo);
+            if t.fixed[idx] { c } else { g.real(c) }
+        } else {
+            let mid = iv.lo.midpoint(iv.hi).clamp(iv.lo, iv.hi);
+            g.within(iv.lo, iv.hi, mid, WINDOW_WITHIN_TAG | (idx as u64))
+        };
+        map[idx] = id;
+        id
+    };
+    for (i, ins) in t.ssa.iter().enumerate() {
+        if !sp[i] {
+            continue;
+        }
+        let node = match ins.op {
+            Op::Var(var) => g.var(var),
+            Op::Un(op) => {
+                let a = get(ins.a as usize, &mut g, &mut map);
+                g.un(op, a)
+            }
+            Op::Bin(op) => {
+                let a = get(ins.a as usize, &mut g, &mut map);
+                let b = get(ins.b as usize, &mut g, &mut map);
+                g.bin(op, a, b)
+            }
+            Op::Select => {
+                let ca = ins.a as usize;
+                if !sp[ca] && v[ca].hi < 0.0 {
+                    get(ins.b as usize, &mut g, &mut map)
+                } else if !sp[ca] && v[ca].lo >= 0.0 {
+                    get(ins.c as usize, &mut g, &mut map)
+                } else {
+                    let c = get(ca, &mut g, &mut map);
+                    let a = get(ins.b as usize, &mut g, &mut map);
+                    let b = get(ins.c as usize, &mut g, &mut map);
+                    g.select(c, a, b)
+                }
+            }
+            Op::Tag(_) | Op::Real => get(ins.a as usize, &mut g, &mut map),
+            Op::Lipschitz => {
+                let a = get(ins.a as usize, &mut g, &mut map);
+                let k = get(ins.b as usize, &mut g, &mut map);
+                g.lipschitz(a, k)
+            }
+            Op::Frame => continue,
+            _ => return None,
+        };
+        // A decided select can leave a fixed operand where the model read
+        // space or time. Its parents still need outward-rounded arithmetic.
+        map[i] = g.real(node);
+    }
+    let root = get(n - 1, &mut g, &mut map);
+    Some(Arc::new(Tape::new(&g, root)))
+}
+
 /// Optional per-phase timing counters for `INK_OPEN_TIMING` during cell finalization.
 #[derive(Default)]
 pub(super) struct FinalizeTiming {
@@ -273,28 +380,34 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
     let long = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
     let s_probe = (long / 24.0).max(target * 4.0);
     let memo = TapeMemo::new();
-    let probe = |ctx: &Ctx| -> Vec<FrontierCell> {
-        let mut out = Vec::new();
-        subdivide_cell(root, FrontierCell { lo, hi, tape: None, depth: 0 }, ctx, s_probe, &memo, &|| false, &mut out);
-        out
+    let count_one = |ctx: &Ctx| -> usize {
+        let wr = window_specialize_tape(root, ctx);
+        let r = wr.as_ref().unwrap_or(root);
+        let local = wr.is_some().then(TapeMemo::new_local);
+        count_cells(r, FrontierCell { lo, hi, tape: None, depth: 0 }, ctx, s_probe, 0, local.as_ref().unwrap_or(&memo))
     };
-    let cells_1 = probe(all);
-    let c1 = cells_1.len();
-    if c1 == 0 {
-        return 1;
-    }
     let max_ends = window_ends(t0, t1, max_w);
     let max_actual = max_ends.len() - 1;
     let samples = 8usize.min(max_actual);
-    let max_sample_cells: Vec<(usize, Vec<FrontierCell>)> = (0..samples)
-        .into_par_iter()
-        .map(|i| {
-            let wi = (i * max_actual) / samples;
-            let ctx = with_span(ctx0, max_ends[wi], max_ends[wi + 1]);
-            (wi, probe(&ctx))
-        })
-        .collect();
-    let c_max = max_sample_cells.iter().map(|(_, v)| v.len()).sum::<usize>() as f64 / samples as f64;
+    // Count full-span occupancy (`c1`) concurrently with the finest-window samples (`c_max`),
+    // avoiding `Vec<FrontierCell>` allocations when only the cell count is needed.
+    let (c1, max_sum) = rayon::join(
+        || count_cells(root, FrontierCell { lo, hi, tape: None, depth: 0 }, all, s_probe, 4, &memo),
+        || {
+            (0..samples)
+                .into_par_iter()
+                .map(|i| {
+                    let wi = (i * max_actual) / samples;
+                    let ctx = with_span(ctx0, max_ends[wi], max_ends[wi + 1]);
+                    count_one(&ctx)
+                })
+                .sum::<usize>()
+        },
+    );
+    if c1 == 0 {
+        return 1;
+    }
+    let c_max = max_sum as f64 / samples as f64;
     if c_max <= 0.0 {
         return 1;
     }
@@ -325,7 +438,7 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
             .map(|j| {
                 let wi = (j * actual) / k_samples;
                 let ctx = with_span(ctx0, ends[wi], ends[wi + 1]);
-                probe(&ctx).len()
+                count_one(&ctx)
             })
             .sum();
         let avg = sum as f64 / k_samples as f64;
@@ -339,6 +452,24 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
     best
 }
 
+/// The leaf cells `subdivide_cell` would make, counted without keeping them: the top `par_depth`
+/// splits run in parallel.
+fn count_cells(root: &Arc<Tape>, cell: FrontierCell, ctx: &Ctx, s: f64, par_depth: u8, memo: &TapeMemo) -> usize {
+    let cur = cell.tape.as_ref().unwrap_or(root);
+    let Some(sub) = narrowed_memo(cur, ctx, cell.lo, cell.hi, memo) else {
+        return 0;
+    };
+    let next_tape = sub.or(cell.tape);
+    match split_box(FrontierCell { lo: cell.lo, hi: cell.hi, tape: next_tape, depth: cell.depth }, s) {
+        Ok((c0, c1)) if par_depth > 0 => {
+            let (a, b) = rayon::join(|| count_cells(root, c0, ctx, s, par_depth - 1, memo), || count_cells(root, c1, ctx, s, par_depth - 1, memo));
+            a + b
+        }
+        Ok((c0, c1)) => count_cells(root, c0, ctx, s, 0, memo) + count_cells(root, c1, ctx, s, 0, memo),
+        Err(_) => 1,
+    }
+}
+
 /// Per-`(tape, window)` spatial-only gradient evaluator: evaluates all constant and `t`-only
 /// instructions once for the window `ctx` via the kernel's `eval_interval_every`, then for each
 /// leaf box runs an `I`-only prescan + backward liveness + `G` pass over only the spatial subset.
@@ -346,11 +477,16 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
 /// consistently straddle, falling back immediately to `eval_interval_grad`.
 pub(super) struct WindowGradPlan {
     space_ops: Vec<usize>,
-    is_jump: Vec<bool>,
+    /// True iff SSA instruction `i` is a forking jump (`i` in `t.jumps` with valid `rejoin`).
+    is_fork_jump: Vec<bool>,
+    /// True iff `i` is a spatial `Op::Select` whose branches differ (`ins.b != ins.c`),
+    /// where an undecided condition must defer to `eval_interval_grad` in case `same_branches` applies.
+    select_diff: Vec<bool>,
     v: Vec<I>,
     g: Vec<G>,
     picks: Vec<u8>,
     live: Vec<bool>,
+    straddled: Vec<usize>,
     root: usize,
 }
 
@@ -380,8 +516,9 @@ impl WindowGradPlan {
                 Op::Var(Var::X | Var::Y | Var::Z) => true,
                 Op::Un(_) | Op::Tag(_) | Op::Read | Op::Real => sp[ins.a as usize],
                 Op::Bin(_) => sp[ins.a as usize] || sp[ins.b as usize],
-                Op::Select => sp[ins.a as usize] || sp[ins.b as usize] || sp[ins.c as usize],
-                Op::Lipschitz | Op::Within(_) | Op::CornerReach(..) | Op::Deriv(_) | Op::Frame | Op::Grid(..) => return None,
+                Op::Within(_) => sp[ins.a as usize] || sp[ins.b as usize],
+                Op::Select | Op::Frame | Op::Lipschitz => sp[ins.a as usize] || sp[ins.b as usize] || sp[ins.c as usize],
+                Op::CornerReach(..) | Op::Deriv(_) | Op::Grid(..) => return None,
             };
             sp[i] = is_sp;
             if is_sp {
@@ -398,10 +535,12 @@ impl WindowGradPlan {
         if v.iter().zip(&sp).any(|(iv, &spatial)| !spatial && !iv.is_finite()) {
             return None;
         }
-        let mut is_jump = vec![false; n];
+        let mut is_fork_jump = vec![false; n];
         for &j in &t.jumps {
             let j = j as usize;
-            is_jump[j] = true;
+            let r = t.rejoin(j);
+            let valid_rejoin = r > j && r < n;
+            is_fork_jump[j] = valid_rejoin;
             if !sp[j] {
                 let ins = &t.ssa[j];
                 let straddles = match ins.op {
@@ -416,29 +555,28 @@ impl WindowGradPlan {
                     }
                     _ => true,
                 };
-                if straddles {
-                    let r = t.rejoin(j).min(n - 1);
-                    if (j..=r).any(|k| sp[k]) {
-                        return None;
-                    }
+                if straddles && valid_rejoin && (j..=r).any(|k| sp[k]) {
+                    return None;
                 }
             }
         }
+        let select_diff: Vec<bool> = t.ssa.iter().map(|ins| matches!(ins.op, Op::Select) && ins.b != ins.c).collect();
         let mut g = vec![G::constant(0.0); n];
         for (gi, &vi) in g.iter_mut().zip(&v) {
             interval::g_set_const_range(gi, vi);
         }
-        Some(Self { space_ops, is_jump, v, g, picks: vec![BOTH; n], live: vec![false; n], root: n - 1 })
+        Some(Self { space_ops, is_fork_jump, select_diff, v, g, picks: vec![BOTH; n], live: vec![false; n], straddled: Vec::new(), root: n - 1 })
     }
 
     /// Evaluates Lipschitz bound for `bx`, bailing immediately in Pass 1 if a spatial jump
     /// straddles or an ambiguous select requires the full kernel evaluator (`eval_interval_grad`).
-    pub(super) fn eval_lipschitz(&mut self, t: &Tape, bx: [I; 3]) -> Option<f64> {
+    pub(super) fn eval_lipschitz(&mut self, t: &Tape, ctx: &Ctx, bx: [I; 3]) -> Option<f64> {
         use ink::graph::{BinOp, UnOp, Var};
         if self.space_ops.is_empty() {
             return Some(0.0);
         }
         let ssa = &t.ssa;
+        self.straddled.clear();
         for &i in &self.space_ops {
             let ins = &ssa[i];
             let vi = match ins.op {
@@ -447,16 +585,16 @@ impl WindowGradPlan {
                 Op::Var(Var::Z) => bx[2],
                 Op::Un(op) => {
                     let v = interval::un(op, self.v[ins.a as usize]);
-                    if op == UnOp::Floor && (v.lo != v.hi || !v.lo.is_finite()) {
-                        return None;
+                    if op == UnOp::Floor && self.is_fork_jump[i] && (v.lo != v.hi || !v.lo.is_finite()) {
+                        self.straddled.push(i);
                     }
                     v
                 }
                 Op::Bin(BinOp::Mul) if ins.a == ins.b => interval::un(UnOp::Square, self.v[ins.a as usize]),
                 Op::Bin(op) => {
                     let (av, bv) = (self.v[ins.a as usize], self.v[ins.b as usize]);
-                    if op == BinOp::Atan2 && bv.hi < 0.0 && av.lo < 0.0 && av.hi >= 0.0 {
-                        return None;
+                    if op == BinOp::Atan2 && self.is_fork_jump[i] && bv.hi < 0.0 && av.lo < 0.0 && av.hi >= 0.0 {
+                        self.straddled.push(i);
                     }
                     let (v, c) = interval::bin(op, av, bv);
                     if matches!(op, BinOp::Min | BinOp::Max | BinOp::Emax) {
@@ -466,13 +604,15 @@ impl WindowGradPlan {
                 }
                 Op::Select => {
                     let (v, c) = interval::select(self.v[ins.a as usize], self.v[ins.b as usize], self.v[ins.c as usize]);
-                    if c == BOTH && (self.is_jump[i] || ins.b != ins.c) {
-                        return None;
+                    if c == BOTH && (self.is_fork_jump[i] || self.select_diff[i]) {
+                        self.straddled.push(i);
                     }
                     self.picks[i] = c;
                     v
                 }
-                Op::Tag(_) | Op::Read | Op::Real => self.v[ins.a as usize],
+                Op::Within(_) => I::new(self.v[ins.a as usize].lo, self.v[ins.b as usize].hi),
+                Op::Frame => I::point(0.0),
+                Op::Tag(_) | Op::Read | Op::Real | Op::Lipschitz => self.v[ins.a as usize],
                 _ => return None,
             };
             if !vi.is_finite() {
@@ -490,7 +630,7 @@ impl WindowGradPlan {
             }
             let ins = &ssa[i];
             match ins.op {
-                Op::Var(_) => {}
+                Op::Var(_) | Op::Within(_) => {}
                 Op::Un(_) | Op::Tag(_) | Op::Read | Op::Real => {
                     self.live[ins.a as usize] = true;
                 }
@@ -506,6 +646,11 @@ impl WindowGradPlan {
                     self.live[ins.a as usize] = true;
                     self.live[ins.b as usize] = true;
                 }
+                Op::Frame | Op::Lipschitz => {
+                    self.live[ins.a as usize] = true;
+                    self.live[ins.b as usize] = true;
+                    self.live[ins.c as usize] = true;
+                }
                 Op::Select => match self.picks[i] {
                     FIRST => self.live[ins.b as usize] = true,
                     SECOND => self.live[ins.c as usize] = true,
@@ -518,6 +663,11 @@ impl WindowGradPlan {
                 _ => return None,
             }
         }
+        // Only defer to `eval_interval_grad` if a straddling jump or ambiguous select is
+        // actually reachable from `root` (matching `gradient/run.rs`'s `any_live_jump` check).
+        if self.straddled.iter().any(|&j| self.live[j]) {
+            return None;
+        }
         for &i in &self.space_ops {
             if !self.live[i] {
                 continue;
@@ -529,6 +679,7 @@ impl WindowGradPlan {
                 Op::Var(Var::X) => interval::g_set_plain(out, bx[0], [I::point(1.0), I::point(0.0), I::point(0.0)], 1.0),
                 Op::Var(Var::Y) => interval::g_set_plain(out, bx[1], [I::point(0.0), I::point(1.0), I::point(0.0)], 1.0),
                 Op::Var(Var::Z) => interval::g_set_plain(out, bx[2], [I::point(0.0), I::point(0.0), I::point(1.0)], 1.0),
+                Op::Within(_) => interval::g_set_const_range(out, self.v[i]),
                 Op::Un(op) => interval::g_un_into(op, &below[ins.a as usize], out),
                 Op::Bin(BinOp::Mul) if ins.a == ins.b => interval::g_un_into(UnOp::Square, &below[ins.a as usize], out),
                 Op::Bin(op) => {
@@ -552,6 +703,14 @@ impl WindowGradPlan {
                     SECOND => interval::g_copy(&below[ins.c as usize], out),
                     _ => interval::g_select_into(&below[ins.a as usize], &below[ins.b as usize], &below[ins.c as usize], ins.b == ins.c, out),
                 },
+                Op::Frame => interval::g_frame_into([&below[ins.a as usize], &below[ins.b as usize], &below[ins.c as usize]], out),
+                Op::Lipschitz => {
+                    if ink::eval::promise_valid(t, ctx, i, bx) {
+                        interval::g_lipschitz_into(&below[ins.a as usize], &below[ins.b as usize], &below[ins.c as usize], out);
+                    } else {
+                        interval::g_copy(&below[ins.a as usize], out);
+                    }
+                }
                 Op::Tag(_) | Op::Read | Op::Real => interval::g_copy(&below[ins.a as usize], out),
                 _ => return None,
             }
@@ -569,7 +728,7 @@ impl GradPlanState {
             }
             GradPlanState::SeenOnce => match WindowGradPlan::new(t, ctx) {
                 Some(mut plan) => {
-                    let res = plan.eval_lipschitz(t, bx);
+                    let res = plan.eval_lipschitz(t, ctx, bx);
                     *self = GradPlanState::Ready(Box::new(plan), u32::from(res.is_some()), u8::from(res.is_none()));
                     res
                 }
@@ -578,7 +737,7 @@ impl GradPlanState {
                     None
                 }
             },
-            GradPlanState::Ready(plan, hits, streak) => match plan.eval_lipschitz(t, bx) {
+            GradPlanState::Ready(plan, hits, streak) => match plan.eval_lipschitz(t, ctx, bx) {
                 Some(l) => {
                     *hits = hits.saturating_add(1);
                     *streak = 0;
@@ -756,10 +915,11 @@ pub(super) fn finalize_cell_with(
         }
         let skip = *skip_repeat_slope.get_or_insert_with(|| {
             let has_floor_jump = t.jumps.iter().any(|&j| matches!(t.ssa[j as usize].op, ink::tape::Op::Un(ink::graph::UnOp::Floor)));
+            let has_window_t = t.ssa.iter().any(|ins| matches!(ins.op, Op::Within(id) if (id & WINDOW_WITHIN_MASK) == WINDOW_WITHIN_TAG));
             // `repeat::slope` immediately returns INFINITY whenever the lowered program reads `t`
             // (op 4) or a grid (op 25). When `t.forms.is_empty()`, `Program::from_tape_in` does
             // not depend on cell bounds, so check once lazily per unique tape.
-            !has_floor_jump || (!whole.has_own() && t.forms.is_empty() && Program::from_tape(t, ctx).code.iter().any(|n| n.op == 4 || n.op == 25))
+            !has_floor_jump || has_window_t || (!whole.has_own() && t.forms.is_empty() && Program::from_tape(t, ctx).code.iter().any(|n| n.op == 4 || n.op == 25))
         });
         if !skip {
             let t1 = timing.map(|_| Instant::now());
@@ -809,7 +969,9 @@ pub(super) fn subdivide_with_mask(
         cell
     } else {
         let cur = cell.tape.as_ref().unwrap_or(root);
-        let Some(sub) = narrowed_memo(cur, ctx, cell.lo, cell.hi, memo) else {
+        let will_leaf = is_leaf_box(&cell, s);
+        let sub = if will_leaf && !whole.has_own() { narrowed_memo_leaf(cur, ctx, cell.lo, cell.hi, memo) } else { narrowed_memo(cur, ctx, cell.lo, cell.hi, memo) };
+        let Some(sub) = sub else {
             return;
         };
         let next_tape = sub.or(cell.tape);
@@ -864,31 +1026,44 @@ pub(super) fn formula_tape_axes(tape: &Tape) -> u8 {
 }
 
 type TapeMemoEntry = (Weak<Tape>, Box<[(u32, u8)]>, Weak<Tape>);
-type TapeMemoShard = std::sync::Mutex<HashMap<u64, Vec<TapeMemoEntry>, crate::scene::Fast>>;
+type TapeMemoShard = std::sync::Mutex<HashMap<u64, Vec<TapeMemoEntry>, ink_core::hash::MixHash>>;
 
 /// Sharded weak-reference deduplication table for simplified tapes across a body's frontier
 /// cells and time windows: uses sparse `(idx, choice)` keys (10-20x smaller than dense `Vec<u8>`
 /// on 1,700-step belt tapes) to avoid retaining hundreds of MiB of key arrays.
-pub(super) struct TapeMemo {
+/// `Local` avoids allocating 64 mutex shards when a single worker owns one window-specialized tape.
+pub(super) enum TapeMemo {
     // A surviving child must never match another parent allocated at the same address.
     // Weak pins the parent's allocation without retaining its SSA buffers.
-    shards: [TapeMemoShard; 64],
+    Shared(Box<[TapeMemoShard; 64]>),
+    Local(std::sync::Mutex<HashMap<u64, Vec<TapeMemoEntry>, ink_core::hash::MixHash>>),
 }
 
 impl TapeMemo {
     pub(super) fn new() -> Self {
-        Self { shards: std::array::from_fn(|_| std::sync::Mutex::new(HashMap::default())) }
+        Self::Shared(Box::new(std::array::from_fn(|_| std::sync::Mutex::new(HashMap::default()))))
+    }
+
+    pub(super) fn new_local() -> Self {
+        Self::Local(std::sync::Mutex::new(HashMap::default()))
     }
 
     pub(super) fn clear(&mut self) {
-        for s in &mut self.shards {
-            let map = s.get_mut().unwrap();
-            *map = HashMap::default();
+        match self {
+            Self::Shared(shards) => {
+                for s in shards.iter_mut() {
+                    *s.get_mut().unwrap() = HashMap::default();
+                }
+            }
+            Self::Local(m) => {
+                *m.get_mut().unwrap() = HashMap::default();
+            }
         }
     }
 
     fn simplify(&self, parent: &Arc<Tape>, ch: &[u8]) -> Arc<Tape> {
         const MAX_PER_SHARD: usize = 2048;
+        const MAX_LOCAL: usize = 16384;
         use std::hash::{Hash, Hasher};
         thread_local! {
             static SPARSE: std::cell::RefCell<Vec<(u32, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -898,7 +1073,7 @@ impl TapeMemo {
             let (mut spare, mut lent) = (Vec::new(), cell.try_borrow_mut());
             let sparse = lent.as_deref_mut().unwrap_or(&mut spare);
             sparse.clear();
-            let mut h = crate::scene::FastHasher::default();
+            let mut h = ink_core::hash::Fx::<true>::default();
             ptr.hash(&mut h);
             for (idx, &c) in ch.iter().enumerate() {
                 if c != BOTH {
@@ -908,7 +1083,10 @@ impl TapeMemo {
                 }
             }
             let hash = h.finish();
-            let shard = &self.shards[(hash as usize) & 63];
+            let (shard, cap) = match self {
+                Self::Shared(shards) => (&shards[(hash as usize) & 63], MAX_PER_SHARD),
+                Self::Local(m) => (m, MAX_LOCAL),
+            };
             {
                 let guard = shard.lock().unwrap();
                 if let Some(bucket) = guard.get(&hash) {
@@ -924,12 +1102,12 @@ impl TapeMemo {
             }
             let made = Arc::new(parent.simplify(ch));
             let mut guard = shard.lock().unwrap();
-            if guard.len() >= MAX_PER_SHARD && !guard.contains_key(&hash) {
+            if guard.len() >= cap && !guard.contains_key(&hash) {
                 guard.retain(|_, v| {
                     v.retain(|(p, _, w)| p.strong_count() > 0 && w.strong_count() > 0);
                     !v.is_empty()
                 });
-                if guard.len() >= MAX_PER_SHARD {
+                if guard.len() >= cap {
                     return made;
                 }
             }
@@ -961,6 +1139,12 @@ fn memo_pins_parent_identity_only_until_eviction() {
     assert_eq!(Arc::weak_count(&parent), 1, "the child cache key must reserve the parent address");
     memo.clear();
     assert_eq!(Arc::weak_count(&parent), 0);
+}
+
+fn is_leaf_box(cell: &FrontierCell, s: f64) -> bool {
+    let axis = (0..3).max_by(|&a, &b| (cell.hi[a] - cell.lo[a]).total_cmp(&(cell.hi[b] - cell.lo[b])).then(b.cmp(&a))).unwrap();
+    let mid = ((cell.lo[axis] as f32) * 0.5 + (cell.hi[axis] as f32) * 0.5) as f64;
+    cell.hi[axis] - cell.lo[axis] <= s || cell.depth >= 64 || !(mid > cell.lo[axis] && mid < cell.hi[axis])
 }
 
 fn split_box(cell: FrontierCell, s: f64) -> Result<(FrontierCell, FrontierCell), FrontierCell> {
@@ -1071,6 +1255,44 @@ fn worth_narrowing(t: &Tape, kept: usize, live: &[bool]) -> bool {
     kept * 10 < old * 8
 }
 
+/// Leaf-depth variant of `narrowed_memo` when `!whole.has_own()`: avoids building a one-shot
+/// simplified `Tape` unless simplifying actually drops a jump or halves a large (>256 op) tape.
+fn narrowed_memo_leaf(t: &Arc<Tape>, ctx: &Ctx, lo: V, hi: V, memo: &TapeMemo) -> Option<Option<Arc<Tape>>> {
+    let bx = std::array::from_fn(|a| I::new(lo[a], hi[a]));
+    if t.jumps.is_empty() && t.len() <= 256 {
+        let r = eval_interval(t, ctx, bx, None);
+        return (!(r.lo > 0. || r.hi < 0.)).then_some(None);
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<bool>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let (ch, live) = &mut *s;
+        ch.clear();
+        ch.resize(t.len(), BOTH);
+        let r = eval_interval(t, ctx, bx, Some(&mut ch[..]));
+        if r.lo > 0. || r.hi < 0. {
+            return None;
+        }
+        if !ch.iter().any(|&x| x != BOTH) {
+            return Some(None);
+        }
+        let kept = t.live_into(ch, live);
+        let drops_jump = !t.jumps.is_empty() && t.jumps.iter().any(|&j| !live[j as usize]);
+        let shrinks_big = t.len() > 256 && kept * 2 < t.len();
+        if !drops_jump && !shrinks_big {
+            return Some(None);
+        }
+        for (c, &is_live) in ch.iter_mut().zip(live.iter()) {
+            if !is_live {
+                *c = BOTH;
+            }
+        }
+        Some(Some(memo.simplify(t, ch)))
+    })
+}
+
 /// Evaluate `t` over `[lo, hi]`, returning `None` if it does not straddle 0, `Some(None)` if it
 /// keeps `t`, or `Some(Some(simplified))` deduplicated through `memo` (keyed on canonical live choices).
 fn narrowed_memo(t: &Arc<Tape>, ctx: &Ctx, lo: V, hi: V, memo: &TapeMemo) -> Option<Option<Arc<Tape>>> {
@@ -1124,12 +1346,33 @@ fn narrowed(t: &Tape, ctx: &Ctx, lo: V, hi: V) -> Option<Option<Tape>> {
 #[derive(Default)]
 pub(super) struct LocalSets {
     buf: Vec<u32>,
-    seen: HashMap<Box<[u32]>, u32, crate::scene::Fast>,
+    seen: HashMap<Box<[u32]>, u32, ink_core::hash::MixHash>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn marks_fast(t: &Tape, ctx: &Ctx, lowered: Option<Program>, whole: &Whole, lo: V, hi: V, scratch: &mut [I], local_sets: &mut LocalSets) -> (Option<u64>, u32) {
-    let hash = whole.own.as_ref().and_then(|own| {
+    marks(t, ctx, lowered, whole, lo, hi, scratch, local_sets, |h, p| {
+        if let Some(own) = &whole.own {
+            own.lock().unwrap().entry(h).or_insert((p, 0)).1 += 1;
+        }
+    })
+}
+
+/// A cell's own program (`record`ed under its hash, where `whole` keeps them and it is at most half
+/// the whole's size) and its piece mask (else `whole.sets`' id for it).
+#[allow(clippy::too_many_arguments)]
+fn marks(
+    t: &Tape,
+    ctx: &Ctx,
+    lowered: Option<Program>,
+    whole: &Whole,
+    lo: V,
+    hi: V,
+    scratch: &mut [I],
+    local_sets: &mut LocalSets,
+    record: impl FnOnce(u64, Program),
+) -> (Option<u64>, u32) {
+    let hash = whole.own.as_ref().and_then(|_| {
         let p = lowered.unwrap_or_else(|| Program::from_tape_in(t, ctx, Some((lo, hi))));
         // (A repeat as the box has it, repeat.rs: a wedge its copy turned, a seam the shape is far from gone.)
         let p = crate::repeat::collapse_program(&p, lo, hi, 1, true).unwrap_or(p);
@@ -1137,7 +1380,7 @@ pub(super) fn marks_fast(t: &Tape, ctx: &Ctx, lowered: Option<Program>, whole: &
             return None;
         }
         let h = p.hash(true) ^ (p.code.len() as u64).rotate_left(17);
-        own.lock().unwrap().entry(h).or_insert((p, 0)).1 += 1;
+        record(h, p);
         Some(h)
     });
     if hash.is_some() && whole.keep_all_own {
@@ -1162,28 +1405,56 @@ pub(super) fn marks_fast(t: &Tape, ctx: &Ctx, lowered: Option<Program>, whole: &
     (hash, mask)
 }
 
-fn marks(t: &Tape, ctx: &Ctx, whole: &Whole, lo: V, hi: V) -> (Option<u64>, u32) {
-    let tw = ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b));
-    let mut scratch = whole.base_ranges(tw);
-    let mut local_sets = LocalSets::default();
-    marks_fast(t, ctx, None, whole, lo, hi, &mut scratch, &mut local_sets)
+/// Per-worker accumulator for `Whole::own` variant counts, flushed under one lock on drop so
+/// parallel marking (`refused_formulas`) avoids acquiring `Whole::own`'s mutex on every cell.
+struct LocalOwn<'a> {
+    target: Option<&'a std::sync::Mutex<HashMap<u64, (Program, usize)>>>,
+    seen: HashMap<u64, (Program, usize), ink_core::hash::MixHash>,
+}
+
+impl<'a> LocalOwn<'a> {
+    fn new(whole: &'a Whole) -> Self {
+        Self { target: whole.own.as_ref(), seen: HashMap::default() }
+    }
+
+    fn record(&mut self, h: u64, p: Program) {
+        self.seen.entry(h).or_insert((p, 0)).1 += 1;
+    }
+}
+
+impl Drop for LocalOwn<'_> {
+    fn drop(&mut self) {
+        if let Some(target) = self.target
+            && !self.seen.is_empty()
+        {
+            let mut own = target.lock().unwrap();
+            for (h, (p, count)) in self.seen.drain() {
+                own.entry(h).and_modify(|e| e.1 += count).or_insert((p, count));
+            }
+        }
+    }
 }
 
 pub(super) fn refused_formulas(store: &mut Dump, tape: &Tape, ctx: &Ctx, own: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Refused> {
     let p = Program::from_tape(tape, ctx);
     let whole = Whole::new(p, tape.grids.clone(), own > 0, own);
     let refused: Vec<usize> = (0..store.cells.len()).filter(|&i| store.programs[store.cells[i].program as usize].closed != 3).collect();
+    let tw = ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b));
+    let base_v = whole.base_ranges(tw);
     let mut marked: Vec<_> = refused
         .par_iter()
-        .map(|&i| {
-            if stop() {
-                return None;
-            }
-            let c = &store.cells[i];
-            let (lo, hi) = (c.lo.map(|v| v as f64), c.hi.map(|v| v as f64));
-            let sub = narrowed(tape, ctx, lo, hi).flatten();
-            Some(marks(sub.as_ref().unwrap_or(tape), ctx, &whole, lo, hi))
-        })
+        .map_init(
+            || (base_v.clone(), LocalSets::default(), LocalOwn::new(&whole)),
+            |(scratch, local_sets, local_own), &i| {
+                if stop() {
+                    return None;
+                }
+                let c = &store.cells[i];
+                let (lo, hi) = (c.lo.map(|v| v as f64), c.hi.map(|v| v as f64));
+                let sub = narrowed(tape, ctx, lo, hi).flatten();
+                Some(marks(sub.as_ref().unwrap_or(tape), ctx, None, &whole, lo, hi, scratch, local_sets, |h, p| local_own.record(h, p)))
+            },
+        )
         .collect::<Option<Vec<_>>>()?;
     if stop() {
         return None;
@@ -1238,18 +1509,25 @@ fn eval_space_ops(p: &Program, grids: &[Arc<GridData>], space_ops: &[usize], lo:
     // Non-space indices in `v` are initialized from `whole.base_ranges(tw)` once per window
     // and never mutated here, so we avoid re-copying `base_v` on every leaf.
     for &i in space_ops {
-        let x = &p.code[i];
-        v[i] = match x.op {
-            1..=3 => I::new(lo[x.op as usize - 1], hi[x.op as usize - 1]),
-            5..=14 => interval::un(program::un(x.op), v[x.a]),
-            15..=23 => interval::bin(program::bin(x.op), v[x.a], v[x.b]).0,
-            24 => interval::select(v[x.a], v[x.b], v[x.c]).0,
-            25 => {
-                let (g, m) = program::grid_of(x.v);
-                grids[g as usize].component_bound([v[x.a], v[x.b], v[x.c]], m)
-            }
-            _ => panic!("a step of unknown kind {}", x.op),
-        };
+        v[i] = node_interval(&p.code[i], grids, lo, hi, I::point(0.0), v);
+    }
+}
+
+/// Step `x`'s range in the box `[lo, hi]` over the times `t`, from its arguments' in `v`.
+#[inline]
+fn node_interval(x: &program::Node, grids: &[Arc<GridData>], lo: V, hi: V, t: I, v: &[I]) -> I {
+    match x.op {
+        0 => I::point(x.v),
+        1..=3 => I::new(lo[x.op as usize - 1], hi[x.op as usize - 1]),
+        4 => t,
+        5..=14 => interval::un(program::un(x.op), v[x.a]),
+        15..=23 => interval::bin(program::bin(x.op), v[x.a], v[x.b]).0,
+        24 => interval::select(v[x.a], v[x.b], v[x.c]).0,
+        25 => {
+            let (g, m) = program::grid_of(x.v);
+            grids[g as usize].component_bound([v[x.a], v[x.b], v[x.c]], m)
+        }
+        _ => panic!("a step of unknown kind {}", x.op),
     }
 }
 
@@ -1410,7 +1688,7 @@ fn window_grad_plan_matches_eval_interval_grad_and_auto_disables() {
         [I::new(-6.0, -4.0), I::new(1.0, 3.0), I::new(-2.0, 0.0)],
         [I::new(4.0, 6.0), I::new(-3.0, -1.0), I::new(0.5, 1.5)],
     ] {
-        let fast = plan.eval_lipschitz(&smooth_tape, bx).expect("smooth box must succeed");
+        let fast = plan.eval_lipschitz(&smooth_tape, &ctx, bx).expect("smooth box must succeed");
         let exact = interval::lipschitz(&eval_interval_grad(&smooth_tape, &ctx, bx));
         assert_eq!(fast.to_bits(), exact.to_bits(), "bit-exact Lipschitz mismatch on {bx:?}: fast={fast} exact={exact}");
     }
@@ -1451,8 +1729,113 @@ fn window_grad_plan_defers_singular_ranges_and_switches_to_kernel() {
     for root in [g.bin(BinOp::Div, t, x), g.select(x, t, one)] {
         let tape = Tape::new(&g, root);
         let mut plan = WindowGradPlan::new(&tape, &ctx).unwrap();
-        assert!(plan.eval_lipschitz(&tape, crossing).is_none());
+        assert!(plan.eval_lipschitz(&tape, &ctx, crossing).is_none());
         let expected = interval::lipschitz(&eval_interval_grad(&tape, &ctx, clear));
-        assert_eq!(plan.eval_lipschitz(&tape, clear), Some(expected));
+        assert_eq!(plan.eval_lipschitz(&tape, &ctx, clear), Some(expected));
+    }
+}
+
+#[test]
+fn window_grad_plan_handles_lipschitz_frame_and_dead_straddling_floor() {
+    use ink::graph::{BinOp, Graph, UnOp, Var};
+    // Build a timed tape with heavy t-only prefix, `Op::Lipschitz` + `Op::Frame`, and a far-away
+    // branch containing a straddling `Op::Un(UnOp::Floor)` eliminated by `Min`: the dead `Floor`
+    // must NOT force a bailout and `WindowGradPlan` must match `eval_interval_grad` bit-for-bit.
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let mut shift = g.un(UnOp::Sin, t);
+    for k in 1..=20 {
+        let c = g.constant(k as f64 * 0.25);
+        let p = g.bin(BinOp::Mul, t, c);
+        let s = g.un(UnOp::Sin, p);
+        let q = g.un(UnOp::Cos, p);
+        let sum = g.bin(BinOp::Add, s, q);
+        shift = g.bin(BinOp::Add, shift, sum);
+    }
+    let scale = g.constant(0.05);
+    let shift = g.bin(BinOp::Mul, shift, scale);
+    let x = g.var(Var::X);
+    let y = g.var(Var::Y);
+    let dx = g.bin(BinOp::Sub, x, shift);
+    let raw_near = g.bin(BinOp::Add, dx, y);
+    let k1 = g.constant(1.0);
+    let near = g.lipschitz(raw_near, k1);
+
+    let two = g.constant(2.0);
+    let half = g.bin(BinOp::Div, x, two);
+    let fl = g.un(UnOp::Floor, half);
+    let k100 = g.constant(100.0);
+    let far_teeth = g.bin(BinOp::Add, fl, k100);
+    let root = g.bin(BinOp::Min, near, far_teeth);
+
+    let tape = Tape::new(&g, root);
+    let ctx = with_span(&Ctx::new(0.0, vec![]), 0.1, 0.15);
+    assert!(tape.ssa.iter().any(|i| matches!(i.op, Op::Lipschitz)), "expected Op::Lipschitz in tape");
+    assert!(tape.ssa.iter().any(|i| matches!(i.op, Op::Frame)), "expected Op::Frame in tape");
+    let mut plan = WindowGradPlan::new(&tape, &ctx).expect("lipschitz+frame timed tape should build a plan");
+    // Box where `x` spans multiple 2 mm floor periods so the dead `far_teeth` floor straddles,
+    // yet `Min` eliminates `far_teeth`.
+    let bx = [I::new(-5.0, 5.0), I::new(-2.0, 2.0), I::new(-2.0, 2.0)];
+    let fast = plan.eval_lipschitz(&tape, &ctx, bx).expect("dead straddling floor must not bail");
+    let exact = interval::lipschitz(&eval_interval_grad(&tape, &ctx, bx));
+    assert_eq!(fast.to_bits(), exact.to_bits(), "bit-exact mismatch: fast={fast} exact={exact}");
+}
+
+#[test]
+fn window_keeps_real_arithmetic_after_selecting_a_constant() {
+    use ink::graph::{BinOp, Graph, Var};
+    let mut g = Graph::new();
+    let t = g.var(Var::T);
+    let x = g.var(Var::X);
+    let y = g.var(Var::Y);
+    let one = g.constant(1.0);
+    let big = g.constant(1e16);
+    let offset = g.select(t, one, y);
+    let sum = g.bin(BinOp::Add, big, offset);
+    let shift = g.bin(BinOp::Sub, sum, big);
+    let field = g.bin(BinOp::Sub, x, shift);
+    let orig = Tape::new(&g, field);
+    let ctx = with_span(&Ctx::new(0.0, vec![]), -2.0, -1.0);
+    let spec = window_specialize_tape(&orig, &ctx).unwrap();
+    // Throughout this window the exact field is x - 1. Folding the sum as
+    // fixed floating-point arithmetic loses the unit and culls this cell.
+    let bx = [I::new(0.9, 1.1), I::point(0.0), I::point(0.0)];
+    let expected = eval_interval(&orig, &ctx, bx, None);
+    assert!(expected.contains(0.0));
+    let actual = eval_interval(&spec, &ctx, bx, None);
+    assert_eq!((actual.lo, actual.hi), (expected.lo, expected.hi));
+}
+
+#[test]
+fn window_specialize_tape_matches_eval_and_grad_bit_for_bit() {
+    let src = r#"(import "std")
+        (t-span 0 1s)
+        (def u (/ t 1s))
+        (def phase (+ (sin (* 6.2831853 u)) (cos (* 3.1415926 u)) (sin (* 12.56637 u)) (cos (* 9.42477 u))))
+        (def offset (+ (* phase 2.0) (* phase phase 0.25) (sin phase) (cos phase) (sin (+ phase 1.0)) (cos (+ phase 2.0))))
+        (def pick (select (- u 0.5) (- (sqrt (+ (* (- x offset) (- x offset)) (* y y) (* z z))) 5) (- (abs (- (- x offset) (* 4 (floor (/ (- x offset) 4))))) 1)))
+        (body mixed (shape pick))"#;
+    let doc = ink::load_str(src, "win-spec.ink", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let ctx0 = doc.ctx(&[], 0.0).unwrap();
+    let id = doc.body("mixed").unwrap().shape;
+    let orig = Arc::new(Tape::new(&doc.g, id));
+
+    for &(ta, tb) in &[(0.10, 0.12), (0.60, 0.62)] {
+        let ctx = with_span(&ctx0, ta, tb);
+        let spec = window_specialize_tape(&orig, &ctx).expect("timed tape with heavy t-only prefix should specialize");
+        assert!(spec.len() < orig.len(), "specialized tape must shrink: {} vs {}", spec.len(), orig.len());
+        assert!(spec.ssa.iter().any(|ins| matches!(ins.op, Op::Within(id) if (id & WINDOW_WITHIN_MASK) == WINDOW_WITHIN_TAG)));
+        for bx in [
+            [I::new(1.0, 2.0), I::new(-0.5, 0.5), I::new(-0.5, 0.5)],
+            [I::new(-6.0, -4.0), I::new(1.0, 3.0), I::new(-2.0, 0.0)],
+            [I::new(-1.0, 5.0), I::new(-1.0, 1.0), I::new(-1.0, 1.0)],
+        ] {
+            let r_orig = eval_interval(&orig, &ctx, bx, None);
+            let r_spec = eval_interval(&spec, &ctx, bx, None);
+            assert_eq!((r_spec.lo.to_bits(), r_spec.hi.to_bits()), (r_orig.lo.to_bits(), r_orig.hi.to_bits()));
+            let l_orig = interval::lipschitz(&eval_interval_grad(&orig, &ctx, bx));
+            let l_spec = interval::lipschitz(&eval_interval_grad(&spec, &ctx, bx));
+            assert_eq!(l_spec.to_bits(), l_orig.to_bits(), "lipschitz mismatch on window [{ta},{tb}] box {bx:?}");
+        }
     }
 }

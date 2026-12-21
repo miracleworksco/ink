@@ -1,6 +1,5 @@
 use super::judging::{Judgement, Judging, Sent, beside, report};
 use super::*;
-use crate::Claim;
 use crate::claims::ClaimOptions;
 use crate::motion::{self, Asked, Found, Search};
 use crate::view::receive_before_stop;
@@ -119,14 +118,28 @@ impl Plan {
     }
 
     pub fn run(self, v: &mut ModelView, res: Option<f64>, row: &Row) -> Result<Vec<Pair>, InkError> {
-        self.run_with(v, res, row, false, |_| {})
+        let ranged_first = !ink_kernel::stop::remaining().is_some_and(|s| s < 10.0);
+        self.run_inner(v, res, row, false, ranged_first, |_| {})
     }
 
     pub fn run_ranged(self, v: &mut ModelView, res: Option<f64>, row: &Row) -> Result<Vec<Pair>, InkError> {
-        self.run_with(v, res, row, true, |_| {})
+        self.run_inner(v, res, row, true, false, |_| {})
     }
 
-    pub(super) fn run_with(self, v: &mut ModelView, res: Option<f64>, row: &Row, ranged_only: bool, mut upgrading: impl FnMut(&[Option<Pair>])) -> Result<Vec<Pair>, InkError> {
+    #[cfg(test)]
+    pub(super) fn run_with(self, v: &mut ModelView, res: Option<f64>, row: &Row, ranged_only: bool, upgrading: impl FnMut(&[Option<Pair>])) -> Result<Vec<Pair>, InkError> {
+        self.run_inner(v, res, row, ranged_only, false, upgrading)
+    }
+
+    fn run_inner(
+        self,
+        v: &mut ModelView,
+        res: Option<f64>,
+        row: &Row,
+        ranged_only: bool,
+        ranged_first: bool,
+        mut upgrading: impl FnMut(&[Option<Pair>]),
+    ) -> Result<Vec<Pair>, InkError> {
         if !ranged_only {
             claims::progress(serde_json::json!({"total": self.candidates.len(), "of": "pairs", "kept": true}));
             if ink_kernel::progress::reporting() {
@@ -149,30 +162,9 @@ impl Plan {
         for (k, pair) in prove_pairs(v, &questions, &asks, &self.facts, res, row) {
             rows[k] = pair;
         }
-        let opts = ClaimOptions { res, beside: !ranged_only, ranged_only, ..Default::default() };
+        let opts = ClaimOptions { res, beside: !ranged_only, ranged_only, ranged_first, ..Default::default() };
         let cap = 2 * rayon::current_num_threads();
-        // Warm only the first search. The ordinary checker still validates
-        // every claim, matches the exact field, scope and options, and checks
-        // any penetration against the entire allowance.
-        for batch in self.banded_still.chunks(cap).take_while(|_| !reached()) {
-            if batch.len() > 1 && v.motion.is_none() && v.ctx.t_span.is_none() {
-                for &k in batch.iter().take_while(|_| !reached()).filter(|&&k| self.zones[k].is_none()) {
-                    let fields = placed_fields(v, &self.items, self.candidates[k]);
-                    claims::prove_pair_ahead(v, fields, res, self.tols[k]);
-                }
-            }
-            let result = batch.iter().take_while(|_| !reached()).try_for_each(|&k| {
-                let start = Instant::now();
-                let fields = placed_fields(v, &self.items, self.candidates[k]);
-                let claim = pair_claim(v, fields, self.zones[k]);
-                let check = claims::check(v, claim, None, ClaimOptions { accuracy: Some(self.tols[k]), ..opts })?;
-                let answer = Answer::Still { check, volume: None };
-                rows[k] = Some(report(self.facts[k].pair(answer, Some(start.elapsed().as_secs_f64() * 1e3), None), row));
-                Ok::<_, InkError>(())
-            });
-            v.forget_ahead();
-            result?;
-        }
+        self.run_banded_still(v, res, opts, cap, row, &mut rows)?;
         struct Waiting {
             then: Box<dyn FnOnce(&mut ModelView, Found) -> Result<Asked<Answer>, InkError>>,
             key: Option<u128>,
@@ -183,11 +175,16 @@ impl Plan {
         let mut waiting: HashMap<usize, Waiting> = HashMap::new();
         let mut flying: HashMap<u128, Vec<(usize, Search)>> = HashMap::new();
         let moving: Vec<usize> = (0..n).filter(|&k| self.unsolved[k].is_none() && rows[k].is_none()).collect();
+        let mut order = InOrder { moving: &moving, ready: (0..n).map(|_| None).collect(), next: 0, hold: ranged_first };
         let mut queue = moving.iter().copied().enumerate();
         let mut judging = Judging::new(res);
         let mut deferred: std::collections::VecDeque<(usize, motion::Upgrade, Check, Duration, bool)> = Default::default();
         let misses = || ink_kernel::cache::here().0;
         loop {
+            order.flush(&mut rows, row);
+            if reached() {
+                break;
+            }
             let next = if waiting.len() < cap && !reached() { queue.next() } else { None };
             let (k, asked, spent, computed) = match next {
                 Some((p, k)) => {
@@ -212,7 +209,7 @@ impl Plan {
                         motion::Later::Now(None) => continue,
                         motion::Later::Now(Some(check)) => {
                             let ms = (spent + start.elapsed()).as_secs_f64() * 1e3;
-                            rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(ms), Some(false)), row));
+                            order.answer(k, self.facts[k].pair(Answer::Moving { check }, Some(ms), Some(false)), &mut rows, row);
                             continue;
                         }
                         motion::Later::Wait(search, then) => {
@@ -245,7 +242,7 @@ impl Plan {
                             deferred.push_back((k, up, check.clone(), spent, computed));
                         }
                     }
-                    rows[k] = Some(report(self.facts[k].pair(answer, Some(spent.as_secs_f64() * 1e3), Some(!computed)), row));
+                    order.answer(k, self.facts[k].pair(answer, Some(spent.as_secs_f64() * 1e3), Some(!computed)), &mut rows, row);
                 }
                 Asked::Wait(search, then) => {
                     let key = search.key();
@@ -262,6 +259,7 @@ impl Plan {
                 }
             }
         }
+        order.flush(&mut rows, row);
         drop(judging);
         Ok(rows
             .into_iter()
@@ -274,6 +272,295 @@ impl Plan {
                 }),
             })
             .collect())
+    }
+
+    fn run_banded_still(&self, v: &mut ModelView, res: Option<f64>, opts: ClaimOptions, cap: usize, row: &Row, rows: &mut [Option<Pair>]) -> Result<(), InkError> {
+        use rayon::prelude::*;
+        if self.banded_still.is_empty() || reached() {
+            return Ok(());
+        }
+        struct Prepared {
+            k: usize,
+            carried: bool,
+            tol: f64,
+            query: claims::BandedQuery,
+            ranged: Vec<(u32, (f64, f64))>,
+        }
+        let mut prepared: Vec<Prepared> = Vec::new();
+        let mut serial: Vec<usize> = Vec::new();
+        // Stage 1: cheap graph-only pass to collect param_way and static reach targets so
+        // tape compilation and reach searches run in parallel across all cores.
+        let mut way_asks: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut reach_targets: Vec<u32> = Vec::new();
+        for bp in self.banded_still.iter().take_while(|_| !reached()) {
+            let k = bp.k;
+            if self.facts[k].inexact.any() {
+                continue;
+            }
+            match bp.carried {
+                Some((la, lb, lz)) => {
+                    let prev = v.motion.take();
+                    if let Some((way, roots)) = claims::banded_pair_prefetch(v, (la, lb), lz) {
+                        way_asks.push(way);
+                        reach_targets.extend(roots);
+                    }
+                    v.motion = prev;
+                }
+                None => {
+                    let fields = placed_fields(v, &self.items, self.candidates[k]);
+                    if let Some((way, roots)) = claims::banded_pair_prefetch(v, fields, self.zones[k]) {
+                        way_asks.push(way);
+                        reach_targets.extend(roots);
+                    }
+                }
+            }
+        }
+        if !reach_targets.is_empty() && !reached() {
+            v.reach_all(&reach_targets);
+        }
+        if !way_asks.is_empty() && !reached() {
+            v.param_ways_batch(&way_asks);
+        }
+        for bp in self.banded_still.iter().take_while(|_| !reached()) {
+            let k = bp.k;
+            let tol = self.tols[k];
+            let (fields, zone, carried) = match bp.carried {
+                Some((la, lb, lz)) => ((la, lb), lz, true),
+                None => (placed_fields(v, &self.items, self.candidates[k]), self.zones[k], false),
+            };
+            if self.facts[k].inexact.any() {
+                if !carried {
+                    serial.push(k);
+                }
+                continue;
+            }
+            if carried {
+                let wfields = placed_fields(v, &self.items, self.candidates[k]);
+                let wclaim = claims::pair_claim(&mut v.doc.g, wfields, self.zones[k]);
+                let wroots = v.doc.claim_roots(&wclaim);
+                let (wscope, wspan, _) = claims::judged_scope(v, &wroots, v.motion);
+                if claims::validate(v, &wclaim, &wroots, tol, res, wscope, wspan).is_some() {
+                    continue;
+                }
+                let prev = v.motion.take();
+                let q = claims::prepare_banded_pair(v, fields, zone, tol, res);
+                v.motion = prev;
+                if let Some(query) = q {
+                    prepared.push(Prepared { k, carried: true, tol, query, ranged: Vec::new() });
+                }
+            } else {
+                match claims::prepare_banded_pair(v, fields, zone, tol, res) {
+                    Some(query) => {
+                        let wclaim = claims::pair_claim(&mut v.doc.g, fields, zone);
+                        let wroots = v.doc.claim_roots(&wclaim);
+                        let ranged = v.ranged_reads(&wroots);
+                        prepared.push(Prepared { k, carried: false, tol, query, ranged });
+                    }
+                    None => serial.push(k),
+                }
+            }
+        }
+        if !prepared.is_empty() && !reached() {
+            let view_targets: Vec<u32> = prepared.iter().filter(|p| p.query.uses_view_ctx).map(|p| p.query.reach_target).collect();
+            if !view_targets.is_empty() {
+                v.reach_all(&view_targets);
+            }
+            struct Ready {
+                idx: usize,
+                node: u32,
+                except: Option<(u32, u32)>,
+                reach: Option<crate::Reach>,
+                reach_target: u32,
+                opts: ProofOptions,
+            }
+            let mut ready: Vec<Ready> = Vec::with_capacity(prepared.len());
+            for (idx, p) in prepared.iter().enumerate() {
+                if reached() {
+                    break;
+                }
+                let proof_opts = v.proof_options(res, p.tol);
+                if p.query.uses_view_ctx {
+                    let r = v.reach(p.query.reach_target);
+                    if r.stopped || !r.whole {
+                        if !p.carried {
+                            serial.push(p.k);
+                        }
+                        continue;
+                    }
+                    let node = v.clip_to(p.query.node, r);
+                    let except = p.query.except.map(|(a, b)| (v.clip_to(a, r), b));
+                    ready.push(Ready { idx, node, except, reach: Some(r), reach_target: p.query.reach_target, opts: proof_opts });
+                } else {
+                    ready.push(Ready { idx, node: p.query.node, except: p.query.except, reach: None, reach_target: p.query.reach_target, opts: proof_opts });
+                }
+            }
+            let g = &v.doc.g;
+            let window = v.doc.domain();
+            // Compile tapes (and resolve/focus `over_band` reaches) in parallel, then run proofs
+            // in LPT order (longest tape first) with key deduplication so repeated parts prove once.
+            struct Compiled {
+                ready_idx: usize,
+                tape: Arc<Tape>,
+                except: Option<ink_kernel::query::Except>,
+                reach: crate::Reach,
+                key: Option<u128>,
+            }
+            let compiled: Vec<Option<Compiled>> = ready
+                .par_iter()
+                .enumerate()
+                .map(|(ri, r)| {
+                    if reached() {
+                        return None;
+                    }
+                    let ctx = &prepared[r.idx].query.ctx;
+                    let (rc, tape, except) = match r.reach {
+                        Some(rc) => {
+                            let tape = Arc::new(Tape::new(g, r.node));
+                            let except = r.except.map(|(a, b)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, a)), b: Arc::new(Tape::new(g, b)) });
+                            (rc, tape, except)
+                        }
+                        None => {
+                            let reach_tape = Arc::new(Tape::new(g, r.reach_target));
+                            let rc = crate::reach_of(&reach_tape, window, ctx);
+                            if rc.stopped || !rc.whole || reached() {
+                                return None;
+                            }
+                            let tape = Arc::new(Tape::new(g, r.node));
+                            let except = r.except.map(|(a, b)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, a)), b: Arc::new(Tape::new(g, b)) });
+                            (rc, tape, except)
+                        }
+                    };
+                    let key = ranged::prove_key(&tape, except.as_ref(), ctx, rc.lo, rc.hi, &r.opts);
+                    Some(Compiled { ready_idx: ri, tape, except, reach: rc, key })
+                })
+                .collect();
+            let compiled: Vec<Compiled> = compiled.into_iter().flatten().collect();
+            let mut key_groups: HashMap<u128, usize> = HashMap::new();
+            let mut unique: Vec<Vec<usize>> = Vec::new();
+            for (ci, c) in compiled.iter().enumerate() {
+                match c.key {
+                    Some(key) => {
+                        if let Some(&gidx) = key_groups.get(&key) {
+                            unique[gidx].push(ci);
+                        } else {
+                            key_groups.insert(key, unique.len());
+                            unique.push(vec![ci]);
+                        }
+                    }
+                    None => unique.push(vec![ci]),
+                }
+            }
+            unique.sort_unstable_by(|a, b| compiled[b[0]].tape.len().cmp(&compiled[a[0]].tape.len()));
+            let results: Vec<(usize, Option<(Proof, claims::Held, f64, bool)>)> = unique
+                .par_iter()
+                .flat_map_iter(|group| {
+                    if reached() {
+                        return Vec::new();
+                    }
+                    let c = &compiled[group[0]];
+                    let r = &ready[c.ready_idx];
+                    let p = &prepared[r.idx];
+                    let t0 = Instant::now();
+                    let proof = ranged::prove_except(&c.tape, c.except.as_ref(), &p.query.ctx, c.reach.lo, c.reach.hi, &r.opts);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    if proof.stopped() || !matches!(proof.verdict, Verdict::Proven) {
+                        return group.iter().map(|&ci| (ready[compiled[ci].ready_idx].idx, None)).collect::<Vec<_>>();
+                    }
+                    let points = if proof.exact { Vec::new() } else { claims::Held::scoped(&proof, &c.tape, &p.query.ctx) };
+                    let held = claims::Held::confirmed_at(proof.exact, points, &c.tape, &p.query.ctx);
+                    group
+                        .iter()
+                        .enumerate()
+                        .map(|(gi, &ci)| {
+                            let ms = if gi == 0 { elapsed_ms } else { 0.0 };
+                            let cached = gi > 0;
+                            (ready[compiled[ci].ready_idx].idx, Some((proof.clone(), held.clone(), ms, cached)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let quantity = Some(crate::units::Quantity::Length);
+            let mut by_prep: Vec<Option<(Proof, claims::Held, f64, bool)>> = (0..prepared.len()).map(|_| None).collect();
+            for (pidx, res_opt) in results {
+                by_prep[pidx] = res_opt;
+            }
+            for (pidx, p) in prepared.into_iter().enumerate() {
+                if reached() {
+                    break;
+                }
+                match by_prep[pidx].take() {
+                    Some((proof, raw_held, ms, cached)) => {
+                        let held = Some(match raw_held {
+                            claims::Held::ToAccuracy { near: Some((d, _)) } if p.carried => claims::Held::ToAccuracy { near: Some((d, None)) },
+                            h => h,
+                        });
+                        let base = Check { held, ..claims::emptied(proof, true) };
+                        let base = Check { accuracy: base.accuracy.map(|_| p.tol), ranged: Vec::new(), ..base };
+                        let check = claims::answer(base, p.tol, self.facts[p.k].inexact.clone(), quantity, p.ranged);
+                        let answer = Answer::Still { check, volume: None };
+                        rows[p.k] = Some(report(self.facts[p.k].pair(answer, Some(ms), Some(cached)), row));
+                    }
+                    None if !p.carried => serial.push(p.k),
+                    None => {}
+                }
+            }
+        }
+        // Fallback for non-carried pairs that need full `claims::check` (Disproven/penetrates,
+        // Unknown/try_ball, solves, planar, inexact, or invalid).
+        let banded_cap = (2 * cap).max(1);
+        for batch in serial.chunks(banded_cap).take_while(|_| !reached()) {
+            if batch.len() > 1 && v.motion.is_none() && v.ctx.t_span.is_none() {
+                let specs: Vec<_> = batch
+                    .iter()
+                    .map(|&k| (placed_fields(v, &self.items, self.candidates[k]), self.zones[k], self.tols[k], self.facts[k].whole.then_some(self.regions[k])))
+                    .collect();
+                claims::prove_banded_ahead(v, &specs, res);
+            }
+            let result = batch.iter().take_while(|_| !reached()).try_for_each(|&k| {
+                let start = Instant::now();
+                let fields = placed_fields(v, &self.items, self.candidates[k]);
+                let claim = claims::pair_claim(&mut v.doc.g, fields, self.zones[k]);
+                let check = claims::check(v, claim, None, ClaimOptions { accuracy: Some(self.tols[k]), ..opts })?;
+                let answer = Answer::Still { check, volume: None };
+                rows[k] = Some(report(self.facts[k].pair(answer, Some(start.elapsed().as_secs_f64() * 1e3), None), row));
+                Ok::<_, InkError>(())
+            });
+            v.forget_ahead();
+            result?;
+        }
+        Ok(())
+    }
+}
+
+/// Moving pairs' answers, reported in plan order however their searches finish (`ranged_first`): each
+/// once every pair before it has been. Past a stop none is: the pairs after it are not begun, as they
+/// would be had each been asked in turn.
+struct InOrder<'a> {
+    moving: &'a [usize],
+    ready: Vec<Option<Pair>>,
+    next: usize,
+    hold: bool,
+}
+
+impl InOrder<'_> {
+    fn answer(&mut self, k: usize, pair: Pair, rows: &mut [Option<Pair>], row: &Row) {
+        match self.hold && rows[k].is_none() {
+            true => self.ready[k] = Some(pair),
+            false => {
+                self.ready[k] = None;
+                rows[k] = Some(report(pair, row));
+            }
+        }
+    }
+
+    fn flush(&mut self, rows: &mut [Option<Pair>], row: &Row) {
+        while !reached()
+            && let Some(&k) = self.moving.get(self.next)
+            && let Some(pair) = self.ready[k].take()
+        {
+            rows[k] = Some(report(pair, row));
+            self.next += 1;
+        }
     }
 }
 
@@ -294,12 +581,15 @@ fn prove_pairs(v: &mut ModelView, questions: &[Question], asks: &[(usize, usize,
     let why: Vec<Option<String>> =
         asks.iter().map(|(_, q, fr)| crate::validity::outside_region(&v.doc, &ctx, questions[*q].region, fr.as_ref().map(|fr| &fr.at), questions[*q].tol, res)).collect();
     let proving: Vec<ProofOptions> = questions.iter().map(|q| v.proof_options(res, q.tol)).collect();
-    questions
+    // Compile tapes in parallel and schedule longest-tape-first (LPT) so slow pairs
+    // start immediately instead of trailing on a single core.
+    let tapes: Vec<Arc<Tape>> = nodes.par_iter().map(|&node| Arc::new(Tape::new(g, node))).collect();
+    let mut order: Vec<usize> = (0..questions.len()).collect();
+    order.sort_unstable_by(|&a, &b| tapes[b].len().cmp(&tapes[a].len()).then(a.cmp(&b)));
+    order
         .par_iter()
-        .enumerate()
-        .zip(&of)
-        .zip(&reads)
-        .flat_map_iter(|(((n, q), of), read)| {
+        .flat_map_iter(|&n| {
+            let (q, of, read) = (&questions[n], &of[n], &reads[n]);
             if reached() {
                 return Vec::new();
             }
@@ -307,7 +597,7 @@ fn prove_pairs(v: &mut ModelView, questions: &[Question], asks: &[(usize, usize,
             let (tol, world) = (q.tol, &proving[n]);
             let shared = ProofOptions { tol: Framed::asked(tol), ..*world };
             let asked = Instant::now();
-            let tape = Arc::new(Tape::new(g, nodes[n]));
+            let tape = &tapes[n];
             let outside = |k: usize, why: &String| {
                 let unknown = Check { accuracy: None, ..claims::checked(claims::Status::Unknown, claims::Evidence::Outside(why.clone())) };
                 Answer::Still { check: claims::answer(unknown, tol, facts[k].inexact.clone(), quantity, read.clone()), volume: None }
@@ -323,15 +613,15 @@ fn prove_pairs(v: &mut ModelView, questions: &[Question], asks: &[(usize, usize,
                     .collect::<Vec<_>>();
             }
             let except = q.except.map(|(a, z)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, a)), b: Arc::new(Tape::new(g, z)) });
-            let mut p = ranged::prove_except(&tape, except.as_ref(), &ctx, lo, hi, if q.framed { &shared } else { world });
+            let mut p = ranged::prove_except(tape, except.as_ref(), &ctx, lo, hi, if q.framed { &shared } else { world });
             // A shared-frame witness still passes through framed() below.
             // If its enlarged cube fails, retry in the original world frame.
             if except.is_none() {
-                claims::try_ball(&mut p, &tape, &ctx, q.region);
+                claims::try_ball(&mut p, tape, &ctx, q.region);
             }
             let proof_ms = asked.elapsed();
             let measured = std::cell::OnceCell::new();
-            let volume = || *measured.get_or_init(|| p.disproven().then(|| overlap_volume(&tape, &ctx, q.region)).flatten());
+            let volume = || *measured.get_or_init(|| p.disproven().then(|| overlap_volume(tape, &ctx, q.region)).flatten());
             let candidates = std::cell::OnceCell::new();
             let check = |c: Proof, k: usize, fr: Option<&Framed>| {
                 let held = Some(match fr {
@@ -340,7 +630,7 @@ fn prove_pairs(v: &mut ModelView, questions: &[Question], asks: &[(usize, usize,
                         let points: Vec<(V3, ink_kernel::scope::At)> = match p.exact {
                             true => Vec::new(),
                             false => candidates
-                                .get_or_init(|| claims::Held::scoped(&p, &tape, &ctx))
+                                .get_or_init(|| claims::Held::scoped(&p, tape, &ctx))
                                 .iter()
                                 .map(|(c, at)| (q.turn.as_ref().map_or_else(|| fr.map_or(*c, |fr| fr.world(*c).0), |t| t.point(g, &ctx, &at.params, *c).1), at.clone()))
                                 .collect(),
@@ -365,7 +655,7 @@ fn prove_pairs(v: &mut ModelView, questions: &[Question], asks: &[(usize, usize,
                             let proof = q.turn.as_ref().map_or_else(|| Some(p.clone()), |f| f.confirmed(g, &ctx, &p));
                             proof.map(|proof| Answer::Still { check: check(proof, *k, None), volume: volume().map(|estimate| Volume { estimate }) })
                         }
-                        Some(fr) => framed(&p, fr, &tape, &ctx, tol).map(|proof| {
+                        Some(fr) => framed(&p, fr, tape, &ctx, tol).map(|proof| {
                             let volume = volume().map(|x| Volume { estimate: x * fr.det.mid() });
                             Answer::Still { check: check(proof, *k, Some(fr)), volume }
                         }),
@@ -410,15 +700,8 @@ fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Pr
     Some(Proof { verdict, res: p.res, tol, exact: p.exact, loose: Vec::new(), deepest: p.deepest })
 }
 
-fn pair_claim(v: &mut ModelView, (a, b): (u32, u32), zone: Option<u32>) -> Claim {
-    match zone {
-        None => Claim::Disjoint(a, b),
-        Some(z) => Claim::Subset(v.doc.g.max(a, b), z),
-    }
-}
-
 pub(super) fn over_motion(v: &mut ModelView, fields: (u32, u32), zone: Option<u32>, proven: Option<motion::ProvenBox>, opts: ClaimOptions) -> Result<Asked<Answer>, InkError> {
-    let claim = pair_claim(v, fields, zone);
+    let claim = claims::pair_claim(&mut v.doc.g, fields, zone);
     claims::ask_with_box(v, claim, None, opts, proven)?.then(v, move |_, check| Ok(Asked::Done(Answer::Moving { check })))
 }
 

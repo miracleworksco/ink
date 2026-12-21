@@ -11,39 +11,23 @@ pub fn one_at_a_time() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn request_hardware_adapter() -> Option<(wgpu::Adapter, wgpu::AdapterInfo)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    let instance = wgpu::Instance::new(desc);
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).ok()?;
-    let info = adapter.get_info();
-    if info.device_type == wgpu::DeviceType::Cpu {
-        return None;
-    }
-    Some((adapter, info))
+type Hardware = Option<(wgpu::Device, wgpu::Queue, String)>;
+
+fn hardware_device(desc: fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>) -> Hardware {
+    let adapter = super::host::hardware_adapter()?;
+    let name = adapter.get_info().name;
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc(&adapter))).unwrap_or_else(|e| panic!("failed to create wgpu device on hardware adapter {name}: {e}"));
+    Some((device, queue, name))
 }
 
-pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue, String)> {
-    static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue, String)>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        let (adapter, info) = request_hardware_adapter()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .unwrap_or_else(|e| panic!("failed to create wgpu device on hardware adapter {}: {e}", info.name));
-        Some((device, queue, info.name))
-    })
-    .clone()
+pub fn gpu() -> Hardware {
+    static GPU: OnceLock<Hardware> = OnceLock::new();
+    GPU.get_or_init(|| hardware_device(|_| wgpu::DeviceDescriptor::default())).clone()
 }
 
-pub fn gpu_with_limits() -> Option<(wgpu::Device, wgpu::Queue, String)> {
-    static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue, String)>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        let (adapter, info) = request_hardware_adapter()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&ink_viewport::Gpu::device_descriptor(&adapter)))
-            .unwrap_or_else(|e| panic!("failed to create wgpu device on hardware adapter {}: {e}", info.name));
-        Some((device, queue, info.name))
-    })
-    .clone()
+pub fn gpu_with_limits() -> Hardware {
+    static GPU: OnceLock<Hardware> = OnceLock::new();
+    GPU.get_or_init(|| hardware_device(ink_viewport::Gpu::device_descriptor)).clone()
 }
 
 /// Run `body` once per input element: `inp` (vec4f each) in, `out` (vec4f each) out;

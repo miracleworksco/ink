@@ -1705,9 +1705,13 @@ and included in `undecided_pairs`.
 overlap falls inside an automatic contact zone for a catalog fastener.
 Each such row has `auto_fastener_contact: true`, and `allowed_overlap`
 keeps what the allowance covers: a `witness` point inside both bare
-solids and its `depth`. Declared contacts do
+solids and its `depth`. A pair whose bare solids were too close to call
+(a nut whose thread just grazes its screw's) is allowed the same way,
+and has no `allowed_overlap`: none was found. Declared contacts do
 not count. Over a `--t-span`, a pair keeps its allowance only where both
-parts ride one rigid carrier: the same moving instances, with nothing
+parts ride one rigid carrier: the same moving instances, or one an
+instance the other rests on directly or through others (a screw on a
+plate on a sliding block rides the block), with nothing
 between them that reads `t`. The overlap is then shown inside the zone
 once, in the carrier's frame, and the row carries `rigid_carrier_proof`,
 a number for everything that proof depends on. A pair that moves any
@@ -1715,7 +1719,11 @@ other way is asked over the whole motion and gets no allowance. When the
 count is positive, `auto_fastener_contact_note`
 explains how to check the full shapes. For example, a screw out of phase
 with its tap can overlap inside the zone even when `overlapping_pairs`
-and `near_pairs` are both zero. Use the two instance paths from the row
+and `near_pairs` are both zero. The zone runs the length of a plain
+tap-drill bore, which stands for a thread all the way down. Where the
+part models its thread (`thread-iso`), the zone ends half a pitch under
+the thread's last groove: a screw driven on into the plain pilot under a
+blind thread overlaps there, and fails. Use the two instance paths from the row
 and the accuracy you need, then run `ink require FILE --name fit`.
 
 ```lisp fragment
@@ -3370,6 +3378,10 @@ declaration order. Looking from `from` to `to` on the flat, bend the left side
 by `angle_deg` from flat. UP moves toward +Z. Read `steps` in sequence.
 For both punches, left/right names the relieved side looking along that same line.
 A candidate order can have design findings. Always read `issues` too.
+The verdict answers for them, with or without a brake flag: a part with a
+finding fails it, and a part with no verified plan (an `Unverified:`
+issue, or fewer steps than bends) leaves it incomplete.
+`coverage.manufacturing` says the same.
 
 Use `--brake-profile oshcut-5052` for the recorded 0.063 inch 5052-H32
 stock (0.039 inch inside radius, K = 0.4). The standard profile asks for
@@ -3378,8 +3390,9 @@ of eight thicknesses, a shop assumption. Pass `--die-opening 10` to test
 a specific 10 mm die. A smaller die may change the radius or forming force.
 The straight and gooseneck sections come from
 [OSH Cut’s punch profiles](https://www.oshcut.com/design-guide/brake-sheet-metal-tooling).
-Ink models a 30° V, a 55 mm die with assumed 10 mm lands, and 0.5 mm
-clearance for free flanges. A clash with an assumed machine envelope
+Ink models a 30° V (Wila OZU), a 55 mm die with a 40 mm minimum body
+width (8 mm minimum lands), an assumed 88×80 mm punch clamp, 200 mm
+upper ram and lower bed envelopes, and 0.5 mm clearance for free flanges. A clash with an assumed machine envelope
 is inconclusive. OSH Cut's public
 [design guide](https://www.oshcut.com/design-guide/metal-bending-design-rules)
 explains lost die support and relief. Their actual die selection and allowed
@@ -3550,3 +3563,75 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   clearance)` is a tapped hole's void. Pulley grooves
   (`gt-pulley-teeth-2d`, `htd-pulley-teeth-2d`) are nominal, with no
   running clearance.
+
+### Routed wiring
+
+Use `(port-at (frame-of chassis/plug pins) 4)` for a 4 mm straight lead.
+The frame's +z points out and +x runs from first pin to last. Or specify
+`(cable-port centre exit lead row)` directly, with perpendicular directions.
+
+```lisp
+(import "std")
+(def a (cable-port (vec -50 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+(def b (cable-port (vec 50 0 0) (vec -1 0 0) 4 (vec 0 1 0)))
+(def keep-out (box 16 18 12))
+(def power (wire-bundle a b keep-out 2.5 .8 .35 8 (vec "#C82D26" "#1E2024")))
+(body loom (shape (cable-shape power)))
+(def cuts (cut-lengths power))
+```
+
+- `(wire-bundle a b obstacles pitch radius gap bend colors [bias])` routes
+  one wire per colour in pin order. Pitch must exceed diameter plus gap.
+- `(ribbon-cable a b obstacles width thickness gap bend color [bias])`
+  carries a flat section, twisting along the straights to meet the far row.
+- `(route-path a b obstacles radius gap bend [bias])` returns a single path.
+  Bend is the minimum centreline radius, greater than the wire radius or the
+  ribbon's half diagonal. Gap is surface clearance. Dimensions are in mm.
+
+Use `inf` for open space. Omit mating housings. Route the next cable
+around `(min keep-out (cable-shape power))`. The search tries direct runs
+and rounded detours, favouring bias (default +z). It can miss a feasible
+route and fails if it cannot establish clearance.
+
+The router relaxes the corridor with a bounded downward load, keeping
+the specified straight leads. Wires gather into staggered rows between
+the plugs. The smooth guide is fitted with tangent circular arcs, so
+the sweep and cut list use the same analytic lengths. Curvature can
+change at arc joins. If the fit violates bend or clearance constraints,
+the original checked route stays in place. The downward load estimates routing
+slack. It does not predict material stiffness or flex life.
+
+`(cable-shapes power)`, `(cable-colors power)` and `(cut-lengths power)`
+give one entry per wire or one for the ribbon. Read centreline lengths
+with `ink check model.ink --name cuts`. Add trim and service slack separately.
+Changing a pose reroutes on load, as in [the controller](../demos/controller.ink).
+
+#### Moving parts near wiring
+
+Run `ink check model.ink --cable-clearance 4 --require-proven` at each
+operating pose. Choose the surface gap in mm for the expected slack and
+vibration. This checks the default assembly at the loaded pose. It does
+not simulate deflection or certify the motion between poses.
+
+- Place the routed wires or ribbon as bodies. For a custom jacket use
+  `(attr flexible-cable true)`. Ink includes drives, jointed parts, their
+  mounted loads and time-dependent shapes and placements. Mark a static
+  representation of moving equipment (e.g. a fan rotor) with
+  `(attr moving-hazard true)`. Check the returned inventory for omissions.
+- A fixed guide can declare `(attr cable-guide (vec 6 4 12))` for a box
+  centred at its local origin, 12 mm along local Z. Put all four long
+  faces **inside the walls**. Ink checks the full faces by interval
+  evaluation. Only jacket inside that box counts as retained. Model the
+  fasteners and check attachment separately.
+- For a lead clamped to a moving connector, declare
+  `(attr cable-plug "tool")` on the cable and
+  `(attr cable-seat (vec "tool" zone))` on the connector. The bounded field
+  is in connector coordinates. This is an explicit design assumption about
+  that pair only. Limit it to the seated end and its constrained lead.
+
+In `cable_clearance.findings`, the minimum lies between `lower_mm` and
+`clearance_mm` (the separation of two witness points in world mm).
+A witness below `required_mm` fails. An unresolved search without a
+violation is unknown. Empty cable or motion inventories cannot pass.
+Keep running `ink interfere` on the complete solids, including the seats
+and guides. Retention gives no exception to the collision check.

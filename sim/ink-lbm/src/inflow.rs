@@ -31,6 +31,7 @@ use crate::geometry::{Link, Section, Voxels};
 use crate::inflow_tables::PIPE;
 use crate::{Drive, Error, Lattice};
 use ink_core::V3;
+use ink_core::v3::{cross, dot, norm, sub};
 
 /// The port Reynolds number past which flow in a duct is turbulent in
 /// practice (pipe flow is laminar below about 2300 if disturbed).
@@ -326,17 +327,8 @@ pub fn plan(vox: &Voxels, lat: &Lattice, drives: &[Drive], sections: &[Section],
     Ok(f)
 }
 
-fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 fn dist(a: V3, b: V3) -> f64 {
-    norm(std::array::from_fn(|i| a[i] - b[i]))
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    norm(sub(a, b))
 }
 /// A unit vector across `s`.
 fn perpendicular(s: V3) -> V3 {

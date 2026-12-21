@@ -41,7 +41,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 
 fn project_world(pt: vec3f) -> vec3f {
   let rel = pt - cam.eye.xyz;
-  let z = dot(rel, cam.fwd.xyz);
+  let z = select(dot(rel, cam.fwd.xyz), cam.eye.w, cam.eye.w > 0.0);
   if z <= 1e-4 {
     return vec3f(-1e6, -1e6, -1.0);
   }
@@ -64,7 +64,7 @@ fn is_occluded_at(proj: vec3f, world_pt: vec3f) -> bool {
     return false;
   }
   let g_t = bitcast<f32>(seen[8u * idx]);
-  let pt_dist = length(world_pt - cam.eye.xyz);
+  let pt_dist = select(length(world_pt - cam.eye.xyz), dot(world_pt - cam.eye.xyz, cross(cam.up.xyz, cam.right.xyz)), cam.eye.w > 0.0);
   return pt_dist > g_t * 1.018;
 }
 

@@ -2,6 +2,7 @@
 (passed, failed, stalled, over its time). python3 scripts/test_cpu_test.py"""
 import contextlib
 import io
+import json
 import os
 import stat
 import sys
@@ -22,7 +23,7 @@ def scoped(*paths):
     return c.scope(GRAPH, list(paths), "ws/sim")
 
 
-def programs(s, targets=(("ink-ext", "cli"), ("ink-ext", "sim"), ("ink-ext", "missed_beside_seen"), ("ink-ext", "topology"), ("ink-ext", "dynamics"), ("ink-ext", "flow"), ("ink-ext", "ink-ext"))):
+def programs(s, targets=(("ink-ext", "cli"), ("ink-ext", "sim"), ("ink-ext", "missed_beside_seen"), ("ink-ext", "dynamics"), ("ink-ext", "flow"), ("ink-ext", "ink-ext"))):
     """The programs a scope runs, of every crate's lib and ink-ext's tests."""
     run = {crate for crate in GRAPH if crate != c.EXT and s.runs(crate, crate.replace("-", "_"))}
     return run | {f"{crate}::{t}" for crate, t in targets if s.runs(crate, t)}
@@ -79,7 +80,7 @@ class Scope(unittest.TestCase):
         s = scoped("ws/sim/ink-fem/src/lib.rs")
         self.assertEqual(s.crates, {"ink-fem", "ink-sim", "ink-study", "ink-topology", "ink-ext"})
         run = programs(s)
-        self.assertGreaterEqual(run, {"ink-ext::sim", "ink-ext::missed_beside_seen", "ink-ext::topology", "ink-ext::cli"})
+        self.assertGreaterEqual(run, {"ink-ext::sim", "ink-ext::missed_beside_seen", "ink-ext::cli"})
         self.assertFalse(run & {"ink-ext::dynamics", "ink-dynamics", "ink-effort", "ink-carried"})
         self.assertTrue(s.keeps("studies::stress::x") and s.keeps("models::x") and s.keeps("require::x") and s.keeps("top_level_test"))
         self.assertTrue(s.keeps("dynamics::study_loads::x") and s.keeps("studies::thermal::x"), "a study a motion loads is either side's")
@@ -149,11 +150,15 @@ class Scope(unittest.TestCase):
 class Threads(unittest.TestCase):
     def test_each_program_takes_its_share_of_the_cores(self):
         b = c.budget(16, False, {})
-        self.assertEqual(b.jobs, 2)
-        self.assertEqual(b.plan("ink_dynamics"), (8, 8), "8 tests at once, a pool of 8 for them all")
-        self.assertEqual(b.plan("missed_beside_seen"), (2, 8), "each test starts 4 threads of its own")
-        self.assertEqual(b.plan("cli"), (4, 2), "each test's ink a pool of its own")
-        for n in (1, 2, 3, 4, 16, 32):
+        self.assertEqual(b.jobs, 4)
+        self.assertEqual(b.plan("ink_dynamics"), (4, 4), "4 tests at once, a pool of 4 for them all")
+        self.assertEqual(b.plan("missed_beside_seen"), (1, 4), "each test starts 4 threads of its own")
+        self.assertEqual(b.plan("cli"), (4, 2), "each test's ink a pool of its own, as many as the share")
+        b8 = c.budget(8, False, {})
+        self.assertEqual(b8.jobs, 2)
+        self.assertEqual(b8.plan("ink_dynamics"), (4, 4))
+        self.assertEqual(b8.plan("cli"), (4, 2))
+        for n in (1, 2, 3, 4, 8, 16, 32):
             for target in ("sim", "cli", "missed_beside_seen"):
                 tests, rayon = c.budget(n, False, {}).plan(target)
                 self.assertGreaterEqual(min(tests, rayon), 1)
@@ -162,7 +167,7 @@ class Threads(unittest.TestCase):
         b = c.budget(4, False, {})
         self.assertEqual(b.jobs, 1)
         self.assertEqual(b.plan("sim"), (4, 4))
-        self.assertEqual(b.plan("cli"), (2, 2))
+        self.assertEqual(b.plan("cli"), (4, 2))
         self.assertEqual(b.plan("missed_beside_seen"), (1, 4))
         self.assertEqual(c.budget(4, False, {"SIM_JOBS": "2"}).plan("sim"), (2, 2))
 
@@ -192,6 +197,35 @@ def program(dir, name, body):
 class Running(unittest.TestCase):
     ENV = {"SIM_STALL_TIMEOUT": "0.4", "SIM_SAMPLE": "0.1", "SIM_HEARTBEAT": "100", "PATH": os.environ["PATH"]}
 
+    def test_overlap_waits_for_the_cli_binary_and_runs_each_batch_once(self):
+        def artifact(name, test=True):
+            return json.dumps({"reason": "compiler-artifact", "manifest_path": str(c.SIM / "ink-ext/Cargo.toml"),
+                               "target": {"name": name, "kind": ["test" if test else "bin"]},
+                               "profile": {"test": test}, "executable": name})
+
+        with patch.object(c.subprocess, "Popen") as cargo, contextlib.redirect_stdout(io.StringIO()):
+            cargo.return_value.stdout = [artifact("cli"), artifact("ink"), artifact("sim"), artifact("dynamics"),
+                                         artifact("ink", False), artifact("missed_beside_seen")]
+            cargo.return_value.wait.return_value = 0
+            batches = list(c.build([], overlap=True))
+            self.assertEqual([[p.target for p in batch] for batch in batches], [["cli", "ink", "sim", "dynamics"], ["missed_beside_seen"]])
+
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            early = program(d, "early", "echo early >> seen")
+            late = program(d, "late", "echo late >> seen; exit 101")
+            late.shard = "#2"
+            remaining = c.Future()
+            remaining.set_result([late])
+            failed = c.run([early], c.Budget(2, 16), False, self.ENV, remaining=remaining)
+            self.assertEqual(failed, ["ink-x::late#2"])
+            self.assertCountEqual((Path(d) / "seen").read_text().splitlines(), ["early", "late"])
+
+    def test_a_late_build_failure_cannot_pass(self):
+        remaining = c.Future()
+        remaining.set_exception(SystemExit("build failed"))
+        with self.assertRaisesRegex(SystemExit, "build failed"):
+            c.run([], c.Budget(4, 16), False, self.ENV, remaining=remaining)
+
     def test_passes_failures_stalls_and_overruns_are_told(self):
         with tempfile.TemporaryDirectory() as d:
             progs = [
@@ -213,6 +247,15 @@ class Running(unittest.TestCase):
         ps = [c.Program("a", n, "test", ".", n) for n in ("short", "long", "new")]
         self.assertEqual([p.target for p in c.order(ps, {"a::short": 1, "a::long": 9})], ["new", "long", "short"])
 
+    def test_cold_runs_order_known_workspace_binaries_longest_first(self):
+        ps = [
+            c.Program("ink-study", "plug", "test", ".", "plug"),
+            c.Program("ink-dynamics", "ink_dynamics", "lib", ".", "dyn"),
+            c.Program("ink-ext", "sim", "test", ".", "sim"),
+            c.Program("ink-ext", "cli", "test", ".", "cli"),
+        ]
+        self.assertEqual([p.name for p in c.order(ps, c.DEFAULT_TIMES)], ["ink-ext::cli", "ink-ext::sim", "ink-dynamics", "ink-study::plug"])
+
     def test_a_process_trees_cpu_counts_its_children(self):
         self.assertGreater(c.tree_cpu(os.getpid()), 0)
 
@@ -232,6 +275,106 @@ class Running(unittest.TestCase):
                 failed = c.run([p], c.Budget(1, 2), False, self.ENV, tf)
             self.assertEqual(failed, [])
             self.assertEqual(c.load_times(tf), {"ink-x::filtered": 99.0})
+
+
+class Sharding(unittest.TestCase):
+    def test_empty_selection_does_not_run_the_whole_cli(self):
+        # libtest treats --exact with no names as "run everything".
+        with patch.object(c, "list_tests", return_value=["dynamics::only"]):
+            for jobs in (1, 4):
+                cli = c.Program("ink-ext", "cli", "test", ".", "/fake/cli")
+                self.assertEqual(c.shard_programs([cli], c.contract(GRAPH), c.Budget(jobs, 16), False), [])
+
+    def test_partition_tests_is_disjoint_complete_and_isolates_solo_docs(self):
+        docs = "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers"
+        tests = [
+            docs,
+            "dynamics::study_loads::a",
+            "dynamics::study_loads::b",
+            "models::every_model_passes_the_model_rule",
+            "flow::a_profiled_inlet",
+            *[f"studies::stress::t{i}" for i in range(15)],
+        ]
+        parts = c.partition_tests(tests, 4)
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(parts[0][0], "#docs")
+        self.assertEqual(parts[0][2], [docs])
+        seen = [t for _, _, ts in parts for t in ts]
+        self.assertEqual(len(seen), len(tests))
+        self.assertEqual(set(seen), set(tests))
+
+    def test_shard_programs_preserves_scope_and_orders_docs_first(self):
+        docs = "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers"
+        cli_tests = [
+            docs,
+            "dynamics::effort::only_dyn",
+            "models::every_model_passes_the_model_rule",
+            *[f"studies::stress::t{i}" for i in range(12)],
+        ]
+        sim_tests = [
+            "buckling::a_pulled_bar_held_over_a_thin_slab",
+            "clamps_and_hold_edges::a_hold_slab_within_one_sample",
+            *[f"basic::t{i}" for i in range(14)],
+        ]
+        cli = c.Program("ink-ext", "cli", "test", ".", "/fake/cli")
+        sim = c.Program("ink-ext", "sim", "test", ".", "/fake/sim")
+        dyn = c.Program("ink-dynamics", "ink_dynamics", "lib", ".", "/fake/dyn")
+
+        dyn_tests = [f"answers::t{i}" for i in range(9)]
+
+        def fake_list(p):
+            return {"cli": cli_tests, "sim": sim_tests}.get(p.target, dyn_tests)
+
+        s_fem = scoped("ws/sim/ink-fem/src/lib.rs")
+        b = c.Budget(4, 16)
+        with patch.object(c, "list_tests", side_effect=fake_list):
+            sharded = c.shard_programs([cli, sim, dyn], s_fem, b, slow=False)
+            unsharded_slow = c.shard_programs([cli, sim, dyn], s_fem, c.Budget(1, 16), slow=True)
+
+        cli_shards = [p for p in sharded if p.target == "cli"]
+        sim_shards = [p for p in sharded if p.target == "sim"]
+        dyn_shards = [p for p in sharded if p.crate == "ink-dynamics"]
+        self.assertEqual(len(cli_shards), 6)
+        self.assertEqual(len(sim_shards), 8)
+        self.assertEqual(len(dyn_shards), 3)
+        self.assertEqual(sorted(t for p in dyn_shards for t in p.args[1:]), sorted(dyn_tests))
+        cli_kept = [t for p in cli_shards for t in p.args[1:]]
+        self.assertEqual(set(cli_kept), {t for t in cli_tests if s_fem.keeps(t)})
+        self.assertNotIn("dynamics::effort::only_dyn", cli_kept)
+        sim_kept = [t for p in sim_shards for t in p.args[1:]]
+        self.assertEqual(set(sim_kept), set(sim_tests))
+        ordered = c.order(sharded, c.DEFAULT_TIMES)
+        self.assertEqual(ordered[0].name, "ink-ext::cli#docs")
+        self.assertEqual([p.name for p in sharded if p.background], ["ink-ext::cli#docs"])
+        self.assertEqual(ordered[1].name, "ink-ext::sim#1")
+        self.assertEqual(len(unsharded_slow), 3)
+        self.assertTrue(all(not p.shard for p in unsharded_slow))
+
+    def test_a_background_shard_runs_beside_the_jobs_on_half_the_cores(self):
+        with tempfile.TemporaryDirectory() as d:
+            seen = Path(d) / "seen"
+            bg = program(d, "bg", f'echo "bg $LP_NUM_THREADS" >> {seen}; sleep 0.3; echo "bg end" >> {seen}')
+            bg.shard, bg.background = "#docs", True
+            fg = program(d, "fg", f'sleep 0.1; echo "fg $LP_NUM_THREADS" >> {seen}')
+            with contextlib.redirect_stdout(io.StringIO()):
+                failed = c.run([fg, bg], c.Budget(1, 16), False, Running.ENV)
+            self.assertEqual(failed, [])
+            self.assertEqual(seen.read_text().splitlines(), ["bg 8", "fg 16", "bg end"],
+                             "the background shard first, lavapipe on half the cores, and the one job beside it")
+
+    def test_solo_cli_shard_caps_threads_and_bumps_rayon(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_file = Path(d) / "seen.txt"
+            p = program(d, "cli", f'echo "$@|RAYON=$RAYON_NUM_THREADS|LP=$LP_NUM_THREADS" > {out_file}; echo "test result: ok. 1 passed"')
+            p.crate, p.target, p.shard = "ink-ext", "cli", "#docs"
+            p.args = ["--exact", "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                failed = c.run([p], c.Budget(4, 16), False, Running.ENV, Path(d) / "times.json")
+            self.assertEqual(failed, [])
+            seen = out_file.read_text().strip()
+            self.assertIn("--test-threads=1", seen)
+            self.assertIn("RAYON=4", seen)
+            self.assertIn("LP=4", seen, "lavapipe held to the program's share of the cores")
 
 
 if __name__ == "__main__":

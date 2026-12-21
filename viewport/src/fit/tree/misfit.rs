@@ -3,17 +3,19 @@
 
 use super::super::Step;
 use super::super::algebra::{fval, pval_deg, smax};
-use super::form::numbers;
+use super::form::numbers_axes;
 use super::*;
 use std::cell::Cell;
 
 impl TreeBuilder<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn sample_row<const N: usize>(
         steps: &[Step],
         pp: &Pp,
         p: &Piece,
         points: &[[f64; 3]; N],
         samples: &mut Vec<[f64; N]>,
+        sample_axes: &mut Vec<u8>,
         pending: &mut Vec<u32>,
         row_of: impl Fn(&Piece) -> &Cell<u32>,
     ) -> Option<usize> {
@@ -37,13 +39,15 @@ impl TreeBuilder<'_> {
                 continue;
             }
             let [a, b, c] = ops.map(|r| if r == NO_PIECE { &zero } else { &samples[row_of(pp.get(r)).get() as usize] });
+            let [ax_a, ax_b, ax_c] = ops.map(|r| if r == NO_PIECE { 0u8 } else { sample_axes[row_of(pp.get(r)).get() as usize] });
             let ex = if q.step_idx == STEP_SUB { &sub_step } else { &steps[q.step_idx as usize] };
-            let mut values = numbers(ex, q.ek, a, b, c, points);
+            let (mut values, ax) = numbers_axes(ex, q.ek, (ax_a, ax_b, ax_c), a, b, c, points);
             if q.esign_neg {
                 values = values.map(|v| -v);
             }
             row_of(q).set(samples.len() as u32);
             samples.push(values);
+            sample_axes.push(ax);
             pending.pop();
         }
         let r = row.get();
@@ -53,13 +57,16 @@ impl TreeBuilder<'_> {
         self.ensure_pt();
         let pt = self.l.pt.borrow();
         let mut samples = self.l.outer.borrow_mut();
+        let mut axes = self.l.outer_axes.borrow_mut();
         let mut stack = self.l.sample_stack.borrow_mut();
-        Self::sample_row(self.s, pp, p, &pt, &mut samples, &mut stack, |p| &p.outer_row).map(|i| samples[i])
+        Self::sample_row(self.s, pp, p, &pt, &mut samples, &mut axes, &mut stack, |p| &p.outer_row).map(|i| samples[i])
     }
     pub(super) fn keep_outer(&self, p: &Piece, values: [f64; 27]) {
         let mut samples = self.l.outer.borrow_mut();
+        let mut axes = self.l.outer_axes.borrow_mut();
         p.outer_row.set(samples.len() as u32);
         samples.push(values);
+        axes.push(0b111);
     }
     pub(super) fn misfit(&self, pp: &Pp, p: &Piece) -> f64 {
         if p.mis.get() >= 0.0 {
@@ -74,8 +81,9 @@ impl TreeBuilder<'_> {
         let pt = self.l.pt.borrow();
         let (worst_outer, whole) = {
             let mut samples = self.l.outer.borrow_mut();
+            let mut axes = self.l.outer_axes.borrow_mut();
             let mut stack = self.l.sample_stack.borrow_mut();
-            let Some(row) = Self::sample_row(self.s, pp, p, &pt, &mut samples, &mut stack, |p| &p.outer_row) else {
+            let Some(row) = Self::sample_row(self.s, pp, p, &pt, &mut samples, &mut axes, &mut stack, |p| &p.outer_row) else {
                 return f64::INFINITY;
             };
             let values = &samples[row];
@@ -93,8 +101,9 @@ impl TreeBuilder<'_> {
         let points =
             std::array::from_fn(|n| [c[0] + ((n & 3) as f64 - 1.5) * 0.5 * h[0], c[1] + ((n >> 2 & 3) as f64 - 1.5) * 0.5 * h[1], c[2] + ((n >> 4) as f64 - 1.5) * 0.5 * h[2]]);
         let mut samples = self.l.inner.borrow_mut();
+        let mut axes = self.l.inner_axes.borrow_mut();
         let mut stack = self.l.sample_stack.borrow_mut();
-        let Some(row) = Self::sample_row(self.s, pp, p, &points, &mut samples, &mut stack, |p| &p.inner_row) else { return f64::INFINITY };
+        let Some(row) = Self::sample_row(self.s, pp, p, &points, &mut samples, &mut axes, &mut stack, |p| &p.inner_row) else { return f64::INFINITY };
         let (worst, got) = self.gap(&p.f, &samples[row], &points);
         if got >= 8 { smax(worst_outer, worst) } else { f64::INFINITY }
     }

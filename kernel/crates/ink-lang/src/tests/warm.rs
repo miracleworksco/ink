@@ -481,3 +481,42 @@ fn repeated_paths_share_only_this_loads_constant_inputs() {
         assert_ne!(frames(d)[0], frames(d)[2]);
     }
 }
+
+#[test]
+fn cable_routing_tracks_moved_cards_and_proves_every_pair_clear() {
+    let dir = Scratch::new("routed-cards");
+    let file = dir.join("controller.ink");
+    let source = std::fs::read_to_string("../../demos/controller.ink").unwrap();
+    let mut cuts = Vec::new();
+    for pose in [0., 1. / 3., 2. / 3., 1., 0.] {
+        write(&dir, "controller.ink", &source.replace("(param pose 0)", &format!("(param pose {pose})")));
+        let start = std::time::Instant::now();
+        let mut d = load(&file, &[], &[]).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let Some(Value::Vec(values)) = d.def("cuts") else { panic!("missing cut list") };
+        let lengths: Vec<_> = values
+            .iter()
+            .map(|v| match v {
+                Value::Field(f, _) => d.load_eval(*f),
+                _ => panic!("expected length"),
+            })
+            .collect();
+        assert_eq!(lengths.len(), 11);
+        eprintln!("pose {pose} rebuilt in {ms:.3} ms, mm {lengths:?}");
+        assert_ne!(cuts.last(), Some(&lengths));
+        cuts.push(lengths);
+        assert!(load(&file, &[], &[]).unwrap().resumed > d.resumed);
+        let ctx = d.ctx(&[], 0.).unwrap();
+        let items = d.items("root").unwrap();
+        let target = d.target("root");
+        let mut v = view::ModelView::new(d, ctx);
+        let plan = interfere::plan(&mut v, items, target.as_ref(), None, None).unwrap();
+        assert!(plan.unbounded_items.is_empty() && plan.unsolved_items.is_empty() && !plan.planning_incomplete);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        assert!(!pairs.is_empty());
+        for pair in pairs {
+            assert_eq!(pair.status(), claims::Status::Holds, "{:?} at {pose}", pair.items);
+        }
+    }
+    assert_eq!(cuts.first(), cuts.last());
+}

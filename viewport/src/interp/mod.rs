@@ -5,6 +5,8 @@ mod ir;
 mod table;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::values as test_values;
 
 pub use allot::NO_STORE;
 pub use table::{Text, is_wgsl, paint_programs, table, wgsl, wgsl_mine};
@@ -81,6 +83,47 @@ pub fn program(f: &Changing, moment: u32, paint: Option<&[i32; 6]>, all: bool) -
     Ok(p)
 }
 
+/// Fast check equivalent to `program(f, 0, Some(roots), false).is_ok_and(|p| wide(&p))`
+/// without running all `AGAINS` spill-minimization passes once a wide schedule is confirmed.
+pub(crate) fn is_paint_wide(f: &Changing, roots: &[i32; 6]) -> bool {
+    if check_grids(f).is_err() || constant(f, roots).is_some() {
+        return false;
+    }
+    let paint = Some(roots);
+    let mut saw_wide = false;
+    let mut separate = false;
+    for apart in [false, true] {
+        if apart && !separate {
+            break;
+        }
+        let kept = make(f, 0, paint, apart, false, 0);
+        separate = kept.kind != 0;
+        if allot(kept, REGS, paint, false).is_ok() {
+            return false;
+        }
+        if let Ok(p) = allot(make(f, 0, paint, apart, false, AGAIN), WIDE, paint, false) {
+            if registers(&p) as usize <= REGS {
+                return false;
+            }
+            saw_wide = true;
+        }
+    }
+    if saw_wide {
+        return true;
+    }
+    for again in AGAINS {
+        let made = make(f, 0, paint, false, false, again);
+        let sep = made.kind != 0 && !f.indexed();
+        if allot(made, WIDE, paint, true).is_ok() {
+            return true;
+        }
+        if sep && allot(make(f, 0, paint, true, false, again), WIDE, paint, true).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 /// A paint whose every channel is a constant (no point's, no moment's): its
 /// channels given (the low six bits) with `CONST_PAINT`, then their values,
 /// as `make` would load them (most of a painted surface: a label's ground).
@@ -123,7 +166,7 @@ pub fn runs(code: &[u32], pieces: u32) -> usize {
     runs_of(code, pieces, None)
 }
 
-pub fn runs_of(code: &[u32], pieces: u32, set: Option<&[u32]>) -> usize {
+fn runs_of(code: &[u32], pieces: u32, set: Option<&[u32]>) -> usize {
     let (n, mut i, mut ran) = (code[0] as usize, 0, 0);
     let base = 4;
     while i < n {
@@ -151,6 +194,7 @@ pub fn runs_in_set(table: &[u32], at: u32, k: u32, pieces: u32, set: Option<&[u3
     runs_of(&table[place as usize..], pieces, set)
 }
 
+#[cfg(test)]
 pub fn program_in(f: &Changing, moment: u32, paint: Option<&[i32; 6]>, regs: usize, all: bool) -> Result<Vec<u32>, String> {
     check_grids(f)?;
     let made = make(f, moment, paint, false, all, AGAIN);
@@ -196,4 +240,56 @@ fn check_grids(f: &Changing) -> Result<(), String> {
         return Err("a grid past the 2^21 an instruction names".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn is_paint_wide_matches_program_wide() {
+    use crate::compiled::Step;
+    let empty_grids = std::sync::Arc::new(Vec::new());
+    // Constant paint: never wide.
+    let c = Changing::read_paint_leaf(vec![Step { op: 0, a: 0, b: 0, c: 0, v: 0.5 }], empty_grids.clone()).unwrap();
+    let roots = [0, 0, 0, -1, -1, -1];
+    assert_eq!(is_paint_wide(&c, &roots), program(&c, 0, Some(&roots), false).is_ok_and(|p| wide(&p)));
+
+    // Simple spatial paint (narrow, <= REGS).
+    let narrow = Changing::read_paint_leaf(
+        vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }, Step { op: 2, a: 0, b: 0, c: 0, v: 0.0 }, Step { op: 15, a: 0, b: 1, c: 0, v: 0.0 }],
+        empty_grids.clone(),
+    )
+    .unwrap();
+    let nroots = [2, 2, 2, -1, -1, -1];
+    assert_eq!(is_paint_wide(&narrow, &nroots), program(&narrow, 0, Some(&nroots), false).is_ok_and(|p| wide(&p)));
+
+    // Wide paint (> 63 live values at once: sum of 80 sines in forward & reverse order).
+    let mut code = vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }];
+    let mut sines = Vec::with_capacity(80);
+    for k in 0..80 {
+        let c_idx = code.len() as u32;
+        code.push(Step { op: 0, a: 0, b: 0, c: 0, v: k as f64 * 0.1 + 1.0 });
+        let m_idx = code.len() as u32;
+        code.push(Step { op: 17, a: 0, b: c_idx, c: 0, v: 0.0 });
+        let s_idx = code.len() as u32;
+        code.push(Step { op: 11, a: m_idx, b: 0, c: 0, v: 0.0 });
+        sines.push(s_idx);
+    }
+    let mut fwd = sines[0];
+    for &s in &sines[1..] {
+        let idx = code.len() as u32;
+        code.push(Step { op: 15, a: fwd, b: s, c: 0, v: 0.0 });
+        fwd = idx;
+    }
+    let mut rev = *sines.last().unwrap();
+    for &s in sines[..sines.len() - 1].iter().rev() {
+        let idx = code.len() as u32;
+        code.push(Step { op: 15, a: rev, b: s, c: 0, v: 0.0 });
+        rev = idx;
+    }
+    let diff = code.len() as u32;
+    code.push(Step { op: 16, a: fwd, b: rev, c: 0, v: 0.0 });
+    let wide_paint = Changing::read_paint_leaf(code, empty_grids).unwrap();
+    let wroots = [diff as i32, diff as i32, diff as i32, -1, -1, -1];
+    let expected = program(&wide_paint, 0, Some(&wroots), false).is_ok_and(|p| wide(&p));
+    assert!(expected, "test paint should require wide registers");
+    assert_eq!(is_paint_wide(&wide_paint, &wroots), expected);
 }

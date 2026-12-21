@@ -333,7 +333,7 @@ fn demand_driven_untried_resolution_reports_a_hidden_feature_beside_a_seam() {
     let cells: Cells = br.patches.iter().enumerate().map(|(idx, p)| (p.0, (idx as u32, 1u8))).collect();
     assert!(cells.contains_key(&cell_of(br.i0, k_adj)));
     let mut failing: CellSet = br.open.iter().filter(|o| o.1 & CROSSED != 0).map(|o| cell_of(br.i0, o.0)).collect();
-    let mut untried_cells: std::collections::HashMap<[i64; 3], (usize, u16), crate::octree::CellHash> = br.untried.iter().map(|&(k, _)| (cell_of(br.i0, k), (0usize, k))).collect();
+    let mut untried_cells: std::collections::HashMap<[i64; 3], (usize, u16), ink_core::hash::MixHash> = br.untried.iter().map(|&(k, _)| (cell_of(br.i0, k), (0usize, k))).collect();
     let mut bricks = vec![br];
     let ran = Ran::default();
     let (found, _, _, _) = search(&mut bricks, &tape, &ctx, &grid, 1e6, finest_length([0.0; 3], [8.0; 3]), &cells, &mut failing, &mut untried_cells, &ran);

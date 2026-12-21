@@ -1,6 +1,6 @@
 [package]
 name = "ink-viewport"
-version = "0.3.4"
+version = "0.3.7"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -99,6 +99,12 @@ overflow-checks = true
 
 [profile.test.package."*"]
 opt-level = 2
+
+# Optimize the fitter and the integration tests' double-precision ray checks.
+# Keep incremental rebuilds local to small codegen units.
+[profile.test.package.ink-viewport]
+opt-level = 1
+codegen-units = 256
 
 [profile.test.package.ink-core]
 opt-level = 3

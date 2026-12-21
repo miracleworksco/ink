@@ -80,6 +80,9 @@ impl Doc {
     }
 
     pub(super) fn unit(&mut self, v: &[NodeId], at: &Sexp, what: &str, hint: &str, constructed: bool) -> R<(Vec<NodeId>, NodeId)> {
+        if v.is_empty() {
+            return Err(self.err_hint(at, format!("{what} is empty: it has no direction"), Some(hint.into())));
+        }
         let g = &mut self.g;
         // Axis-aligned, the norm is the absolute component, even where its square underflows.
         let un = if constructed { Graph::un_real } else { Graph::un };
@@ -186,10 +189,9 @@ impl Doc {
                     .map(|s| format!("{} in [{}, {}]", self.params[s.k as usize].name, s.span.0, s.span.1))
                     .collect();
                 let scope = scope.join(", ");
-                match v.status {
-                    Status::Proven if v.range.1.is_finite() => {}
-                    Status::Disproven => {
-                        let (at, len2) = v.witness.expect("a disproof has a witness");
+                match (v.status, v.witness) {
+                    (Status::Proven, _) if v.range.1.is_finite() => {}
+                    (Status::Disproven, Some((at, len2))) => {
                         let values: Vec<(usize, f64)> = at.params.iter().map(|&(k, x)| (k as usize, x)).collect();
                         return Err(err(format!(
                             "{} at {} has zero length{} (squared length {len2}), within {scope}: it has no direction there",
@@ -292,7 +294,9 @@ impl Doc {
                     _ => "deg",
                 };
                 if sp.len() - 1 != ps.split(' ').count() {
-                    return Err(self.err_hint(step, format!("the step '{head}' takes {} number(s) ({ps}), got {}", ps.split(' ').count(), sp.len() - 1), Some(usage.into())));
+                    let hint =
+                        if head == "move" && sp.len() - 1 == 2 { format!("(move dx dy dz) needs dz even in 2D (use 0), e.g. (at (move dx dy 0)); {usage}") } else { usage.into() };
+                    return Err(self.err_hint(step, format!("the step '{head}' takes {} number(s) ({ps}), got {}", ps.split(' ').count(), sp.len() - 1), Some(hint)));
                 }
                 let mut nums = Vec::new();
                 for (k, a) in sp[1..].iter().enumerate() {

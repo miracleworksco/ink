@@ -3,9 +3,9 @@
 
 pub(crate) const ENV_WGSL: &str = include_str!("studio_env.wgsl");
 
-/// A cube face's side at mip 0: mips 64, 32, 16, 8, 4, 2 (`shade.wgsl` `mirrored`'s `r * 5`).
-const ENV_SIZE: u32 = 64;
-const ENV_MIPS: u32 = 6;
+/// A cube face's side at mip 0: mips 128, 64, 32, 16, 8, 4, 2 (`shade.wgsl` `mirrored`'s `r * 6`).
+const ENV_SIZE: u32 = 128;
+const ENV_MIPS: u32 = 7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
@@ -35,9 +35,9 @@ impl StudioPreset {
     /// `(sun_az_deg, sun_el_deg, sun_e, exposure, sky_diffuse)`.
     pub fn lighting(self) -> (f32, f32, f32, f32, [f32; 3]) {
         match self {
-            StudioPreset::Lightbox => (-48.0, 52.0, 3.5, 0.65, [1.85, 1.92, 2.02]),
-            StudioPreset::Dark => (-45.0, 46.0, 3.5, 0.76, [0.65, 0.72, 0.86]),
-            StudioPreset::Workshop => (-40.0, 55.0, 3.4, 0.66, [1.95, 1.90, 1.82]),
+            StudioPreset::Lightbox => (-48.0, 50.0, 3.7, 0.68, [1.95, 2.02, 2.12]),
+            StudioPreset::Dark => (-45.0, 46.0, 3.5, 0.74, [0.62, 0.68, 0.80]),
+            StudioPreset::Workshop => (-40.0, 54.0, 3.5, 0.68, [2.02, 1.96, 1.85]),
         }
     }
 }

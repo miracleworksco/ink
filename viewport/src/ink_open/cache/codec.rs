@@ -11,6 +11,12 @@ pub(super) struct Kind {
     magic: &'static [u8; 8],
 }
 
+impl Kind {
+    pub(super) fn body<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
+        &raw[self.magic.len()..]
+    }
+}
+
 pub(super) const FIT: &Kind = &Kind { ext: "fit", magic: b"INKFIT02" };
 pub(super) const MADE: &Kind = &Kind { ext: "made", magic: b"INKMAD01" };
 pub(super) const MOTION: &Kind = &Kind { ext: "motion", magic: b"INKMOT03" };
@@ -141,12 +147,17 @@ pub(super) fn encode_made(m: &Made) -> Option<Vec<u8>> {
 
 pub(super) fn decode_made(raw: &[u8]) -> Option<Made> {
     let mut r = Reader(raw);
+    // (One kept has no grids, `encode_made`: none of its programs reads one; each has a root,
+    // `Program::from_tape`, which `parts::merge` takes for a paint channel's.)
+    let program = |r: &mut Reader| r.program().filter(|p| !p.code.is_empty() && p.code.iter().all(|n| n.op as u32 != crate::compiled::GRID));
     let s = r.f64()?;
-    let whole = r.program()?;
-    let own = (0..r.len()?).map(|_| Some((r.u64()?, r.program()?, usize::try_from(r.u64()?).ok()?))).collect::<Option<_>>()?;
+    let whole = program(&mut r)?;
+    let own = (0..r.len()?).map(|_| Some((r.u64()?, program(&mut r)?, usize::try_from(r.u64()?).ok()?))).collect::<Option<_>>()?;
+    // (A paint's channels: its six roots, `parts::merge`.)
+    let channel = |r: &mut Reader| usize::try_from(r.u64()?).ok().filter(|&k| k < 6);
     let paint = match r.u8()? {
         0 => None,
-        1 => Some((0..r.len()?).map(|_| Some((usize::try_from(r.u64()?).ok()?, r.program()?, Vec::new()))).collect::<Option<_>>()?),
+        1 => Some((0..r.len()?).map(|_| Some((channel(&mut r)?, program(&mut r)?, Vec::new()))).collect::<Option<_>>()?),
         _ => return None,
     };
     let leaves = (0..r.len()?)
@@ -255,7 +266,7 @@ pub(super) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>
     match r.u8()? {
         0 => r.0.is_empty().then_some(None),
         1 => {
-            let n_nodes = r.len()?;
+            let n_nodes = r.len_of(5)?;
             let mut nodes = Vec::with_capacity(n_nodes);
             for _ in 0..n_nodes {
                 match r.u8()? {
@@ -264,17 +275,29 @@ pub(super) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>
                     _ => return None,
                 }
             }
-            let n_leaves = r.len()?;
+            let n_leaves = r.len_of(32)?;
+            // As `paint::Build` makes a tree: a root, each split's children after it, every leaf
+            // one of `leaves` (`paint_programs` walks it, `table_cached` indexes by it).
+            let sound = |i: usize, n: &crate::paint::Node| match *n {
+                crate::paint::Node::Split { axis, left, .. } => axis < 3 && (left as usize) > i && (left as usize) + 1 < n_nodes,
+                crate::paint::Node::Leaf(id) => (id as usize) < n_leaves,
+            };
+            if nodes.is_empty() || !nodes.iter().enumerate().all(|(i, n)| sound(i, n)) {
+                return None;
+            }
             let empty_grids = Arc::new(Vec::new());
             let mut leaves = Vec::with_capacity(n_leaves);
             for _ in 0..n_leaves {
-                let n_steps = r.len()?;
+                let n_steps = r.len_of(24)?;
                 let mut code = Vec::with_capacity(n_steps);
                 for _ in 0..n_steps {
                     code.push(crate::compiled::Step { op: r.u32()?, a: r.u32()?, b: r.u32()?, c: r.u32()?, v: r.f64()? });
                 }
                 let roots = [r.u32()? as i32, r.u32()? as i32, r.u32()? as i32, r.u32()? as i32, r.u32()? as i32, r.u32()? as i32];
-                let changing = crate::compiled::Changing::read(code, empty_grids.clone()).ok()?;
+                if roots.iter().any(|&rt| usize::try_from(rt).is_ok_and(|rt| rt >= code.len())) {
+                    return None;
+                }
+                let changing = crate::compiled::Changing::read_paint_leaf(code, empty_grids.clone()).ok()?;
                 leaves.push((changing, roots));
             }
             r.0.is_empty().then(|| Some(Arc::new(crate::paint::Cells { nodes, leaves })))
@@ -285,6 +308,7 @@ pub(super) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>
 
 /// Written whole under a name of its own, then renamed in place, so a reader never sees half a file.
 pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let path = key_path(dir, k, kind);
     if path.exists() {
         return Ok(());
@@ -295,10 +319,11 @@ pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::i
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let mut buf = Vec::with_capacity(kind.magic.len() + body.len());
-    buf.extend_from_slice(kind.magic);
-    buf.extend_from_slice(body);
-    if let Err(e) = std::fs::write(&tmp, &buf) {
+    let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(kind.magic)?;
+        f.write_all(body)
+    });
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -308,18 +333,17 @@ pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::i
     Ok(())
 }
 
-/// The bytes kept under `k` after their magic; one of another magic (another layout) is removed if
-/// `owned`, else left for whoever made it.
-pub(super) fn read_disk(dir: &Path, k: &Key, kind: &Kind, owned: bool) -> Option<Vec<u8>> {
+/// The raw file kept under `k` after verifying its magic prefix (slice starts at `kind.magic.len()`,
+/// avoiding an O(N) memmove on multi-MB cache entries); one of another magic is removed if `owned`.
+pub(super) fn read_disk_raw(dir: &Path, k: &Key, kind: &Kind, owned: bool) -> Option<Vec<u8>> {
     let path = key_path(dir, k, kind);
-    let mut raw = std::fs::read(&path).ok()?;
+    let raw = std::fs::read(&path).ok()?;
     if !raw.starts_with(kind.magic) {
         if owned {
             let _ = std::fs::remove_file(&path);
         }
         return None;
     }
-    raw.drain(..kind.magic.len());
     Some(raw)
 }
 
@@ -352,6 +376,10 @@ impl<'a> Reader<'a> {
         let n = usize::try_from(self.u64()?).ok()?;
         (n <= self.0.len()).then_some(n)
     }
+    fn len_of(&mut self, min_item_bytes: usize) -> Option<usize> {
+        let n = usize::try_from(self.u64()?).ok()?;
+        (n <= self.0.len() / min_item_bytes).then_some(n)
+    }
     pub(crate) fn pod_vec<T: bytemuck::Pod>(&mut self) -> Option<Vec<T>> {
         let n = usize::try_from(self.u64()?).ok()?;
         let bytes = n.checked_mul(size_of::<T>())?;
@@ -360,11 +388,21 @@ impl<'a> Reader<'a> {
         bytemuck::cast_slice_mut(&mut out).copy_from_slice(raw);
         Some(out)
     }
+    /// A program as `write_program` wrote it, refused unless each step is of a known kind and reads
+    /// only steps before it (as every program is made): a pack or a project's cache is anyone's.
     fn program(&mut self) -> Option<program::Program> {
-        let n = usize::try_from(self.u64()?).ok()?;
+        let n = self.len_of(21)?;
         let mut code = Vec::with_capacity(n);
-        for _ in 0..n {
-            code.push(program::Node { op: self.u8()?, a: self.u32()? as usize, b: self.u32()? as usize, c: self.u32()? as usize, v: self.f64()? });
+        for i in 0..n {
+            let node = program::Node { op: self.u8()?, a: self.u32()? as usize, b: self.u32()? as usize, c: self.u32()? as usize, v: self.f64()? };
+            if node.op as u32 > crate::compiled::GRID {
+                return None;
+            }
+            let (args, arity) = node.args();
+            if args[..arity].iter().any(|&j| j >= i) {
+                return None;
+            }
+            code.push(node);
         }
         Some(program::Program { code })
     }
@@ -377,7 +415,7 @@ pub(super) fn decode_fitted_disk(raw: &[u8]) -> Option<Fitted> {
     let lo = [r.f32()?, r.f32()?, r.f32()?];
     let hi = [r.f32()?, r.f32()?, r.f32()?];
     let cell = r.f32()?;
-    let comp_len = usize::try_from(r.u64()?).ok()?;
+    let comp_len = r.len_of(12)?;
     let mut compiled = HashMap::with_capacity(comp_len);
     for _ in 0..comp_len {
         compiled.insert(r.u32()?, (r.u32()?, r.u32()?));
@@ -396,19 +434,23 @@ pub(super) fn decode_fitted_disk(raw: &[u8]) -> Option<Fitted> {
         atom_idx: r.pod_vec()?,
         ops: r.pod_vec()?,
     });
+    // (A fitted body reads no grid, `fit_pass::fit_bodies`; each formula has a root.)
+    let program = |r: &mut Reader| r.program().filter(|p| !p.code.is_empty() && p.code.iter().all(|n| n.op as u32 != crate::compiled::GRID));
     let formulas = match r.u8()? {
         0 => None,
         1 => {
-            let whole = r.program()?;
-            let own_len = usize::try_from(r.u64()?).ok()?;
-            let own = (0..own_len).map(|_| r.program()).collect::<Option<_>>()?;
-            let sets_len = usize::try_from(r.u64()?).ok()?;
+            let whole = program(&mut r)?;
+            let own_len = r.len_of(8)?;
+            let own = (0..own_len).map(|_| program(&mut r)).collect::<Option<_>>()?;
+            let sets_len = r.len_of(8)?;
             let sets = (0..sets_len).map(|_| r.pod_vec()).collect::<Option<_>>()?;
             Some(Refused { whole, own, sets })
         }
         _ => return None,
     };
-    r.0.is_empty().then_some(Fitted::Fitted { store, boxes, refused, formulas })
+    // Each refused box marched by the body's formula (0) or one of its own (`cells::refused_formulas`).
+    let marched = store.compiled.values().all(|&(j, _)| formulas.as_ref().is_some_and(|f| j as usize <= f.own.len()));
+    (r.0.is_empty() && refused <= boxes && boxes <= store.cells.len() && marched && store.sound()).then_some(Fitted::Fitted { store, boxes, refused, formulas })
 }
 
 /// Packed geometry and interpreter code are local derivatives. Never consume

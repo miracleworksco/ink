@@ -14,9 +14,10 @@ pub(super) fn compute_flow_port_mask(
     sol: &ink::flow::Solution,
 ) -> Vec<bool> {
     let [nx, ny, nz] = sol.dims;
-    let n = nx * ny * nz;
+    // A grid the velocities do not fill masks nothing (`extrapolate_port_mouths` ignores a mask of another length).
+    let Some(n) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)).filter(|&n| n == sol.velocity.len()) else { return Vec::new() };
     let mut mask = vec![false; n];
-    if n == 0 || sol.velocity.len() != n || port_nodes.is_empty() {
+    if n == 0 || port_nodes.is_empty() {
         return mask;
     }
     let shape_tape = ink::tape::Tape::new(&doc.g, shape_node);
@@ -51,7 +52,7 @@ pub(super) fn compute_flow_port_mask(
 /// hard black caps at narrow branch outlets.
 pub(super) fn extrapolate_port_mouths(dims: [usize; 3], vel: &mut [[f64; 3]], press: &mut [f64], layers: usize, port_mask: Option<&[bool]>) {
     let [nx, ny, nz] = dims;
-    let n = nx * ny * nz;
+    let Some(n) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)) else { return };
     if n == 0 || vel.len() != n || press.len() != n || layers == 0 {
         return;
     }

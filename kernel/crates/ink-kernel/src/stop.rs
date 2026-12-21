@@ -26,6 +26,19 @@ pub fn at(at: f64) {
     AT.store(at.to_bits(), Ordering::Relaxed);
 }
 
+/// Seconds remaining before the active deadline, or `None` if no deadline is set.
+pub fn remaining() -> Option<f64> {
+    if PASSED.load(Ordering::Acquire) {
+        return Some(0.0);
+    }
+    let at = f64::from_bits(AT.load(Ordering::Relaxed));
+    if !(at > 0.0) {
+        return None;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    Some((at - now).max(0.0))
+}
+
 /// The deadline passed now: what a process does to the searches still in flight when it exits,
 /// for one that answers one call after another (`ink mcp`'s worker) before it starts the next.
 pub fn now() {

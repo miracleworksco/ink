@@ -1,8 +1,5 @@
-//! Minimal scientific colorbar HUD rendered ONLY when a scalar field overlay is visible.
-//!
-//! Zero glassmorphism cards, zero badges, zero permanent chrome: a crisp vertical gradient ramp,
-//! 1 px hairline frame, rounded `nice_ticks` with true minus sign (`−`), and 2× supersampled
-//! anti-aliased typography with real descenders, adapting automatically to light vs dark studio.
+//! The colorbar drawn only while a scalar field overlay is shown: a vertical ramp in a 1 px frame,
+//! rounded `nice_ticks` with a true minus sign (`−`), and 2× supersampled text inked for the studio.
 
 use crate::overlay::{Colormap, ScalarFieldOverlay, colormap_srgb, nice_ticks};
 
@@ -156,10 +153,15 @@ impl Colorbar {
     }
 }
 
+/// An overlay's title and units are cut to this many characters: at scale 3 that keeps the texture
+/// under 2048 px wide (every GPU's least 2D limit) however long the text given.
+const MOST_HEADING_CHARS: usize = 96;
+
 /// Pure-CPU anti-aliased rasterizer for the scientific colorbar (2× supersampled typography).
 pub fn rasterize_colorbar(title: &str, scalar: &ScalarFieldOverlay, dark_studio: bool, scale: u32) -> (Vec<u8>, u32, u32) {
     let s = scale.clamp(1, 3) as usize;
     let heading = if scalar.units.trim().is_empty() { title.trim().to_string() } else { format!("{} ({})", title.trim(), scalar.units.trim()) };
+    let heading: String = heading.chars().take(MOST_HEADING_CHARS).collect();
     let center = scalar.effective_center();
     let ticks = nice_ticks(scalar.min, scalar.max, scalar.colormap, center, 5);
 
@@ -363,8 +365,7 @@ fn fill_circle_mask(mask: &mut [u8], w: usize, h: usize, cx: usize, cy: usize, r
 #[rustfmt::skip]
 fn glyph(ch: char) -> Option<([&'static str; 7], u8)> {
     Some(match ch {
-        '-' | '\u{2212}' => (["     ", "     ", "     ", "#####", "     ", "     ", "     "], 0),
-        '—' => (["     ", "     ", "     ", "#####", "     ", "     ", "     "], 0),
+        '-' | '\u{2212}' | '—' => (["     ", "     ", "     ", "#####", "     ", "     ", "     "], 0),
         '°' => ([" ##  ", "#  # ", " ##  ", "     ", "     ", "     ", "     "], 0),
         '²' => ([" ##  ", "   # ", "  #  ", " ### ", "     ", "     ", "     "], 0),
         '³' => ([" ##  ", "   # ", "  #  ", "   # ", " ##  ", "     ", "     "], 0),
@@ -411,9 +412,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn colorbar_rasterizes_with_visible_gradient_and_text() {
-        let scalar = ScalarFieldOverlay {
+    fn temperature() -> ScalarFieldOverlay {
+        ScalarFieldOverlay {
             units: "°C".into(),
             min: 47.8,
             max: 52.3,
@@ -424,10 +424,24 @@ mod tests {
             part_values: BTreeMap::new(),
             part_filter: vec![],
             fluid: false,
-        };
-        let (rgba, w, h) = rasterize_colorbar("Temperature", &scalar, false, 2);
+        }
+    }
+
+    #[test]
+    fn colorbar_rasterizes_with_visible_gradient_and_text() {
+        let (rgba, w, h) = rasterize_colorbar("Temperature", &temperature(), false, 2);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
         assert!(opaque > 4000, "expected crisp ramp + anti-aliased typography pixels, got {opaque}");
+    }
+
+    #[test]
+    fn a_long_title_keeps_the_colorbar_within_every_gpus_texture_limit() {
+        let (rgba, w, h) = rasterize_colorbar(&"T".repeat(1000), &temperature(), false, 3);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(w <= 2048, "a {w} px wide colorbar");
+        let no_units = ScalarFieldOverlay { units: String::new(), ..temperature() };
+        let (_, cut_w, cut_h) = rasterize_colorbar(&"T".repeat(MOST_HEADING_CHARS), &no_units, false, 3);
+        assert_eq!((w, h), (cut_w, cut_h), "the heading is cut, not the picture scaled");
     }
 }

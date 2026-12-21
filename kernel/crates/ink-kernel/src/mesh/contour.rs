@@ -333,25 +333,11 @@ pub(super) fn qef(pts: &[V3], grads: &[[f64; 4]], cmin: V3, h: f64) -> (V3, V3) 
             rhs[a] += nn[a] * d;
         }
     }
-    let x = solve3(m, rhs);
+    // Cramer's rule: m is lambda I plus outer products of unit normals, so det >= lambda^3.
+    let x = ink_core::v3::solve3(&m, rhs);
     // Features can sit just outside the cell whose edges found them: half a cell of slack.
     let m = 0.5 * h;
     (std::array::from_fn(|a| (mass[a] + x[a]).clamp(cmin[a] - m, cmin[a] + h + m)), std::array::from_fn(|a| mass[a].clamp(cmin[a], cmin[a] + h)))
-}
-
-/// Cramer's rule: m is lambda I plus outer products of unit normals, so det >= lambda^3.
-fn solve3(m: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
-    let det = |m: &[[f64; 3]; 3]| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-    };
-    let d = det(&m);
-    std::array::from_fn(|c| {
-        let mut mc = m;
-        for r in 0..3 {
-            mc[r][c] = b[r];
-        }
-        det(&mc) / d
-    })
 }
 
 /// Ties within evaluation error break by grid coordinates, so one-bit roundoff cannot flip triangles.

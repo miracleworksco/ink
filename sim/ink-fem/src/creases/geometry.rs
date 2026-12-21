@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct Surface {
     pub(super) pts: Vec<(V3, V3, f64)>,
     pub(super) pairs: Blocks,
+    /// Per-scale spatial grids `(own_bits, blocks)` for refined cells whose `2 * own` search radius
+    /// is much smaller than `2 * largest`, avoiding O(N^2) scans over coarse `2 * largest` buckets.
+    pub(super) pairs_by_scale: Vec<(u64, Blocks)>,
     pub(crate) cands: Vec<(std::ops::Range<usize>, V3, f64)>,
     pub(super) largest: f64,
     /// Read only when a solve asks for that candidate, so one grid never alters another's mask.
@@ -31,6 +34,9 @@ pub(crate) struct Geometry {
     pub(crate) near_read: Blocks,
     /// Only what this run surveyed, so a read is the same whatever ran before it.
     pub(crate) found: Mutex<Vec<Option<Found>>>,
+    /// Candidate indices whose `found[c]` holds `Some(Corner)`, appended as discovered so
+    /// `LeftOut::take_in` is O(new corners) instead of scanning all candidates.
+    pub(crate) found_corners: Mutex<Vec<u32>>,
     pub(crate) generation: AtomicUsize,
     pub(super) read_back: Vec<Option<Found>>,
     pub(super) kept_at: Option<u128>,
@@ -101,9 +107,28 @@ impl Geometry {
                 }
             }
             let largest = pts.iter().map(|p| p.2).fold(0.0, f64::max);
-            let pairs = Blocks::new((2.0 * largest).max(f64::MIN_POSITIVE), pts.iter().map(|p| p.0));
+            let mut fine_owns: Vec<u64> = cands.iter().map(|c| c.2).filter(|&own| own > 0.0 && own < 0.75 * largest).map(f64::to_bits).collect();
+            fine_owns.sort_unstable();
+            fine_owns.dedup();
+            // Cap to at most 8 distinct refined scales (grid refinement has at most MAX_DEPTH = 3).
+            if fine_owns.len() > 8 {
+                fine_owns.clear();
+            }
+            let (pairs, pairs_by_scale) = rayon::join(
+                || Blocks::new((2.0 * largest).max(f64::MIN_POSITIVE), pts.iter().map(|p| p.0)),
+                || {
+                    fine_owns
+                        .par_iter()
+                        .map(|&bits| {
+                            let own = f64::from_bits(bits);
+                            let bin = (4.0 * own * own * (1.0 + 1e-9)).sqrt().next_up().max(f64::MIN_POSITIVE);
+                            (bits, Blocks::new(bin, pts.iter().map(|p| p.0)))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            );
             let n = cands.len();
-            Arc::new(Surface { pts, pairs, cands, largest, creases: Mutex::new(vec![None; n]) })
+            Arc::new(Surface { pts, pairs, pairs_by_scale, cands, largest, creases: Mutex::new(vec![None; n]) })
         };
         #[cfg(test)]
         let allow_share = !c.unshared;
@@ -134,6 +159,7 @@ impl Geometry {
             reach,
             near_read,
             found: Mutex::new(vec![None; n]),
+            found_corners: Mutex::new(Vec::new()),
             generation: AtomicUsize::new(0),
             read_back: read_back.unwrap_or_else(|| vec![None; n]),
             kept_at,
@@ -197,9 +223,25 @@ impl Surface {
     /// The candidate's point turning most to a neighbour as a corner's do, the last of
     /// equals. Consecutive points in one block share their neighbours, read once into one place.
     pub(super) fn sharpest(&self, c: usize) -> Option<(usize, f64, V3, Option<V3>)> {
+        let range = self.cands[c].0.clone();
+        if range.is_empty() {
+            return None;
+        }
+        let own = self.cands[c].2;
+        if let Some((_, blocks)) = self.pairs_by_scale.iter().find(|&&(bits, _)| bits == own.to_bits())
+            && own > 0.0
+            && own.is_finite()
+        {
+            return self.sharpest_bounded(range, own, blocks);
+        }
+        // When `pairs_by_scale` is populated (real solves) and `own` is the coarsest scale,
+        // still clip neighbours tightly to `[p_lo - rad, p_hi + rad]` once for the whole candidate.
+        if !self.pairs_by_scale.is_empty() && own > 0.0 && own.is_finite() {
+            return self.sharpest_bounded(range, own, &self.pairs);
+        }
         let (mut near, mut block, mut facing) = (Near::default(), None, Vec::new());
         let mut best: Option<(usize, f64, V3, Option<V3>)> = None;
-        for i in self.cands[c].0.clone() {
+        for i in range {
             let p = self.pts[i].0;
             let k = Blocks::key(self.pairs.size, p);
             if block != Some(k) {
@@ -207,6 +249,85 @@ impl Surface {
                 block = Some(k);
             }
             if let Some((turn, x, along)) = self.corner(i, &near, &mut facing)
+                && best.as_ref().is_none_or(|b| turn.total_cmp(&b.1).is_ge())
+            {
+                best = Some((i, turn, x, along));
+            }
+        }
+        best
+    }
+
+    /// Gathers all neighbours within `[p_lo - rad, p_hi + rad]` once for candidate `range`
+    /// using the scale-matched spatial grid `blocks`, then evaluates corners with tight short-circuiting.
+    fn sharpest_bounded(&self, range: std::ops::Range<usize>, own: f64, blocks: &Blocks) -> Option<(usize, f64, V3, Option<V3>)> {
+        let far = 4.0 * own * own * (1.0 + 1e-9);
+        let rad = far.sqrt().next_up();
+        let (mut p_lo, mut p_hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for i in range.clone() {
+            let p = self.pts[i].0;
+            for a in 0..3 {
+                p_lo[a] = p_lo[a].min(p[a]);
+                p_hi[a] = p_hi[a].max(p[a]);
+            }
+        }
+        let q_lo: V3 = std::array::from_fn(|a| p_lo[a] - rad);
+        let q_hi: V3 = std::array::from_fn(|a| p_hi[a] + rad);
+        let mut js: Vec<usize> = blocks
+            .near_box(q_lo, q_hi)
+            .filter(|&j| {
+                let q = self.pts[j].0;
+                q[0] >= q_lo[0] && q[0] <= q_hi[0] && q[1] >= q_lo[1] && q[1] <= q_hi[1] && q[2] >= q_lo[2] && q[2] <= q_hi[2]
+            })
+            .collect();
+        js.sort_unstable();
+        let mut near = Near::default();
+        near.fill(js.into_iter().map(|j| (self.pts[j].0, self.pts[j].1)));
+        let len = near.q[0].len();
+        if len == 0 {
+            return None;
+        }
+        let ([qx, qy, qz], [mx, my, mz]) = (near.q.each_ref().map(|v| &v[..len]), near.m.each_ref().map(|v| &v[..len]));
+        let mut best: Option<(usize, f64, V3, Option<V3>)> = None;
+        for i in range {
+            let (p, n, own_i) = self.pts[i];
+            let far_i = 4.0 * own_i * own_i * (1.0 + 1e-9);
+            let mut best_i: Option<(f64, V3, Option<V3>)> = None;
+            for k in 0..len {
+                let dx = qx[k] - p[0];
+                let dy = qy[k] - p[1];
+                let dz = qz[k] - p[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if !(d2 <= far_i) {
+                    continue;
+                }
+                let up = dx * n[0] + dy * n[1] + dz * n[2];
+                if !(up > 0.0) {
+                    continue;
+                }
+                let (mxk, myk, mzk) = (mx[k], my[k], mz[k]);
+                let down = -(dx * mxk + dy * myk + dz * mzk);
+                if !(down > 0.0) {
+                    continue;
+                }
+                let cos = (n[0] * mxk + n[1] * myk + n[2] * mzk).clamp(-1.0, 1.0);
+                if cos <= -0.99 {
+                    continue;
+                }
+                let s = d2.sqrt();
+                let turn = cos.acos();
+                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (crate::RESOLVED_RADIUS_CELLS * own_i)).min(1.0).asin()) {
+                    continue;
+                }
+                if best_i.as_ref().is_some_and(|b| turn.total_cmp(&b.0).is_lt()) {
+                    continue;
+                }
+                let (q, m) = ([qx[k], qy[k], qz[k]], [mxk, myk, mzk]);
+                let mid = v3::scale(v3::add(p, q), 0.5);
+                let (rp, rq, det) = (-0.5 * up, -0.5 * down, 1.0 - cos * cos);
+                let x = v3::add(mid, v3::add(v3::scale(n, (rp - cos * rq) / det), v3::scale(m, (rq - cos * rp) / det)));
+                best_i = Some((turn, if v3::norm(v3::sub(x, mid)) <= s { x } else { mid }, v3::direction(v3::cross(n, m))));
+            }
+            if let Some((turn, x, along)) = best_i
                 && best.as_ref().is_none_or(|b| turn.total_cmp(&b.1).is_ge())
             {
                 best = Some((i, turn, x, along));

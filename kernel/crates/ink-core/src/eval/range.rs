@@ -13,7 +13,7 @@ use super::promise::Frames;
 use crate::graph::{BinOp, UnOp, Var, bin_f64, un_f64};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
-pub use clamped::{eval_interval_clamped, eval_interval_clamped_while, eval_interval_rounded_while};
+pub use clamped::{eval_interval_clamped, eval_interval_clamped_ssa, eval_interval_clamped_while, eval_interval_rounded_while};
 use ins::interval_ins_nonfixed;
 pub(super) use ins::{fixed_in, interval_ins, interval_ins_live, remainder_within_slot, unit_remainder_within};
 
@@ -22,7 +22,7 @@ pub(super) use ins::{fixed_in, interval_ins, interval_ins_live, remainder_within
 /// box — else `cos(θ)` or `sin(θ)` is undefined and collapses to 0 under the
 /// `defined` rule, and `(c·u + s·v)² + (c·v - s·u)²` would be 0 while `u² + v²`
 /// is not; return I::ENTIRE for such a rotation so meet keeps the loose bound.
-fn rotation_tights(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<I> {
+pub fn rotation_tights(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<I> {
     if tape.rotations.is_empty() {
         return Vec::new();
     }

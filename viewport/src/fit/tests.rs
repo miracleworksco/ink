@@ -2,7 +2,8 @@ use super::store::{Item, Store, cell_slope, steps_lipschitz};
 use super::stream::stream;
 use super::*;
 use crate::ink_open::program::{Node, Program};
-use crate::scene::{self, Dump, Fast};
+use crate::scene::{self, Dump};
+use ink_core::hash::MixHash;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -25,7 +26,7 @@ struct Run<'a> {
 
 fn gather<'a>(b: &BodyIn, cells: &[InCell], parts: &'a [impl AsRef<[Part]>]) -> Run<'a> {
     let mut r = Run { items: Vec::new(), cells: Vec::with_capacity(cells.len()) };
-    let mut at: HashMap<Item, u32, Fast> = HashMap::default();
+    let mut at: HashMap<Item, u32, MixHash> = HashMap::default();
     for (cell, parts) in cells.iter().zip(parts) {
         let mut slope = None;
         for part in parts.as_ref() {
@@ -53,7 +54,7 @@ fn store_body(b: &BodyIn, fit: &BodyFit) -> Dump {
     assert_eq!(fit.parts.len(), b.cells.len(), "{}: a fit of another body", b.name);
     let runs: Vec<Run> = b.cells.par_chunks(RUN).zip(fit.parts.par_chunks(RUN)).map(|(cells, parts)| gather(b, cells, parts)).collect();
     let mut store = Store::new(b);
-    let maps: Vec<Vec<u32>> = runs.iter().map(|r| store.number(r.items.iter().map(|&it| (it, Fast.hash_one(it))))).collect();
+    let maps: Vec<Vec<u32>> = runs.iter().map(|r| store.number(r.items.iter().map(|&it| (it, MixHash::default().hash_one(it))))).collect();
     store.cells = runs.par_iter().zip(&maps).flat_map_iter(|(r, map)| r.cells.iter().map(|c| scene::Cell { program: map[c.program as usize], ..*c })).collect();
     store.finish()
 }

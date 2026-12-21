@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ink_agent::checks::{CheckOutcome, CheckTarget, parse_ink_check_output, run_ink_check, run_ink_check_importing};
+use ink_agent::checks::{CheckOutcome, CheckTarget, parse_ink_check_output, run_ink_check_importing};
 
 const CLEAN: &str = r#"{
   "ok": true,
@@ -77,11 +77,34 @@ fn the_exit_code_and_cli_error_both_prevent_a_pass() {
 }
 
 #[test]
+fn an_error_overrides_partial_verdicts_even_on_a_successful_exit() {
+    let report = r#"{"ok":true,"warnings":["partial"],"assemblies":[{"name":"arm","mass":{"met":true}}],"error":{"message":"unknown case"}}"#;
+    let run = parse_ink_check_output(report, "", true);
+    assert!(run.reported_error);
+    assert_eq!((run.passed, run.failed, run.results.len()), (0, 1, 1));
+    assert_eq!(run.results[0].detail, "unknown case");
+}
+
+#[test]
+fn malformed_declarations_cannot_turn_into_a_clean_check() {
+    for requirements in [r#"[{"name":"gap","own":true}]"#, "false"] {
+        let stdout = format!(r#"{{"ok":true,"warnings":[],"requirements":{requirements},"sources":"0123456789abcdef0123456789abcdef"}}"#);
+        let run = parse_ink_check_output(&stdout, "", true);
+        assert_eq!((run.passed, run.failed, run.sources), (0, 1, None));
+        assert!(run.results[0].detail.contains("unreadable"));
+        assert_eq!(run.raw_output, stdout);
+    }
+}
+
+#[test]
 fn missing_or_malformed_output_does_not_pass() {
-    for stdout in ["", "{", r#"{"ok":true}"#, r#"{"ok":true,"warnings":[false]}"#] {
+    for stdout in ["", "{", r#"{"ok":true}"#, r#"{"ok":true,"warnings":[false]}"#, r#"{"ok":false,"error":{"message":" "}}"#] {
         let run = parse_ink_check_output(stdout, "", true);
         assert_eq!((run.passed, run.failed), (0, 1), "{stdout:?}");
+        assert!(run.reported_error && run.results[0].detail.contains("unreadable"));
     }
+    let truncated = parse_ink_check_output(r#"{"ok":false,"error":{"#, "", false);
+    assert!(truncated.reported_error && truncated.results[0].detail.contains("unreadable"));
     let run = parse_ink_check_output("", "killed by signal", false);
     assert_eq!(run.results[0].status, CheckOutcome::Fail);
     assert_eq!(run.raw_output, "killed by signal");
@@ -140,7 +163,7 @@ fn incomplete_reports_and_published_mass_outcomes_stay_distinct() {
 #[tokio::test]
 async fn a_missing_executable_reports_a_launch_error() {
     let dir = tempfile::tempdir().unwrap();
-    let err = run_ink_check(&dir.path().join("missing-ink"), &dir.path().join("part.ink"), Duration::from_secs(2)).await.unwrap_err();
+    let err = run_ink_check_importing(&dir.path().join("missing-ink"), &dir.path().join("part.ink"), &[], Duration::from_secs(2)).await.unwrap_err();
     assert!(format!("{err:#}").contains("launching ink check"));
     assert!(format!("{err:#}").contains("missing-ink"));
 }
@@ -173,47 +196,92 @@ exit 1"#
         ),
     );
     let model = dir.path().join("model with spaces.ink");
-    let run = run_ink_check(&bin, &model, Duration::from_secs(5)).await.unwrap();
+    let run = run_ink_check_importing(&bin, &model, &[], Duration::from_secs(5)).await.unwrap();
     assert_eq!((run.passed, run.failed), (0, 1));
     assert_eq!(run.raw_output, format!("{REJECTED}\ndiagnostic {}\n", model.display()));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn timeout_kills_and_reaps_the_check_process() {
     let dir = tempfile::tempdir().unwrap();
     let bin = fake_ink(dir.path(), r#"printf '%s\n' "$$" > "$3"; exec sleep 60"#);
     let pid_file = dir.path().join("check.pid");
-    let err = run_ink_check(&bin, &pid_file, Duration::from_secs(1)).await.unwrap_err();
+    let err = run_ink_check_importing(&bin, &pid_file, &[], Duration::from_secs(1)).await.unwrap_err();
     assert!(format!("{err:#}").contains("ink check timed out"));
     let pid = std::fs::read_to_string(&pid_file).unwrap();
-    assert!(!std::path::Path::new("/proc").join(pid.trim()).exists(), "check process {pid} was not reaped");
+    assert_eq!(process_state(pid.trim()), None, "check process {pid} was not reaped");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
-async fn cancelling_the_runner_also_kills_and_reaps_the_check_process() {
+async fn cancelling_the_runner_reaps_the_check_and_kills_its_plugin() {
     let dir = tempfile::tempdir().unwrap();
-    let bin = fake_ink(dir.path(), r#"printf '%s\n' "$$" > "$3"; exec sleep 60"#);
+    let bin = fake_ink(dir.path(), "sleep 60 &\necho $$ $! > \"$3\"\nwait");
     let pid_file = dir.path().join("check.pid");
     let model = pid_file.clone();
-    let check = tokio::spawn(async move { run_ink_check(&bin, &model, Duration::from_secs(60)).await });
-    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+    let check = tokio::spawn(async move { run_ink_check_importing(&bin, &model, &[], Duration::from_secs(60)).await });
+    let (pid, plugin) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(&pid_file)
-                && let Ok(pid) = text.trim().parse::<u32>()
+                && let Some((pid, plugin)) = text.trim().split_once(' ')
             {
-                break std::path::Path::new("/proc").join(pid.to_string());
+                break (pid.to_owned(), plugin.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(pid.exists());
+    assert!(process_state(&pid).is_some());
+    assert!(plugin_alive(&plugin));
     check.abort();
     assert!(matches!(check.await, Err(e) if e.is_cancelled()));
-    assert!(!pid.exists(), "check process {} was not reaped", pid.display());
+    assert_eq!(process_state(&pid), None, "check process {pid} was not reaped");
+    assert_plugin_stopped(&plugin).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_check_kills_the_plugin_it_left_running() {
+    for (exit, expected) in [("exit 0", (1, 0)), ("exit 7", (0, 1)), ("kill -TERM $$", (0, 1))] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_ink(dir.path(), &format!("sleep 60 &\necho $$ $! > \"$3\"\necho '{{\"ok\": true, \"warnings\": []}}'\n{exit}"));
+        let pid_file = dir.path().join("check.pid");
+        let run = run_ink_check_importing(&bin, &pid_file, &[], Duration::from_secs(5)).await.unwrap();
+        let ids = std::fs::read_to_string(&pid_file).unwrap();
+        let (pid, plugin) = ids.trim().split_once(' ').unwrap();
+        assert_plugin_stopped(plugin).await;
+        assert_eq!(process_state(pid), None, "check process {pid} was not reaped");
+        assert_eq!((run.passed, run.failed), expected, "ink's own answer survives the cleanup after {exit}");
+    }
+}
+
+/// The state letter `ps` gives `pid` (`Z` a zombie), or None once it is reaped: alike on Linux and macOS.
+#[cfg(unix)]
+fn process_state(pid: &str) -> Option<char> {
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().chars().next()
+}
+
+// An orphan may remain a zombie until init (launchd) reaps it.
+#[cfg(unix)]
+fn plugin_alive(plugin: &str) -> bool {
+    process_state(plugin).is_some_and(|s| s != 'Z')
+}
+
+#[cfg(unix)]
+async fn assert_plugin_stopped(plugin: &str) {
+    let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+        while plugin_alive(plugin) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if stopped.is_err() {
+        let _ = std::process::Command::new("kill").args(["-KILL", plugin]).status();
+        panic!("plugin {plugin} outlived the check");
+    }
 }
 
 #[cfg(unix)]

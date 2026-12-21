@@ -329,7 +329,7 @@ export class DisplayTargets {
     });
   }
 
-  private blitGroupOf(view: GPUTextureView): GPUBindGroup {
+  blitGroupOf(view: GPUTextureView): GPUBindGroup {
     return this.device.createBindGroup({
       layout: this.blitPipe.getBindGroupLayout(0),
       entries: [

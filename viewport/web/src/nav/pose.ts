@@ -162,7 +162,7 @@ export function towardPose(from: Framing, to: Framing, s: number): Framing {
 
 export function viewPoseAt(p: Pose, pivot: V3, yaw: number, pitch: number): Pose {
   const d = Math.hypot(pivot[0] - p.eye[0], pivot[1] - p.eye[1], pivot[2] - p.eye[2]);
-  const next: Pose = { eye: [0, 0, 0], yaw, pitch: Math.max(-STEEPEST, Math.min(STEEPEST, pitch)) };
+  const next: Pose = { eye: [0, 0, 0], yaw, pitch: Math.max(-90, Math.min(90, pitch)) };
   const [, , f] = poseAxes(next);
   next.eye = [pivot[0] - f[0] * d, pivot[1] - f[1] * d, pivot[2] - f[2] * d];
   return next;
@@ -177,6 +177,18 @@ export function pixelRay(p: Pose, x: number, y: number, w: number, h: number, as
   const dz = f[2] + r[2] * px + u[2] * py;
   const len = Math.hypot(dx, dy, dz);
   return [dx / len, dy / len, dz / len];
+}
+
+/** Reconstruct the point at a G-buffer depth, including the sample jitter in x/y. */
+export function pixelHit(p: Pose, x: number, y: number, w: number, h: number, aspect: number, t: number, orthoDistance: number): V3 {
+  if (!orthoDistance) {
+    const d = pixelRay(p, x, y, w, h, aspect);
+    return [p.eye[0] + d[0] * t, p.eye[1] + d[1] * t, p.eye[2] + d[2] * t];
+  }
+  const [r, u, f] = poseAxes(p);
+  const px = ((2 * x) / w - 1) * aspect * LENS_SCALE * orthoDistance;
+  const py = (1 - (2 * y) / h) * LENS_SCALE * orthoDistance;
+  return p.eye.map((v, i) => v + r[i] * px + u[i] * py + f[i] * t) as V3;
 }
 
 export function getLensScale(): number {

@@ -117,16 +117,16 @@ pub(super) fn split_paint(mut m: Mesh, paint: &Paint, h: f64) -> (Mesh, Vec<f64>
     let mut at_vert: Vec<f64> = Vec::new();
     let mut fresh = 0u32;
     for _ in 0..2 {
+        use rayon::prelude::*;
         let mut edges: Vec<(u32, u32)> =
-            m.tris.iter().flat_map(|t| (0..3).map(move |e| (t[e].min(t[(e + 1) % 3]), t[e].max(t[(e + 1) % 3])))).filter(|&(_, b)| b >= fresh).collect();
-        edges.sort_unstable();
+            m.tris.par_iter().flat_map_iter(|t| (0..3).map(move |e| (t[e].min(t[(e + 1) % 3]), t[e].max(t[(e + 1) % 3]))).filter(move |&(_, b)| b >= fresh)).collect();
+        edges.par_sort_unstable();
         edges.dedup();
-        let keys: Vec<[i64; 3]> = edges.iter().map(|&(a, b)| block(lerp(m.verts[a as usize], m.verts[b as usize], 0.5))).collect();
-        let mut new_keys: Vec<[i64; 3]> = keys.iter().filter(|k| !varies.contains_key(*k)).copied().collect();
-        new_keys.sort_unstable();
+        let keys: Vec<[i64; 3]> = edges.par_iter().map(|&(a, b)| block(lerp(m.verts[a as usize], m.verts[b as usize], 0.5))).collect();
+        let mut new_keys: Vec<[i64; 3]> = keys.par_iter().filter(|k| !varies.contains_key(*k)).copied().collect();
+        new_keys.par_sort_unstable();
         new_keys.dedup();
         let found: Vec<bool> = {
-            use rayon::prelude::*;
             let (bounds, ctx, fits) = (paint.bounds, paint.ctx, paint.fits);
             new_keys
                 .par_iter()
@@ -137,27 +137,32 @@ pub(super) fn split_paint(mut m: Mesh, paint: &Paint, h: f64) -> (Mesh, Vec<f64>
                 .collect()
         };
         varies.extend(new_keys.into_iter().zip(found));
-        let edges: Vec<(u32, u32)> = edges.into_iter().zip(&keys).filter(|(_, k)| varies[*k]).map(|(e, _)| e).collect();
+        let edges: Vec<(u32, u32)> = edges.into_par_iter().zip(&keys).filter(|(_, k)| varies[*k]).map(|(e, _)| e).collect();
         // The vertices not yet read, read with the quarter points.
         let fresh_verts = &m.verts[at_vert.len() / n..];
-        let pts: Vec<V3> = fresh_verts
-            .iter()
-            .copied()
-            .chain(edges.iter().flat_map(|&(a, b)| {
+        let mut pts: Vec<V3> = Vec::with_capacity(fresh_verts.len() + 3 * edges.len());
+        pts.extend_from_slice(fresh_verts);
+        let qpts: Vec<V3> = edges
+            .par_iter()
+            .flat_map_iter(|&(a, b)| {
                 let (a, b) = (m.verts[a as usize], m.verts[b as usize]);
                 [0.25, 0.5, 0.75].map(|s| lerp(a, b, s))
-            }))
+            })
             .collect();
+        pts.extend_from_slice(&qpts);
         let mut vals = paint.at(&pts);
         at_vert.extend(vals.drain(..fresh_verts.len() * n));
-        let crossed = |k: usize| {
-            let (a, b) = (edges[k].0 as usize, edges[k].1 as usize);
-            (0..n).any(|j| {
-                let (va, vb) = (at_vert[a * n + j], at_vert[b * n + j]);
-                (0..3).map(|s| vals[(3 * k + s) * n + j]).any(|q| q < va.min(vb) - PAINT_STEP || q > va.max(vb) + PAINT_STEP)
+        let split: Vec<(u32, u32)> = (0..edges.len())
+            .into_par_iter()
+            .filter(|&k| {
+                let (a, b) = (edges[k].0 as usize, edges[k].1 as usize);
+                (0..n).any(|j| {
+                    let (va, vb) = (at_vert[a * n + j], at_vert[b * n + j]);
+                    (0..3).map(|s| vals[(3 * k + s) * n + j]).any(|q| q < va.min(vb) - PAINT_STEP || q > va.max(vb) + PAINT_STEP)
+                })
             })
-        };
-        let split: Vec<(u32, u32)> = (0..edges.len()).filter(|&k| crossed(k)).map(|k| edges[k]).collect();
+            .map(|k| edges[k])
+            .collect();
         if split.is_empty() {
             break;
         }
@@ -199,27 +204,52 @@ pub(super) fn split_paint(mut m: Mesh, paint: &Paint, h: f64) -> (Mesh, Vec<f64>
 /// Points moved `d` beneath the surface by Newton steps (kept once half that deep), so paint is read in the
 /// point's own material, not across a gap; points that can't get there (no gradient, thinner than `d`) stay.
 pub(super) fn beneath(local: &Local, pts: &[V3], d: f64) -> Vec<V3> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
     let mut at = pts.to_vec();
-    let mut todo: Vec<usize> = (0..pts.len()).collect();
+    let mut todo: Vec<usize> = Vec::new();
     for step in 0..4 {
-        let g = local.grads(&todo.iter().map(|&i| at[i]).collect::<Vec<_>>());
-        todo = todo
-            .into_iter()
-            .zip(g)
-            .filter_map(|(i, g)| {
+        let g = if step == 0 {
+            local.grads(pts)
+        } else {
+            if todo.is_empty() {
+                break;
+            }
+            let query: Vec<V3> = todo.iter().map(|&i| at[i]).collect();
+            local.grads(&query)
+        };
+        if step == 0 {
+            for (i, g) in g.into_iter().enumerate() {
                 let n = norm([g[1], g[2], g[3]]);
                 if g[0] <= -0.5 * d * n {
-                    return None;
+                    continue;
                 }
-                if !(n > 0.0 && n.is_finite()) || step == 3 {
+                if !(n > 0.0 && n.is_finite()) {
                     at[i] = pts[i];
-                    return None;
+                    continue;
                 }
                 let t = (g[0] + d * n) / (n * n);
                 at[i] = std::array::from_fn(|k| at[i][k] - t * g[k + 1]);
-                Some(i)
-            })
-            .collect();
+                todo.push(i);
+            }
+        } else {
+            let mut next = Vec::new();
+            for (i, g) in todo.into_iter().zip(g) {
+                let n = norm([g[1], g[2], g[3]]);
+                if g[0] <= -0.5 * d * n {
+                    continue;
+                }
+                if !(n > 0.0 && n.is_finite()) || step == 3 {
+                    at[i] = pts[i];
+                    continue;
+                }
+                let t = (g[0] + d * n) / (n * n);
+                at[i] = std::array::from_fn(|k| at[i][k] - t * g[k + 1]);
+                next.push(i);
+            }
+            todo = next;
+        }
     }
     at
 }

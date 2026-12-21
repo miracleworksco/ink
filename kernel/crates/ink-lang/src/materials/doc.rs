@@ -4,6 +4,41 @@ use super::*;
 use std::sync::Arc;
 
 impl Doc {
+    /// A body's own `(attr mass M)` at the configuration it is published for, when `rho` is its
+    /// derived `{body}.mass-density` and neither `mass` nor the shape's unfixed params vary or are ranged.
+    pub fn own_published_mass(&self, ctx: &ink_core::eval::Ctx, it: &Item, attrs: &[(String, Value)], rho: NodeId) -> Option<f64> {
+        let ink_core::graph::Node::Var(Var::Param(k)) = self.g.nodes[rho as usize] else { return None };
+        let (name, _) = it.instance.as_ref()?;
+        let mass = attrs.iter().find_map(|(a, x)| match x {
+            Value::Field(f, _) if a == "mass" => Some(*f),
+            _ => None,
+        })?;
+        if self.body(name)?.shape != it.shape || self.params[k as usize].name != format!("{name}.mass-density") || self.g.depends_on(mass, |x| x == Var::T) {
+            return None;
+        }
+        let given: Vec<(usize, f64)> = match attrs.iter().find(|(a, _)| a == "mass-params") {
+            None => Vec::new(),
+            Some((_, Value::Data(g))) => {
+                let pairs = g.value().as_object()?.iter().map(|(n, x)| Some((self.params.iter().position(|p| p.name == *n).or_else(|| self.param_index(n))?, x.as_f64()?)));
+                pairs.collect::<Option<_>>()?
+            }
+            Some(_) => return None,
+        };
+        let follows = self.params_read(&[mass]);
+        let ranged = |p: usize| ctx.p_spans.get(p as u32).is_some();
+        if follows.iter().any(|&p| ranged(p)) {
+            return None;
+        }
+        for p in self.params_read(&[it.shape]).into_iter().filter(|p| !follows.contains(p) && !self.solves.iter().any(|s| s.owns.contains(p))) {
+            let published = given.iter().rev().find(|g| g.0 == p).map_or(self.params[p].default, |g| g.1);
+            if ctx.params[p] != published || ranged(p) {
+                return None;
+            }
+        }
+        let m = self.scalar(mass, ctx);
+        (m.is_finite() && m > 0.0).then_some(m)
+    }
+
     pub fn named(&self, it: &Item) -> String {
         match it.instance.as_ref().and_then(|(b, _)| self.body(b)) {
             Some(b) if *b.file != *self.file => format!("'{}' (body '{}' in {})", it.label, b.name, b.file),

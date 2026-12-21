@@ -13,7 +13,7 @@ ink-dynamics = { path = "../ink-dynamics" }
 ink-lang = { path = "../../kernel/crates/ink-lang" }
 
 [dev-dependencies]
-# tests/plug.rs: a part's rating answered by the solver
+# tests/effort/plug.rs: a part's rating answered by the solver
 ink-ratings = { path = "../../kernel/crates/ink-ratings" }
 
 [lints]

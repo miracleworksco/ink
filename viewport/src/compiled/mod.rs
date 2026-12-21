@@ -132,15 +132,37 @@ impl Changing {
     }
 
     pub fn read(code: Vec<Step>, grids: Arc<Vec<Grid>>) -> Result<Changing, String> {
-        for s in &code {
-            if s.op > 25 {
+        Self::validate(&code, &grids)?;
+        Ok(Changing::with_grids(code, grids))
+    }
+
+    /// The original paint already folded its constants. Pruning can remove the last
+    /// coordinate from an expression, but every remaining operation must still run
+    /// in the shader, with the same f32 rounding as before the cut.
+    pub(crate) fn read_paint_leaf(code: Vec<Step>, grids: Arc<Vec<Grid>>) -> Result<Changing, String> {
+        Self::validate(&code, &grids)?;
+        if code.iter().any(|s| s.op == 4) {
+            return Err("a paint cell cannot depend on time".into());
+        }
+        let kinds = code.iter().map(|s| if s.op == 0 { 0 } else { 2 }).collect();
+        let unprovable = unprovable(&code, &grids);
+        Ok(Changing { code, kinds, frontier: vec![], grids, unprovable, folded: vec![], parts: Default::default() })
+    }
+
+    fn validate(code: &[Step], grids: &[Grid]) -> Result<(), String> {
+        for (i, s) in code.iter().enumerate() {
+            if s.op > GRID {
                 return Err(format!("a formula step of unknown kind {}", s.op));
             }
-            if s.op == 25 && grid_of(s.v).0 >= grids.len() {
+            // (Every step reads only steps before it: `kinds` and the piece walks rely on it.)
+            if let Some(j) = [s.a, s.b, s.c][..arity(s.op)].iter().find(|&&j| j as usize >= i) {
+                return Err(format!("formula step {i} reads step {j}, not one before it"));
+            }
+            if s.op == GRID && grid_of(s.v).0 >= grids.len() {
                 return Err(format!("a formula reads grid {} of {}", grid_of(s.v).0, grids.len()));
             }
         }
-        Ok(Changing::with_grids(code, grids))
+        Ok(())
     }
 
     pub fn with_grids(given: Vec<Step>, grids: Arc<Vec<Grid>>) -> Changing {
@@ -193,7 +215,7 @@ impl Changing {
 
     fn one(&self, s: &Step, g: &dyn Fn(u32) -> f64) -> f64 {
         let n = arity(s.op);
-        if s.op == 25 {
+        if s.op == GRID {
             let (k, m) = grid_of(s.v);
             return self.grids[k].component([g(s.a), g(s.b), g(s.c)], m);
         }
@@ -301,6 +323,11 @@ impl Changing {
             out[i as usize] = s;
         }
         std::borrow::Cow::Owned(out)
+    }
+
+    /// Hash the folded-step overrides directly (uniquely determines `given()` given `code` without cloning).
+    pub(crate) fn hash_folded(&self, h: &mut crate::ink_open::cache::Keyed) {
+        h.folded_steps(&self.folded);
     }
 
     fn given_step(&self, i: usize) -> Step {
@@ -437,7 +464,7 @@ fn unprovable(code: &[Step], grids: &[Grid]) -> Option<String> {
         if s.op == 0 && s.v.is_nan() {
             return Some(format!("step {i} is a NaN constant"));
         }
-        if s.op == 25 {
+        if s.op == GRID {
             let g = grid_of(s.v).0;
             if let Some(why) = grids.get(g).and_then(|g| g.unsound()) {
                 return Some(format!("step {i} reads grid {g}, {why}"));

@@ -47,11 +47,43 @@ impl State {
     }
 }
 
+/// Inline root tuple for <= 6 roots (all `fit` and `paint` callers), avoiding per-leaf `Vec` heap allocations.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum LeafRoots {
+    Inline([u32; 6], u8),
+    Heap(Vec<u32>),
+}
+
+impl LeafRoots {
+    pub(super) fn empty() -> Self {
+        Self::Inline([0; 6], 0)
+    }
+
+    pub(super) fn from_slice(roots: &[u32], id: &[u32]) -> Self {
+        if roots.len() <= 6 {
+            let mut arr = [0u32; 6];
+            for (dst, &r) in arr.iter_mut().zip(roots) {
+                *dst = id[r as usize];
+            }
+            Self::Inline(arr, roots.len() as u8)
+        } else {
+            Self::Heap(roots.iter().map(|&r| id[r as usize]).collect())
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 /// The outcomes: the roots where nothing more is tried; under a floor one per index from
 /// `first` (`line`: its seams are rays, used only where adjacent branches prove continuous there);
 /// under atan2's cut, negative and non-negative angle sides.
 pub(super) enum Tree {
-    Leaf(Vec<u32>),
+    Leaf(LeafRoots),
     Floor { arg: u32, first: f64, line: Option<Ang>, continuous: Vec<bool>, kids: Vec<Tree> },
     Cut { cond: u32, y: u32, continuous: bool, kids: Vec<Tree> },
 }
@@ -60,8 +92,9 @@ impl Tree {
     pub(super) fn leaves<'a>(&'a self, out: &mut Vec<&'a [u32]>) {
         match self {
             Tree::Leaf(r) => {
-                if !out.contains(&&r[..]) {
-                    out.push(r)
+                let s = r.as_slice();
+                if !out.contains(&s) {
+                    out.push(s);
                 }
             }
             Tree::Floor { kids, .. } | Tree::Cut { kids, .. } => kids.iter().for_each(|k| k.leaves(out)),
@@ -72,11 +105,11 @@ impl Tree {
 pub(super) struct Maker<'a> {
     pub code: &'a [Step],
     pub roots: &'a [u32],
-    pub need: Vec<bool>,
+    pub need: &'a [bool],
     pub lo: [f64; 3],
     pub hi: [f64; 3],
     pub out: Vec<Step>,
-    pub seen: HashMap<(u8, u32, u32, u32, u64), u32, crate::scene::Fast>,
+    pub seen: HashMap<(u8, u32, u32, u32, u64), u32, ink_core::hash::MixHash>,
     pub ang: Vec<Ang>,
     pub turns: Vec<(f64, f64)>,
     /// A row's floor is left a floor: its steps are every copy's (a turn's are its own).
@@ -87,6 +120,13 @@ pub(super) struct Maker<'a> {
     pub left: usize,
     /// A floor of a few indices, or the cut, was met with none left to try it.
     pub wide: bool,
+    /// Whether to prove polar seam continuity (`polar_seam_continuous`). Unneeded when `cases <= 1`
+    /// because `join` only emits seam selects when multiple distinct leaves survive.
+    pub prove_seams: bool,
+    /// When `Some(cap)`, abort DFS immediately once more than `cap` distinct leaf root tuples appear.
+    pub max_leaves: Option<usize>,
+    pub leaf_set: Vec<LeafRoots>,
+    pub aborted: bool,
     pub changed: bool,
 }
 
@@ -346,7 +386,10 @@ impl Maker<'_> {
         self.node(st, 16, arg, k, 0)
     }
 
-    pub(super) fn run(&mut self, mut st: State, from: usize) -> Tree {
+    pub(super) fn run(&mut self, st: &mut State, from: usize) -> Tree {
+        if self.aborted {
+            return Tree::Leaf(LeafRoots::empty());
+        }
         for k in from..self.code.len() {
             if !self.need[k] {
                 continue;
@@ -354,7 +397,7 @@ impl Maker<'_> {
             let s = self.code[k];
             let (a, b, c) = (st.id[s.a as usize], st.id[s.b as usize], st.id[s.c as usize]);
             let id = match s.op {
-                0 => self.konst(&mut st, s.v),
+                0 => self.konst(st, s.v),
                 // (A point f32 puts in the cell may be a rounding outside it.)
                 1..=3 => {
                     let id = self.intern(Step { op: s.op, ..Default::default() });
@@ -374,38 +417,50 @@ impl Maker<'_> {
                     let count = last - first + 1.0;
                     if count == 1.0 && first.abs() < (1u64 << 52) as f64 && (!self.shared || self.angle(a).is_some() || self.constant(a).is_some()) {
                         self.changed |= self.constant(a).is_none();
-                        self.konst(&mut st, first)
+                        self.konst(st, first)
                     } else if (2.0..=INDICES).contains(&count) && count as usize - 1 > self.left {
                         self.wide = true;
-                        self.node(&mut st, 14, a, 0, 0)
+                        self.node(st, 14, a, 0, 0)
                     } else if (2.0..=INDICES).contains(&count) {
-                        self.left -= count as usize - 1;
-                        let line = self.line(&st, a, first, count);
-                        let continuous: Vec<bool> = (1..count as usize)
-                            .map(|i| {
-                                line.is_some_and(|g| {
-                                    let seam = first + i as f64;
-                                    let ray = (seam - g.q) / g.p;
-                                    let ray_err = g.error_at(PI) / g.p.abs() + 4.0 * f64::EPSILON * ray.abs();
-                                    self.polar_seam_continuous(&st, k, g.at, (ray, ray, ray_err), Some((seam - 1.0, seam)))
+                        let count_n = count as usize;
+                        self.left -= count_n - 1;
+                        let line = self.line(st, a, first, count);
+                        let continuous: Vec<bool> = if self.prove_seams {
+                            (1..count_n)
+                                .map(|i| {
+                                    line.is_some_and(|g| {
+                                        let seam = first + i as f64;
+                                        let ray = (seam - g.q) / g.p;
+                                        let ray_err = g.error_at(PI) / g.p.abs() + 4.0 * f64::EPSILON * ray.abs();
+                                        self.polar_seam_continuous(st, k, g.at, (ray, ray, ray_err), Some((seam - 1.0, seam)))
+                                    })
                                 })
-                            })
-                            .collect();
-                        let kids = (0..count as usize)
-                            .map(|i| {
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut kids = Vec::with_capacity(count_n);
+                        for i in 0..count_n {
+                            if self.aborted {
+                                break;
+                            }
+                            if i + 1 < count_n {
                                 let mut t = st.clone();
                                 t.id[k] = self.konst(&mut t, first + i as f64);
-                                self.run(t, k + 1)
-                            })
-                            .collect();
+                                kids.push(self.run(&mut t, k + 1));
+                            } else {
+                                st.id[k] = self.konst(st, first + i as f64);
+                                kids.push(self.run(st, k + 1));
+                            }
+                        }
                         return Tree::Floor { arg: a, first, line, continuous, kids };
                     } else {
                         // (Of one index, kept: `bound` gives its range the index, no error.)
-                        self.node(&mut st, 14, a, 0, 0)
+                        self.node(st, 14, a, 0, 0)
                     }
                 }
                 21 => {
-                    let id = self.node(&mut st, 21, a, b, 0);
+                    let id = self.node(st, 21, a, b, 0);
                     let ((y, ey), (x, ex)) = (st.get(a), st.get(b));
                     let far = least(x) - ey - ex;
                     let cut = self.out[id as usize].op == 21 && far > 0.0 && x.hi < 0.0 && y.lo - ey < 0.0 && y.hi + ey >= 0.0;
@@ -415,16 +470,17 @@ impl Maker<'_> {
                         let e = (ey + ex) / far + ATAN2;
                         let side = |y: I| interval::bin(BINARY[6], y, x).0;
                         let sides = [neg(side(I::new(0.0, ey - y.lo))), side(I::new(0.0, y.hi + ey))];
-                        let continuous = self.polar_seam_continuous(&st, k, id, (-PI, PI, 0.0), None);
-                        let kids: Vec<Tree> = sides
-                            .into_iter()
-                            .map(|side| {
-                                let mut t = st.clone();
-                                t.set(id, (side, e));
-                                t.id[k] = id;
-                                self.run(t, k + 1)
-                            })
-                            .collect();
+                        let continuous = self.prove_seams && self.polar_seam_continuous(st, k, id, (-PI, PI, 0.0), None);
+                        let mut kids = Vec::with_capacity(2);
+                        let mut t = st.clone();
+                        t.set(id, (sides[0], e));
+                        t.id[k] = id;
+                        kids.push(self.run(&mut t, k + 1));
+                        if !self.aborted {
+                            st.set(id, (sides[1], e));
+                            st.id[k] = id;
+                            kids.push(self.run(st, k + 1));
+                        }
                         return Tree::Cut { cond: id, y: a, continuous, kids };
                     }
                     id
@@ -440,7 +496,7 @@ impl Maker<'_> {
                         None
                     };
                     self.changed |= take.is_some();
-                    take.unwrap_or_else(|| self.node(&mut st, s.op, a, b, 0))
+                    take.unwrap_or_else(|| self.node(st, s.op, a, b, 0))
                 }
                 24 => {
                     let (v, e) = st.get(a);
@@ -452,9 +508,9 @@ impl Maker<'_> {
                         None
                     };
                     self.changed |= take.is_some();
-                    take.unwrap_or_else(|| self.node(&mut st, 24, a, b, c))
+                    take.unwrap_or_else(|| self.node(st, 24, a, b, c))
                 }
-                5..=23 => self.node(&mut st, s.op, a, if s.op >= 15 { b } else { 0 }, 0),
+                5..=23 => self.node(st, s.op, a, if s.op >= 15 { b } else { 0 }, 0),
                 _ => {
                     let id = self.intern(Step { op: s.op, a, b, c, v: s.v });
                     st.set(id, UNKNOWN);
@@ -463,20 +519,30 @@ impl Maker<'_> {
             };
             st.id[k] = id;
         }
-        Tree::Leaf(self.roots.iter().map(|&r| st.id[r as usize]).collect())
+        let leaf = LeafRoots::from_slice(self.roots, &st.id);
+        if let Some(cap) = self.max_leaves
+            && !self.leaf_set.contains(&leaf)
+        {
+            if self.leaf_set.len() >= cap {
+                self.aborted = true;
+                return Tree::Leaf(LeafRoots::empty());
+            }
+            self.leaf_set.push(leaf.clone());
+        }
+        Tree::Leaf(leaf)
     }
 
     /// Root `r` over the outcomes: a select on each seam that parts two that differ.
     pub(super) fn join(&mut self, t: &Tree, r: usize) -> u32 {
         let none = &mut State { id: Vec::new(), val: Vec::new() };
         match t {
-            Tree::Leaf(roots) => roots[r],
+            Tree::Leaf(roots) => roots.as_slice()[r],
             Tree::Floor { arg, first, line, continuous, kids } => {
                 let mut acc = self.join(&kids[kids.len() - 1], r);
                 for i in (1..kids.len()).rev() {
                     let under = self.join(&kids[i - 1], r);
                     if under != acc {
-                        let side = self.below(none, *arg, first + i as f64, *line, continuous[i - 1]);
+                        let side = self.below(none, *arg, first + i as f64, *line, continuous.get(i - 1).copied().unwrap_or(false));
                         acc = self.node(none, 24, side, under, acc);
                     }
                 }

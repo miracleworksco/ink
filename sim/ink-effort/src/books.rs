@@ -1,7 +1,8 @@
 //! The answer's books, re-added apart from the split and the solve they check.
 
 use crate::Effort;
-use crate::num::{add3, cross3, norm3, round3, sub3};
+use crate::num::{norm3, round3};
+use ink_dynamics::v3::{add, cross, sub};
 
 /// Count the balance only after both the residual and its comparison band can be evaluated.
 fn imbalance(left: [f64; 3], tolerance: f64, checked: &std::cell::Cell<usize>) -> Option<f64> {
@@ -54,7 +55,7 @@ impl<'a> Effort<'a> {
                 };
                 let thrust = division.shares(run, m.t, &params).and_then(Result::ok).and_then(|(_, thrust)| thrust).unwrap_or(0.0);
                 let moved: f64 = division.share_moves(run, m.t, &params).iter().map(|(_, t)| t.abs()).sum();
-                let (left, scale) = (across(sub3(needed, given), false), norm3(needed).max(norm3(given)));
+                let (left, scale) = (across(sub(needed, given), false), norm3(needed).max(norm3(given)));
                 if (norm3(left) - thrust).abs() > 1e-3 * scale + moved + 1e-6 {
                     note(
                         format!("f {}", division.path),
@@ -72,7 +73,7 @@ impl<'a> Effort<'a> {
                     );
                 }
                 // With thrust left to the locating bearings, its line (and so the moment) is not the split's to say.
-                let (left, scale) = (across(sub3(needed_m, given_m), true), norm3(needed_m).max(norm3(given_m)));
+                let (left, scale) = (across(sub(needed_m, given_m), true), norm3(needed_m).max(norm3(given_m)));
                 if thrust == 0.0 && norm3(left) > 1e-3 * scale + 1e-3 * norm3(needed) + 1e-6 {
                     note(
                         format!("m {}", division.path),
@@ -175,7 +176,7 @@ impl<'a> Effort<'a> {
                 if let (Some(ma), Some(applied)) = (ma, run.model.carried_force(r, m)) {
                     let weight: [f64; 3] = std::array::from_fn(|i| bodies.iter().map(|(mass, _)| mass * 1e-3 * gravity[i]).sum());
                     let scale = norm3(held) + norm3(weight) + norm3(applied) + norm3(pull) + norm3(ma);
-                    let left = sub3(add3(add3(add3(held, weight), applied), pull), ma);
+                    let left = sub(add(add(add(held, weight), applied), pull), ma);
                     if let Some(residual) = imbalance(left, 1e-3 * scale + shaken + 1e-6, &self.balanced) {
                         note(
                             format!("b {}", reaction.path),
@@ -199,9 +200,9 @@ impl<'a> Effort<'a> {
                 // The reaction is recorded about the world origin. Shift it to the same fixed
                 // point used for every angular momentum sample, even when the joint travels.
                 let (Some(dl), Some(acting)) = (dl, run.model.carried_moment(r, m, gravity, origin)) else { continue };
-                let held_m = sub3(m.reactions[r].moment, cross3(origin, held));
+                let held_m = sub(m.reactions[r].moment, cross(origin, held));
                 let scale_m = norm3(held_m) + norm3(acting) + norm3(dl);
-                let left = sub3(add3(held_m, acting), dl);
+                let left = sub(add(held_m, acting), dl);
                 if let Some(residual) = imbalance(left, 2e-3 * scale_m + shaken_m + 1e-6, &self.balanced_moments) {
                     note(
                         format!("bm {}", reaction.path),

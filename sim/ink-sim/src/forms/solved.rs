@@ -19,14 +19,11 @@ pub struct SolvedStudy {
     pub(super) symmetry: Vec<String>,
     pub(super) alternate_low: Option<f64>,
     pub(super) mode_field: bool,
-    pub(super) shape: NodeId,
     pub(crate) shape_field: (std::sync::Arc<crate::tape::Tape>, Ctx),
     pub(super) reads: std::sync::Arc<Readings>,
     /// The claim's own cell size (`split_as`), else its own.
     pub(super) judge: f64,
-    pub(super) inputs: Vec<NodeId>,
-    /// A fix moves its region: no compliance (MOVED_COMPLIANCE), and its
-    /// shape derivative is not the boundary formula (`adjoint`).
+    /// A fix moves its region: no compliance (MOVED_COMPLIANCE).
     pub moved: bool,
     /// In the solution's fix order.
     pub fix_names: Vec<String>,
@@ -161,11 +158,9 @@ impl SolvedStudy {
             symmetry: self.symmetry.clone(),
             alternate_low: self.alternate_low,
             mode_field,
-            shape: self.shape,
             shape_field: self.shape_field.clone(),
             reads,
             judge: self.judge,
-            inputs: self.inputs.clone(),
             moved: self.moved,
             fix_names: self.fix_names.clone(),
             margin: self.margin,
@@ -191,9 +186,6 @@ impl SolvedStudy {
             yield_field: _,
             stiffness: _,
             shape_field: _,
-            // Read by no metric.
-            shape: _,
-            inputs: _,
             reads: _,
             yield_strength,
             symmetry,
@@ -335,7 +327,6 @@ impl SolvedStudy {
         let fix_names: Vec<String> = st.fixes.iter().map(|f| f.name.clone()).collect();
         let margin = support_margin.max(2.0 * sol.h);
         let symmetry = st.fixes.iter().filter(|f| matches!(f.boundary, crate::Boundary::Mirror { .. })).map(|f| f.name.clone()).collect();
-        let inputs: Vec<NodeId> = crate::study_inputs(doc, name).into_iter().filter(|&f| f != shape).collect();
         let stiffness = [
             setup.coef_const.map_or_else(|| Stiffness::Field(setup.coef.clone(), ctx.clone()), Stiffness::Value),
             match (&setup.nu, setup.physics) {
@@ -358,24 +349,7 @@ impl SolvedStudy {
             });
             sol.attach(corners);
         }
-        Ok(SolvedStudy {
-            sol,
-            physics,
-            yield_strength,
-            yield_field,
-            stiffness,
-            symmetry,
-            alternate_low,
-            mode_field: false,
-            shape,
-            shape_field,
-            reads,
-            judge,
-            inputs,
-            moved,
-            fix_names,
-            margin,
-        })
+        Ok(SolvedStudy { sol, physics, yield_strength, yield_field, stiffness, symmetry, alternate_low, mode_field: false, shape_field, reads, judge, moved, fix_names, margin })
     }
 }
 

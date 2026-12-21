@@ -116,6 +116,11 @@ mod tests {
         assert_eq!(strip_verbatim_str("//?/UNC/srv/share/a.ink"), "//srv/share/a.ink");
         assert_eq!(strip_verbatim_str("/opt/ink/bin/ink"), "/opt/ink/bin/ink");
         assert_eq!(strip_verbatim_str("relative/path.ink"), "relative/path.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\C:\Users\日本語\part.ink"), r"C:\Users\日本語\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\UNC\server\share\日本語\part.ink"), r"\\server\share\日本語\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\日本語\part.ink"), r"\\?\日本語\part.ink");
+        assert_eq!(strip_verbatim_str(r"\\?\a😀\part.ink"), r"\\?\a😀\part.ink");
+        assert_eq!(strip_verbatim_str("//?/日本語/part.ink"), "//?/日本語/part.ink");
     }
 
     #[test]

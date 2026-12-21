@@ -1,4 +1,5 @@
-use super::{Built, COMPACT, Fast, FastHasher, KIND_PLANE, KIND_QUADRIC, KIND_ROOT, NODE, Placing};
+use super::{Built, COMPACT, KIND_PLANE, KIND_QUADRIC, KIND_ROOT, NODE, Placing};
+use ink_core::hash::{Fx, MixHash};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hasher;
@@ -46,7 +47,7 @@ impl Slices {
 }
 
 pub(super) fn hash_words(tag: u32, words: &[u32]) -> u64 {
-    let mut h = FastHasher::default();
+    let mut h = Fx::<true>::default();
     h.write_u32(tag);
     h.write_u32(words.len() as u32);
     for &w in words {
@@ -63,25 +64,38 @@ pub(super) fn hash_words(tag: u32, words: &[u32]) -> u64 {
 pub(super) fn pack_slices(slices: &Slices) -> (Vec<u32>, Vec<u32>) {
     const NONE: u32 = u32::MAX;
     let n = slices.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if n == 1 {
+        return (slices.get(0).to_vec(), vec![0]);
+    }
+    let par = n >= 512;
     let mut order: Vec<usize> = (0..n).collect();
-    order.par_sort_unstable_by(|&a, &b| slices.get(b).len().cmp(&slices.get(a).len()).then_with(|| slices.get(a).cmp(slices.get(b))));
+    if par {
+        order.par_sort_unstable_by(|&a, &b| slices.get(b).len().cmp(&slices.get(a).len()).then_with(|| slices.get(a).cmp(slices.get(b))));
+    } else {
+        order.sort_unstable_by(|&a, &b| slices.get(b).len().cmp(&slices.get(a).len()).then_with(|| slices.get(a).cmp(slices.get(b))));
+    }
 
     // Each slice's runs that are other slices, as (that slice, offset), by offset then length: every
     // run from one start hashed in a single rolling pass, on all threads.
-    let step = |h: u64, w: u32| {
-        let mut f = FastHasher(h);
-        f.write_u32(w);
-        f.0
-    };
-    let seal = |h: u64, len: usize| {
-        let mut f = FastHasher(h);
+    let seal = |mut f: Fx<true>, len: usize| {
         f.write_usize(len);
         f.finish()
     };
-    let keys: Vec<u64> = (0..n).into_par_iter().map(|i| seal(slices.get(i).iter().fold(0, |h, &w| step(h, w)), slices.get(i).len())).collect();
+    let key_of = |i: usize| {
+        let s = slices.get(i);
+        let mut h = Fx::<true>::default();
+        for &w in s {
+            h.write_u32(w);
+        }
+        seal(h, s.len())
+    };
+    let keys: Vec<u64> = if par { (0..n).into_par_iter().map(key_of).collect() } else { (0..n).map(key_of).collect() };
     let longest = (0..n).map(|i| slices.get(i).len()).max().unwrap_or(0);
     let mut has_len = vec![false; longest + 1];
-    let mut wanted: HashMap<u64, u32, Fast> = HashMap::with_capacity_and_hasher(n, Fast);
+    let mut wanted: HashMap<u64, u32, MixHash> = HashMap::with_capacity_and_hasher(n, MixHash::default());
     let mut filter = Filter::new(n);
     for (i, &key) in keys.iter().enumerate() {
         has_len[slices.get(i).len()] = true;
@@ -89,34 +103,32 @@ pub(super) fn pack_slices(slices: &Slices) -> (Vec<u32>, Vec<u32>) {
         wanted.entry(key).or_insert(i as u32);
     }
     drop(keys);
-    let holds: Vec<Vec<(u32, u32)>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let refs = slices.get(i);
-            let l = refs.len();
-            let mut found = Vec::new();
-            for a in 0..l.saturating_sub(2) {
-                let mut h = 0;
-                for (run, &w) in refs[a..].iter().enumerate() {
-                    h = step(h, w);
-                    let len = run + 1;
-                    if len < 3 || len == l || !has_len[len] {
-                        continue;
-                    }
-                    let key = seal(h, len);
-                    if !filter.may_hold(key) {
-                        continue;
-                    }
-                    if let Some(&q) = wanted.get(&key)
-                        && slices.get(q as usize) == &refs[a..a + len]
-                    {
-                        found.push((q, a as u32));
-                    }
+    let find_holds = |i: usize| {
+        let refs = slices.get(i);
+        let l = refs.len();
+        let mut found = Vec::new();
+        for a in 0..l.saturating_sub(2) {
+            let mut h = Fx::<true>::default();
+            for (run, &w) in refs[a..].iter().enumerate() {
+                h.write_u32(w);
+                let len = run + 1;
+                if len < 3 || len == l || !has_len[len] {
+                    continue;
+                }
+                let key = seal(h, len);
+                if !filter.may_hold(key) {
+                    continue;
+                }
+                if let Some(&q) = wanted.get(&key)
+                    && slices.get(q as usize) == &refs[a..a + len]
+                {
+                    found.push((q, a as u32));
                 }
             }
-            found
-        })
-        .collect();
+        }
+        found
+    };
+    let holds: Vec<Vec<(u32, u32)>> = if par { (0..n).into_par_iter().map(find_holds).collect() } else { (0..n).map(find_holds).collect() };
     drop((wanted, filter));
 
     // Longest first, each slice not yet placed starts a chain, and claims the slices it holds that
@@ -153,11 +165,19 @@ pub(super) fn pack_slices(slices: &Slices) -> (Vec<u32>, Vec<u32>) {
     // Chains by their first k words, sorted: each key's run is a stack (the highest chain on top),
     // `top` one past the candidate left on it, kept at the run's start once it is first taken from.
     // Each chain's last k words are found among them up front, on all threads; again once it grows.
+    let par_chains = n_chains >= 512;
     let edge_key = |k: usize, words: &[u32]| (words.len() >= k).then(|| hash_words(k as u32, words));
     for k in (2..=8).rev() {
-        let mut firsts: Vec<(u64, u32)> =
-            (0..n_chains).into_par_iter().filter(|&c| alive[c]).filter_map(|c| Some((edge_key(k, chain(slices, &seed, &grown, c).get(..k)?)?, c as u32))).collect();
-        firsts.par_sort_unstable();
+        let mut firsts: Vec<(u64, u32)> = if par_chains {
+            (0..n_chains).into_par_iter().filter(|&c| alive[c]).filter_map(|c| Some((edge_key(k, chain(slices, &seed, &grown, c).get(..k)?)?, c as u32))).collect()
+        } else {
+            (0..n_chains).filter(|&c| alive[c]).filter_map(|c| Some((edge_key(k, chain(slices, &seed, &grown, c).get(..k)?)?, c as u32))).collect()
+        };
+        if par_chains {
+            firsts.par_sort_unstable();
+        } else {
+            firsts.sort_unstable();
+        }
         let run_of = |ch: &[u32]| -> u32 {
             let Some(key) = edge_key(k, &ch[ch.len().saturating_sub(k)..]) else {
                 return NONE;
@@ -165,7 +185,11 @@ pub(super) fn pack_slices(slices: &Slices) -> (Vec<u32>, Vec<u32>) {
             let run = firsts.partition_point(|e| e.0 < key);
             if firsts.get(run).is_some_and(|e| e.0 == key) { run as u32 } else { NONE }
         };
-        let runs: Vec<u32> = (0..n_chains).into_par_iter().map(|c| if alive[c] { run_of(chain(slices, &seed, &grown, c)) } else { NONE }).collect();
+        let runs: Vec<u32> = if par_chains {
+            (0..n_chains).into_par_iter().map(|c| if alive[c] { run_of(chain(slices, &seed, &grown, c)) } else { NONE }).collect()
+        } else {
+            (0..n_chains).map(|c| if alive[c] { run_of(chain(slices, &seed, &grown, c)) } else { NONE }).collect()
+        };
         let mut top = vec![NONE; firsts.len()];
         for (i, mut run) in runs.into_iter().enumerate() {
             if !alive[i] {
@@ -245,7 +269,9 @@ pub(super) fn append_tree(tree: &mut Vec<u32>, from: &[u32], leaf: impl Fn(u32) 
 }
 
 /// `src`'s nodes packed onto `dst`, alike nodes once; `dst` starts at word `base` of the tree.
-fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64, (u32, u8), Fast>, leaf: impl Fn(u32) -> u32, mut record: impl FnMut([u8; 2])) -> u32 {
+/// The root is always written anew: no two bodies packed onto one `dst` share a root, as no two
+/// `Scene::build` builds do (`Scene::patch` counts a root's boxes once: one body, or copies of it).
+fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64, (u32, u8), MixHash>, leaf: impl Fn(u32) -> u32, mut record: impl FnMut([u8; 2])) -> u32 {
     const OCT_MASKS: [u64; 8] = [
         0x0000_0000_0033_0033,
         0x0000_0000_00cc_00cc,
@@ -266,7 +292,7 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
         let held = (src[i].count_ones() + src[i + 1].count_ones()) as usize;
         i += 2 + held;
     }
-    let mut mapped: HashMap<u32, u32, Fast> = HashMap::with_capacity_and_hasher(offs.len(), Fast);
+    let mut mapped: Vec<u32> = vec![0; src.len()];
     let mut kids = [0u32; 64];
     let mut slot_kid = [0u32; 64];
     let mut buf = [0u32; 67];
@@ -277,11 +303,11 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
         let mask: u64 = mlo as u64 | (mhi as u64) << 32;
         let pc = mask.count_ones() as usize;
         for (k, &w) in src[pos + 2..pos + 2 + pc].iter().enumerate() {
-            kids[k] = if w & NODE != 0 { mapped[&(w & !NODE)] } else { leaf(w) };
+            kids[k] = if w & NODE != 0 { mapped[(w & !NODE) as usize] } else { leaf(w) };
         }
+        buf[0] = mlo;
+        buf[1] = mhi;
         let (buf_len, header) = if pc > 2 && kids[1..pc].iter().all(|&x| x == kids[0]) {
-            buf[0] = mlo;
-            buf[1] = mhi;
             buf[2] = 256;
             buf[3] = kids[0];
             (4, 3)
@@ -361,14 +387,21 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
             let norm_len = 2 + pc;
             if pal_len < oct_len && pal_len < norm_len {
                 // Sort palette ascending so child pointers are monotonic for gzip and canonical.
-                pal[..pal_n].sort_unstable();
-                for (i, &w) in kids[..pc].iter().enumerate() {
-                    kid_pi[i] = pal[..pal_n].binary_search(&w).unwrap() as u8;
+                let mut pairs = [(0u32, 0u8); 16];
+                for j in 0..pal_n {
+                    pairs[j] = (pal[j], j as u8);
+                }
+                pairs[..pal_n].sort_unstable_by_key(|p| p.0);
+                let mut remap = [0u8; 16];
+                for (new_i, &(v, old_i)) in pairs[..pal_n].iter().enumerate() {
+                    pal[new_i] = v;
+                    remap[old_i as usize] = new_i as u8;
+                }
+                for pi in &mut kid_pi[..pc] {
+                    *pi = remap[*pi as usize];
                 }
                 let bits = 1u32 << (pal_mode - 1);
                 let per_w = 32usize >> (pal_mode - 1);
-                buf[0] = mlo;
-                buf[1] = mhi;
                 buf[2] = (pal_mode << 9) | (pal_idx_w as u32);
                 for w in &mut buf[3..3 + pal_idx_w] {
                     *w = 0;
@@ -379,8 +412,6 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
                 buf[3 + pal_idx_w..3 + pal_idx_w + pal_n].copy_from_slice(&pal[..pal_n]);
                 (pal_len, 3 + pal_idx_w)
             } else if oct_len < norm_len {
-                buf[0] = mlo;
-                buf[1] = mhi;
                 buf[2] = oct_mask;
                 let mut len = 3usize;
                 buf[len..len + n_oct].copy_from_slice(&oct_kids[..n_oct]);
@@ -394,8 +425,6 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
                 }
                 (len, 3)
             } else {
-                buf[0] = mlo;
-                buf[1] = mhi;
                 buf[2..2 + pc].copy_from_slice(&kids[..pc]);
                 (norm_len, 2)
             }
@@ -403,30 +432,29 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
         let compact = header != 2;
         let key = hash_words(compact as u32, &buf[..buf_len]);
         let flag = if compact { NODE | COMPACT } else { NODE };
-        let ptr = if let Some(&(prev_ptr, prev_len)) = dedup.get(&key) {
-            let prev_off = ((prev_ptr & 0x3fff_ffff) - base) as usize;
-            let prev_compact = (prev_ptr & COMPACT) != 0;
-            if prev_compact == compact && prev_len as usize == buf_len && dst[prev_off..prev_off + buf_len] == buf[..buf_len] {
-                prev_ptr
-            } else {
+        // A node whose words match the first one written under its hash reuses it; on a hash
+        // collision it is written again and the first keeps the entry.
+        let prev = dedup.get(&key).copied();
+        let alike = |&(ptr, len): &(u32, u8)| {
+            let at = ((ptr & 0x3fff_ffff) - base) as usize;
+            ((ptr & COMPACT) != 0) == compact && len as usize == buf_len && dst[at..at + buf_len] == buf[..buf_len]
+        };
+        let ptr = match prev {
+            Some(p) if old != 0 && alike(&p) => p.0,
+            _ => {
                 let off = base + dst.len() as u32;
                 assert!(off < COMPACT, "tree exceeds 1G words");
                 record([header as u8, (buf_len - header) as u8]);
                 dst.extend_from_slice(&buf[..buf_len]);
+                if prev.is_none() {
+                    dedup.insert(key, (flag | off, buf_len as u8));
+                }
                 flag | off
             }
-        } else {
-            let off = base + dst.len() as u32;
-            assert!(off < COMPACT, "tree exceeds 1G words");
-            record([header as u8, (buf_len - header) as u8]);
-            dst.extend_from_slice(&buf[..buf_len]);
-            let p = flag | off;
-            dedup.insert(key, (p, buf_len as u8));
-            p
         };
-        mapped.insert(old, ptr);
+        mapped[old as usize] = ptr;
     }
-    mapped[&0] & !NODE
+    mapped[0] & !NODE
 }
 
 /// Each emitted node ends in the child pointers to rebase. Its mask, mode and
@@ -434,7 +462,7 @@ fn pack_tree(src: &[u32], dst: &mut Vec<u32>, base: u32, dedup: &mut HashMap<u64
 pub(super) fn local_tree(b: &Built, body: &super::Body, programs: &[u32]) -> (Vec<u32>, Vec<[u8; 2]>, Placing) {
     let mut tree = Vec::new();
     let mut nodes = Vec::new();
-    let root = pack_tree(&b.tree, &mut tree, 0, &mut HashMap::with_hasher(Fast), |w| (w & 0xf000_0000) | programs[(w & 0x0fff_ffff) as usize], |node| nodes.push(node));
+    let root = pack_tree(&b.tree, &mut tree, 0, &mut HashMap::default(), |w| (w & 0xf000_0000) | programs[(w & 0x0fff_ffff) as usize], |node| nodes.push(node));
     (tree, nodes, placing(b, (body.lo, body.hi), root))
 }
 
@@ -442,7 +470,7 @@ pub(super) fn relocated_compact(
     b: &Built,
     tree: &mut Vec<u32>,
     base: u32,
-    dedup: &mut HashMap<u64, (u32, u8), Fast>,
+    dedup: &mut HashMap<u64, (u32, u8), MixHash>,
     prog_map: impl Fn(u32) -> u32,
     bounds: ([f32; 3], [f32; 3]),
 ) -> Placing {
@@ -502,13 +530,12 @@ pub(super) fn encode_surf(b_surf: &[f64], r: u32) -> (u32, [u32; 16], usize) {
     let off = (r & 0x3fff_ffff) as usize;
     let mut tmp = [0u32; 16];
     let len = match kind {
-        KIND_PLANE => {
-            let s = b_surf[off + 1].abs().max(b_surf[off + 2].abs()).max(b_surf[off + 3].abs());
-            encode_unit_coeffs(&b_surf[off..off + 4], if s > 0.0 { 1.0 / s } else { 1.0 }, &mut tmp)
-        }
-        KIND_QUADRIC => {
-            let s = b_surf[off + 4..off + 10].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
-            encode_unit_coeffs(&b_surf[off..off + 10], if s > 0.0 { 1.0 / s } else { 1.0 }, &mut tmp)
+        KIND_PLANE | KIND_QUADRIC => {
+            // (A plane over its largest linear term, a quadric over its largest square or product.)
+            let (len, from) = if kind == KIND_PLANE { (4, 1) } else { (10, 4) };
+            let c = &b_surf[off..off + len];
+            let s = c[from..].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+            encode_unit_coeffs(c, if s > 0.0 { 1.0 / s } else { 1.0 }, &mut tmp)
         }
         KIND_ROOT => {
             let mut mask = if b_surf[off] < 0.0 { 1u32 << 14 } else { 0 };

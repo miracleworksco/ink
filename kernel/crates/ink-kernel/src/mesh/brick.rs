@@ -65,50 +65,79 @@ pub(super) fn brick(
         near
     };
     let i0 = c.i;
-    let mut pts = Vec::with_capacity(N * N * N);
-    for k in 0..N {
-        for j in 0..N {
-            for i in 0..N {
-                pts.push(grid.pos([i0[0] + i as i64, i0[1] + j as i64, i0[2] + k as i64]));
+    let mut pts = [[0.0; 3]; N * N * N];
+    {
+        let mut idx = 0;
+        for k in 0..N {
+            let pz = grid.origin[2] + grid.h * (i0[2] + k as i64) as f64;
+            for j in 0..N {
+                let py = grid.origin[1] + grid.h * (i0[1] + j as i64) as f64;
+                for i in 0..N {
+                    pts[idx] = [grid.origin[0] + grid.h * (i0[0] + i as i64) as f64, py, pz];
+                    idx += 1;
+                }
             }
         }
     }
     let meshed_given = meshed.is_some();
-    let cells_meshed: Vec<bool> =
-        (0..(B * B * B) as usize).map(|q| meshed.is_none_or(|m| m([i0[0] + q as i64 % B, i0[1] + q as i64 / B % B, i0[2] + q as i64 / (B * B)]))).collect();
-    let meshed = |c: [usize; 3]| cells_meshed[c[0] + B as usize * (c[1] + B as usize * c[2])];
-    let mut corner = vec![false; N * N * N];
-    for (q, _) in cells_meshed.iter().enumerate().filter(|m| *m.1) {
-        let (i, j, k) = (q % B as usize, q / B as usize % B as usize, q / (B * B) as usize);
-        for c in 0..8 {
-            corner[vidx(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1))] = true;
-        }
-    }
-    let at: Vec<usize> = (0..N * N * N).filter(|&q| corner[q]).collect();
-    if at.is_empty() || sampled.fetch_add(at.len(), Relaxed) + at.len() > most {
-        return None;
-    }
-    let taken: Vec<V3> = at.iter().map(|&q| pts[q]).collect();
-    let mut got = Vec::new();
+    let mut cells_meshed = [true; (B * B * B) as usize];
     let padded_domain = padded_box(grid, c);
     let samples = Samples::new(&near, whole, ctx, own, ran).with_padded(tape, padded_domain);
-    let mut zeros = samples.drawn(&taken, &mut got);
+    let (vals, mut zeros) = if let Some(m) = meshed {
+        let mut corner = [false; N * N * N];
+        for (q, slot) in cells_meshed.iter_mut().enumerate() {
+            let (i, j, k) = (q % B as usize, q / B as usize % B as usize, q / (B * B) as usize);
+            let ok = m([i0[0] + i as i64, i0[1] + j as i64, i0[2] + k as i64]);
+            *slot = ok;
+            if ok {
+                for c in 0..8 {
+                    corner[vidx(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1))] = true;
+                }
+            }
+        }
+        let mut at_idx = [0u16; N * N * N];
+        let mut at_len = 0usize;
+        for (q, &ok) in corner.iter().enumerate() {
+            if ok {
+                at_idx[at_len] = q as u16;
+                at_len += 1;
+            }
+        }
+        if at_len == 0 || sampled.fetch_add(at_len, Relaxed) + at_len > most {
+            return None;
+        }
+        let mut taken = Vec::with_capacity(at_len);
+        for &q in &at_idx[..at_len] {
+            taken.push(pts[q as usize]);
+        }
+        let mut got = Vec::with_capacity(at_len);
+        let zeros = samples.drawn(&taken, &mut got);
+        let mut vals = vec![f64::NAN; N * N * N];
+        for (&q, v) in at_idx[..at_len].iter().zip(got) {
+            vals[q as usize] = v;
+        }
+        (vals, zeros)
+    } else {
+        if sampled.fetch_add(N * N * N, Relaxed) + N * N * N > most {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(N * N * N);
+        let zeros = samples.drawn(&pts, &mut vals);
+        (vals, zeros)
+    };
     if !check {
         zeros.clear();
     }
-    let mut vals = vec![f64::NAN; N * N * N];
-    for (&q, v) in at.iter().zip(got) {
-        vals[q] = v;
-    }
+    let meshed_cell = |c: [usize; 3]| !meshed_given || cells_meshed[c[0] + B as usize * (c[1] + B as usize * c[2])];
     let mut mixed: Vec<([usize; 3], [bool; 8])> = Vec::new();
     // Each face of the brick's cells by its axis and lower corner, where a centre is read: its place in `centers`.
-    let mut face_at = vec![u32::MAX; 3 * N * N * N];
+    let mut face_at = [u32::MAX; 3 * N * N * N];
     let face_slot = |(g, axis): ([i64; 3], usize)| axis * N * N * N + vidx((g[0] - i0[0]) as usize, (g[1] - i0[1]) as usize, (g[2] - i0[2]) as usize);
     let mut centers: Vec<V3> = Vec::new();
     for k in 0..B as usize {
         for j in 0..B as usize {
             for i in 0..B as usize {
-                if !meshed([i, j, k]) {
+                if !meshed_cell([i, j, k]) {
                     continue;
                 }
                 let corner = |c: usize| vals[vidx(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1))];
@@ -133,7 +162,7 @@ pub(super) fn brick(
     }
     let (mut open, mut thin, mut searched, mut untried) = (Vec::new(), Vec::new(), None, Vec::new());
     if let Some(ran) = ran {
-        let mut crossed = vec![false; (B * B * B) as usize];
+        let mut crossed = [false; (B * B * B) as usize];
         for (c, _) in &mixed {
             crossed[c[0] + B as usize * (c[1] + B as usize * c[2])] = true;
         }
@@ -169,7 +198,7 @@ pub(super) fn brick(
     let mut saddles = Vec::new();
     let mut owners: Vec<([i64; 3], u16, usize, usize)> = Vec::new();
     // Adjacent patches share the same grid edge, bracket, and normal.
-    let mut edge_ids = vec![usize::MAX; 3 * N * N * N];
+    let mut edge_ids = [u32::MAX; 3 * N * N * N];
     let mut crossings = Vec::new();
     let mut brackets: Vec<(V3, f64, V3, f64)> = Vec::new();
     for ([i, j, k], ins) in &mixed {
@@ -185,12 +214,12 @@ pub(super) fn brick(
                 let axis = (a ^ b).trailing_zeros() as usize;
                 let (a, b) = (corner(a), corner(b));
                 let id = &mut edge_ids[3 * a + axis];
-                if *id == usize::MAX {
-                    *id = brackets.len();
+                if *id == u32::MAX {
+                    *id = brackets.len() as u32;
                     let (pa, va, pb, vb) = (pts[a], vals[a], pts[b], vals[b]);
                     brackets.push(if inside(va) { (pa, va, pb, vb) } else { (pb, vb, pa, va) });
                 }
-                crossings.push(*id);
+                crossings.push(*id as usize);
             }
             // A loop visiting a face twice needs at least six crossings.
             // Save its two arcs on the positive side only, including across bricks.

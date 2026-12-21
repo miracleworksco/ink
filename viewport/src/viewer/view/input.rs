@@ -166,7 +166,10 @@ impl Viewer {
             self.size = size;
             (self.dirty, self.leapt) = (true, true);
         }
-        if let Input::Dpi(d) = input {
+        if let Input::Dpi(d) = input
+            && d.is_finite()
+            && d > 0.0
+        {
             self.dpi = d;
         }
         if let Input::Lit(to) = input {
@@ -178,6 +181,7 @@ impl Viewer {
             self.dirty = true;
         }
         if let Input::Time(t) = input
+            && t.is_finite()
             && self.time != t
         {
             self.time = t;
@@ -244,9 +248,10 @@ impl Viewer {
                 self.aim_lamp(None);
             }
             Input::Resize(..) => nav.resize(self.size.0 as f64, self.size.1 as f64),
-            Input::Dpi(d) => nav.dpi = d,
+            Input::Dpi(d) if d.is_finite() && d > 0.0 => nav.dpi = d,
+            Input::Dpi(_) => {}
             Input::Eye(p) => {
-                if nav.pose != p {
+                if p.eye.iter().chain([&p.yaw, &p.pitch]).all(|v| v.is_finite()) && nav.pose != p {
                     nav.pose = p;
                     (self.dirty, self.leapt) = (true, true);
                     self.aim_lamp(None);
@@ -281,6 +286,9 @@ impl Viewer {
     }
 
     pub fn tick(&mut self, dt: f64) {
+        if !(dt.is_finite() && dt >= 0.0) {
+            return;
+        }
         let _within = self.gpu.keeper.enter();
         if let (true, Some((t0, t1, _))) = (self.playing, self.model.as_ref().and_then(|m| m.span())) {
             self.time = crate::motion::play(self.time, dt, (t0, t1));

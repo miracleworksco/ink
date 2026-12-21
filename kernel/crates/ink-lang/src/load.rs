@@ -1,14 +1,13 @@
 use super::*;
 
 mod paths;
-use paths::source_name;
-pub(crate) use paths::{ImportDirs, canonical, index_read, not_read, real_dir, sibling};
+pub(crate) use paths::{ImportDirs, canonical, index_read, not_read, real_dir, sibling, source_name};
 pub use paths::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, shown, strip_verbatim_str};
 
 /// Each source parsed in this process, by its content key (`Doc::content_key`): what parsing
 /// its text makes, so a load that reads the same bytes again finds them parsed. Filled by loads
 /// and by `parse_ahead`; emptied past `PARSED_MOST`.
-static PARSED: std::sync::LazyLock<std::sync::Mutex<FastMap<u128, Arc<[Sexp]>>>> = std::sync::LazyLock::new(Default::default);
+static PARSED: std::sync::LazyLock<std::sync::Mutex<FxMap<u128, Arc<[Sexp]>>>> = std::sync::LazyLock::new(Default::default);
 const PARSED_MOST: usize = 1 << 13;
 
 fn parsed(content: u128) -> Option<Arc<[Sexp]>> {
@@ -19,12 +18,28 @@ pub(crate) fn parsed_cached(content: u128) -> Option<Arc<[Sexp]>> {
     parsed(content)
 }
 
-fn keep_parsed(content: u128, forms: &Arc<[Sexp]>) {
-    let mut all = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+/// The one parse of this content every load in the process shares: `forms` unless another load
+/// kept its own first, then that one. Two imports of one file on two threads both find nothing
+/// parsed and both parse it: each keeping its own, functions that should share syntax would not.
+fn intern_parsed(content: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
+    intern(&mut PARSED.lock().unwrap_or_else(|e| e.into_inner()), content, forms)
+}
+
+fn intern(all: &mut FxMap<u128, Arc<[Sexp]>>, content: u128, forms: Arc<[Sexp]>) -> Arc<[Sexp]> {
     if all.len() >= PARSED_MOST {
         all.clear();
     }
-    all.insert(content, forms.clone());
+    all.entry(content).or_insert(forms).clone()
+}
+
+#[test]
+fn the_first_parse_kept_of_a_source_is_the_one_every_load_gets() {
+    let parsed = || -> Arc<[Sexp]> { parse("(fn twice (v) (* 2 v))").unwrap().into() };
+    let (first, second, mut all) = (parsed(), parsed(), FxMap::default());
+    assert!(Arc::ptr_eq(&intern(&mut all, 7, first.clone()), &first));
+    // A load that parsed the same bytes meanwhile takes the first's forms and drops its own.
+    assert!(Arc::ptr_eq(&intern(&mut all, 7, second.clone()), &first) && Arc::ptr_eq(&all[&7], &first));
+    assert!(Arc::ptr_eq(&intern(&mut all, 8, second.clone()), &second));
 }
 
 /// The source at `path` read and parsed ahead of a load that will (`profile::prefetch`):
@@ -35,7 +50,7 @@ pub(crate) fn parse_ahead(path: &Path) {
     if parsed(content).is_none()
         && let Ok(forms) = parse(&src)
     {
-        keep_parsed(content, &forms.into());
+        intern_parsed(content, forms.into());
     }
 }
 
@@ -312,8 +327,11 @@ impl Doc {
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let _dirs = ImportDirs::set(&origin.import_dirs);
         let mut d = Doc::empty(registry);
-        if origin.drawing && coordinates_of.is_none() {
-            d.drawing = Some(drawing::Drawing { par_cache: Some(Arc::new(crate::par_import::ParCache::default())), ..Default::default() });
+        if coordinates_of.is_none() {
+            d.par = Some(par_import::ParState::root());
+            if origin.drawing {
+                d.drawing = Some(Default::default());
+            }
         }
         d.claim_materials = claim_materials;
         d.overrides = overrides.to_vec();
@@ -332,9 +350,7 @@ impl Doc {
                 let mut read = d.run_source_as(&origin.src, &origin.name, Some(&origin.path), &origin.base, None, Vec::new()).map(|_| ());
                 d.parsed.clear();
                 d.path_calls = Default::default();
-                if let Some(draw) = &mut d.drawing {
-                    draw.par_cache = None;
-                }
+                d.par = None;
                 if read.is_ok() && !d.refused.is_empty() {
                     return Ok(d);
                 }
@@ -451,8 +467,8 @@ impl Doc {
         } else {
             let forms: Arc<[Sexp]> =
                 parse(src).map_err(|e| InkError { message: e.msg, file: name.to_string(), line: e.line, col: e.col, hint: None, called_from: Vec::new(), open: None })?.into();
+            let forms = intern_parsed(content, forms);
             self.parsed.insert(content, forms.clone());
-            keep_parsed(content, &forms);
             forms
         };
         let ahead = forms
@@ -485,7 +501,7 @@ impl Doc {
             if !self.refused.is_empty() {
                 return Ok(());
             }
-            if self.drawing.is_some()
+            if self.par.is_some()
                 && self.overrides.is_empty()
                 && self.coordinates_of.is_none()
                 && let Some(consumed) = self.par_import_run(&forms[idx..], base)?
@@ -498,7 +514,7 @@ impl Doc {
             if let Some((outer, var, list, body)) = author::for_parts(f) {
                 let (var, values) = self.at_form(f, |d| d.for_values_in(var, list, &mut d.arg_env()))?;
                 for (val, text) in values {
-                    let made = author::for_made(body, outer, &var, val, text);
+                    let made = self.at_form(f, |d| d.for_made(f, body, outer, &var, val, text))?;
                     self.run_forms(&made, base)?;
                 }
                 continue;

@@ -262,3 +262,69 @@ fn a_far_off_face_reaches_as_far_as_one_at_the_origin() {
     let reach = face_reach(&[([x0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], s)], &shape, Some(&local), &ctx, Some(&region), 1e-3);
     assert!((reach[0] - 1e-10).abs() < 2e-12, "{reach:?}");
 }
+
+#[test]
+fn region_share_mvt_enclosure_matches_quadtree_on_curved_and_discontinuous_regions() {
+    let ctx = Ctx::new(0.0, Vec::new());
+    let tie = 1e-9;
+    // Exact curved cylinder region from ansys-vm108: r_i^2 - (x^2 + y^2) <= 0 outside bore.
+    let mut g = graph::Graph::new();
+    let (x, y) = (g.var(graph::Var::X), g.var(graph::Var::Y));
+    let (x2, y2) = (g.un(graph::UnOp::Square, x), g.un(graph::UnOp::Square, y));
+    let r2 = g.add(x2, y2);
+    let c = g.constant(6095.999999);
+    let cyl_expr = g.sub(c, r2);
+    let cyl = Tape::new(&g, cyl_expr);
+
+    // Triangle lying strictly outside the bore (r in [79, 80] > sqrt(6096) ~ 78.077), tilted across axes.
+    let tri_in = [[79.0, 0.0, 0.0], [79.5, 1.0, 0.5], [78.8, 1.2, 1.0]];
+    let (s_in, _) = region_share(&cyl, &ctx, tri_in, 0.0, tie);
+    assert!((s_in - 1.0).abs() < 1e-12, "curved triangle inside region: {s_in}");
+
+    // Triangle lying strictly inside the bore (r in [76, 77] < 78.077): completely outside region.
+    let tri_out = [[76.0, 0.0, 0.0], [76.5, 1.0, 0.5], [76.2, 1.2, 1.0]];
+    let (s_out, _) = region_share(&cyl, &ctx, tri_out, 0.0, tie);
+    assert_eq!(s_out, 0.0, "curved triangle outside region: {s_out}");
+
+    // Triangle straddling the bore boundary r = 78.07688...: compare with depth-8 uniform subdivision.
+    let tri_cut = [[77.5, 0.0, 0.0], [78.6, 0.0, 0.0], [78.0, 1.0, 0.0]];
+    let (s_cut, _) = region_share(&cyl, &ctx, tri_cut, 0.0, tie);
+    let mut ref_in = 0usize;
+    let n = 1usize << 8;
+    for i in 0..n {
+        for j in 0..(n - i) {
+            let u = (i as f64 + 1.0 / 3.0) / n as f64;
+            let v = (j as f64 + 1.0 / 3.0) / n as f64;
+            let w = 1.0 - u - v;
+            let p: V3 = std::array::from_fn(|a| w * tri_cut[0][a] + u * tri_cut[1][a] + v * tri_cut[2][a]);
+            if 6095.999999 - (p[0] * p[0] + p[1] * p[1]) <= tie {
+                ref_in += 1;
+            }
+            if i + j + 1 < n {
+                let u2 = (i as f64 + 2.0 / 3.0) / n as f64;
+                let v2 = (j as f64 + 2.0 / 3.0) / n as f64;
+                let w2 = 1.0 - u2 - v2;
+                let p2: V3 = std::array::from_fn(|a| w2 * tri_cut[0][a] + u2 * tri_cut[1][a] + v2 * tri_cut[2][a]);
+                if 6095.999999 - (p2[0] * p2[0] + p2[1] * p2[1]) <= tie {
+                    ref_in += 1;
+                }
+            }
+        }
+    }
+    let ref_share = ref_in as f64 / (n * n) as f64;
+    assert!((s_cut - ref_share).abs() < 2e-3, "curved cut share {s_cut} vs ref {ref_share}");
+
+    // Discontinuous sign step via `select`: MVT gradient must not misclassify a jump at x = 0.5.
+    let mut g2 = graph::Graph::new();
+    let x = g2.var(graph::Var::X);
+    let half = g2.constant(0.5);
+    let cond = g2.sub(x, half);
+    let neg = g2.constant(-1.0);
+    let pos = g2.constant(1.0);
+    let step_expr = g2.select(cond, neg, pos);
+    let step = Tape::new(&g2, step_expr);
+    let tri_step = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (s_step, _) = region_share(&step, &ctx, tri_step, 0.0, tie);
+    // For x in [0, 1], y in [0, 1 - x]: area with x <= 0.5 is 1 - 0.5^2 = 0.75 of the triangle.
+    assert!((s_step - 0.75).abs() < 1e-3, "discontinuous select share {s_step} vs 0.75");
+}

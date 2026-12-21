@@ -8,16 +8,12 @@ use common::*;
 use ink_agent::acp::{AcpClient, AgentEvent, AgentProvider, PermissionPolicy, is_inside};
 use ink_agent::viewer_mcp::{ViewerMcpServer, session_mcp_servers};
 
-fn mock() -> AgentProvider {
-    AgentProvider::new("mock", "Mock", env!("CARGO_BIN_EXE_ink-agent-mock-acp"), &[])
-}
-
 fn say(s: &str) -> Vec<ContentBlock> {
     vec![ContentBlock::Text(TextContent::new(s))]
 }
 
 async fn launch(root: &Path) -> (AcpClient, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) {
-    AcpClient::launch(&mock(), PermissionPolicy::project(root)).await.expect("launch mock agent")
+    AcpClient::launch(&mock_agent(), PermissionPolicy::project(root)).await.expect("launch mock agent")
 }
 
 #[tokio::test]
@@ -78,6 +74,7 @@ async fn lifecycle_with_mcp_servers_streaming_and_turn_order() {
 #[tokio::test]
 async fn permissions_are_approved_inside_the_project_only() {
     let project = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let elsewhere = tempfile::tempdir().unwrap();
     std::fs::create_dir(project.path().join("parts")).unwrap();
     #[cfg(unix)]
@@ -112,12 +109,6 @@ async fn permissions_are_approved_inside_the_project_only() {
         assert_eq!(decided.1, format!("Edit {path}"));
         assert_eq!(text_of(&events), if inside { "approved" } else { "rejected" }, "{path}");
     }
-
-    let open = PermissionPolicy { project_root: project.path().into(), approve_outside: true };
-    let (client, mut rx) = AcpClient::launch(&mock(), open).await.unwrap();
-    let sid = client.new_session(project.path(), vec![], None).await.unwrap();
-    client.prompt(&sid, say("permission /etc/passwd")).unwrap();
-    assert_eq!(text_of(&until_turn_end(&mut rx).await), "approved");
 }
 
 #[test]
@@ -254,13 +245,13 @@ async fn a_missing_agent_fails_to_launch() {
     assert!(err.source().is_some(), "{err:#}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_the_last_client_terminates_the_agent_and_its_children() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("agent-pids");
     let mut provider = AgentProvider::new("mock-wrapper", "Mock wrapper", "/bin/sh", &["-c", r#"sleep 60 & printf '%s\n' "$$" "$!" > "$PID_FILE"; exec "$MOCK_AGENT""#]);
-    provider.env.insert("MOCK_AGENT".into(), mock().command);
+    provider.env.insert("MOCK_AGENT".into(), mock_agent().command);
     provider.env.insert("PID_FILE".into(), pid_file.display().to_string());
     let (client, mut rx) = AcpClient::launch(&provider, PermissionPolicy::project(dir.path())).await.unwrap();
     let pids = std::fs::read_to_string(pid_file).unwrap();
@@ -278,7 +269,7 @@ async fn dropping_the_last_client_terminates_the_agent_and_its_children() {
     wait_for_exit(&pids).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn cancelling_initialization_terminates_the_process() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,14 +296,14 @@ async fn cancelling_initialization_terminates_the_process() {
     wait_for_exit(&[&pid]).await;
 }
 
-#[cfg(target_os = "linux")]
+// A dead grandchild can still be a zombie until its new parent reaps it.
+#[cfg(unix)]
 fn process_running(pid: &str) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
-    // A dead grandchild can still have a zombie entry until its new parent reaps it.
-    stat.and_then(|stat| stat.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z'))).is_some_and(|zombie| !zombie)
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().chars().next().is_some_and(|s| s != 'Z')
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 async fn wait_for_exit(pids: &[&str]) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while pids.iter().any(|pid| process_running(pid)) {

@@ -329,10 +329,6 @@ pub fn ground_text(b: Build) -> String {
     walk_text(&walk, true) + LIT_COMMON + &cut(include_str!("lit/ground.wgsl"), &["//N:"])
 }
 
-pub fn lit_passes(fused: bool) -> Vec<(&'static str, String)> {
-    lit_passes_hi(fused, false)
-}
-
 pub fn lit_passes_hi(fused: bool, geo_hi: bool) -> Vec<(&'static str, String)> {
     vec![
         ("eye", lit_changing_for_hi(fused, geo_hi, &eye_text(), None, crate::shapes::Cross::Proof)),
@@ -418,9 +414,6 @@ fn fused_probe(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool, Strin
     }
     queue.submit([enc.finish()]);
     let lost = crate::readback::try_read(device, queue, &out, 0, 32)?;
-    if lost.len() != 32 {
-        return Err(format!("{} bytes read back of 32", lost.len()));
-    }
     Ok(pairs.iter().zip(lost.as_chunks::<4>().0).all(|(&[a, b], l)| (a as f64 * b as f64 - (a * b) as f64) as f32 == f32::from_le_bytes(*l)))
 }
 
@@ -438,7 +431,8 @@ pub struct Hit {
 pub const GEO_BANK0_MAX_WORDS: u32 = 16_777_216;
 pub const GEO_TEX_WIDTH: u32 = 1024;
 pub const GEO_TEX_HEIGHT: u32 = 1024;
-pub const GEO_TEX_LAYER_WORDS: u32 = GEO_TEX_WIDTH * GEO_TEX_HEIGHT * 4;
+#[cfg(test)]
+pub(crate) const GEO_TEX_LAYER_WORDS: u32 = GEO_TEX_WIDTH * GEO_TEX_HEIGHT * 4;
 
 /// Choose Bank 0 word split (`<= GEO_BANK0_MAX_WORDS` and `<= max_binding_bytes / 4`, 4-word aligned when split).
 pub fn geo_split_words(total_words: usize, max_binding_bytes: u64, cap_words: u32) -> u32 {
@@ -550,6 +544,7 @@ fn module(device: &wgpu::Device, label: &str, text: &str, checked: bool) -> wgpu
 }
 
 static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
 pub fn keep_pipelines() {
     KEEP.store(true, std::sync::atomic::Ordering::Relaxed);
 }

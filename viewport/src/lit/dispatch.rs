@@ -18,7 +18,7 @@ impl Passes {
     fn ensure_walk_sheets<'a>(&'a self, w: &'a Walk, cross: Cross) -> &'a Pass {
         w.sheets.get_or_init(|| {
             let text = self.sheet_texts.as_ref().map(|t| t.marching(cross)).or_else(|| self.changing.as_deref().filter(|_| self.formula.is_none()).map(|c| (c, cross, true)));
-            let p = sheets_pass(&self.device, self.checked, self.build, false, text);
+            let p = sheets_pass(&self.device, self.checked, self.build, text);
             let pre = self.pre.borrow();
             *p.group.borrow_mut() = Some(self.group(&self.device, &pre, &p.pipeline, &p.bindings));
             p
@@ -355,20 +355,16 @@ impl Passes {
                     }
                 }
                 1 => {}
-                2 => match fast {
-                    Some((x, y)) => {
-                        set(&mut c, self.ensure_lazy(&self.lamp_fast));
-                        c.dispatch_workgroups(x, y, 1);
-                        drop(c);
-                        rounds(enc, true, clock);
-                    }
-                    None => {
-                        set(&mut c, self.pick(2));
-                        c.dispatch_workgroups(w8, h8, 1);
-                        drop(c);
-                        rounds(enc, true, clock);
-                    }
-                },
+                2 => {
+                    let (lamp, (x, y)) = match fast {
+                        Some(xy) => (self.ensure_lazy(&self.lamp_fast), xy),
+                        None => (self.pick(2), (w8, h8)),
+                    };
+                    set(&mut c, lamp);
+                    c.dispatch_workgroups(x, y, 1);
+                    drop(c);
+                    rounds(enc, true, clock);
+                }
                 _ => {
                     set(&mut c, &self.shade[usize::from(ao)]);
                     c.dispatch_workgroups(w8, h4, 1);

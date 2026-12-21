@@ -35,6 +35,7 @@ impl Solution {
             }
         }
         let corners: Vec<V3> = (0..8).map(|k| std::array::from_fn(|a| if k >> a & 1 == 1 { 2.0 } else { -2.0 })).collect();
+        let _ = self.spr_adj();
         let starts: Vec<(usize, f64, V3, Option<super::spr::SprFit>)> = start
             .par_iter()
             .enumerate()
@@ -159,9 +160,10 @@ impl Solution {
         .flatten()
     }
 
-    pub(super) fn reads(&self) -> &[(u32, f64, V3)] {
+    pub(crate) fn reads(&self) -> &[(u32, f64, V3)] {
         ink_kernel::once::get_or_compute::<Vec<_>>(&self.reads, || {
             let g = self.grid();
+            let _ = self.spr_adj();
             let groups: Vec<&[(u32, V3)]> = self.surface_points.chunk_by(|a, b| a.0 == b.0).collect();
             let surface: Vec<_> = groups.par_iter().flat_map_iter(|group| self.read_group(group)).collect();
             let mut out: Vec<(u32, f64, V3)> = self

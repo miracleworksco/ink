@@ -61,6 +61,7 @@ mod said;
 mod services;
 pub mod sexp;
 mod targets;
+pub mod threads;
 mod top;
 mod transform;
 pub mod units;
@@ -94,71 +95,8 @@ use self::words::{
     is_constant, is_reserved, is_special, misread_hint, near, reserved_hint, std_forms, unknown_function_hint,
 };
 
-#[derive(Clone, Default)]
-pub(crate) struct FastBuildHasher;
-
-pub(crate) struct FastHasher(u64);
-
-impl FastHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    fn mix(&mut self, w: u64) {
-        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(Self::K);
-    }
-}
-
-impl std::hash::BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-    #[inline]
-    fn build_hasher(&self) -> FastHasher {
-        FastHasher(0)
-    }
-}
-
-impl std::hash::Hasher for FastHasher {
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            self.mix(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
-            bytes = &bytes[4..];
-        }
-        if bytes.len() >= 2 {
-            self.mix(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
-            bytes = &bytes[2..];
-        }
-        if let Some(&b) = bytes.first() {
-            self.mix(b as u64);
-        }
-    }
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(i as u64);
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(i as u64);
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub use self::words::{builtin_words, choices, closest};
+pub(crate) use ink_core::hash::FxMap;
 
 pub const STD_SRC: &str = include_str!("../../../std/std.ink");
 
@@ -176,7 +114,12 @@ macro_rules! define_doc {
             pub registry: &'static Registry,
             pub g: Graph,
             // Path calls belong to a single evaluation, never to a saved copy of the document.
-            path_calls: FastMap<expr::PathCall, Value>,
+            path_calls: FxMap<expr::PathCall, Value>,
+            pub(crate) route_tapes: FxMap<NodeId, Arc<Tape>>,
+            pub(crate) route_fps: (u128, FxMap<NodeId, u128>),
+            par: Option<par_import::ParState>,
+            expand_forms: usize,
+            subst_nodes: usize,
             params_of: std::sync::Mutex<HashMap<Vec<NodeId>, Vec<usize>>>,
             /// Each file's record, shared by the copies the warm cache keeps (`warm`): a file is copied only where one of them changes it (`file_mut`).
             files: Vec<Arc<SourceFile>>,
@@ -189,6 +132,11 @@ macro_rules! define_doc {
                     registry,
                     g: Graph::new(),
                     path_calls: Default::default(),
+                    route_tapes: Default::default(),
+                    route_fps: Default::default(),
+                    par: None,
+                    expand_forms: 0,
+                    subst_nodes: 0,
                     params_of: Default::default(),
                     files: vec![Arc::new(SourceFile::new(Arc::from("std"), "std".into(), None, ".".into()))],
                     $( $field: Default::default(), )*
@@ -202,6 +150,11 @@ macro_rules! define_doc {
                     registry: self.registry,
                     g,
                     path_calls: Default::default(),
+                    route_tapes: Default::default(),
+                    route_fps: Default::default(),
+                    par: None,
+                    expand_forms: 0,
+                    subst_nodes: 0,
                     params_of: std::sync::Mutex::new(self.params_of.lock().unwrap_or_else(|e| e.into_inner()).clone()),
                     files: self.files.clone(),
                     $( $field: self.$field.clone(), )*
@@ -220,14 +173,14 @@ define_doc! {
     fonts: font::Fonts,
     pub defs: Vec<(String, Value)>,
     // Keyed by binding, since distinct sheets can evaluate to identical fields.
-    sheet_defs: FastMap<usize, build::NativeSheet>,
+    sheet_defs: FxMap<usize, build::NativeSheet>,
     pub fns: HashMap<String, Arc<FnDef>>,
     pub bodies: Vec<Body>,
-    body_index: FastMap<String, usize>,
+    body_index: FxMap<String, usize>,
     pub assemblies: Vec<Assembly>,
-    assembly_index: FastMap<String, usize>,
+    assembly_index: FxMap<String, usize>,
     pub arg_defs: HashMap<String, Arc<ArgDef>>,
-    built: FastMap<BuildKey<String>, String>,
+    built: FxMap<BuildKey<String>, String>,
     args: Env,
     pub asserts: Vec<AssertDef>,
     pub requires: Vec<Require>,
@@ -253,8 +206,8 @@ define_doc! {
     std_imported: bool,
     pub set_at: HashMap<usize, (f64, String)>,
     /// Each source parsed this load, by its content key (`content_key`).
-    parsed: FastMap<u128, Arc<[Sexp]>>,
-    load_boxes: FastMap<u128, (Reach, Option<query::Bounds>)>,
+    parsed: FxMap<u128, Arc<[Sexp]>>,
+    load_boxes: FxMap<u128, (Reach, Option<query::Bounds>)>,
     json: HashMap<PathBuf, Data>,
     json_by_loc: HashMap<PathBuf, Data>,
     sources_read: Vec<u128>,
@@ -282,15 +235,15 @@ define_doc! {
     pub checks: Vec<check::Check>,
     checks_seen: HashSet<(u8, Vec<NodeId>)>,
     calls: Vec<(String, Arc<str>, u32)>,
-    placed_fields: FastMap<(NodeId, Xf), NodeId>,
+    placed_fields: FxMap<(NodeId, Xf), NodeId>,
     warped: Vec<(NodeId, NodeId)>,
     pub(crate) warps: HashMap<NodeId, (NodeId, [NodeId; 3])>,
-    xyz_read: FastMap<NodeId, [bool; 3]>,
+    xyz_read: FxMap<NodeId, [bool; 3]>,
     integrand_of: Option<(String, Result<Attrs, &'static str>)>,
     file: Arc<str>,
     scope: Scope,
     running: Vec<u32>,
-    origin: FastMap<String, (u32, u32)>,
+    origin: FxMap<String, (u32, u32)>,
     depth: usize,
     inputs: Vec<usize>,
     import_depth: usize,
@@ -300,7 +253,7 @@ define_doc! {
     covered: Vec<(usize, (f64, f64), String)>,
     load_t: Vec<((f64, f64), String)>,
     undefined_at_load: std::cell::RefCell<Vec<&'static str>>,
-    shape_of: FastMap<(Scope, String), NodeId>,
+    shape_of: FxMap<(Scope, String), NodeId>,
     form_at: String,
     pub(crate) wild_written: Option<(f64, String)>,
     form_name: String,

@@ -2,7 +2,7 @@ mod common;
 
 use agent_client_protocol::v1::schema::ContentBlock;
 use common::*;
-use ink_agent::acp::{AcpClient, AgentEvent, AgentProvider, PermissionPolicy};
+use ink_agent::acp::{AcpClient, AgentEvent, PermissionPolicy};
 use ink_agent::partner::*;
 use ink_agent::viewer_mcp::{Selection, ViewerMcpServer, session_mcp_servers};
 
@@ -17,16 +17,7 @@ fn texts(blocks: &[ContentBlock]) -> Vec<String> {
 }
 
 fn pick() -> Selection {
-    Selection {
-        part: "bracket_l".into(),
-        subsystem: Some("gripper".into()),
-        point: Some([12.5, 0.0, -40.125]),
-        normal: Some([0.0, -0.0, 1.0]),
-        material: None,
-        density_kg_m3: None,
-        mass_g: None,
-        ..Default::default()
-    }
+    Selection { part: "bracket_l".into(), subsystem: Some("gripper".into()), point: Some([12.5, 0.0, -40.125]), normal: Some([0.0, -0.0, 1.0]), ..Default::default() }
 }
 
 #[test]
@@ -67,7 +58,7 @@ fn selection_chips() {
         texts(&p.frame_turn(&lead, "make this 2 mm thicker", Some(&pick()))),
         ["[Selected in 3D: part \"bracket_l\" in the gripper subsystem, at point (12.5, 0, -40.125) on a face facing (0, 0, 1)]", "make this 2 mm thicker",]
     );
-    let bare = Selection { part: "motor".into(), subsystem: None, point: None, normal: None, material: None, density_kg_m3: None, mass_g: None, ..Default::default() };
+    let bare = Selection { part: "motor".into(), ..Default::default() };
     assert_eq!(selection_chip(&bare), "[Selected in 3D: part \"motor\"]");
     p.set_active_scope(Scope::Subsystem("gripper".into()));
     assert_eq!(texts(&p.frame_turn(&lead, "this one", Some(&bare))), ["[Selected in 3D: part \"motor\"]\n[Scope: the gripper subsystem]", "this one"]);
@@ -98,8 +89,7 @@ fn system_prompts_are_short_and_voice_friendly() {
 #[tokio::test]
 async fn bots_get_their_own_sessions_and_track_helpers() {
     let project = tempfile::tempdir().unwrap();
-    let mock = AgentProvider::new("mock", "Mock", env!("CARGO_BIN_EXE_ink-agent-mock-acp"), &[]);
-    let (client, mut rx) = AcpClient::launch(&mock, PermissionPolicy::project(project.path())).await.unwrap();
+    let (client, mut rx) = AcpClient::launch(&mock_agent(), PermissionPolicy::project(project.path())).await.unwrap();
     let viewer = ViewerMcpServer::start(FakeViewer::new()).await.unwrap();
     let mut p = Partner::new(project.path(), session_mcp_servers(&viewer, project.path(), None, &[]));
 
@@ -156,7 +146,7 @@ async fn bots_get_their_own_sessions_and_track_helpers() {
 #[tokio::test]
 async fn without_system_prompt_support_the_first_turn_carries_it() {
     let project = tempfile::tempdir().unwrap();
-    let mut mock = AgentProvider::new("mock", "Mock", env!("CARGO_BIN_EXE_ink-agent-mock-acp"), &[]);
+    let mut mock = mock_agent();
     mock.env.insert("MOCK_NO_SYSTEM_PROMPT".into(), "1".into());
     let (client, mut rx) = AcpClient::launch(&mock, PermissionPolicy::project(project.path())).await.unwrap();
     assert!(!client.info().system_prompt);
@@ -178,8 +168,7 @@ async fn without_system_prompt_support_the_first_turn_carries_it() {
 #[tokio::test]
 async fn releasing_a_bot_and_disconnecting_clear_pending_work() {
     let project = tempfile::tempdir().unwrap();
-    let mock = AgentProvider::new("mock", "Mock", env!("CARGO_BIN_EXE_ink-agent-mock-acp"), &[]);
-    let (client, mut rx) = AcpClient::launch(&mock, PermissionPolicy::project(project.path())).await.unwrap();
+    let (client, mut rx) = AcpClient::launch(&mock_agent(), PermissionPolicy::project(project.path())).await.unwrap();
     let mut partner = Partner::new(project.path(), vec![]);
 
     partner.assign_subsystem_bot("gripper");

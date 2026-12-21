@@ -43,7 +43,14 @@ pub(super) fn placement(view: &mut Session) -> Result<Placed, String> {
             return Err(stopped());
         }
         let names = param_names(view);
-        let contacts = allowed.iter().map(|a| json!({"pair": pairs[a.pair].items, "allowed_overlap": a.overlap_json(&names)})).collect();
+        let contact = |a: &crate::cli::fastener::Allowed| {
+            let mut row = json!({"pair": pairs[a.pair].items});
+            if let Some(overlap) = a.overlap_json(&names) {
+                row["allowed_overlap"] = overlap;
+            }
+            row
+        };
+        let contacts = allowed.iter().map(contact).collect();
         let incomplete = skipped || pairs.iter().any(|p| p.status() == ink::lang::claims::Status::Unknown);
         let clashes = pairs.iter().filter(|p| p.overlaps()).map(|p| format!("{} and {} overlap in solid", p.items[0], p.items[1])).collect();
         Ok(Placed { clashes: Ok(clashes), contacts, loose, incomplete })

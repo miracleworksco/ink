@@ -215,7 +215,17 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
     let cut: Vec<_> = triangles.iter().map(|p| extrude(p, 0., len)).collect();
     let slope = DIE_FACE.to_radians().tan();
     let depth = (w * slope).min(DIE_HEIGHT - 5.);
-    let wall = w + DIE_LAND;
+    let wall = die_half_width(r.opening_mm);
+    let clamp = extrude(
+        &[[-CLAMP_HALF_WIDTH, SHOULDER - b.r], [CLAMP_HALF_WIDTH, SHOULDER - b.r], [CLAMP_HALF_WIDTH, CLAMP_TOP - b.r], [-CLAMP_HALF_WIDTH, CLAMP_TOP - b.r]],
+        along[0] - 1.,
+        along[1] + 1.,
+    );
+    let ram = extrude(
+        &[[-RAM_HALF_WIDTH, CLAMP_TOP - b.r], [RAM_HALF_WIDTH, CLAMP_TOP - b.r], [RAM_HALF_WIDTH, RAM_TOP - b.r], [-RAM_HALF_WIDTH, RAM_TOP - b.r]],
+        along[0] - 1.,
+        along[1] + 1.,
+    );
     let mut segmented = false;
     let mut todo = vec![(0., hf), (0., 0.), (hf, hf)];
     let speeds: Vec<_> = parts.iter().map(|p| p.vertices().map(|[x, y, _]| x.abs().max((x - p.side * half).abs()).hypot(y - b.rm) + b.rn).fold(0., f64::max)).collect();
@@ -230,6 +240,16 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
             extrude(&[[dir * wall, -centre], [dir * w, -centre], [dir * (w - depth / slope), -centre - depth], [dir * wall, -centre - depth]], along[0] - 1., along[1] + 1.)
         });
         let foot = extrude(&[[-wall, -centre - depth], [wall, -centre - depth], [wall, -centre - DIE_HEIGHT], [-wall, -centre - DIE_HEIGHT]], along[0] - 1., along[1] + 1.);
+        let bed = extrude(
+            &[
+                [-BED_HALF_WIDTH, -centre - DIE_HEIGHT],
+                [BED_HALF_WIDTH, -centre - DIE_HEIGHT],
+                [BED_HALF_WIDTH, -centre - DIE_HEIGHT - BED_HEIGHT],
+                [-BED_HALF_WIDTH, -centre - DIE_HEIGHT - BED_HEIGHT],
+            ],
+            along[0] - 1.,
+            along[1] + 1.,
+        );
         let placed: Vec<_> = parts.iter().map(|p| p.placed(&b, h)).collect();
         // Speed bound per radian: rotation about the arc centre plus
         // translation as flat material feeds into the growing bend.
@@ -241,7 +261,16 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
             let s = &placed[i];
             let [min, max] = s.bounds();
             let pad = MARGIN + p.sag + travel[i];
-            if max[1] + pad >= SHOULDER - b.r || min[1] - pad - lift <= -DIE_HEIGHT - centre {
+            let above = p.vertices().all(|[x, y, _]| p.side * x - p.sag >= half && (p.rises || y - p.sag >= -t / 2. - 1e-9));
+            let hits_clamp = max[1] + pad >= SHOULDER - b.r && min[0] - pad <= CLAMP_HALF_WIDTH && max[0] + pad >= -CLAMP_HALF_WIDTH && s.gap(&clamp) <= pad;
+            let hits_ram =
+                max[1] + pad >= CLAMP_TOP - b.r && min[0] - pad <= RAM_HALF_WIDTH && max[0] + pad >= -RAM_HALF_WIDTH && (max[1] + pad >= RAM_TOP - b.r || s.gap(&ram) <= pad);
+            let hits_bed = !above
+                && min[1] - pad - lift <= -DIE_HEIGHT - centre
+                && min[0] - pad <= BED_HALF_WIDTH
+                && max[0] + pad >= -BED_HALF_WIDTH
+                && (min[1] - pad - lift <= -centre - DIE_HEIGHT - BED_HEIGHT || s.gap(&bed) <= pad + lift);
+            if hits_clamp || hits_ram || hits_bed {
                 close = Some(hit("ram or bed", true));
             }
             let axial_gap = (-max[2]).max(min[2] - len);
@@ -276,7 +305,6 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
             {
                 close = Some(hit("active bend zone", true));
             }
-            let above = p.vertices().all(|[x, y, _]| p.side * x - p.sag >= half && (p.rises || y - p.sag >= -t / 2. - 1e-9));
             if !above && die.iter().chain([&foot]).any(|d| s.gap(d) <= pad + lift) {
                 close = Some(hit("V die", true));
             }

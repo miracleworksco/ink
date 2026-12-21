@@ -28,8 +28,13 @@ impl Doc {
                         return Err(self.err(target, "std is imported as it is, (import \"std\"): your names shadow its names"));
                     }
                     if !self.std_imported {
+                        let fresh =
+                            self.g.nodes.is_empty() && self.defs.is_empty() && self.fns.is_empty() && self.params.is_empty() && !self.par.as_ref().is_some_and(|p| p.preadopted);
                         self.std_imported = true;
                         self.run_source_as(STD_SRC, "std", None, base, None, Vec::new())?;
+                        if fresh {
+                            self.seed_std_template();
+                        }
                     }
                 } else {
                     let given = self.import_values(values, usage)?;
@@ -63,7 +68,7 @@ impl Doc {
                     } else if as_.is_none()
                         && given.is_empty()
                         && member.is_none()
-                        && self.drawing.is_some()
+                        && self.par.is_some()
                         && let Some(i) = self.try_splice_lib_template(&path, &key.0, dir, ns.as_deref(), form.line)
                     {
                         (i, None)
@@ -75,10 +80,17 @@ impl Doc {
                             let dirs = import_dirs();
                             let std = (!p.contains(['/', '.']) && crate::words::near(p, ["std"].into_iter()).len() == 1).then(|| "did you mean \"std\"?".to_string());
                             let hint = std::iter::once(path.clone()).chain(dirs.iter().map(|d| d.join(p))).find_map(|f| sibling(&f, p)).or(std).or_else(|| {
+                                let dirs_empty = dirs.is_empty();
                                 let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-                                let dirs = if dirs.is_empty() { "none: INK_PATH is unset".into() } else { dirs.join(", ") };
+                                let dirs = if dirs_empty { "none: INK_PATH is unset".into() } else { dirs.join(", ") };
                                 let from = if self.given_import_dirs().is_empty() { "INK_PATH's directories" } else { "the directories given its load, then INK_PATH's" };
-                                Path::new(p).is_relative().then(|| format!("an import is read beside its file, else from {from} ({dirs})"))
+                                Path::new(p).is_relative().then(|| {
+                                    if !dirs_empty && p.starts_with("parts/") {
+                                        format!("catalog import not found beside its file or in {from} ({dirs}). Search exact import paths with `ink parts`")
+                                    } else {
+                                        format!("an import is read beside its file, else from {from} ({dirs})")
+                                    }
+                                })
                             });
                             self.files_read.push(index_read(&path.with_file_name(family::INDEX)));
                             self.err_hint(target, not_read(&path, &e), hint)
@@ -137,7 +149,7 @@ impl Doc {
                     let m = crate::command::not_a_number(&n, g.text.as_deref().unwrap_or(""));
                     return Err(self.err_hint(form, m, Some(format!("{n} is a number param: give it a number, --param {n}=6.2"))));
                 }
-                let (mut v, mut said, exact) = self.constant(default, "param default must be a constant number")?;
+                let (mut v, mut said, exact) = self.constant(default, "param default must be a constant finite number")?;
                 let mut exacts: Vec<(u64, ink_core::exact::Ratio)> = exact.map(|r| (v.to_bits(), r)).into_iter().collect();
                 let requirement = units::UnitRequirement::of(default, v, said.as_deref());
                 let mut tol = tol.map(|t| self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, _)| b)).transpose()?;
@@ -527,12 +539,12 @@ impl Doc {
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((self.scope, depth));
         let key = (n.clone(), format!("{env:?}"), site, Vec::new());
-        let built_env = (!def.params.is_empty() && self.drawing.is_some()).then(|| env.clone());
+        let built_env = (!def.params.is_empty() && self.par.as_ref().is_some_and(|p| p.track)).then(|| env.clone());
         self.build(n.clone(), None, &def, env, texts, None, body, form, Vec::new())?;
         if !def.params.is_empty() {
             self.built.insert(key, n.clone());
-            if let (Some(draw), Some(env)) = (&mut self.drawing, built_env) {
-                draw.built_args.push(((n.clone(), env, site, Vec::new()), n.clone()));
+            if let (Some(par), Some(env)) = (&mut self.par, built_env) {
+                par.built_args.push(((n.clone(), env, site, Vec::new()), n.clone()));
             }
         }
         // An assembly's definition is kept for a placement that swaps one of its instances; a body's only for its arguments.

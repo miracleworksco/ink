@@ -28,7 +28,7 @@ impl Viewport {
     }
 
     fn put(&mut self, pose: CameraPose, fly: bool) {
-        if !(pose.distance > 0.0 && pose.target.iter().chain([&pose.yaw, &pose.pitch, &pose.fov]).all(|v| v.is_finite())) {
+        if !(pose.distance.is_finite() && pose.distance > 0.0 && pose.target.iter().chain([&pose.yaw, &pose.pitch, &pose.fov]).all(|v| v.is_finite())) {
             return;
         }
         self.v.put_eye(Pose { eye: pose.eye(), yaw: pose.yaw, pitch: pose.pitch }, pose.target, pose.scale(), fly);
@@ -72,10 +72,17 @@ impl Viewport {
 
     fn frame(&mut self, (lo, hi): ([f32; 3], [f32; 3]), angles: Option<(f64, f64)>) {
         let Some(n) = self.v.nav.as_ref() else { return };
-        let (lo, hi) = (lo.map(f64::from), hi.map(f64::from));
-        let middle = nv::mul(nv::add(lo, hi), 0.5);
-        let radius = (0.5 * nv::len(nv::sub(hi, lo))).max(1.0);
+        if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+            return;
+        }
+        let lo_f = std::array::from_fn(|k| f64::from(lo[k].min(hi[k])));
+        let hi_f = std::array::from_fn(|k| f64::from(lo[k].max(hi[k])));
+        let middle = nv::mul(nv::add(lo_f, hi_f), 0.5);
+        let radius = (0.5 * nv::len(nv::sub(hi_f, lo_f))).max(1.0);
         let (yaw, pitch) = angles.unwrap_or((n.pose.yaw, n.pose.pitch));
+        if !(yaw.is_finite() && pitch.is_finite()) {
+            return;
+        }
         let to = Pose { eye: middle, yaw, pitch: pitch.clamp(-nv::STEEPEST, nv::STEEPEST) }.fitted(&n.lens, middle, radius);
         let scale = n.lens.scale;
         self.v.put_eye(to, middle, scale, true);

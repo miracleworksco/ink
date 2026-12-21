@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub use ink_viewport::ink_open::{CatalogPart, Product};
@@ -10,14 +11,14 @@ mod parts;
 pub(crate) use format::same_density;
 pub use format::{catalog_label, format_density_meta, format_mass, format_material_meta, summarize_frames};
 pub use labels::{from_labels, path_prefix};
-pub use parts::from_parts;
+pub use parts::{from_parts, from_placed_parts};
 
 #[cfg(test)]
 use labels::unnumbered;
 #[cfg(test)]
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Assembly {
     pub name: String,
     pub file: PathBuf,
@@ -30,6 +31,26 @@ pub struct Assembly {
     pub undrawn: Vec<Undrawn>,
     /// The studies forces can be drawn from, as `ink solve --study` names them.
     pub studies: Vec<String>,
+    /// O(1) lookup by `Part::id` when `parts.len() == part_index.len()`.
+    pub(crate) part_index: HashMap<String, usize>,
+    /// O(1) lookup by `Product::id` when `parts.len() == product_indexed_len`.
+    pub(crate) product_index: HashMap<String, Vec<usize>>,
+    pub(crate) product_indexed_len: usize,
+}
+
+impl PartialEq for Assembly {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.file == other.file
+            && self.subsystems == other.subsystems
+            && self.parts == other.parts
+            && self.time_span == other.time_span
+            && self.bounds == other.bounds
+            && self.sources == other.sources
+            && self.what == other.what
+            && self.undrawn == other.undrawn
+            && self.studies == other.studies
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +98,9 @@ impl Assembly {
             what: String::new(),
             undrawn: Vec::new(),
             studies: Vec::new(),
+            part_index: HashMap::new(),
+            product_index: HashMap::new(),
+            product_indexed_len: 0,
         }
     }
 
@@ -86,13 +110,34 @@ impl Assembly {
         (start.is_finite() && end.is_finite() && end > start).then_some([start, end])
     }
 
+    pub fn moment(&self, t: f64) -> Option<f64> {
+        self.playback_span().map(|[lo, hi]| if t.is_finite() { t.clamp(lo, hi) } else { lo })
+    }
+
     pub fn part(&self, id: &str) -> Option<&Part> {
+        if self.part_index.len() == self.parts.len() {
+            return self.part_index.get(id).and_then(|&idx| self.parts.get(idx)).filter(|p| p.id == id);
+        }
         self.parts.iter().find(|p| p.id == id)
+    }
+
+    pub(super) fn product_part_ids(&self, product_id: &str) -> Vec<String> {
+        if self.product_indexed_len == self.parts.len() {
+            let Some(indices) = self.product_index.get(product_id) else {
+                return Vec::new();
+            };
+            let indexed: Option<Vec<String>> =
+                indices.iter().map(|&i| self.parts.get(i).filter(|p| p.product.as_ref().is_some_and(|q| q.id == product_id)).map(|p| p.id.clone())).collect();
+            if let Some(ids) = indexed {
+                return ids;
+            }
+        }
+        self.parts.iter().filter(|p| p.product.as_ref().is_some_and(|q| q.id == product_id)).map(|p| p.id.clone()).collect()
     }
 
     pub fn unit(&self, id: &str) -> Vec<String> {
         match self.part(id) {
-            Some(Part { product: Some(pr), .. }) => self.parts.iter().filter(|p| p.product.as_ref().is_some_and(|q| q.id == pr.id)).map(|p| p.id.clone()).collect(),
+            Some(Part { product: Some(pr), .. }) => self.product_part_ids(&pr.id),
             Some(p) => vec![p.id.clone()],
             None => Vec::new(),
         }

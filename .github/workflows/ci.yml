@@ -63,6 +63,39 @@ jobs:
       - run: cargo build --release
       - run: cargo test
 
+  windows:
+    name: Windows x64, CLI and engine
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.95 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            kernel
+            engine
+      - run: cargo +1.95 check --locked --workspace --all-targets
+        working-directory: kernel
+      - run: cargo +1.95 test --locked -p ink-cli --lib windows
+        working-directory: kernel
+      - run: cargo +1.95 test --locked -p ink-agent --test acp_client is_inside
+        working-directory: engine
+      - run: cargo +1.95 run --locked --release -p ink-bin -- check ../kernel/examples/phone-stand.ink
+        working-directory: engine
+      - run: cargo +1.95 run --locked --release -p ink-bin -- engine --version
+        working-directory: engine
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ink-windows-x86_64
+          path: engine/target/release/ink.exe
+          if-no-files-found: error
+
   validation:
     name: validation (benchmarks/run.sh)
     timeout-minutes: 120

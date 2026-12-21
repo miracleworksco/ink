@@ -33,7 +33,7 @@ Topology on the MBB beam of Andreassen et al.'s 88-line code (60 × 20
 cells, volume 0.5, filter 2.4): the layout settles in about 60 iterations
 at 1.52 times the solid domain's compliance; the 88-line code, ported
 (`tools/top88_mbb.py`), gives 1.51 with ink's projection and update, 1.60
-with its own Heaviside filter (ink-ext/tests/topology.rs checks 3%).
+with its own Heaviside filter (ink-ext/tests/sim/topology.rs checks 3%).
 
 | # | benchmark | checked |
 |---|---|---|

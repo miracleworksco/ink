@@ -1,7 +1,7 @@
 use super::compile::{
     Formula, GROUND_CAST_B, LazyPass, Marches, PROOF_OVER_BUDGET, Parallel, Pass, SCENE_B, Sheets, Slot, Texts, Walk, formula_marches, formula_normal, formula_pass, formula_pool,
     formula_rounds, formula_settle, formula_stages, geo_bindings, interpreted, lamp_text, make_pass, moving_eye_lazy, pipeline_pass, pipeline_pass_as, ranged, sheet_formulas,
-    sheets_fast_lazy, sheets_pass, walk_passes, with_spill_binding,
+    sheets_fast_lazy, sheets_pass, walk_pass, walk_passes, with_spill_binding,
 };
 use super::looks::Tables;
 use super::prep::Workers;
@@ -373,7 +373,7 @@ impl Passes {
             if !defer_sheets {
                 let st = sheets_of(first_cross).or(walked.filter(|_| !parked).map(|c| (c, first_cross, true)));
                 let slot = &walk_sheets_slot;
-                par.push(move || slot.set(sheets_pass(device, checked, build, false, st)));
+                par.push(move || slot.set(sheets_pass(device, checked, build, st)));
             }
             if studio.is_some() {
                 let slot = &ground_cast_slot;
@@ -389,15 +389,7 @@ impl Passes {
             }
             {
                 let slot = &walk_eye_slot;
-                par.push(move || {
-                    let eye_b = [&SCENE_B[..], &pre::EYE_BINDINGS[..], &[40, 41, 42]].concat();
-                    let p = if parked {
-                        pipeline_pass(device, checked, "eye", frame::lit_parked_with(build, &frame::eye_text()), geo_bindings([eye_b, vec![49, 50, 52]].concat(), build.geo_hi))
-                    } else {
-                        make_pass(device, checked, build, "eye", &frame::eye_text(), eye_b, walked, first_cross)
-                    };
-                    slot.set(p);
-                });
+                par.push(move || slot.set(walk_pass(device, checked, build, "eye", &frame::eye_text(), walked, first_cross, parked)));
             }
             if formula_spec.is_some() {
                 let walk_b = geo_bindings([&SCENE_B[..], &[40, 41, 42, 49, 50, 52]].concat(), build.geo_hi);
@@ -413,16 +405,7 @@ impl Passes {
             }
             {
                 let slot = &walk_lamp_slot;
-                par.push(move || {
-                    let own = lamp_text();
-                    let lamp_b = [&SCENE_B[..], &[40, 41, 42]].concat();
-                    let p = if parked {
-                        pipeline_pass(device, checked, "lamp", frame::lit_parked_with(build, &own), geo_bindings([lamp_b, vec![49, 50, 52]].concat(), build.geo_hi))
-                    } else {
-                        make_pass(device, checked, build, "lamp", &own, lamp_b, walked, first_cross)
-                    };
-                    slot.set(p);
-                });
+                par.push(move || slot.set(walk_pass(device, checked, build, "lamp", &lamp_text(), walked, first_cross, parked)));
             }
             if has_walk_later {
                 let slot = &walk_later_slot;
@@ -431,12 +414,12 @@ impl Passes {
             if has_sheets_later {
                 let st = sheet_texts.as_ref().unwrap().marching(later_cross);
                 let slot = &sheets_later_slot;
-                par.push(move || slot.set(sheets_pass(device, checked, build, false, Some(st))));
+                par.push(move || slot.set(sheets_pass(device, checked, build, Some(st))));
             }
             if has_lean_sheets {
                 let st = lean.unwrap();
                 let slot = &lean_sheets_slot;
-                par.push(move || slot.set(sheets_pass(device, checked, build, false, st)));
+                par.push(move || slot.set(sheets_pass(device, checked, build, st)));
             }
             if let Some((_, specs, normal_texts)) = &formula_spec {
                 if shared_interp_march {
@@ -863,12 +846,6 @@ impl Passes {
         self.roots = roots;
         // (No guesses from the trees before.)
         self.pre.get_mut().show();
-    }
-
-    /// Whether moving pictures from now on take temporal body guesses from the picture before
-    /// (lit/pre.rs; on unless WFH_SEEDS=0). Still pictures never take guesses.
-    pub fn set_seeds(&self, on: bool) {
-        self.pre.borrow_mut().seeds = on;
     }
 
     pub(crate) fn set_irec(&self, queue: &wgpu::Queue, irec: &[[u32; 4]]) {

@@ -1,17 +1,32 @@
-//! Parallel evaluation of independent namespaced imports in drawing mode.
+//! Parallel evaluation of independent namespaced imports (in both drawing and normal modes).
 //!
-//! When a file contains a contiguous run of `(import "path" as ns ...)` forms in
-//! `drawing` mode, unique uncached imports are evaluated concurrently in isolated
-//! child `Doc`s via rayon, then merged back into the parent `Doc` in exact source
-//! order. Any import that uses unsupported state, errors, or collides with an
-//! earlier sibling falls back cleanly to sequential evaluation.
+//! When a file contains a contiguous run of `(import "path" as ns ...)` forms,
+//! unique uncached imports are evaluated concurrently in isolated child `Doc`s via rayon,
+//! then merged back into the parent `Doc` in exact source order. Any import that uses
+//! unsupported state, errors, or collides with an earlier sibling falls back cleanly to
+//! sequential evaluation.
 
 use super::*;
 use rayon::prelude::*;
-use std::cell::RefCell;
 use std::sync::Mutex;
 
-type LibKey = (PathBuf, PathBuf, PathBuf, bool, usize);
+type LibKey = (PathBuf, PathBuf, PathBuf, bool, bool, usize);
+
+#[derive(Default)]
+pub(super) struct ParState {
+    pub(super) cache: Option<Arc<ParCache>>,
+    pub(super) no_par_import: bool,
+    pub(super) track: bool,
+    pub(super) preadopted: bool,
+    pub(super) built_args: Vec<(BuildKey<Env>, String)>,
+    pub(super) json_reads: Vec<drawing::JsonRead>,
+}
+
+impl ParState {
+    pub(super) fn root() -> Self {
+        Self { cache: Some(Arc::new(ParCache::default())), ..Default::default() }
+    }
+}
 
 enum LibSlot {
     Building,
@@ -28,10 +43,10 @@ struct LibTemplate {
     lookups: Vec<(PathBuf, Option<u128>)>,
     json: HashMap<PathBuf, Data>,
     json_by_loc: HashMap<PathBuf, Data>,
-    parsed: FastMap<u128, Arc<[Sexp]>>,
+    parsed: FxMap<u128, Arc<[Sexp]>>,
     load_warnings: Vec<String>,
     defs: Vec<(String, Value)>,
-    origin: FastMap<String, (u32, u32)>,
+    origin: FxMap<String, (u32, u32)>,
     fns: HashMap<String, Arc<FnDef>>,
     arg_defs: HashMap<String, Arc<ArgDef>>,
     defined: Vec<String>,
@@ -58,35 +73,63 @@ pub(super) struct ParCache {
     libs: Mutex<HashMap<LibKey, LibSlot>>,
 }
 
-thread_local! {
-    /// Per-worker pre-evaluated `std` template keyed by `registry as *const Registry as usize`.
-    static STD_TEMPLATE: RefCell<HashMap<usize, Doc>> = RefCell::new(HashMap::new());
-}
+/// Process-wide pre-evaluated `std` template keyed by `(registry_ptr, is_drawing)`.
+/// Shared across all rayon workers so `STD_SRC` is evaluated at most once per process
+/// instead of once per worker thread.
+static STD_TEMPLATE: std::sync::LazyLock<Mutex<HashMap<(usize, bool), Doc>>> = std::sync::LazyLock::new(Default::default);
 
-fn std_def_count(registry: &'static Registry) -> usize {
-    let key = registry as *const Registry as usize;
-    STD_TEMPLATE.with(|cell| {
-        if let Some(doc) = cell.borrow().get(&key) {
+fn std_def_count(registry: &'static Registry, drawing: bool) -> usize {
+    let key = (registry as *const Registry as usize, drawing);
+    {
+        let map = STD_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(doc) = map.get(&key) {
             return doc.defs.len();
         }
-        std_template(registry).defs.len()
-    })
+    }
+    std_template(registry, drawing).defs.len()
 }
 
-fn std_template(registry: &'static Registry) -> Doc {
-    let key = registry as *const Registry as usize;
-    STD_TEMPLATE.with(|cell| {
-        let mut map = cell.borrow_mut();
+fn std_template(registry: &'static Registry, drawing: bool) -> Doc {
+    let key = (registry as *const Registry as usize, drawing);
+    {
+        let map = STD_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = map.get(&key) {
             return doc.clone();
         }
-        let mut d = Doc::empty(registry);
+    }
+    let mut d = Doc::empty(registry);
+    if drawing {
         d.drawing = Some(Default::default());
+    }
+    d.std_imported = true;
+    let _ = d.run_source_as(STD_SRC, "std", None, Path::new("."), None, Vec::new());
+    let mut map = STD_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_insert_with(|| d.clone()).clone()
+}
+
+impl Doc {
+    /// Publish a clean `std`-only template built from `self` right after `(import "std")`
+    /// on a fresh document, so parallel workers never re-evaluate `STD_SRC`.
+    pub(super) fn seed_std_template(&self) {
+        let drawing = self.drawing.is_some();
+        let key = (self.registry as *const Registry as usize, drawing);
+        let mut map = STD_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&key) {
+            return;
+        }
+        let mut d = Doc::empty(self.registry);
+        if drawing {
+            d.drawing = Some(Default::default());
+        }
         d.std_imported = true;
-        let _ = d.run_source_as(STD_SRC, "std", None, Path::new("."), None, Vec::new());
-        map.insert(key, d.clone());
-        d
-    })
+        d.g = self.g.clone();
+        d.files[0] = Arc::clone(&self.files[0]);
+        d.defs = self.defs.clone();
+        d.fns = self.fns.clone();
+        d.origin = self.origin.clone();
+        d.sources_read.push(std_source_hash());
+        map.insert(key, d);
+    }
 }
 
 fn std_source_hash() -> u128 {
@@ -126,9 +169,10 @@ impl Doc {
     /// in exact source order. Returns `Ok(Some(count))` if a parallel batch ran, or
     /// `Ok(None)` to let `run_forms` proceed sequentially.
     pub(super) fn par_import_run(&mut self, forms: &[Sexp], base: &Path) -> R<Option<usize>> {
-        if self.drawing.as_ref().is_some_and(|d| d.no_par_import) {
+        if self.par.as_ref().is_none_or(|p| p.no_par_import) {
             return Ok(None);
         }
+        let is_drawing = self.drawing.is_some();
         // Quick check: need at least 2 contiguous namespaced non-std imports.
         let run_len = forms
             .iter()
@@ -151,8 +195,8 @@ impl Doc {
 
         let mut slots: Vec<Slot> = Vec::with_capacity(run_len);
         let mut seen_ns: HashSet<String> = HashSet::new();
-        // Deduplicate identical imports within this batch so the second+ copy hits
-        // `drawing.imported` aliasing sequentially instead of doing duplicate parallel work.
+        // In drawing mode, deduplicate identical imports within this batch so the second+ copy
+        // hits `drawing.imported` aliasing sequentially instead of doing duplicate parallel work.
         type DedupKey = (PathBuf, PathBuf, Option<u128>, Vec<(String, u64, Option<Arc<str>>, Option<(u64, u64)>)>);
         let mut batch_seen: HashSet<DedupKey> = HashSet::new();
         let mut par_indices: Vec<usize> = Vec::new();
@@ -216,19 +260,28 @@ impl Doc {
                 continue;
             }
             let dir = path.parent().unwrap_or(base).to_path_buf();
-            let mut given_key: Vec<_> = given.iter().map(|(v, _)| (v.name.clone(), v.value.to_bits(), v.text.clone(), v.tol.map(|(a, b)| (a.to_bits(), b.to_bits())))).collect();
-            given_key.sort_unstable();
-            let dk: DedupKey = (canon.clone(), dir.clone(), member.as_ref().map(|m| m.content), given_key);
-            if !batch_seen.insert(dk) {
-                // Duplicate of an earlier import in this same run: let sequential hit `drawing.imported` alias.
-                slots.push(Slot::Sequential(j));
-                continue;
+            if is_drawing {
+                let mut given_key: Vec<_> =
+                    given.iter().map(|(v, _)| (v.name.clone(), v.value.to_bits(), v.text.clone(), v.tol.map(|(a, b)| (a.to_bits(), b.to_bits())))).collect();
+                given_key.sort_unstable();
+                let dk: DedupKey = (canon.clone(), dir.clone(), member.as_ref().map(|m| m.content), given_key);
+                if !batch_seen.insert(dk) {
+                    // Duplicate of an earlier import in this same run: let sequential hit `drawing.imported` alias.
+                    slots.push(Slot::Sequential(j));
+                    continue;
+                }
             }
             let source_path = member.as_ref().map_or_else(|| path.clone(), |m| m.family.clone());
             let Ok(src) = std::fs::read_to_string(&source_path) else {
                 slots.push(Slot::Sequential(j));
                 continue;
             };
+            // In normal mode, skip assemblies that declare package-owned clauses (`drive`, `relate`,
+            // `simulate`, `couple`) so we don't evaluate them in parallel only to discard and re-run.
+            if !is_drawing && (src.contains("(drive ") || src.contains("(relate ") || src.contains("(simulate ") || src.contains("(couple ")) {
+                slots.push(Slot::Sequential(j));
+                continue;
+            }
             let shown_path = shown(&path);
             let slot_idx = slots.len();
             par_indices.push(slot_idx);
@@ -267,7 +320,7 @@ impl Doc {
         let registry = self.registry;
         let parent_std = self.std_imported;
         let parent_import_depth = self.import_depth;
-        let par_cache = self.drawing.as_ref().and_then(|d| d.par_cache.clone());
+        let par_cache = self.par.as_ref().and_then(|p| p.cache.clone());
         let given_dirs = self.given_import_dirs().to_vec();
         let polygons = self.source.as_ref().map(|o| o.polygons.clone()).unwrap_or_default();
         let running_paths: Vec<PathBuf> = self.running.iter().map(|&r| self.files[r as usize].path.clone()).collect();
@@ -278,15 +331,15 @@ impl Doc {
                 let Slot::Parallel(prep) = &slots[slot_idx] else { unreachable!() };
                 let _dirs = crate::load::ImportDirs::set(&given_dirs);
                 let mut child = if parent_std {
-                    std_template(registry)
+                    std_template(registry, is_drawing)
                 } else {
                     let mut d = Doc::empty(registry);
-                    d.drawing = Some(Default::default());
+                    if is_drawing {
+                        d.drawing = Some(Default::default());
+                    }
                     d
                 };
-                if let Some(draw) = &mut child.drawing {
-                    draw.par_cache = par_cache.clone();
-                }
+                child.par = Some(ParState { cache: par_cache.clone(), no_par_import: false, track: true, ..Default::default() });
                 child.import_depth = parent_import_depth + 1;
                 child.source = Some(Origin {
                     src: String::new(),
@@ -297,7 +350,7 @@ impl Doc {
                     import_dirs: given_dirs.clone(),
                     polygons: polygons.clone(),
                     from_file: false,
-                    drawing: true,
+                    drawing: is_drawing,
                 });
                 child.member = prep.member.clone();
                 let given_vals: Vec<ImportValue> = prep.given.iter().map(|(v, _)| v.clone()).collect();
@@ -317,7 +370,7 @@ impl Doc {
         // `(gravity ...)`), pre-adopt the LARGEST evaluated child's `Graph` zero-copy before the
         // merge loop.
         let parent_was_std = self.std_imported;
-        let std_defs = if parent_was_std { std_def_count(self.registry) } else { 0 };
+        let std_defs = if parent_was_std { std_def_count(self.registry, is_drawing) } else { 0 };
         let gravity_consts: Option<Vec<Vec<f64>>> = if self.ext.is_empty() {
             Some(Vec::new())
         } else if self.ext.iter().all(|e| {
@@ -332,18 +385,28 @@ impl Doc {
         } else {
             None
         };
-        let can_preadopt = gravity_consts.is_some()
+        let can_preadopt = !self.par.as_ref().is_some_and(|p| p.preadopted)
+            && gravity_consts.is_some()
             && (parent_was_std || self.g.nodes.is_empty())
             && self.params.is_empty()
             && self.defs.len() == std_defs
             && self.bodies.is_empty()
             && self.assemblies.is_empty()
             && self.asserts.is_empty()
+            && self.requires.is_empty()
+            && self.claim_declarations.is_empty()
+            && self.solves.is_empty()
+            && self.published.is_empty()
             && self.checks.is_empty()
             && self.magnitudes.is_empty()
             && self.conditions.is_empty()
             && self.placed.is_empty()
+            && self.placed_labels.is_empty()
+            && self.frame_offsets.is_empty()
+            && self.frame_steps.is_empty()
+            && self.sheet_polygons.is_empty()
             && self.warps.is_empty()
+            && self.warped.is_empty()
             && self.axes_lengths.is_empty()
             && self.value_bounds.is_empty()
             && self.texts.is_empty()
@@ -355,13 +418,21 @@ impl Doc {
                 .enumerate()
                 .filter_map(|(idx, doc)| {
                     let d = doc.as_ref()?;
-                    if (!parent_was_std || d.std_imported) && (d.std_imported == parent_was_std || idx == 0) { Some((idx, d.g.nodes.len())) } else { None }
+                    let params_in_order = d.params.is_empty() || evaluated[..idx].iter().all(|prev| prev.as_ref().is_some_and(|p| p.params.is_empty()));
+                    if params_in_order && (!parent_was_std || d.std_imported) && (d.std_imported == parent_was_std || idx == 0) { Some((idx, d.g.nodes.len())) } else { None }
                 })
                 .max_by_key(|&(_, nodes)| nodes)
                 .map(|(idx, _)| idx);
             if let Some(bidx) = best_idx {
                 let best = evaluated[bidx].as_mut().unwrap();
                 std::mem::swap(&mut self.g, &mut best.g);
+                self.xyz_read.clear();
+                self.route_tapes.clear();
+                self.route_fps.1.clear();
+                self.lowered.clear();
+                self.placed_fields.clear();
+                self.shape_of.clear();
+                self.params_of.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
                 if let Some(gconsts) = gravity_consts {
                     for (ext, vals) in self.ext.iter_mut().zip(gconsts) {
                         ext.reads.fields = vals.into_iter().map(|v| self.g.constant(v)).collect();
@@ -391,37 +462,59 @@ impl Doc {
             None
         };
 
-        for (slot_idx, slot) in slots.into_iter().enumerate() {
-            if !self.refused.is_empty() {
-                return Ok(Some(run_len));
-            }
-            match (slot, evaluated[slot_idx].take()) {
-                (Slot::Parallel(prep), Some(child)) => {
-                    let form = &forms[prep.form_idx];
-                    let adopted = preadopted.filter(|&(bidx, _, _)| bidx == slot_idx).map(|(_, pc, pws)| (pc, pws));
-                    self.at_form(form, |d| d.merge_parallel_import(*prep, child, form, base, adopted))?;
-                }
-                (Slot::Parallel(prep), None) => {
-                    let form = &forms[prep.form_idx];
-                    self.at_form(form, |d| d.top(form, base))?;
-                }
-                (Slot::Sequential(form_idx), _) => {
-                    let form = &forms[form_idx];
-                    self.at_form(form, |d| d.top(form, base))?;
-                }
-            }
+        if preadopted.is_some()
+            && let Some(par) = &mut self.par
+        {
+            par.preadopted = true;
         }
-        Ok(Some(run_len))
+        let res = (|| -> R<Option<usize>> {
+            for (slot_idx, slot) in slots.into_iter().enumerate() {
+                if !self.refused.is_empty() {
+                    return Ok(Some(run_len));
+                }
+                match (slot, evaluated[slot_idx].take()) {
+                    (Slot::Parallel(prep), Some(child)) => {
+                        let form = &forms[prep.form_idx];
+                        let adopted = preadopted.filter(|&(bidx, _, _)| bidx == slot_idx).map(|(_, pc, pws)| (pc, pws));
+                        let collides = adopted.is_none()
+                            && (child.requires.iter().any(|r| self.requires.iter().any(|e| e.name == r.name))
+                                || child.asserts.iter().any(|a| self.asserts.iter().any(|e| e.name == a.name))
+                                || child.claim_declarations.iter().any(|(k, v)| self.claim_declarations.get(k).is_some_and(|e| e != v)));
+                        if collides {
+                            self.at_form(form, |d| d.top(form, base))?;
+                        } else {
+                            self.at_form(form, |d| d.merge_parallel_import(*prep, child, form, base, adopted))?;
+                        }
+                    }
+                    (Slot::Parallel(prep), None) => {
+                        let form = &forms[prep.form_idx];
+                        self.at_form(form, |d| d.top(form, base))?;
+                    }
+                    (Slot::Sequential(form_idx), _) => {
+                        let form = &forms[form_idx];
+                        self.at_form(form, |d| d.top(form, base))?;
+                    }
+                }
+            }
+            Ok(Some(run_len))
+        })();
+        if preadopted.is_some()
+            && let Some(par) = &mut self.par
+        {
+            par.preadopted = false;
+        }
+        res
     }
 
     fn merge_parallel_import(&mut self, prep: PreparedImport, child: Doc, form: &Sexp, base: &Path, adopted: Option<(usize, bool)>) -> R<()> {
         let mut child = child;
-        let child_draw = child.drawing.take().unwrap_or_default();
+        let child_draw = child.drawing.take();
+        let child_par = child.par.take().unwrap_or_default();
         let child_had_std = child.std_imported;
         let adopt_graph = adopted.is_some();
 
         // Collect all reachable NodeId roots BEFORE moving any fields out of `child`.
-        let child_roots = (!adopt_graph).then(|| collect_child_roots(&child, &child_draw));
+        let child_roots = (!adopt_graph).then(|| collect_child_roots(&child, &child_par));
 
         // 1. Record absent paths and family lookup probes in exact order (matches `top.rs:38-39`).
         self.files_read.extend(prep.absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
@@ -457,8 +550,8 @@ impl Doc {
         let mut skip_f: HashSet<usize> = HashSet::new();
         let mut skip_s: HashSet<usize> = HashSet::new();
         let mut added_json_paths: HashSet<PathBuf> = HashSet::new();
-        let mut kept_json_reads: Vec<drawing::JsonRead> = Vec::with_capacity(child_draw.json_reads.len());
-        for jr in &child_draw.json_reads {
+        let mut kept_json_reads: Vec<drawing::JsonRead> = Vec::with_capacity(child_par.json_reads.len());
+        for jr in &child_par.json_reads {
             if self.json.contains_key(&jr.canon) {
                 let already_in_files = self.files_read.iter().any(|(p, _)| p == &jr.path) || added_json_paths.contains(&jr.path);
                 if already_in_files {
@@ -535,7 +628,7 @@ impl Doc {
         if let Some((pcount, _)) = adopted {
             param_map = (0..pcount).collect();
         } else {
-            let allow_map: FastMap<usize, f64> = child.allowances.iter().copied().collect();
+            let allow_map: FxMap<usize, f64> = child.allowances.iter().copied().collect();
             let mut pmap = Vec::with_capacity(child.params.len());
             for (k, p) in child.params.into_iter().enumerate() {
                 let new_k = if let Some(&width) = allow_map.get(&k) {
@@ -735,18 +828,19 @@ impl Doc {
         }
         let assemblies_end = self.assemblies.len();
 
-        let child_built_args = child_draw.built_args;
+        let child_built_args = child_par.built_args;
         for ((name, env, site, swaps), made) in child_built_args {
             let env: Env = if node_map_opt.is_none() && file_offset == 0 { env } else { env.into_iter().map(|(k, v)| (k, remap_value(v, &map_node, remap_scope))).collect() };
             let site = site.map(|(sc, d)| (remap_scope(sc), d));
             let key = (name.clone(), format!("{env:?}"), site, swaps.clone());
             self.built.insert(key, made.clone());
-            if let Some(draw) = &mut self.drawing {
-                draw.built_args.push(((name, env, site, swaps), made));
+            if let Some(par) = self.par.as_mut().filter(|p| p.track) {
+                par.built_args.push(((name, env, site, swaps), made));
             }
         }
 
-        // 9. Remap `ext` (only `dynamics::gravity`), `asserts`, `rated`, `conditions`, and auxiliary maps.
+        // 9. Remap `ext` (`dynamics::gravity` and `mass::mass` `PublishedMass`), `solves`, `published`,
+        //    `requires`, `claim_declarations`, `asserts`, `rated`, `conditions`, and auxiliary maps.
         let ext_offset = self.ext.len();
         for mut e in child.ext {
             e.scope = remap_scope(e.scope);
@@ -754,8 +848,28 @@ impl Doc {
             e.reads.own_clock = e.reads.own_clock.into_iter().map(&map_node).collect();
             e.reads.worst = e.reads.worst.into_iter().map(&map_node).collect();
             e.reads.forms = e.reads.forms.into_iter().map(|fi| fi + ext_offset).collect();
+            if e.package == "mass"
+                && e.head == "mass"
+                && let Some(pm) = e.downcast::<crate::materials::PublishedMass>()
+            {
+                e.form = Arc::new(pm.remap(&param_map, &map_node));
+            }
             self.ext.push(e);
         }
+        if !child.solves.is_empty() {
+            for mut s in child.solves {
+                s.ext += ext_offset;
+                s.owns = s.owns.into_iter().map(|k| param_map[k]).collect();
+                s.reads = s.reads.into_iter().map(|k| param_map[k]).collect();
+                self.solves.push(s);
+            }
+            *self.follow.borrow_mut() = None;
+        }
+        for (k, what) in child.published {
+            self.published.push((param_map[k], what));
+        }
+        self.requires.extend(child.requires);
+        self.claim_declarations.extend(child.claim_declarations);
         let assert_offset = self.asserts.len();
         for mut a in child.asserts {
             a.scope = remap_scope(a.scope);
@@ -842,20 +956,14 @@ impl Doc {
             self.namespaces.insert(k, (remap_file(fi as u32) as usize, site));
         }
 
-        // 10. Propagate `drawing` flags and register `child`'s root in `self.drawing.imported`
-        //     so duplicate sibling imports alias cleanly without re-evaluating.
-        if let Some(draw) = &mut self.drawing {
-            draw.deferred |= child_draw.deferred;
-            draw.deferred_relate |= child_draw.deferred_relate;
-            draw.deferred_joint_clause |= child_draw.deferred_joint_clause;
-            draw.deferred_mass |= child_draw.deferred_mass;
-            draw.deferred_limits |= child_draw.deferred_limits;
-            draw.relations_asked |= child_draw.relations_asked;
+        // 10. Propagate `par` json reads and `drawing` flags, and register `child`'s root in
+        //     `self.drawing.imported` so duplicate sibling imports alias cleanly in drawing mode.
+        if let Some(par) = self.par.as_mut().filter(|p| p.track) {
             for jr in kept_json_reads {
                 let Some(nf_start) = old_f_to_new.get(jr.files.start).copied().flatten() else { continue };
                 let Some(nf_last) = jr.files.end.checked_sub(1).and_then(|i| old_f_to_new.get(i).copied().flatten()) else { continue };
                 let ns = jr.source.and_then(|si| old_s_to_new.get(si).copied().flatten());
-                draw.json_reads.push(drawing::JsonRead { path: jr.path, canon: jr.canon, files: nf_start..(nf_last + 1), source: ns, member: jr.member });
+                par.json_reads.push(drawing::JsonRead { path: jr.path, canon: jr.canon, files: nf_start..(nf_last + 1), source: ns, member: jr.member });
             }
         }
         // Register root namespace and run `import_sets` + binding/object export (exact `top.rs:87-116`).
@@ -863,30 +971,40 @@ impl Doc {
         for (v, at) in &prep.given {
             self.import_sets(root_file_id, v, at, &prep.raw_path, None)?;
         }
-        // Cache this root file (and its sub-imports) in `self.drawing.imported` so duplicate
-        // sibling imports alias cleanly without re-evaluating (same rules as `drawing.rs:108-149`).
-        let orig_map = self.merge_drawing_imports(&child_draw.imported, &child_draw.original, file_offset, bodies_start, assemblies_start);
-        let content = Doc::content_key(prep.src.as_bytes());
-        let direct_family_read = self.files[root_file_id].member.is_none() && self.files[root_file_id].members_read;
-        let cacheable_reads = !direct_family_read
-            && self.files_read[files_read_start..].iter().all(|(p, h)| {
-                h.is_none()
-                    || p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ink"))
-                    || p.file_name().and_then(|n| n.to_str()) == Some(family::INDEX)
-                    || self.json.contains_key(&canonical(p))
-            });
-        if cacheable_reads && let Some(forms_arc) = self.parsed.get(&content).cloned().or_else(|| crate::load::parsed_cached(content)) {
-            self.record_drawing_import(
-                root_file_id as u32,
-                &forms_arc,
-                &prep.dir,
-                content,
-                bodies_start..bodies_end,
-                assemblies_start..assemblies_end,
-                &child_draw.dependencies,
-                &orig_map,
-                file_offset,
-            );
+        if let Some(child_draw) = child_draw {
+            if let Some(draw) = &mut self.drawing {
+                draw.deferred |= child_draw.deferred;
+                draw.deferred_relate |= child_draw.deferred_relate;
+                draw.deferred_joint_clause |= child_draw.deferred_joint_clause;
+                draw.deferred_mass |= child_draw.deferred_mass;
+                draw.deferred_limits |= child_draw.deferred_limits;
+                draw.relations_asked |= child_draw.relations_asked;
+            }
+            // Cache this root file (and its sub-imports) in `self.drawing.imported` so duplicate
+            // sibling imports alias cleanly without re-evaluating (same rules as `drawing.rs:108-149`).
+            let orig_map = self.merge_drawing_imports(&child_draw.imported, &child_draw.original, file_offset, bodies_start, assemblies_start);
+            let content = Doc::content_key(prep.src.as_bytes());
+            let direct_family_read = self.files[root_file_id].member.is_none() && self.files[root_file_id].members_read;
+            let cacheable_reads = !direct_family_read
+                && self.files_read[files_read_start..].iter().all(|(p, h)| {
+                    h.is_none()
+                        || p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ink"))
+                        || p.file_name().and_then(|n| n.to_str()) == Some(family::INDEX)
+                        || self.json.contains_key(&canonical(p))
+                });
+            if cacheable_reads && let Some(forms_arc) = self.parsed.get(&content).cloned().or_else(|| crate::load::parsed_cached(content)) {
+                self.record_drawing_import(
+                    root_file_id as u32,
+                    &forms_arc,
+                    &prep.dir,
+                    content,
+                    bodies_start..bodies_end,
+                    assemblies_start..assemblies_end,
+                    &child_draw.dependencies,
+                    &orig_map,
+                    file_offset,
+                );
+            }
         }
         self.import_names(root_file_id, Some(&prep.as_name));
         let _ = form;
@@ -897,16 +1015,18 @@ impl Doc {
     /// `(import "fastener.ink")`) inside a parallel import worker. Evaluates the pure library
     /// once per load via `ParCache` and splices it into `self` with zero graph node remapping.
     pub(super) fn try_splice_lib_template(&mut self, path: &Path, canon: &Path, dir: &Path, ns: Option<&str>, line: u32) -> Option<usize> {
-        if self.import_depth == 0 || self.scope.file != 1 || self.files.len() != 2 {
+        if self.import_depth == 0 || self.scope.file != 1 || self.files.len() != 2 || self.par.as_ref().is_some_and(|p| p.preadopted) {
             return None;
         }
-        let cache = self.drawing.as_ref()?.par_cache.clone()?;
+        let cache = self.par.as_ref()?.cache.clone()?;
+        let is_drawing = self.drawing.is_some();
         let was_std = self.std_imported;
-        let std_defs = if was_std { std_def_count(self.registry) } else { 0 };
+        let std_defs = if was_std { std_def_count(self.registry, is_drawing) } else { 0 };
         if !self.params.is_empty()
             || !self.bodies.is_empty()
             || !self.assemblies.is_empty()
             || !self.asserts.is_empty()
+            || !self.requires.is_empty()
             || !self.ext.is_empty()
             || !self.checks.is_empty()
             || !self.magnitudes.is_empty()
@@ -925,9 +1045,9 @@ impl Doc {
         {
             return None;
         }
-        let key: LibKey = (canon.to_path_buf(), path.to_path_buf(), dir.to_path_buf(), was_std, self.registry as *const Registry as usize);
+        let key: LibKey = (canon.to_path_buf(), path.to_path_buf(), dir.to_path_buf(), was_std, is_drawing, self.registry as *const Registry as usize);
         let tmpl: Arc<LibTemplate> = {
-            let mut guard = cache.libs.lock().unwrap();
+            let mut guard = cache.libs.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(&key) {
                 Some(LibSlot::Ready(Some(t))) => Arc::clone(t),
                 Some(LibSlot::Ready(None)) | Some(LibSlot::Building) => return None,
@@ -937,9 +1057,9 @@ impl Doc {
                     let registry = self.registry;
                     let given_dirs = self.given_import_dirs().to_vec();
                     let polygons = self.source.as_ref().map(|o| o.polygons.clone()).unwrap_or_default();
-                    let built = build_lib_template(registry, path, dir, was_std, &given_dirs, &polygons);
+                    let built = build_lib_template(registry, path, dir, was_std, is_drawing, &given_dirs, &polygons);
                     let ret = built.clone();
-                    cache.libs.lock().unwrap().insert(key, LibSlot::Ready(built));
+                    cache.libs.lock().unwrap_or_else(|e| e.into_inner()).insert(key, LibSlot::Ready(built));
                     ret?
                 }
             }
@@ -965,6 +1085,13 @@ impl Doc {
 
         // Adopt template graph directly (zero node remapping; pure libraries have ~270 nodes).
         self.g = tmpl.g.clone();
+        self.xyz_read.clear();
+        self.route_tapes.clear();
+        self.route_fps.1.clear();
+        self.lowered.clear();
+        self.placed_fields.clear();
+        self.shape_of.clear();
+        self.params_of.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         if tmpl.std_imported {
             self.std_imported = true;
             self.files[0] = Arc::clone(&tmpl.files[0]);
@@ -1071,6 +1198,14 @@ impl Doc {
         }
         self.namespaces.insert((canon.to_path_buf(), ns.map(str::to_owned)), (2, format!("{}:{}", self.file, line)));
 
+        if let Some(par) = self.par.as_mut().filter(|p| p.track) {
+            for jr in &tmpl.json_reads {
+                let Some(nf_start) = old_f_to_new.get(jr.files.start).copied().flatten() else { continue };
+                let Some(nf_last) = jr.files.end.checked_sub(1).and_then(|i| old_f_to_new.get(i).copied().flatten()) else { continue };
+                let ns_idx = jr.source.and_then(|si| old_s_to_new.get(si).copied().flatten());
+                par.json_reads.push(drawing::JsonRead { path: jr.path.clone(), canon: jr.canon.clone(), files: nf_start..(nf_last + 1), source: ns_idx, member: jr.member });
+            }
+        }
         if let Some(dst_draw) = &mut self.drawing {
             dst_draw.deferred |= tmpl.deferred;
             dst_draw.deferred_relate |= tmpl.deferred_relate;
@@ -1078,45 +1213,49 @@ impl Doc {
             dst_draw.deferred_mass |= tmpl.deferred_mass;
             dst_draw.deferred_limits |= tmpl.deferred_limits;
             dst_draw.relations_asked |= tmpl.relations_asked;
-            for jr in &tmpl.json_reads {
-                let Some(nf_start) = old_f_to_new.get(jr.files.start).copied().flatten() else { continue };
-                let Some(nf_last) = jr.files.end.checked_sub(1).and_then(|i| old_f_to_new.get(i).copied().flatten()) else { continue };
-                let ns_idx = jr.source.and_then(|si| old_s_to_new.get(si).copied().flatten());
-                dst_draw.json_reads.push(drawing::JsonRead { path: jr.path.clone(), canon: jr.canon.clone(), files: nf_start..(nf_last + 1), source: ns_idx, member: jr.member });
-            }
         }
-        let orig_map = self.merge_drawing_imports(&tmpl.imported, &tmpl.original, 1, 0, 0);
-        if let Some(forms_arc) = self.parsed.get(&tmpl.root_content).cloned().or_else(|| crate::load::parsed_cached(tmpl.root_content)) {
-            let direct_family_read = self.files[2].member.is_none() && self.files[2].members_read;
-            let cacheable_reads = !direct_family_read
-                && tmpl.files_read.iter().all(|(p, h)| {
-                    h.is_none()
-                        || p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ink"))
-                        || p.file_name().and_then(|n| n.to_str()) == Some(family::INDEX)
-                        || self.json.contains_key(&canonical(p))
-                });
-            if cacheable_reads {
-                self.record_drawing_import(2, &forms_arc, dir, tmpl.root_content, 0..0, 0..0, &tmpl.dependencies, &orig_map, 1);
+        if self.drawing.is_some() {
+            let orig_map = self.merge_drawing_imports(&tmpl.imported, &tmpl.original, 1, 0, 0);
+            if let Some(forms_arc) = self.parsed.get(&tmpl.root_content).cloned().or_else(|| crate::load::parsed_cached(tmpl.root_content)) {
+                let direct_family_read = self.files[2].member.is_none() && self.files[2].members_read;
+                let cacheable_reads = !direct_family_read
+                    && tmpl.files_read.iter().all(|(p, h)| {
+                        h.is_none()
+                            || p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ink"))
+                            || p.file_name().and_then(|n| n.to_str()) == Some(family::INDEX)
+                            || self.json.contains_key(&canonical(p))
+                    });
+                if cacheable_reads {
+                    self.record_drawing_import(2, &forms_arc, dir, tmpl.root_content, 0..0, 0..0, &tmpl.dependencies, &orig_map, 1);
+                }
             }
         }
         Some(2)
     }
 }
 
-fn build_lib_template(registry: &'static Registry, path: &Path, dir: &Path, was_std: bool, given_dirs: &[PathBuf], polygons: &Arc<profile::Solved>) -> Option<Arc<LibTemplate>> {
+fn build_lib_template(
+    registry: &'static Registry,
+    path: &Path,
+    dir: &Path,
+    was_std: bool,
+    is_drawing: bool,
+    given_dirs: &[PathBuf],
+    polygons: &Arc<profile::Solved>,
+) -> Option<Arc<LibTemplate>> {
     let src = std::fs::read_to_string(path).ok()?;
     let root_content = Doc::content_key(src.as_bytes());
     let _dirs = crate::load::ImportDirs::set(given_dirs);
     let mut doc = if was_std {
-        std_template(registry)
+        std_template(registry, is_drawing)
     } else {
         let mut d = Doc::empty(registry);
-        d.drawing = Some(Default::default());
+        if is_drawing {
+            d.drawing = Some(Default::default());
+        }
         d
     };
-    if let Some(draw) = &mut doc.drawing {
-        draw.no_par_import = true;
-    }
+    doc.par = Some(ParState { cache: None, no_par_import: true, track: true, ..Default::default() });
     doc.source = Some(Origin {
         src: String::new(),
         name: shown(path),
@@ -1126,16 +1265,19 @@ fn build_lib_template(registry: &'static Registry, path: &Path, dir: &Path, was_
         import_dirs: given_dirs.to_vec(),
         polygons: Arc::clone(polygons),
         from_file: false,
-        drawing: true,
+        drawing: is_drawing,
     });
+    let base_tags = doc.g.tag_names.len();
     doc.run_source_as(&src, &shown(path), Some(path), dir, None, Vec::new()).ok()?;
     if !doc.refused.is_empty()
         || can_merge_reason(&doc).is_some()
+        || doc.g.tag_names.len() > base_tags
         || !doc.bodies.is_empty()
         || !doc.assemblies.is_empty()
         || !doc.params.is_empty()
         || !doc.texts.is_empty()
         || !doc.asserts.is_empty()
+        || !doc.requires.is_empty()
         || !doc.ext.is_empty()
         || !doc.checks.is_empty()
         || !doc.magnitudes.is_empty()
@@ -1150,6 +1292,7 @@ fn build_lib_template(registry: &'static Registry, path: &Path, dir: &Path, was_
         return None;
     }
     let draw = doc.drawing.take().unwrap_or_default();
+    let par = doc.par.take().unwrap_or_default();
     Some(Arc::new(LibTemplate {
         g: doc.g,
         std_imported: doc.std_imported,
@@ -1173,7 +1316,7 @@ fn build_lib_template(registry: &'static Registry, path: &Path, dir: &Path, was_
         deferred_mass: draw.deferred_mass,
         deferred_limits: draw.deferred_limits,
         relations_asked: draw.relations_asked,
-        json_reads: draw.json_reads,
+        json_reads: par.json_reads,
         imported: draw.imported,
         original: draw.original,
         dependencies: draw.dependencies,
@@ -1206,9 +1349,6 @@ fn can_merge_reason(child: &Doc) -> Option<&'static str> {
     if !child.unsolved_t.is_empty() {
         return Some("unsolved_t");
     }
-    if !child.solves.is_empty() {
-        return Some("solves");
-    }
     if !child.ranged.is_empty() {
         return Some("ranged");
     }
@@ -1221,17 +1361,11 @@ fn can_merge_reason(child: &Doc) -> Option<&'static str> {
     if !child.wanted.is_empty() {
         return Some("wanted");
     }
-    if !child.published.is_empty() {
-        return Some("published");
-    }
     if !child.solved_params.is_empty() {
         return Some("solved_params");
     }
     if !child.held.is_empty() {
         return Some("held");
-    }
-    if !child.requires.is_empty() {
-        return Some("requires");
     }
     if !child.dropped_limits.is_empty() {
         return Some("dropped_limits");
@@ -1245,8 +1379,18 @@ fn can_merge_reason(child: &Doc) -> Option<&'static str> {
     if !child.fonts.files.is_empty() {
         return Some("fonts");
     }
-    if !child.ext.iter().all(|e| e.package == "dynamics" && e.head == "gravity") {
-        return Some("ext");
+    for e in &child.ext {
+        let ok = (e.package == "dynamics" && e.head == "gravity")
+            || (e.package == "mass" && e.head == "mass" && e.downcast::<crate::materials::PublishedMass>().is_some_and(crate::materials::PublishedMass::can_remap));
+        if !ok {
+            return Some("ext");
+        }
+    }
+    for s in &child.solves {
+        let e = &child.ext[s.ext];
+        if !(s.on_demand && s.reads.is_empty() && e.package == "mass" && e.head == "mass") {
+            return Some("solves");
+        }
     }
     if child.assemblies.iter().any(|a| {
         !a.clauses.is_empty()
@@ -1334,7 +1478,7 @@ fn push_claim(roots: &mut Vec<NodeId>, c: &Claim) {
     }
 }
 
-fn collect_child_roots(child: &Doc, child_draw: &drawing::Drawing) -> Vec<NodeId> {
+fn collect_child_roots(child: &Doc, child_par: &ParState) -> Vec<NodeId> {
     let mut roots = Vec::new();
     for (_, v) in &child.defs {
         push_value(&mut roots, v);
@@ -1409,7 +1553,7 @@ fn collect_child_roots(child: &Doc, child_draw: &drawing::Drawing) -> Vec<NodeId
             }
         }
     }
-    for ((_, env, _, _), _) in &child_draw.built_args {
+    for ((_, env, _, _), _) in &child_par.built_args {
         for (_, v) in env {
             push_value(&mut roots, v);
         }
@@ -1477,7 +1621,7 @@ fn copy_reachable_graph(
     }
     let mut stack: Vec<NodeId> = roots.to_vec();
     // Follow auxiliary maps lazily whenever a mapped key becomes reachable.
-    let mut vb_by_node: FastMap<NodeId, Vec<NodeId>> = FastMap::default();
+    let mut vb_by_node: FxMap<NodeId, Vec<NodeId>> = FxMap::default();
     if !value_bounds.is_empty() {
         for (&(k, _), &v) in value_bounds {
             vb_by_node.entry(k).or_default().push(v);
@@ -1994,6 +2138,109 @@ mod tests {
 
         assert_eq!(par.files_read(), seq.files_read(), "files_read mismatch");
         assert_eq!(par.sources(), seq.sources(), "sources fingerprint mismatch ({:032x} vs {:032x})", par.sources(), seq.sources());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequential_fallback_with_nested_parallel_imports_preserves_preadopted_graph() {
+        static REG: Registry = Registry::new(&[]);
+        let dir = std::env::temp_dir().join(format!("ink-par-import-nested-preadopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `inner_a` contains a spatially varying Lipschitz bound so `outer` falls back to
+        // sequential evaluation in the outer `par_import_run`.
+        std::fs::write(
+            dir.join("inner_a.ink"),
+            "(import \"std\")\n\
+             (body part (shape (lipschitz (+ 1 (* 0.01 (abs x))) (sphere 4))))\n\
+             (assembly root (instance part part))\n",
+        )
+        .unwrap();
+        // `inner_b` is parallel-mergeable with zero params so a nested `par_import_run` without
+        // the `preadopted` guard would preadopt its graph (overwriting the outer preadopted `nut`
+        // graph) with nodes containing large geometric constants like `5.446249060851386`.
+        std::fs::write(
+            dir.join("inner_b.ink"),
+            "(import \"std\")\n\
+             (body part (shape (min \
+               (move (box 5.446249060851386 6.1 7.2) 1.1 2.2 3.3) \
+               (move (cylinder-z 5.446249060851386 8.4) 4.4 5.5 6.6) \
+               (move (sphere 5.446249060851386) 7.7 8.8 9.9))))\n\
+             (assembly root (instance part part))\n",
+        )
+        .unwrap();
+        // `outer` runs its own contiguous parallel import batch when re-evaluated sequentially.
+        std::fs::write(
+            dir.join("outer.ink"),
+            "(import \"std\")\n\
+             (import \"inner_a.ink\" as ia)\n\
+             (import \"inner_b.ink\" as ib)\n\
+             (assembly root\n\
+               (instance a ia.root (at (move 0 0 0)))\n\
+               (instance b ib.root (at (move 20 0 0))))\n",
+        )
+        .unwrap();
+        // `nut` has no numeric params (only a text param, like B18.16.6-NLN-1_4.ink), so it is
+        // eligible for preadoption at slot 1 even when slot 0 falls back to sequential.
+        std::fs::write(
+            dir.join("nut.ink"),
+            "(import \"std\")\n\
+             (param finish \"\")\n\
+             (def metal (extrude-z (circle-2d 5) 0 4))\n\
+             (def nylon (extrude-z (circle-2d 4) 4 7))\n\
+             (body part\n\
+               (shape (min metal nylon))\n\
+               (attr density (select (- nylon metal) 1.14g/cm3 7.85g/cm3)))\n\
+             (assembly root (instance part part))\n",
+        )
+        .unwrap();
+        // `weighted` exercises a sibling with a `PublishedMass` alongside the preadopted child.
+        std::fs::write(
+            dir.join("weighted.ink"),
+            "(import \"std\")\n\
+             (body block\n\
+               (shape (box 10 10 10))\n\
+               (attr mass 7.85g))\n\
+             (assembly root (instance block block))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.ink"),
+            "(import \"std\")\n\
+             (import \"outer.ink\" as outer)\n\
+             (import \"nut.ink\" as nut)\n\
+             (import \"weighted.ink\" as weighted)\n\
+             (assembly root\n\
+               (instance o outer.root (at (move 0 0 0)))\n\
+               (instance n nut.root (at (move 40 0 0)))\n\
+               (instance w weighted.root (at (move 70 0 0))))\n",
+        )
+        .unwrap();
+
+        let main_path = dir.join("main.ink");
+        let mut doc = Doc::load_file_in(&REG, &main_path, &[]).expect("nested sequential fallback must not clobber preadopted graph");
+        let mut draw = Doc::load_drawing(&REG, &main_path, &[]).expect("drawing load must also succeed");
+        assert_eq!(doc.files_read(), draw.files_read());
+        assert_eq!(doc.sources(), draw.sources());
+
+        // Verify `nut.part`'s spatial density and `weighted.block`'s published mass survived intact.
+        let nut_part = doc.body("nut.part").expect("nut.part body");
+        let density_node = match nut_part.attrs.iter().find(|(k, _)| k == "density").map(|(_, v)| v) {
+            Some(Value::Field(id, _)) => *id,
+            other => panic!("expected Field density, got {other:?}"),
+        };
+        let tape = ink_core::tape::Tape::new(&doc.g, density_node);
+        let ctx = doc.load_ctx();
+        let rho_metal = ink_core::eval::eval_point(&tape, &ctx, [0.0, 0.0, 2.0]);
+        let rho_nylon = ink_core::eval::eval_point(&tape, &ctx, [0.0, 0.0, 5.5]);
+        assert!((rho_metal - 0.00785).abs() < 1e-12, "metal density corrupted: {rho_metal}");
+        assert!((rho_nylon - 0.00114).abs() < 1e-12, "nylon density corrupted: {rho_nylon}");
+
+        let items = doc.items("root").unwrap();
+        let draw_items = draw.items("root").unwrap();
+        assert_eq!(items.len(), draw_items.len());
+        assert_eq!(items.len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

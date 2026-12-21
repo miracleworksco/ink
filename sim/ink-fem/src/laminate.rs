@@ -388,7 +388,7 @@ pub fn measure(key: &dyn Fn(&[V3]) -> Vec<Option<(f64, f64)>>, same: &dyn Fn(f64
                     atb[p] += r[p] * t;
                 }
             }
-            let det = crate::element::m3_det(&[[ata[0], ata[1], ata[2]], [ata[3], ata[4], ata[5]], [ata[6], ata[7], ata[8]]]);
+            let det = ink_core::v3::det3(&[[ata[0], ata[1], ata[2]], [ata[3], ata[4], ata[5]], [ata[6], ata[7], ata[8]]]);
             if det.abs() > 1e-9 {
                 let c = solve(&ata, &atb, 3, 1);
                 let mut m = [0.0; 3];

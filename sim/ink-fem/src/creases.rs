@@ -68,12 +68,12 @@ fn shared_surface(key: SurfaceKey, build: impl FnOnce() -> Arc<Surface>) -> Arc<
 
 pub(crate) struct Blocks {
     size: f64,
-    map: HashMap<[i64; 3], Vec<u32>>,
+    map: ink_core::hash::FxMap<[i64; 3], Vec<u32>>,
 }
 
 impl Blocks {
     fn new(size: f64, pts: impl Iterator<Item = V3>) -> Blocks {
-        let mut map: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        let mut map: ink_core::hash::FxMap<[i64; 3], Vec<u32>> = ink_core::hash::FxMap::default();
         for (i, p) in pts.enumerate() {
             map.entry(Self::key(size, p)).or_default().push(i as u32);
         }
@@ -87,6 +87,13 @@ impl Blocks {
     pub(crate) fn near(&self, p: V3) -> impl Iterator<Item = usize> + '_ {
         let k = Self::key(self.size, p);
         (0..27).flat_map(move |o| self.map.get(&[k[0] + o % 3 - 1, k[1] + o / 3 % 3 - 1, k[2] + o / 9 - 1]).into_iter().flatten().map(|&i| i as usize))
+    }
+
+    pub(crate) fn near_box(&self, lo: V3, hi: V3) -> impl Iterator<Item = usize> + '_ {
+        let klo = Self::key(self.size, lo);
+        let khi = Self::key(self.size, hi);
+        (klo[2]..=khi[2])
+            .flat_map(move |z| (klo[1]..=khi[1]).flat_map(move |y| (klo[0]..=khi[0]).flat_map(move |x| self.map.get(&[x, y, z]).into_iter().flatten().map(|&i| i as usize))))
     }
 }
 
@@ -303,12 +310,26 @@ impl Corners {
             cache::computed();
         }
         let mut found = geo.found.lock().expect("corners");
+        let mut corners = geo.found_corners.lock().expect("found corners");
         for c in back {
-            found[c].get_or_insert_with(|| geo.read_back[c].clone().expect("read back"));
+            if found[c].is_none() {
+                let f = geo.read_back[c].clone().expect("read back");
+                if f.is_some() {
+                    corners.push(c as u32);
+                }
+                found[c] = Some(f);
+            }
         }
         for (c, f) in out {
-            found[c].get_or_insert(f);
+            if found[c].is_none() {
+                if f.is_some() {
+                    corners.push(c as u32);
+                }
+                found[c] = Some(f);
+            }
         }
+        drop(corners);
+        drop(found);
         if new > 0 {
             geo.surveyed.fetch_add(new, Ordering::SeqCst);
         }
@@ -345,6 +366,9 @@ fn cell_chunks(n: usize) -> impl IndexedParallelIterator<Item = std::ops::Range<
 
 impl Loads {
     pub(crate) fn new(sol: &Solution, corners: &Corners, geo: &Geometry) -> Loads {
+        // Initialize reads (and SPR adjacency) once before parallel chunks so worker threads
+        // don't race through `OnceLock` and recompute all surface stress reads N times.
+        let _ = sol.reads();
         // Each read over its own material's stiffness and strength: a laminate's stiff layer
         // over its soft one's stiffness hid every steel corner beside it.
         let reads: Vec<[f64; 2]> = cell_chunks(sol.cells.len())
@@ -429,6 +453,10 @@ impl Loads {
             })
         {
             return None;
+        }
+        let _ = sol.spr_adj();
+        for &(_, r) in &active {
+            let _ = r.spr_adj();
         }
         let bounds: Option<Vec<[f64; 4]>> = cell_chunks(sol.cells.len())
             .map(|chunk| {
@@ -625,7 +653,7 @@ fn load_share(strain: f64, most: f64) -> f64 {
 #[derive(Clone, Default)]
 pub(crate) struct Mask {
     margin: f64,
-    near: HashMap<u32, Vec<Crease>>,
+    near: ink_core::hash::FxMap<u32, Vec<Crease>>,
 }
 
 impl Mask {
@@ -644,7 +672,7 @@ impl Mask {
 
 #[derive(Clone, Default)]
 pub(crate) struct LeftOut {
-    seen: Vec<bool>,
+    taken: usize,
     generation: usize,
     pub(crate) mask: Arc<Mask>,
 }
@@ -661,18 +689,16 @@ impl Clone for Left {
 impl LeftOut {
     pub(crate) fn take_in(&mut self, geo: &Geometry, loads: &Loads, margin: f64) -> bool {
         let generation = geo.generation.load(Ordering::SeqCst);
-        if generation == self.generation && self.seen.len() == geo.surface.cands.len() {
+        if generation == self.generation {
             return false;
         }
-        self.seen.resize(geo.surface.cands.len(), false);
         let found = geo.found.lock().expect("corners");
+        let corners = geo.found_corners.lock().expect("found corners");
         let mut grew = false;
-        for (c, f) in found.iter().enumerate() {
-            let Some(f) = f else { continue };
-            if std::mem::replace(&mut self.seen[c], true) {
-                continue;
-            }
-            if let Some(corner) = f
+        while self.taken < corners.len() {
+            let c = corners[self.taken] as usize;
+            self.taken += 1;
+            if let Some(Some(corner)) = &found[c]
                 && corner.loaded(loads)
             {
                 let mask = Arc::make_mut(&mut self.mask);

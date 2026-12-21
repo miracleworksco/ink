@@ -49,12 +49,20 @@ const SPREAD: u32 = 5;
 /// where any box is left at the floor); where one would, the search goes on in order, and finds
 /// the point it always did.
 pub(crate) fn material_found(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usize) -> Found {
-    search(tape, ctx, b, floor, below, most, true).0
+    search(tape, ctx, b, floor, below, most, true, true).0
+}
+
+/// Like `material_found(...).at()`, but treats `Found::Empty` and `Found::Undecided` identically
+/// as `None`, allowing any box whose interior midpoints are provably clear of material to prune
+/// immediately without needing to distinguish empty boxes from thin face films.
+pub(crate) fn material_at(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool) -> Option<V3> {
+    search(tape, ctx, b, floor, below, usize::MAX, true, false).0.at()
 }
 
 /// `material_found`, asking past `IN_ORDER` boxes or not, and how many boxes it made (plus any
-/// speculative boxes walked when asking).
-fn search(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usize, ask: bool) -> (Found, usize) {
+/// speculative boxes walked when asking). When `need_empty` is false, `Empty` and `Undecided`
+/// need not be distinguished, so boxes with `no_midpoint_in` prune immediately.
+fn search(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usize, ask: bool, need_empty: bool) -> (Found, usize) {
     // f64 bits mapped to a u64 that orders as the values do.
     let order = |v: f64| {
         let b = v.to_bits();
@@ -73,7 +81,7 @@ fn search(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usiz
             let mut pending = Vec::with_capacity(queue.len() + 1);
             pending.push((p, i));
             pending.extend(queue.drain());
-            let (outcomes, found, used) = ends_without_point(tape, ctx, &boxes, &pending, floor, below, next_ask);
+            let (outcomes, found, used) = ends_without_point(tape, ctx, &boxes, &pending, floor, below, next_ask, need_empty);
             spec_work = spec_work.saturating_add(used);
             for (entry, outcome) in pending.into_iter().zip(outcomes) {
                 match outcome {
@@ -88,7 +96,7 @@ fn search(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usiz
             next_ask = if found { usize::MAX } else { boxes.len().saturating_mul(2) };
             continue;
         }
-        match step(tape, ctx, &boxes[i], floor, below) {
+        match step(tape, ctx, &boxes[i], floor, below, !need_empty) {
             Step::At(c) => return (Found::At(c), boxes.len().saturating_add(spec_work)),
             Step::Cleared => {}
             Step::Floor => undecided = true,
@@ -116,7 +124,54 @@ enum Step {
     Halved([[I; 3]; 8], usize),
 }
 
-fn step(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool) -> Step {
+/// Rigorously checks if every point in `sub` (contained in `b` where `g = eval_interval_grad(b)`)
+/// is provably clear of material (`f > 0`, or `f >= 0` when `below`), using monotonicity on any
+/// axis where `g.d[a]` does not straddle zero plus component-wise / L2 Lipschitz bounds on the rest.
+fn clear_with_grad(tape: &Tape, ctx: &Ctx, sub: &[I; 3], g: &interval::G, below: bool) -> bool {
+    let clear = |lo: f64, past: f64| if below { lo >= past } else { lo > past };
+    if clear(eval_interval(tape, ctx, *sub, None).lo, 0.0) {
+        return true;
+    }
+    let lip = interval::lipschitz(g);
+    let d_finite = g.d.iter().all(|d| d.lo.is_finite() && d.hi.is_finite() && d.lo <= d.hi);
+    if !lip.is_finite() && !d_finite {
+        return false;
+    }
+    let mut reduced = *sub;
+    let mut mono = [false; 3];
+    if d_finite && lip.is_finite() {
+        for a in 0..3 {
+            if g.d[a].lo >= 0.0 {
+                reduced[a] = I::point(sub[a].lo);
+                mono[a] = true;
+            } else if g.d[a].hi <= 0.0 {
+                reduced[a] = I::point(sub[a].hi);
+                mono[a] = true;
+            }
+        }
+    }
+    let c = mid(&reduced);
+    let at_iv = eval_interval(tape, ctx, c.map(I::point), None);
+    if mono == [true; 3] {
+        return clear(at_iv.lo, 0.0);
+    }
+    let reach: V3 = std::array::from_fn(|a| if mono[a] { 0.0 } else { (c[a] - reduced[a].lo).max(reduced[a].hi - c[a]).next_up() });
+    let fall_l2 = mul_up(lip, interval::norm(reach));
+    let fall = if d_finite {
+        let mut s = 0.0;
+        for a in 0..3 {
+            if !mono[a] {
+                s = add_up(s, mul_up(interval::mag(g.d[a]), reach[a]));
+            }
+        }
+        fall_l2.min(s)
+    } else {
+        fall_l2
+    };
+    clear(at_iv.lo, fall)
+}
+
+fn step(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool, prune_no_mid: bool) -> Step {
     // Bounds at or past this show no material: a face of it, where the field is zero, is no piece
     // strictly below zero.
     let clear = |lo: f64, past: f64| if below { lo >= past } else { lo > past };
@@ -129,14 +184,23 @@ fn step(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool) -> Step {
         return Step::Cleared;
     }
     // The farthest a corner lies from the middle, on each axis, rounded up.
+    let g = eval::eval_interval_grad(tape, ctx, *b);
+    let lip = interval::lipschitz(&g);
     let reach: V3 = std::array::from_fn(|a| (c[a] - b[a].lo).max(b[a].hi - c[a]).next_up());
-    let fall = mul_up(interval::lipschitz(&eval::eval_interval_grad(tape, ctx, *b)), interval::norm(reach));
+    let fall = mul_up(lip, interval::norm(reach));
     if clear(at_iv.lo, fall) {
+        return Step::Cleared;
+    }
+    // Tighter monotone-corner + component-wise gradient bound over `b` (exact Clarke subdifferential).
+    if g.d.iter().any(|d| d.lo >= 0.0 || d.hi <= 0.0) && clear_with_grad(tape, ctx, b, &g, below) {
         return Step::Cleared;
     }
     let w: V3 = std::array::from_fn(|a| b[a].hi - b[a].lo);
     let can_split: [bool; 3] = std::array::from_fn(|a| b[a].lo < c[a] && c[a] < b[a].hi);
     if w.iter().all(|&w| w <= floor) || !can_split.iter().any(|&s| s) {
+        return Step::Floor;
+    }
+    if prune_no_mid && no_midpoint_in_with_grad(tape, ctx, b, floor, below, Some(&g)) {
         return Step::Floor;
     }
     let mut halves = [*b; 8];
@@ -200,6 +264,7 @@ fn ends_without_point(
     floor: f64,
     below: bool,
     ordered_scale: usize,
+    need_empty: bool,
 ) -> (Vec<Option<bool>>, bool, usize) {
     let target = std::env::var("RAYON_NUM_THREADS")
         .ok()
@@ -209,7 +274,7 @@ fn ends_without_point(
     let run = |workers: usize| {
         let budget = ordered_scale.saturating_mul(16).saturating_mul(workers.max(1));
         let state = ProbeState::new(budget);
-        let outcomes: Vec<Option<bool>> = pending.par_iter().map(|&(_, idx)| below_box(tape, ctx, &boxes[idx], floor, below, &state, 0)).collect();
+        let outcomes: Vec<Option<bool>> = pending.par_iter().map(|&(_, idx)| below_box(tape, ctx, &boxes[idx], floor, below, need_empty, &state, 0)).collect();
         let used = budget.saturating_sub(state.remaining.load(Relaxed));
         (outcomes, state.found.load(Relaxed), used)
     };
@@ -225,27 +290,27 @@ fn ends_without_point(
     }
 }
 
-fn below_box(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool, state: &ProbeState, level: u32) -> Option<bool> {
+fn below_box(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool, need_empty: bool, state: &ProbeState, level: u32) -> Option<bool> {
     if level >= SPREAD {
-        return walked(tape, ctx, *b, floor, below, state);
+        return walked(tape, ctx, *b, floor, below, need_empty, state);
     }
     if state.stopped() || state.take(1) == 0 {
         return None;
     }
-    match step(tape, ctx, b, floor, below) {
+    match step(tape, ctx, b, floor, below, !need_empty) {
         Step::At(_) => {
             state.found.store(true, Relaxed);
             None
         }
         Step::Cleared => Some(false),
         Step::Floor => Some(true),
-        Step::Halved(..) if settled(tape, ctx, b, floor, below) => Some(true),
-        Step::Halved(halves, n) => halves[..n].par_iter().map(|h| below_box(tape, ctx, h, floor, below, state, level + 1)).try_reduce(|| false, |a, b| Some(a || b)),
+        Step::Halved(..) if need_empty && settled(tape, ctx, b, floor, below) => Some(true),
+        Step::Halved(halves, n) => halves[..n].par_iter().map(|h| below_box(tape, ctx, h, floor, below, need_empty, state, level + 1)).try_reduce(|| false, |a, b| Some(a || b)),
     }
 }
 
 /// `below_box` on one thread, its boxes on a stack: a floor of zero halves as deep as the floats do.
-fn walked(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, state: &ProbeState) -> Option<bool> {
+fn walked(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, need_empty: bool, state: &ProbeState) -> Option<bool> {
     const CHUNK: usize = 256;
     let (mut stack, mut floored, mut quota) = (vec![b], false, 0usize);
     while let Some(b) = stack.pop() {
@@ -259,25 +324,22 @@ fn walked(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, state: &Pr
             }
         }
         quota -= 1;
-        match step(tape, ctx, &b, floor, below) {
+        match step(tape, ctx, &b, floor, below, !need_empty) {
             Step::At(_) => {
                 state.found.store(true, Relaxed);
                 return None;
             }
             Step::Cleared => {}
             Step::Floor => floored = true,
-            Step::Halved(..) if settled(tape, ctx, &b, floor, below) => floored = true,
+            Step::Halved(..) if need_empty && settled(tape, ctx, &b, floor, below) => floored = true,
             Step::Halved(halves, n) => stack.extend_from_slice(&halves[..n]),
         }
     }
     Some(floored)
 }
 
-/// Whether the search below `b` (halved, not ended at its middle) ends, provably, with no point
-/// and a box at the floor, without halving it. Every middle below `b` lies in `b` shrunk by half
-/// the narrowest box the halvings reach, where outward-rounded bounds show no material; and a
-/// corner of `b` is material, so no box about it is ever cleared: one is left at the floor.
-fn settled(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool) -> bool {
+/// Whether every midpoint below `b` (down to `floor`) provably lies in a region free of material.
+fn no_midpoint_in_with_grad(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool, grad: Option<&interval::G>) -> bool {
     if !(floor > 0.0 && floor.is_finite() && b.iter().all(|i| i.is_finite() && i.lo <= i.hi)) {
         return false;
     }
@@ -320,8 +382,25 @@ fn settled(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool) -> bool 
         inner[a] = I::new(lo, hi);
     }
     let none = |v: I| if below { v.lo >= 0.0 } else { v.lo > 0.0 };
+    if none(eval_interval(tape, ctx, inner, None)) {
+        return true;
+    }
+    match grad {
+        Some(g) => clear_with_grad(tape, ctx, &inner, g, below),
+        None => {
+            let g = eval::eval_interval_grad(tape, ctx, *b);
+            clear_with_grad(tape, ctx, &inner, &g, below)
+        }
+    }
+}
+
+/// Whether the search below `b` (halved, not ended at its middle) ends, provably, with no point
+/// and a box at the floor, without halving it. Every middle below `b` lies in `b` shrunk by half
+/// the narrowest box the halvings reach, where outward-rounded bounds show no material; and a
+/// corner of `b` is material, so no box about it is ever cleared: one is left at the floor.
+fn settled(tape: &Tape, ctx: &Ctx, b: &[I; 3], floor: f64, below: bool) -> bool {
     let some = |v: I| if below { v.hi < 0.0 } else { v.hi <= 0.0 };
-    none(eval_interval(tape, ctx, inner, None))
+    no_midpoint_in_with_grad(tape, ctx, b, floor, below, None)
         && (0..8).any(|o: usize| some(eval_interval(tape, ctx, std::array::from_fn(|a| I::point(if o >> a & 1 == 1 { b[a].hi } else { b[a].lo })), None)))
 }
 
@@ -396,9 +475,10 @@ mod tests {
         for (of, floor, what) in &cases {
             let tape = blocks(of);
             for below in [true, false] {
-                let (ordered, made) = search(&tape, &ctx, unit, *floor, below, usize::MAX, false);
-                let (fast, _) = search(&tape, &ctx, unit, *floor, below, usize::MAX, true);
+                let (ordered, made) = search(&tape, &ctx, unit, *floor, below, usize::MAX, false, true);
+                let (fast, _) = search(&tape, &ctx, unit, *floor, below, usize::MAX, true, true);
                 assert_eq!(fast, ordered, "{what}, below {below}: the same answer, the same point");
+                assert_eq!(material_at(&tape, &ctx, unit, *floor, below), ordered.at(), "{what}, below {below}: material_at matches");
                 if made > IN_ORDER {
                     *if matches!(ordered, Found::At(_)) { &mut points } else { &mut none } += 1;
                 }
@@ -428,10 +508,10 @@ mod tests {
         let hi = (0..127).fold(lo, |v, _| v.next_up());
         let film = blocks(&[([0.0, 0.0, hi], [2.0, 2.0, 2.0])]);
         let b = [I::new(lo, hi), I::new(lo, hi), I::new(lo, hi)];
-        let (ordered, made) = search(&film, &ctx, b, 0.0, false, usize::MAX, false);
+        let (ordered, made) = search(&film, &ctx, b, 0.0, false, usize::MAX, false, true);
         assert!(made > IN_ORDER, "expected lattice walk past IN_ORDER ({IN_ORDER}), got {made}");
         assert_eq!(ordered, Found::Undecided);
-        assert_eq!(search(&film, &ctx, b, 0.0, false, usize::MAX, true).0, Found::Undecided);
+        assert_eq!(search(&film, &ctx, b, 0.0, false, usize::MAX, true, true).0, Found::Undecided);
     }
 
     #[test]
@@ -449,8 +529,8 @@ mod tests {
         let b = [I::new(d, 502.0 * d); 3];
         let floor = 4.0 * d;
         assert!(!settled(&tape, &ctx, &[I::new(d, 252.0 * d); 3], floor, true));
-        let (ordered, made) = search(&tape, &ctx, b, floor, true, usize::MAX, false);
-        let (fast, _) = search(&tape, &ctx, b, floor, true, usize::MAX, true);
+        let (ordered, made) = search(&tape, &ctx, b, floor, true, usize::MAX, false, true);
+        let (fast, _) = search(&tape, &ctx, b, floor, true, usize::MAX, true, true);
         assert!(made > IN_ORDER, "expected subnormal search past IN_ORDER ({IN_ORDER}), got {made}");
         assert_eq!(fast, ordered);
         let p = ordered.at().expect("subnormal strip holds material");
@@ -494,7 +574,7 @@ mod tests {
         }
         let tape = Tape::new(&g, root);
         let b = [I::new(a, a + 0.5); 3];
-        let (ordered, ordered_work) = search(&tape, &ctx, b, 0.0, false, usize::MAX, false);
+        let (ordered, ordered_work) = search(&tape, &ctx, b, 0.0, false, usize::MAX, false, true);
         assert!(ordered.at().is_some(), "expected interior zero, got {ordered:?}");
         assert!(ordered_work > IN_ORDER, "expected ordered search past IN_ORDER, got {ordered_work}");
 
@@ -502,11 +582,11 @@ mod tests {
         let low_octant = [I::new(a, a + 0.5 / 64.0), I::new(a, a + 0.5), I::new(a, a + 0.5)];
         let budget = 4 * IN_ORDER;
         let state = ProbeState::new(budget);
-        assert_eq!(walked(&tape, &ctx, low_octant, 0.0, false, &state), None);
+        assert_eq!(walked(&tape, &ctx, low_octant, 0.0, false, true, &state), None);
         assert!(state.out_of_budget.load(Relaxed));
         assert!(budget - state.remaining.load(Relaxed) <= budget);
 
-        let (fast, fast_work) = search(&tape, &ctx, b, 0.0, false, usize::MAX, true);
+        let (fast, fast_work) = search(&tape, &ctx, b, 0.0, false, usize::MAX, true, true);
         assert_eq!(fast, ordered);
         let workers = std::env::var("RAYON_NUM_THREADS")
             .ok()

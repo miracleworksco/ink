@@ -63,7 +63,14 @@ impl Doc {
             let mut p = [0.0; 4];
             for (k, v) in c.iter().enumerate() {
                 let Value::Field(f, _) = v else { return Err(self.err_hint(l, "a polygon's point holds numbers", Some(usage.into()))) };
-                p[k] = self.load_number(l, *f)?.ok_or_else(|| self.err_hint(l, "a polygon's points must be known at load time", Some(MOVING.into())))?;
+                let x = self.load_number(l, *f)?.ok_or_else(|| self.err_hint(l, "a polygon's points must be known at load time", Some(MOVING.into())))?;
+                if !x.is_finite() {
+                    return Err(self.err_hint(l, "a polygon needs finite coordinates, bulges and round radii", Some(usage.into())));
+                }
+                p[k] = x;
+            }
+            if c.len() == 4 && p[3] < 0.0 {
+                return Err(self.err_hint(l, format!("a polygon corner's round radius must be nonnegative, got {}", p[3]), Some(usage.into())));
             }
             pts.push(p);
         }
@@ -547,44 +554,39 @@ impl Doc {
                 }
                 let (c, r, n0, n1) = (*c, *r, *n0, *n1);
                 let kr = self.g.constant(r);
-                let Some((b, w, ca, sa, scale)) = round_frame(n0, n1) else {
-                    let mut plane = |n: P| {
-                        let k = usize::from(n[0] == 0.0);
-                        let at = self.g.constant(c[k]);
-                        let f = self.g.sub([x, y][k], at);
-                        if n[k] > 0.0 { f } else { self.g.neg(f) }
-                    };
-                    let (v0, v1) = (plane(n0), plane(n1));
-                    let e = self.g.bin(BinOp::Emax, v0, v1);
+                let mut plane = |n: P| {
+                    if n[0] == 0.0 && n[1].abs() == 1.0 {
+                        let at = self.g.constant(c[1]);
+                        let f = self.g.sub(y, at);
+                        return if n[1] > 0.0 { f } else { self.g.neg(f) };
+                    }
+                    if n[1] == 0.0 && n[0].abs() == 1.0 {
+                        let at = self.g.constant(c[0]);
+                        let f = self.g.sub(x, at);
+                        return if n[0] > 0.0 { f } else { self.g.neg(f) };
+                    }
+                    self.unit_plane([n[0], n[1], 0.0, -(n[0] * c[0] + n[1] * c[1])], [x, y, x])
+                };
+                let (l0, l1) = (plane(n0), plane(n1));
+                let dot01 = dot(n0, n1);
+                if dot01.abs() <= 1e-12 {
+                    let e = self.g.bin(BinOp::Emax, l0, l1);
                     return Ok(self.g.sub(e, kr));
-                };
-                let (cx, cy) = (self.g.constant(c[0]), self.g.constant(c[1]));
-                let (dx, dy) = (self.g.sub(x, cx), self.g.sub(y, cy));
-                let lin = |doc: &mut Doc, u: P| {
-                    let (ux, uy) = (doc.g.constant(u[0]), doc.g.constant(u[1]));
-                    let (px, py) = (doc.g.mul(ux, dx), doc.g.mul(uy, dy));
-                    doc.g.add(px, py)
-                };
-                let bx = lin(self, b);
-                let wy_s = lin(self, w);
-                let neg_wy = self.g.neg(wy_s);
-                let wy = self.g.max(wy_s, neg_wy);
-                let (kca, ksa) = (self.g.constant(ca), self.g.constant(sa));
-                let (cbx, swy) = (self.g.mul(kca, bx), self.g.mul(ksa, wy));
-                let v = self.g.add(cbx, swy);
-                let (sbx, cwy) = (self.g.mul(ksa, bx), self.g.mul(kca, wy));
-                let s = self.g.sub(sbx, cwy);
-                let z = self.g.constant(0.0);
-                let inside = self.g.min(v, z);
-                let e = self.g.bin(BinOp::Emax, v, s);
-                let outside = self.g.max(z, e);
-                let d = self.g.add(inside, outside);
-                let mut f = self.g.sub(d, kr);
-                if scale < 1.0 {
-                    let ks = self.g.constant(scale);
-                    f = self.g.mul(ks, f);
                 }
-                Ok(f)
+                let (t0, t1) = (plane([-n0[1], n0[0]]), plane([n1[1], -n1[0]]));
+                let v = self.g.max(l0, l1);
+                let s = self.g.min(t0, t1);
+                let e = self.g.bin(BinOp::Emax, v, s);
+                // When dot(n0, n1) <= 0 (sweep >= 90 deg), v <= 0 implies s <= v <= 0, so emax(v, s) == v.
+                let d = if dot01 <= 0.0 {
+                    e
+                } else {
+                    let z = self.g.constant(0.0);
+                    let inside = self.g.min(v, z);
+                    let outside = self.g.max(z, e);
+                    self.g.add(inside, outside)
+                };
+                Ok(self.g.sub(d, kr))
             }
             T::Neg(a) => {
                 let a = self.lower_profile(a, sp)?;

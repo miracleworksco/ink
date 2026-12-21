@@ -505,3 +505,33 @@ fn batched_bounds_keep_distinct_inputs_and_match_single_queries() {
         }
     }
 }
+
+#[test]
+fn cable_routing_turns_the_ribbon_to_match_the_second_socket() {
+    let source = r##"(import "std")
+      (def a (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+      (def b (cable-port (vec 50 0 0) (vec -1 0 0) 4 (vec 0 0 1)))
+      (def route (route-path a b (move (box 1 20 20) 25 0 0) 1 .5 5))
+      (def again (route-path a b (move (box 1 20 20) 25 0 0) 1 .5 5))
+      (def flex (ribbon-cable a b inf 8 .4 .5 5 "#DFD6C7"))
+      (def power (wire-bundle a b inf 2.5 .8 .35 8 (vec "#C82D26")))
+      (body lead (shape (cable-shape power)))
+      (body ribbon (shape (cable-shape flex)))"##;
+    let d = Doc::load_str_in(&CORE, source, "test", Path::new("."), &[]).unwrap();
+    let (Some(Value::Vec(route)), Some(Value::Vec(again))) = (d.def("route"), d.def("again")) else { panic!("missing paths") };
+    assert!(Arc::ptr_eq(route, again));
+    // The wire must end at the measured cut planes, even on a one-piece route.
+    let wire = Tape::new(&d.g, d.body("lead").unwrap().shape);
+    for x in [0., 50.] {
+        assert_eq!(eval_point(&wire, &Ctx::new(0., vec![]), [x, 0., 0.]), 0.);
+    }
+    let tape = Tape::new(&d.g, d.body("ribbon").unwrap().shape);
+    let inside = |p| eval_point(&tape, &Ctx::new(0., vec![]), p) < 0.;
+    assert!(inside([0.1, 3., 0.]) && !inside([0.1, 0., 3.]));
+    assert!(inside([25., 2., 2.]) && !inside([25., 2., -2.]));
+    assert!(inside([49.9, 0., 3.]) && !inside([49.9, 3., 0.]));
+    assert!(!inside([50.01, 0., 0.]));
+    for bad in [source.replace("inf", "(sphere 5)"), source.replace("8 .4", "12 .4"), source.replace("(vec 0 1 0)", "(vec 1 0 0)")] {
+        assert!(Doc::load_str_in(&CORE, &bad, "test", Path::new("."), &[]).is_err());
+    }
+}

@@ -41,7 +41,7 @@ fn fit_version_pins_its_output() {
     }
     let got: String = h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(opened.fit.bodies, 4);
-    assert_eq!(got, "9703d91646caa161", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
+    assert_eq!(got, "c14dca9039f60b39", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn preview_open_uses_box_proxies_without_poisoning_cache() {
 
     // Phase 1: 0s preview budget emits lightweight 1-box AABB proxies for pending bodies
     // with zero unfitted formula bloat and never inserts proxies into BodyCache.
-    let prev = open_preview_cached(&file, &o, Some(&cache), 0.0, None).unwrap();
+    let prev = open_unless(&file, &o, Some(&cache), FitNow::PreviewFor(0.0), None).unwrap();
     assert_eq!(prev.fit.bodies, 0, "0s budget fits nothing: {:?}", prev.fit);
     assert_eq!(prev.fit.pending, 2, "both still bodies pending: {:?}", prev.fit);
     assert_eq!(cache.len(), (0, 0), "proxies must never be saved to BodyCache");
@@ -260,7 +260,7 @@ fn preview_open_uses_box_proxies_without_poisoning_cache() {
     assert_eq!(&bundle[0..4], b"INKB");
 
     // Phase 2: exact open fits both bodies cleanly into cache.
-    let exact = open_cached_unless(&file, &o, Some(&cache), None).unwrap();
+    let exact = open_unless(&file, &o, Some(&cache), FitNow::All, None).unwrap();
     assert_eq!((exact.fit.bodies, exact.fit.pending), (2, 0), "{:?}", exact.fit);
     assert_eq!(cache.len().0, 2);
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
@@ -973,4 +973,95 @@ fn coarse_slab_bounds_falls_back_when_moving_body_exceeds_domain() {
     let o = Options { fit: false, seconds: 0.0, grid: 80.0, ..Default::default() };
     let opened = open_doc(doc, &dir.join("spike.ink"), &o).unwrap();
     assert!(opened.dump.lo[0] <= -2.0 && opened.dump.hi[0] >= 652.0, "got bounds {:?}..{:?}", opened.dump.lo, opened.dump.hi);
+}
+
+#[test]
+fn scene_bounds_and_motion_bounds_ignore_non_finite_transforms() {
+    let dummy = bodies::dummy_tape();
+    let b = bodies::Source {
+        name: "b".into(),
+        tape: dummy,
+        timed: false,
+        lo: [-1.0, -2.0, -3.0],
+        hi: [1.0, 2.0, 3.0],
+        look: [0.5; 6],
+        finish: looks::Finish::default(),
+        paint: Vec::new(),
+        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() },
+    };
+    let ok = [1.0f32, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let inf_xf = [1.0f32, 0.0, 0.0, f32::INFINITY, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let nan_xf = [f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let instances = vec![crate::scene::Instance { body: 0, xf: ok }, crate::scene::Instance { body: 0, xf: inf_xf }, crate::scene::Instance { body: 0, xf: nan_xf }];
+    let (mut lo, mut hi) = bodies::scene_bounds(&instances, &[b]);
+    assert_eq!(lo, [9.0, -2.0, -3.0]);
+    assert_eq!(hi, [11.0, 2.0, 3.0]);
+
+    // Motion bounds expansion must likewise preserve finite bounds if a frame carries a non-finite transform.
+    let b2 = bodies::Source {
+        name: "b".into(),
+        tape: bodies::dummy_tape(),
+        timed: false,
+        lo: [-1.0, -2.0, -3.0],
+        hi: [1.0, 2.0, 3.0],
+        look: [0.5; 6],
+        finish: looks::Finish::default(),
+        paint: Vec::new(),
+        info: BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() },
+    };
+    let moved_ok = [1.0f32, 0.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let table = Table::from_tracks(vec![0.0, 1.0], vec![ok, inf_xf], vec![(vec![0], vec![ok, moved_ok]), (vec![1], vec![inf_xf, nan_xf])]);
+    motion::expand_motion_bounds(&table, &[(0, None), (0, None)], &[b2], &mut lo, &mut hi);
+    assert!(lo.iter().chain(&hi).all(|v| v.is_finite()), "motion bounds poisoned: lo={lo:?} hi={hi:?}");
+    assert!(hi[0] >= 21.0 && lo[0] <= 9.0, "expected swept finite bounds to include [9, 21], got lo={lo:?} hi={hi:?}");
+}
+
+/// The fit and formula keys hash a tape lowered, which drops what the kernel's bounds read of a
+/// `Within`'s range and a `Lipschitz`'s slope: tapes alike but there must not share a kept fit or
+/// kept windows (each made from bounds the other's tape does not give), while the same tape keys
+/// alike, and a tape promising neither keys as it did (no kept fit or pack is missed for it).
+#[test]
+fn keys_tell_apart_tapes_lowered_alike_but_promising_otherwise() {
+    use ink::graph::{BinOp, Graph, Var};
+    let source = |range: [f64; 2], slope: Option<f64>| {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let w = g.within(range[0], range[1], 1.5, 7);
+        let mut f = g.bin(BinOp::Sub, x, w);
+        if let Some(k) = slope {
+            let k = g.constant(k);
+            f = g.lipschitz(f, k);
+        }
+        let info = BodyInfo { name: "b".into(), def_key: "b".into(), material: None, density_kg_m3: None, catalog: None, frames: Vec::new() };
+        let tape = Arc::new(Tape::new(&g, f));
+        bodies::Source { name: "b".into(), tape, timed: false, lo: [-4.0; 3], hi: [4.0; 3], look: [0.5; 6], finish: looks::Finish::default(), paint: Vec::new(), info }
+    };
+    let o = Options::default();
+    let ctx = ink::eval::Ctx::new(0.0, vec![]);
+    let cx = OpenCtx {
+        o: &o,
+        ctx0: ctx.clone(),
+        all: ctx.clone(),
+        t0: 0.0,
+        t1: 1.0,
+        windows: 1,
+        cache: None,
+        generation: None,
+        cancel: None,
+        on_progress: None,
+        phase: Phases::new(Instant::now()),
+    };
+    let lowered = |b: &bodies::Source| cache::Keyed::new("lowered").program(&program::Program::from_tape(&b.tape, &ctx)).steps(&crate::fit::lowered(&b.tape, &ctx)).done();
+    let keys = |b: &bodies::Source| (fit_pass::fit_key(b, &crate::fit::lowered(&b.tape, &ctx), &ctx, 1.0, &crate::fit::Options::default(), 0), refine::formula_key(b, &cx));
+    let base = source([1.0, 2.0], Some(1.0));
+    for (other, what) in [(source([0.0, 3.0], Some(1.0)), "a wider range"), (source([1.0, 2.0], Some(2.0)), "a steeper slope"), (source([1.0, 2.0], None), "no slope")] {
+        assert_eq!(lowered(&other), lowered(&base), "{what}: lowered alike");
+        let (fit, formula) = keys(&other);
+        assert_ne!(fit, keys(&base).0, "{what}: the fit key");
+        assert_ne!(formula, keys(&base).1, "{what}: the formula key");
+    }
+    assert_eq!(keys(&source([1.0, 2.0], Some(1.0))), keys(&base), "the same tape keys alike");
+    let plain = source([1.5, 1.5], None);
+    assert!(plain.tape.ssa.iter().all(|i| !matches!(i.op, ink::tape::Op::Within(_) | ink::tape::Op::Lipschitz)));
+    assert_eq!(cache::Keyed::new("k").promises(&plain.tape, &ctx).done(), cache::Keyed::new("k").done(), "a tape promising neither adds nothing");
 }

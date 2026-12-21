@@ -10,7 +10,7 @@ const FINEST: f64 = 1e-6;
 const RELATIVE: f64 = 1e-9;
 
 pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, res: Option<f64>, scope: Ctx) -> Option<String> {
-    if let Some(why) = numbers(&v.doc, &scope, roots) {
+    if let Some(why) = numbers_cached(v, &scope, roots) {
         return Some(why);
     }
     let (mut far, mut finest) = (0.0f64, f64::INFINITY);
@@ -23,16 +23,27 @@ pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64,
         }
         Claim::Value(..) => {}
         _ => {
-            for r in searched(v, claim, roots) {
-                let reach = if scope != v.ctx { v.at_point(scope.clone(), |v| v.validity_reach(r)) } else { v.validity_reach(r) };
-                far = reach.lo.iter().chain(&reach.hi).fold(far, |m, c| m.max(c.abs()));
-            }
+            let targets = searched(v, claim, roots);
             let length = v.doc.accuracy_quantity(claim) == Some(crate::units::Quantity::Length);
             finest = asked(if length { tol } else { f64::INFINITY }, res, v.finest());
             if let Claim::Clearance(_, _, d) = *claim
                 && d > 0.0
             {
                 finest = finest.min(d);
+            }
+            let check_one = |v: &mut ModelView, r: u32| -> f64 {
+                let (reach, upper_bound) = v.validity_reach(r);
+                let r_far = reach.lo.iter().chain(&reach.hi).fold(0.0f64, |m, c| m.max(c.abs()));
+                if upper_bound && scaled(r_far, finest).is_some() {
+                    let exact = v.reach(r);
+                    exact.lo.iter().chain(&exact.hi).fold(0.0f64, |m, c| m.max(c.abs()))
+                } else {
+                    r_far
+                }
+            };
+            for &r in &targets {
+                let confirmed = if scope != v.ctx { v.at_point(scope.clone(), |v| check_one(v, r)) } else { check_one(v, r) };
+                far = far.max(confirmed);
             }
         }
     }
@@ -89,17 +100,44 @@ pub fn refuse(doc: &Doc, ctx: &Ctx, fields: &[u32], boxes: impl IntoIterator<Ite
 const RANGE: &str = "outside ink's range (0, or 1e-100 to 1e100 in size)";
 
 pub(crate) fn numbers(doc: &Doc, ctx: &Ctx, fields: &[u32]) -> Option<String> {
-    let what = |x: f64| {
-        if wild(x) {
-            format!("the number {x:e} is {RANGE}")
-        } else {
-            format!("an {} (a value floats rounded to {:e}) is {RANGE}", if x.is_infinite() { "overflow" } else { "underflow" }, x.abs())
+    if let Some(why) = numbers_header(doc, ctx) {
+        return Some(why);
+    }
+    // Placed instances share shapes and often coordinates. Preserve the first
+    // diagnostic in input order, compiling each expression only once.
+    let mut seen = std::collections::HashSet::new();
+    fields.iter().copied().filter(|&f| fields.len() == 1 || seen.insert(f)).find_map(|f| lost_in(doc, &Tape::new(&doc.g, f), ctx)).map(wild_msg)
+}
+
+fn numbers_cached(v: &mut ModelView, ctx: &Ctx, fields: &[u32]) -> Option<String> {
+    if let Some(why) = numbers_header(&v.doc, ctx) {
+        return Some(why);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for &f in fields {
+        if fields.len() > 1 && !seen.insert(f) {
+            continue;
         }
-    };
+        if let Some(bad) = v.cached_lost(f, ctx, |doc| lost_in(doc, &Tape::new(&doc.g, f), ctx)) {
+            return Some(wild_msg(bad));
+        }
+    }
+    None
+}
+
+fn wild_msg(x: f64) -> String {
+    if wild(x) {
+        format!("the number {x:e} is {RANGE}")
+    } else {
+        format!("an {} (a value floats rounded to {:e}) is {RANGE}", if x.is_infinite() { "overflow" } else { "underflow" }, x.abs())
+    }
+}
+
+fn numbers_header(doc: &Doc, ctx: &Ctx) -> Option<String> {
     if let Some(x) = doc.g.wild() {
         return Some(match doc.wild_written.as_ref().filter(|w| w.0.to_bits() == x.to_bits()) {
             Some((_, at)) => format!("the number {x:e} written at {at} is {RANGE}"),
-            None => what(x),
+            None => wild_msg(x),
         });
     }
     let name = |k: usize| doc.params.get(k).map_or("?", |p| p.name.as_str());
@@ -114,10 +152,7 @@ pub(crate) fn numbers(doc: &Doc, ctx: &Ctx, fields: &[u32]) -> Option<String> {
     if let Some(t) = [ctx.t, a, b].into_iter().find(|&t| wild(t)) {
         return Some(format!("the moment {t:e} s is {RANGE}"));
     }
-    // Placed instances share shapes and often coordinates. Preserve the first
-    // diagnostic in input order, compiling each expression only once.
-    let mut seen = std::collections::HashSet::new();
-    fields.iter().copied().filter(|&f| fields.len() == 1 || seen.insert(f)).find_map(|f| lost_in(doc, &Tape::new(&doc.g, f), ctx)).map(what)
+    None
 }
 
 fn lost_in(doc: &Doc, tape: &Tape, ctx: &Ctx) -> Option<f64> {

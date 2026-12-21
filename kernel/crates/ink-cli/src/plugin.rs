@@ -159,10 +159,27 @@ pub fn command(name: &str) -> Option<(&'static Plugin, &'static Cmd)> {
     commands().find(|(_, c)| c.name == name)
 }
 
+// Windows does not interpret a script's shebang. Invoke Bun directly so CLI and MCP
+// pass arguments (including paths with spaces) exactly as they do on Unix.
+fn plugin_command(exe: &Path, windows: bool) -> Command {
+    use std::io::Read;
+    if windows && exe.extension().is_none() {
+        let mut header = [0; 20];
+        if let Ok(n) = std::fs::File::open(exe).and_then(|mut file| file.read(&mut header))
+            && (header[..n].starts_with(b"#!/usr/bin/env bun\n") || header[..n].starts_with(b"#!/usr/bin/env bun\r\n"))
+        {
+            let mut cmd = Command::new(crate::cli::plugins::find_bun().unwrap_or_else(|| "bun".into()));
+            cmd.arg(exe);
+            return cmd;
+        }
+    }
+    Command::new(exe)
+}
+
 /// The plugin's executable, told which plugin, command, and `ink` binary it runs for. A built-in
 /// tool's is this binary, given the tool's name first (`ink NAME ARGS...`).
 pub fn process(p: &Plugin, c: &Cmd) -> Command {
-    let mut run = Command::new(&p.executable);
+    let mut run = plugin_command(&p.executable, cfg!(windows));
     match p.builtin {
         Some(t) => run.arg(t.name),
         None => run.env("INK_PLUGIN_DIR", &p.root),
@@ -568,5 +585,21 @@ mod tests {
         assert_eq!(p.spec_file, Some(dir.join("verify").join("GUIDE.md")));
         assert!(manifest_for_platform(&file, false).is_err());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn windows_launches_bun_scripts_without_a_shell() {
+        let dir = std::env::temp_dir().join(format!("Ink Bun {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tool");
+        for ending in ["\n", "\r\n"] {
+            std::fs::write(&script, format!("#!/usr/bin/env bun{ending}import './tool.ts';")).unwrap();
+            let command = plugin_command(&script, true);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [script.as_os_str()]);
+            assert_eq!(plugin_command(&script, false).get_program(), script);
+        }
+        std::fs::write(&script, "#!/usr/bin/env bunny\n").unwrap();
+        assert_eq!(plugin_command(&script, true).get_program(), script);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

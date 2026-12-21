@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn ink_check_runs_on_each_model_and_its_results_are_the_checks() {
     use crate::state::{CheckSource, CheckStatus};
-    let (mut c, _) = core("checks");
-    checking(&mut c);
+    let (mut c, seen) = core("checks");
+    checking(&mut c, &seen);
     open(&mut c, "a.ink").unwrap();
     tick_until(&mut c, |c| !c.state.checks.is_empty());
     let got: Vec<(CheckStatus, Option<&str>)> = c.state.checks.iter().map(|x| (x.status, x.subsystem.as_deref())).collect();
@@ -41,7 +41,7 @@ fn no_ink_cli_no_checks() {
 #[test]
 fn a_save_drops_the_checks_and_a_refinement_keeps_them() {
     let (mut c, seen) = core("check-revisions");
-    checking(&mut c);
+    checking(&mut c, &seen);
     open(&mut c, "a.ink").unwrap();
     tick_until(&mut c, |c| model_checks(c) > 0);
     let shown = model_checks(&c);
@@ -387,6 +387,8 @@ fn check_color_on_3d_requires_matching_sources_layers_by_severity_and_clears_on_
     assert!(!c.can_color_checks_on_3d());
     assert_eq!(c.color_checks_on_3d(), 0);
     assert_eq!(c.colored_part_count(), 1, "refused check colouring must not clear an active agent overlay");
+    assert_eq!(c.state.checks.len(), 1);
+    assert!(c.state.checks[0].detail.contains("model changed"));
 
     *next_json.lock().unwrap() = report_json(None);
     let before = c.model_checks.finished();
@@ -395,6 +397,9 @@ fn check_color_on_3d_requires_matching_sources_layers_by_severity_and_clears_on_
     assert!(!c.checks_match_model());
     assert!(!c.can_color_checks_on_3d());
     assert_eq!(c.colored_part_count(), 1, "agent-applied overlay stays retained across reload");
+    assert_eq!(ask(&mut c, ViewerCall::State).build, BuildStatus::Ok { checks_passed: 0, checks_failed: 0 });
+    assert_eq!(c.state.checks.len(), 1);
+    assert!(c.state.checks[0].detail.contains("Update Ink"));
 
     *next_json.lock().unwrap() = report_json(Some(FP_A));
     let before = c.model_checks.finished();

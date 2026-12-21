@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 /// Geometry and assumptions shared by check and the drawing package.
-pub const TOOLING: &str = "Wilson 61228010 straight and 61086010 gooseneck, R1 mm. Nominal 30° V, 55 mm high, assumed 10 mm lands. Free flange margin 0.5 mm. Ram and bed envelopes assumed. Segmented punches span exactly the marked bend.";
+pub const TOOLING: &str = "Wilson 61228010 straight and 61086010 gooseneck, R1 mm. Nominal 30° V (Wila OZU), 55 mm high, 40 mm min body (8 mm min lands). Free flange margin 0.5 mm. Assumed 88×80 mm punch clamp, 200 mm upper ram and 200 mm lower bed envelopes. Segmented punches span exactly the marked bend.";
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +96,15 @@ pub struct Report {
     /// The cutout-near-bend findings among `issues`, typed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut_clearances: Vec<rules::CutClearance>,
+}
+
+/// Whether a `Report::issues` line is a finding: one a made part has. The others say what was
+/// not established: an `Unverified:` gap, and the strokes ("Bend 2 after [1], STRAIGHT L:
+/// collision, flange 1 vs ...") that witness why no sequence was found, the finding or gap
+/// before them.
+pub fn is_finding(issue: &str) -> bool {
+    let witness = issue.starts_with("Bend ") && issue.contains(" after [");
+    !(issue.starts_with("Unverified:") || witness)
 }
 
 impl Report {
@@ -327,17 +336,15 @@ impl Search<'_> {
 /// Report a sheet once even when the document has both a flat and a fold.
 /// Only the shared native value identifies them, never equality of shape.
 pub fn plans<'a>(doc: &'a crate::Doc, ctx: &Ctx, rules: &Rules, imports: bool) -> std::collections::BTreeMap<&'a str, Report> {
+    use rayon::prelude::*;
     let mut seen = HashSet::new();
     let excluded = if imports { Vec::new() } else { doc.imported_files() };
-    doc.bodies
+    let bodies: Vec<&'a Body> = doc
+        .bodies
         .iter()
         .filter(|b| !excluded.contains(&b.file.as_ref()))
-        .filter_map(|body| {
-            let sheet = body.sheet.as_ref()?;
-            if !seen.insert(std::sync::Arc::as_ptr(sheet)) {
-                return None;
-            }
-            Some((body.name.as_str(), plan(&doc.g, ctx, body, rules)?))
-        })
-        .collect()
+        .filter(|body| body.sheet.as_ref().is_some_and(|sheet| seen.insert(std::sync::Arc::as_ptr(sheet))))
+        .collect();
+    let g = &doc.g;
+    bodies.into_par_iter().filter_map(|body| Some((body.name.as_str(), plan(g, ctx, body, rules)?))).collect()
 }

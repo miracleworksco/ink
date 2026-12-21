@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{FastMap, Zone};
+use crate::{FxMap, Zone};
 
 #[derive(Clone, Debug)]
 pub struct BridgeRegion {
@@ -208,13 +208,13 @@ pub(crate) struct SourceFile {
     pub(crate) ns: Option<String>,
     pub(crate) dir: PathBuf,
     pub(crate) dir_canon: PathBuf,
-    pub(crate) bindings: FastMap<String, Binding>,
-    pub(crate) objects: FastMap<String, String>,
-    pub(crate) ahead: FastMap<String, u32>,
+    pub(crate) bindings: FxMap<String, Binding>,
+    pub(crate) objects: FxMap<String, String>,
+    pub(crate) ahead: FxMap<String, u32>,
     pub(crate) declared: HashSet<String>,
     pub(crate) given: Vec<ImportValue>,
-    pub(crate) own: FastMap<String, (u32, u32)>,
-    pub(crate) built_in_read: FastMap<String, u32>,
+    pub(crate) own: FxMap<String, (u32, u32)>,
+    pub(crate) built_in_read: FxMap<String, u32>,
     pub(crate) member: Option<family::Member>,
     pub(crate) stem: Option<String>,
     pub(crate) members_read: bool,
@@ -279,29 +279,434 @@ impl ImportValue {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Data {
-    pub(crate) root: Arc<serde_json::Value>,
-    at: Arc<str>,
+#[derive(Clone)]
+pub struct Data(DataRepr);
+
+#[derive(Clone)]
+enum DataRepr {
+    Eager { root: Arc<serde_json::Value>, at: Arc<str> },
+    Lazy(Arc<LazyJson>),
 }
+
+type LazyIndex = crate::FxMap<Box<str>, (usize, usize, usize)>;
+
+struct LazyJson {
+    bytes: Arc<[u8]>,
+    start: usize,
+    end: usize,
+    /// Immediate keys of this JSON object (None if unindexable, e.g. escaped key, which falls back to `parsed`).
+    index: std::sync::OnceLock<Option<LazyIndex>>,
+    /// Materialized `serde_json::Value` if `value()` is ever requested for this slice.
+    parsed: std::sync::OnceLock<serde_json::Value>,
+}
+
+impl std::fmt::Debug for Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            DataRepr::Eager { root, at } => f.debug_struct("Data").field("root", root).field("at", at).finish(),
+            DataRepr::Lazy(_) => f.debug_struct("Data").field("root", self.value()).field("at", &"").finish(),
+        }
+    }
+}
+
+/// Minimum JSON byte slice size to keep lazy instead of eagerly building a `serde_json::Value`.
+const LAZY_JSON_MIN_BYTES: usize = 8 * 1024;
+/// Minimum nested object byte slice size to stay lazy when accessed via `Data::get`.
+const LAZY_CHILD_MIN_BYTES: usize = 4 * 1024;
+/// Match `serde_json`'s default recursion limit.
+const JSON_MAX_DEPTH: usize = 128;
 
 impl Data {
     pub fn new(v: serde_json::Value) -> Data {
-        Data { root: Arc::new(v), at: Arc::from("") }
+        Data(DataRepr::Eager { root: Arc::new(v), at: Arc::from("") })
+    }
+
+    /// Parses JSON bytes, keeping large root objects lazy so catalog lookups only materialize
+    /// the sub-records actually read. Falls back to `serde_json::from_slice` on any syntax error
+    /// or edge case so diagnostics and semantics match `serde_json` exactly.
+    pub(crate) fn from_json_bytes(bytes: Arc<[u8]>) -> Result<Data, serde_json::Error> {
+        if bytes.len() >= LAZY_JSON_MIN_BYTES
+            && let Some((start, end, index)) = validate_and_index_root(&bytes)
+        {
+            let lock = std::sync::OnceLock::new();
+            let _ = lock.set(Some(index));
+            return Ok(Data(DataRepr::Lazy(Arc::new(LazyJson { bytes, start, end, index: lock, parsed: std::sync::OnceLock::new() }))));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok(Data::new(v))
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        match &self.0 {
+            DataRepr::Eager { .. } => self.value().is_object(),
+            DataRepr::Lazy(lazy) => lazy.bytes.get(lazy.start) == Some(&b'{'),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_backing(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (DataRepr::Eager { root: a, .. }, DataRepr::Eager { root: b, .. }) => Arc::ptr_eq(a, b),
+            (DataRepr::Lazy(a), DataRepr::Lazy(b)) => Arc::ptr_eq(&a.bytes, &b.bytes),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn keys(&self) -> Vec<String> {
+        match &self.0 {
+            DataRepr::Eager { .. } => self.value().as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default(),
+            DataRepr::Lazy(lazy) => match lazy.index() {
+                Some(map) => {
+                    let mut ks: Vec<(usize, &str)> = map.iter().map(|(k, &(ord, _, _))| (ord, k.as_ref())).collect();
+                    ks.sort_unstable_by_key(|&(ord, _)| ord);
+                    ks.into_iter().map(|(_, k)| k.to_string()).collect()
+                }
+                None => self.value().as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default(),
+            },
+        }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Data> {
-        self.value().get(key)?;
-        Some(Data { root: self.root.clone(), at: Arc::from(format!("{}/{}", self.at, key.replace('~', "~0").replace('/', "~1"))) })
+        match &self.0 {
+            DataRepr::Eager { root, at } => {
+                self.value().get(key)?;
+                Some(Data(DataRepr::Eager { root: root.clone(), at: Arc::from(format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"))) }))
+            }
+            DataRepr::Lazy(lazy) => {
+                let Some(index) = lazy.index() else {
+                    let v = lazy.materialize().get(key)?;
+                    return Some(Data::new(v.clone()));
+                };
+                let &(_, vs, ve) = index.get(key)?;
+                if ve - vs >= LAZY_CHILD_MIN_BYTES && lazy.bytes.get(vs) == Some(&b'{') {
+                    return Some(Data(DataRepr::Lazy(Arc::new(LazyJson {
+                        bytes: lazy.bytes.clone(),
+                        start: vs,
+                        end: ve,
+                        index: std::sync::OnceLock::new(),
+                        parsed: std::sync::OnceLock::new(),
+                    }))));
+                }
+                let v: serde_json::Value = serde_json::from_slice(&lazy.bytes[vs..ve]).expect("validated JSON slice");
+                Some(Data::new(v))
+            }
+        }
     }
 
     pub(crate) fn nth(&self, i: usize) -> Data {
-        Data { root: self.root.clone(), at: Arc::from(format!("{}/{i}", self.at)) }
+        match &self.0 {
+            DataRepr::Eager { root, at } => Data(DataRepr::Eager { root: root.clone(), at: Arc::from(format!("{at}/{i}")) }),
+            DataRepr::Lazy(lazy) => {
+                let v = lazy.materialize().get(i).cloned().expect("a place made from the document");
+                Data::new(v)
+            }
+        }
     }
 
     pub fn value(&self) -> &serde_json::Value {
-        self.root.pointer(&self.at).expect("a place made from the document")
+        match &self.0 {
+            DataRepr::Eager { root, at } => root.pointer(at).expect("a place made from the document"),
+            DataRepr::Lazy(lazy) => lazy.materialize(),
+        }
     }
+}
+
+impl LazyJson {
+    fn index(&self) -> Option<&LazyIndex> {
+        self.index.get_or_init(|| index_validated_object(&self.bytes, self.start, self.end)).as_ref()
+    }
+
+    fn materialize(&self) -> &serde_json::Value {
+        self.parsed.get_or_init(|| serde_json::from_slice(&self.bytes[self.start..self.end]).expect("validated JSON slice"))
+    }
+}
+
+struct JsonScanner<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    #[inline]
+    fn hex4(&mut self) -> Option<u16> {
+        let s = self.b.get(self.i..self.i + 4)?;
+        let mut v = 0u16;
+        for &c in s {
+            let d = match c {
+                b'0'..=b'9' => (c - b'0') as u16,
+                b'a'..=b'f' => (c - b'a' + 10) as u16,
+                b'A'..=b'F' => (c - b'A' + 10) as u16,
+                _ => return None,
+            };
+            v = (v << 4) | d;
+        }
+        self.i += 4;
+        Some(v)
+    }
+
+    /// Scans and strictly validates a JSON string. Returns `(inner_start, inner_end, had_escape)`.
+    fn scan_string(&mut self) -> Option<(usize, usize, bool)> {
+        if *self.b.get(self.i)? != b'"' {
+            return None;
+        }
+        self.i += 1;
+        let start = self.i;
+        let mut escaped = false;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' {
+                let end = self.i;
+                self.i += 1;
+                return Some((start, end, escaped));
+            }
+            if c < 0x20 {
+                return None;
+            }
+            if c == b'\\' {
+                escaped = true;
+                self.i += 1;
+                match *self.b.get(self.i)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.i += 1,
+                    b'u' => {
+                        self.i += 1;
+                        let u = self.hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u) {
+                            if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            self.i += 2;
+                            let lo = self.hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&u) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                self.i += 1;
+            }
+        }
+        None
+    }
+
+    fn scan_number(&mut self) -> Option<()> {
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        let int_start = self.i;
+        match *self.b.get(self.i)? {
+            b'0' => {
+                self.i += 1;
+                if self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.i += 1;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i - int_start > 300 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            let mut exp: u32 = 0;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                exp = exp.saturating_mul(10).saturating_add((self.b[self.i] - b'0') as u32);
+                self.i += 1;
+            }
+            if exp > 300 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn scan_value(&mut self) -> Option<()> {
+        match *self.b.get(self.i)? {
+            b'"' => {
+                self.scan_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.scan_object(false)?;
+                Some(())
+            }
+            b'[' => self.scan_array(),
+            b't' => {
+                if self.b.get(self.i..self.i + 4) == Some(b"true") {
+                    self.i += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.b.get(self.i..self.i + 5) == Some(b"false") {
+                    self.i += 5;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.b.get(self.i..self.i + 4) == Some(b"null") {
+                    self.i += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => self.scan_number(),
+            _ => None,
+        }
+    }
+
+    fn scan_array(&mut self) -> Option<()> {
+        self.depth += 1;
+        if self.depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        self.i += 1;
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Some(());
+        }
+        loop {
+            self.scan_value()?;
+            self.skip_ws();
+            match *self.b.get(self.i)? {
+                b',' => {
+                    self.i += 1;
+                    self.skip_ws();
+                }
+                b']' => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn scan_object(&mut self, collect: bool) -> Option<LazyIndex> {
+        self.depth += 1;
+        if self.depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        self.i += 1;
+        let mut map = LazyIndex::default();
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Some(map);
+        }
+        loop {
+            let (ks, ke, escaped) = self.scan_string()?;
+            if collect && escaped {
+                return None;
+            }
+            self.skip_ws();
+            if *self.b.get(self.i)? != b':' {
+                return None;
+            }
+            self.i += 1;
+            self.skip_ws();
+            let vs = self.i;
+            self.scan_value()?;
+            let ve = self.i;
+            if collect {
+                let ord = map.len();
+                let key = &self.src[ks..ke];
+                if let Some(slot) = map.get_mut(key) {
+                    slot.1 = vs;
+                    slot.2 = ve;
+                } else {
+                    map.insert(Box::from(key), (ord, vs, ve));
+                }
+            }
+            self.skip_ws();
+            match *self.b.get(self.i)? {
+                b',' => {
+                    self.i += 1;
+                    self.skip_ws();
+                }
+                b'}' => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Some(map);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn validate_and_index_root(bytes: &[u8]) -> Option<(usize, usize, LazyIndex)> {
+    let src = std::str::from_utf8(bytes).ok()?;
+    let mut sc = JsonScanner { src, b: bytes, i: 0, depth: 0 };
+    sc.skip_ws();
+    let start = sc.i;
+    if sc.b.get(start) != Some(&b'{') {
+        return None;
+    }
+    let map = sc.scan_object(true)?;
+    let end = sc.i;
+    sc.skip_ws();
+    if sc.i != bytes.len() {
+        return None;
+    }
+    Some((start, end, map))
+}
+
+fn index_validated_object(bytes: &[u8], start: usize, end: usize) -> Option<LazyIndex> {
+    let slice = bytes.get(start..end)?;
+    let src = std::str::from_utf8(slice).ok()?;
+    let mut sc = JsonScanner { src, b: slice, i: 0, depth: 0 };
+    if sc.b.first() != Some(&b'{') {
+        return None;
+    }
+    let mut map = sc.scan_object(true)?;
+    for (_, s, e) in map.values_mut() {
+        *s += start;
+        *e += start;
+    }
+    Some(map)
 }
 
 pub(crate) fn said(v: &Value) -> Vec<&units::Said> {

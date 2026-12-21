@@ -56,10 +56,6 @@ pub trait ViewportBackend {
     fn set_solo(&mut self, part_ids: Option<&[String]>);
     fn set_part_colors(&mut self, colors: &[(String, [f32; 3])]);
     fn set_arrows(&mut self, arrows: &[ink_viewport::Arrow]);
-    fn set_sim_overlays(&mut self, _overlays: Vec<ink_viewport::SimOverlay>) {}
-    fn focus_witness(&mut self, _overlay_id: &str, _witness_id: &str) -> Option<CameraPose> {
-        None
-    }
     fn set_slice_plane(&mut self, plane: Option<SlicePlane>);
     fn slice_plane(&self) -> Option<SlicePlane>;
     fn set_real_look(&mut self, real: bool);

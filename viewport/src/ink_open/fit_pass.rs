@@ -83,6 +83,24 @@ pub(super) fn proxy_fitted(b: &Source) -> (Arc<Fitted>, cache::Key) {
     (Arc::new(Fitted::Fitted { store: Box::new(store), boxes, refused: 0, formulas: None }), proxy_key(b))
 }
 
+/// A still body's fit: the steps it is fitted from (`whole`, its tape lowered), what the kernel
+/// reads of its tape that they drop (`Keyed::promises`), its box and the fitter's options.
+pub(super) fn fit_key(b: &Source, whole: &[crate::fit::Step], ctx0: &ink::eval::Ctx, fit_mm: f64, f: &crate::fit::Options, own: usize) -> cache::Key {
+    Keyed::new(FIT_VERSION)
+        .steps(whole)
+        .promises(&b.tape, ctx0)
+        .f64s(&b.lo)
+        .f64s(&b.hi)
+        .f64(body_cell(b.lo, b.hi, fit_mm))
+        .f64(f.tol)
+        .f64(f.least)
+        .u64(f.cuts as u64)
+        .u64(f.levels as u64)
+        .u64(f.surfaces as u64)
+        .u64(own as u64)
+        .done()
+}
+
 /// Each distinct key's kept value, looked up in parallel (a cache on disk decodes each).
 pub(super) fn kept_all<T: Send + Sync>(keys: &[Option<cache::Key>], get: impl Fn(&cache::Key) -> Option<Arc<T>> + Sync) -> HashMap<cache::Key, Option<Arc<T>>> {
     let mut distinct: Vec<cache::Key> = keys.iter().flatten().copied().collect();
@@ -94,6 +112,9 @@ pub(super) fn kept_all<T: Send + Sync>(keys: &[Option<cache::Key>], get: impl Fn
 pub(super) struct FitPassResult {
     pub(super) fitted: Vec<Option<Arc<Fitted>>>,
     pub(super) fit_keys: Vec<Option<cache::Key>>,
+    /// Pre-lowered shape steps for painted still bodies (`!timed && grids.is_empty()`), reused
+    /// by `parts::lower_parts` to avoid lowering the same tape a second time.
+    pub(super) lowered_still: Vec<Option<Arc<Vec<crate::fit::Step>>>>,
     pub(super) unfit: Vec<String>,
     pub(super) fit_mm: f64,
     pub(super) fit_s: f64,
@@ -157,6 +178,7 @@ pub(super) fn fit_bodies(bodies: &mut [Source], size: f64, now: FitNow, last: bo
     let mut fitted: Vec<Option<Arc<Fitted>>> = vec![None; bodies.len()];
     // Each fitted body's key (a preview's box its own): what it was made from, for `Opened::keys`.
     let mut fit_keys: Vec<Option<cache::Key>> = vec![None; bodies.len()];
+    let mut lowered_still: Vec<Option<Arc<Vec<crate::fit::Step>>>> = vec![None; bodies.len()];
     let mut fit_later = 0;
     let is_preview = matches!(now, FitNow::PreviewFor(_));
     let total_bodies = bodies.len();
@@ -179,34 +201,27 @@ pub(super) fn fit_bodies(bodies: &mut [Source], size: f64, now: FitNow, last: bo
         };
         let deadline = seconds.and_then(|s| std::time::Duration::try_from_secs_f64(s).ok()).and_then(|d| began_fit.checked_add(d));
         let late = crate::fit::Late::new(deadline).or_cancelled(cancel);
-        let keyed: Vec<(Option<cache::Key>, usize)> = bodies
+        type KeyedBody = (Option<cache::Key>, usize, Option<Arc<Vec<crate::fit::Step>>>);
+        let keyed: Vec<KeyedBody> = bodies
             .par_iter()
             .map(|b| {
                 cx.check()?;
                 if b.timed || !b.tape.grids.is_empty() {
-                    return Ok((None, 0));
+                    return Ok((None, 0, None));
                 }
-                let whole = crate::fit::lowered(&b.tape, &cx.ctx0);
+                let whole = Arc::new(crate::fit::lowered(&b.tape, &cx.ctx0));
                 let steps = whole.len();
-                let key = crate::fit::fittable(&whole).then(|| {
-                    let f = &fit_o;
-                    Keyed::new(FIT_VERSION)
-                        .steps(&whole)
-                        .f64s(&b.lo)
-                        .f64s(&b.hi)
-                        .f64(body_cell(b.lo, b.hi, fit_mm))
-                        .f64(f.tol)
-                        .f64(f.least)
-                        .u64(f.cuts as u64)
-                        .u64(f.levels as u64)
-                        .u64(f.surfaces as u64)
-                        .u64(own as u64)
-                        .done()
-                });
-                Ok((key, steps))
+                let key = crate::fit::fittable(&whole).then(|| fit_key(b, &whole, &cx.ctx0, fit_mm, &fit_o, own));
+                Ok((key, steps, Some(whole)))
             })
             .collect::<Result<_, String>>()?;
-        let (keys, body_steps): (Vec<Option<cache::Key>>, Vec<usize>) = keyed.into_iter().unzip();
+        let mut keys = Vec::with_capacity(keyed.len());
+        let mut body_steps = Vec::with_capacity(keyed.len());
+        for (i, (key, steps, whole)) in keyed.into_iter().enumerate() {
+            keys.push(key);
+            body_steps.push(steps);
+            lowered_still[i] = whole;
+        }
         cx.phase.mark("fit keys");
         let mut misses: Vec<(cache::Key, Vec<usize>)> = Vec::new();
         let mut at: HashMap<cache::Key, usize> = HashMap::new();
@@ -275,8 +290,9 @@ pub(super) fn fit_bodies(bodies: &mut [Source], size: f64, now: FitNow, last: bo
         let cut = |k: usize| {
             #[cfg(test)]
             maybe_cancel_at_cut(k, cancel);
-            let b = &bodies[misses[order[k]].1[0]];
-            crate::fit::body_until(&b.name, &b.tape, &cx.ctx0, b.lo, b.hi, body_cell(b.lo, b.hi, fit_mm), &fit_o, Some(&late), &memo)
+            let bi = misses[order[k]].1[0];
+            let b = &bodies[bi];
+            crate::fit::body_until_lowered(&b.name, &b.tape, lowered_still[bi].clone(), &cx.ctx0, b.lo, b.hi, body_cell(b.lo, b.hi, fit_mm), &fit_o, Some(&late), &memo)
         };
         compiled_done.store(counts.reused, Ordering::Relaxed);
         if let Some(cb) = on_progress
@@ -383,10 +399,13 @@ pub(super) fn fit_bodies(bodies: &mut [Source], size: f64, now: FitNow, last: bo
     cx.phase.mark("fit");
     cx.phase.note(|| format!("fit cache: {} reused, {} made, fit_mm {fit_mm}", counts.reused, counts.made));
 
-    // Release tapes of paintless fitted bodies now: neither formula boxes nor paint will read them.
+    // Release tapes and pre-lowered steps of paintless bodies now: neither formula boxes nor paint will read them.
     let dummy = dummy_tape();
     let mut freed_any = false;
     for (k, b) in bodies.iter_mut().enumerate() {
+        if b.paint.is_empty() {
+            lowered_still[k] = None;
+        }
         if last && (!is_preview || fit_later == 0) && b.paint.is_empty() && matches!(fitted[k].as_deref(), Some(Fitted::Fitted { .. })) {
             b.tape = dummy.clone();
             freed_any = true;
@@ -395,5 +414,5 @@ pub(super) fn fit_bodies(bodies: &mut [Source], size: f64, now: FitNow, last: bo
     if freed_any {
         crate::load::release_freed();
     }
-    Ok(FitPassResult { fitted, fit_keys, unfit, fit_mm, fit_s, fit_later, counts, compiled_done })
+    Ok(FitPassResult { fitted, fit_keys, lowered_still, unfit, fit_mm, fit_s, fit_later, counts, compiled_done })
 }

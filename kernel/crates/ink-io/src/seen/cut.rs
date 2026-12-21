@@ -186,12 +186,13 @@ pub(super) fn cut_paint(m: Mesh, at: &[f64], paint: &Paint) -> Cut {
     }
     // Regions: pieces joined across every edge but a cut within a triangle.
     let mut parent: Vec<u32> = (0..pieces.len() as u32).collect();
-    let mut edges: Vec<((u32, u32), u32)> = pieces.iter().enumerate().flat_map(|(f, p)| (0..3).map(move |e| (key(p[e], p[(e + 1) % 3]), f as u32))).collect();
-    {
+    let edges: Vec<((u32, u32), u32)> = {
         use rayon::prelude::*;
-        edges.par_sort_unstable();
+        let mut e: Vec<((u32, u32), u32)> = pieces.par_iter().enumerate().flat_map_iter(|(f, p)| (0..3).map(move |e| (key(p[e], p[(e + 1) % 3]), f as u32))).collect();
+        e.par_sort_unstable();
         walls.par_sort_unstable();
-    }
+        e
+    };
     for on in edges.chunk_by(|a, b| a.0 == b.0).filter(|on| walls.binary_search(&on[0].0).is_err()) {
         for &(_, f) in &on[1..] {
             let (a, b) = (ink_kernel::mesh::find(&mut parent, on[0].1), ink_kernel::mesh::find(&mut parent, f));

@@ -1,8 +1,9 @@
 use super::blob::BuiltBody;
-use super::body::build_body;
+use super::body::build_body_aligned;
 use super::pack::{encode_surf, ops_blob, relocated_compact};
-use super::{Anchor, Body, Built, COMPILED, Cell, Dump, Fast, GeoPatch, MOST_PLACED, Placing, Program, REFUSED, Scene};
+use super::{Anchor, Body, Built, COMPILED, Cell, Dump, GeoPatch, MOST_PLACED, Placing, Program, REFUSED, Scene};
 use bytemuck::Zeroable;
+use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -17,30 +18,39 @@ const MOST_PATCHED: f64 = 0.25;
 fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Result<(GeoPatch, Vec<Placing>), String> {
     // A record's word that names a surface, an aidx slice or an ops blob of the patch: moved to
     // its section once the sections are laid out.
+    #[derive(Clone, Copy)]
     enum To {
         Surf,
         Aidx,
         Ops,
     }
+    let total_progs: usize = bodies.iter().map(|(b, _, _)| b.progs.len()).sum();
+    let total_tree: usize = bodies.iter().map(|(b, _, _)| b.tree.len()).sum();
     let mut surf: Vec<u32> = Vec::new();
-    let mut surf_at: HashMap<(u32, [u32; 16]), u32> = HashMap::new();
+    let mut surf_at: HashMap<(u32, [u32; 16]), u32, MixHash> = HashMap::default();
     let mut ops: Vec<u8> = Vec::new();
-    let mut ops_at: HashMap<&[u8], u32> = HashMap::new();
+    let mut ops_at: HashMap<&[u8], u32, MixHash> = HashMap::default();
     let mut blobs = Vec::new();
     let mut aidx: Vec<u32> = Vec::new();
-    let mut aidx_at: HashMap<Vec<u32>, u32> = HashMap::new();
-    let mut progs: Vec<u32> = Vec::new();
-    let mut prog_at: HashMap<Vec<u32>, u32> = HashMap::new();
-    let mut moves: Vec<(usize, To)> = Vec::new();
+    let mut aidx_at: HashMap<Vec<u32>, u32, MixHash> = HashMap::default();
+    let mut progs: Vec<u32> = Vec::with_capacity(total_progs * 3);
+    let mut prog_at: HashMap<[u32; 4], u32, MixHash> = HashMap::with_capacity_and_hasher(total_progs, MixHash::default());
+    let mut moves: Vec<(usize, To)> = Vec::with_capacity(total_progs * 2);
     let mut maps: Vec<Vec<u32>> = Vec::with_capacity(bodies.len());
+    let mut slice_buf: Vec<u32> = Vec::with_capacity(32);
+    let mut local: HashMap<u32, u32, MixHash> = HashMap::default();
     for &(b, d, _) in bodies {
+        local.clear();
         let mut surface = |r: u32| -> u32 {
-            let (kind, words, len) = encode_surf(&b.surf_f64, r);
-            let off = *surf_at.entry((kind, words)).or_insert_with(|| {
-                surf.extend_from_slice(&words[..len]);
-                (surf.len() - len) as u32
-            });
-            kind << 30 | off
+            *local.entry(r).or_insert_with(|| {
+                let (kind, words, len) = encode_surf(&b.surf_f64, r);
+                let off = *surf_at.entry((kind, words)).or_insert_with(|| {
+                    let at = surf.len() as u32;
+                    surf.extend_from_slice(&words[..len]);
+                    at
+                });
+                kind << 30 | off
+            })
         };
         let mut map = Vec::with_capacity(b.progs.len());
         for p in &b.progs {
@@ -51,43 +61,81 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
             let mut blob = || -> u32 {
                 let blob = ops_blob(&d.ops, p[1], n);
                 *ops_at.entry(blob).or_insert_with(|| {
+                    let at = ops.len() as u32;
                     if blob[0] == 254 {
-                        blobs.push(ops.len() as u32);
+                        blobs.push(at);
                     }
                     ops.extend_from_slice(blob);
-                    (ops.len() - blob.len()) as u32
+                    at
                 })
             };
             // The record `build` makes, but an ops blob always by its offset (the ops table holds
             // only the scene's own), and each word naming the patch's own surfaces, slice or blob.
-            let (rec, to): (Vec<u32>, Vec<(usize, To)>) = if n <= 2 {
-                let refs = (0..n as usize).map(|j| surface(p[2 + j]));
+            let mut rec = [0u32; 4];
+            let mut to = [(0usize, To::Surf); 3];
+            let (rec_len, to_len) = if n <= 2 {
+                let nu = n as usize;
                 if tabled {
-                    let rec: Vec<u32> = [p[0] | (p[1] & 0xffff) << 16].into_iter().chain(refs).collect();
-                    (rec, (1..=n as usize).map(|i| (i, To::Surf)).collect())
-                } else {
-                    let mut rec = vec![p[0], blob(), 0, 0];
-                    for (j, r) in refs.enumerate() {
-                        rec[2 + j] = r;
+                    rec[0] = p[0] | (p[1] & 0xffff) << 16;
+                    for j in 0..nu {
+                        rec[1 + j] = surface(p[2 + j]);
+                        to[j] = (1 + j, To::Surf);
                     }
-                    (rec, [(1, To::Ops)].into_iter().chain((2..2 + n as usize).map(|i| (i, To::Surf))).collect())
+                    (1 + nu, nu)
+                } else {
+                    rec[0] = p[0];
+                    rec[1] = blob();
+                    to[0] = (1, To::Ops);
+                    for j in 0..nu {
+                        rec[2 + j] = surface(p[2 + j]);
+                        to[1 + j] = (2 + j, To::Surf);
+                    }
+                    (4, 1 + nu)
                 }
             } else {
-                let slice: Vec<u32> = b.aidx[p[2] as usize..(p[2] + n) as usize].iter().map(|&r| surface(r)).collect();
-                let at = *aidx_at.entry(slice).or_insert_with_key(|slice| {
-                    aidx.extend_from_slice(slice);
-                    (aidx.len() - slice.len()) as u32
-                });
+                slice_buf.clear();
+                for &r in &b.aidx[p[2] as usize..(p[2] + n) as usize] {
+                    slice_buf.push(surface(r));
+                }
+                let at = if let Some(&at) = aidx_at.get(slice_buf.as_slice()) {
+                    at
+                } else {
+                    let at = aidx.len() as u32;
+                    aidx.extend_from_slice(&slice_buf);
+                    aidx_at.insert(slice_buf.clone(), at);
+                    at
+                };
                 match (tabled, n <= 4) {
-                    (true, true) => (vec![p[0] | (p[1] & 0xffff) << 16, at], vec![(1, To::Aidx)]),
-                    (true, false) => (vec![p[0], p[1], at], vec![(2, To::Aidx)]),
-                    (false, _) => (vec![p[0], blob(), at], vec![(1, To::Ops), (2, To::Aidx)]),
+                    (true, true) => {
+                        rec[0] = p[0] | (p[1] & 0xffff) << 16;
+                        rec[1] = at;
+                        to[0] = (1, To::Aidx);
+                        (2, 1)
+                    }
+                    (true, false) => {
+                        rec[0] = p[0];
+                        rec[1] = p[1];
+                        rec[2] = at;
+                        to[0] = (2, To::Aidx);
+                        (3, 1)
+                    }
+                    (false, _) => {
+                        rec[0] = p[0];
+                        rec[1] = blob();
+                        rec[2] = at;
+                        to[0] = (1, To::Ops);
+                        to[1] = (2, To::Aidx);
+                        (3, 2)
+                    }
                 }
             };
-            let at = *prog_at.entry(rec).or_insert_with_key(|rec| {
-                moves.extend(to.into_iter().map(|(i, t)| (progs.len() + i, t)));
-                progs.extend_from_slice(rec);
-                (progs.len() - rec.len()) as u32
+            let at = *prog_at.entry(rec).or_insert_with(|| {
+                let start = progs.len();
+                for &(i, t) in &to[..to_len] {
+                    moves.push((start + i, t));
+                }
+                progs.extend_from_slice(&rec[..rec_len]);
+                start as u32
             });
             map.push(at);
         }
@@ -102,8 +150,8 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
     if tree_at >= 1 << 28 {
         return Err(format!("{tree_at} program words: more than a leaf's 28 bits"));
     }
-    let mut tree: Vec<u32> = Vec::new();
-    let mut dedup: HashMap<u64, (u32, u8), Fast> = HashMap::with_hasher(Fast);
+    let mut tree: Vec<u32> = Vec::with_capacity(total_tree);
+    let mut dedup: HashMap<u64, (u32, u8), MixHash> = HashMap::default();
     let placings: Vec<Placing> = bodies
         .iter()
         .zip(&maps)
@@ -123,7 +171,8 @@ fn patch_words(bodies: &[(&Built, &Dump, Body)], s: &Scene, tail: usize) -> Resu
             To::Ops => progs[i] + ops_from,
         };
     }
-    let mut words = progs;
+    let mut words = Vec::with_capacity(progs.len() + aidx.len() + ops.len() / 4 + tree.len() + surf.len());
+    words.extend_from_slice(&progs);
     words.extend(aidx.iter().map(|&r| moved(r)));
     words.extend(ops.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
     words.extend_from_slice(&tree);
@@ -143,25 +192,35 @@ impl Scene {
         if d.instances.len() > MOST_PLACED {
             return Err(format!("{} placed bodies: more than {MOST_PLACED}", d.instances.len()));
         }
+        if let Some(bad) = d.instances.iter().find(|i| (i.body as usize) >= d.bodies.len()) {
+            return Err(format!("instance references body {} of {}", bad.body, d.bodies.len()));
+        }
+        let tail = self.meta.len() + self.tree.len() + self.surf.len();
+        if changed.is_empty() {
+            self.place_dump(d);
+            return Ok(GeoPatch { at: tail as u32, words: Vec::new(), ops: Vec::new() });
+        }
         // Bodies alike (one store, one box) built once, as `build` does.
-        let mut first: HashMap<(*const Dump, [u32; 3], [u32; 3]), usize> = HashMap::new();
+        let mut first: HashMap<(*const Dump, [u32; 3], [u32; 3]), usize, MixHash> = HashMap::default();
         let mut uniq: Vec<(usize, Body)> = Vec::new();
         let mut of = Vec::with_capacity(changed.len());
         for &k in changed {
             let (Some(store), Some(body)) = (stores.get(k).copied().flatten(), d.bodies.get(k)) else {
                 return Err(format!("body {k}: not fitted"));
             };
+            if self.shown[k] as usize != k {
+                return Err(format!("body {k}: switched to formula body {}, cannot patch", self.shown[k]));
+            }
             let at = *first.entry((store as *const Dump, body.lo.map(f32::to_bits), body.hi.map(f32::to_bits))).or_insert_with(|| {
                 uniq.push((k, Body { start: 0, count: store.cells.len() as u32, full: 0, lo: body.lo, hi: body.hi }));
                 uniq.len() - 1
             });
             of.push(at);
         }
-        let built: Vec<Built> = uniq.par_iter().map(|(k, body)| build_body(stores[*k].unwrap(), body, anchor)).collect::<Result<_, _>>()?;
+        let built: Vec<Built> = uniq.par_iter().map(|(k, body)| build_body_aligned(stores[*k].unwrap(), body, anchor, true)).collect::<Result<_, _>>()?;
         if let Some(b) = built.iter().find(|b| b.marched > 0 || b.refused > 0) {
             return Err(format!("a changed body with {} refused boxes", b.marched + b.refused));
         }
-        let tail = self.meta.len() + self.tree.len() + self.surf.len();
         let bodies: Vec<_> = built.iter().zip(&uniq).map(|(b, &(k, body))| (b, stores[k].unwrap(), body)).collect();
         let (patch, placings) = patch_words(&bodies, self, tail)?;
         let grown = tail + patch.words.len();
@@ -169,9 +228,10 @@ impl Scene {
             return Err(format!("{} words patched onto {tail}", patch.words.len()));
         }
         // Boxes no body before reads any more are no longer the scene's.
-        let mut gone: HashMap<u32, usize> = changed.iter().map(|&k| (self.placing[k].root, self.placing[k].boxes)).collect();
+        let mut gone: HashMap<u32, usize, MixHash> = HashMap::with_capacity_and_hasher(changed.len(), MixHash::default());
         let mut is_changed = vec![false; self.placing.len()];
         for &k in changed {
+            gone.insert(self.placing[k].root, self.placing[k].boxes);
             is_changed[k] = true;
         }
         for (p, _) in self.placing.iter().zip(&is_changed).filter(|(_, c)| !**c) {
@@ -181,13 +241,21 @@ impl Scene {
         for (&k, &at) in changed.iter().zip(&of) {
             self.placing[k] = placings[at];
         }
-        self.surf.reserve_exact(patch.words.len());
+        self.surf.reserve(patch.words.len());
         self.surf.extend(patch.words.iter().map(|&w| f32::from_bits(w)));
         self.patch_ops.extend_from_slice(&patch.ops);
-        (self.lo, self.hi, self.cell) = (d.lo, d.hi, d.cell);
-        self.inst_body = d.instances.iter().map(|i| i.body).collect();
-        self.place(&d.instances.iter().map(|i| i.xf).collect::<Vec<_>>());
+        self.place_dump(d);
         Ok(patch)
+    }
+
+    /// `d`'s bounds, cell and instances (as `build` takes them).
+    fn place_dump(&mut self, d: &Dump) {
+        (self.lo, self.hi, self.cell) = (d.lo, d.hi, d.cell);
+        self.inst_body.clear();
+        self.inst_body.extend(d.instances.iter().map(|i| i.body));
+        self.xf.clear();
+        self.xf.extend(d.instances.iter().map(|i| i.xf));
+        self.place_current();
     }
 
     pub fn add_shapes(&mut self, shapes: crate::shapes::Shapes, anchor: Anchor) -> Result<(), String> {
@@ -230,7 +298,7 @@ impl Scene {
                         0 => (0, boxes[i].3),
                         j => (j, u32::MAX),
                     };
-                    let mut which: HashMap<(u32, u32), u32> = HashMap::new();
+                    let mut which: HashMap<(u32, u32), u32, MixHash> = HashMap::default();
                     for i in 0..boxes.len() {
                         let n = which.len() as u32;
                         which.entry(key(i)).or_insert(n);
@@ -248,7 +316,7 @@ impl Scene {
                     BuiltBody::get(self.gpu_dir.as_deref(), &d, &d.bodies[0], anchor, p.windows.len() <= 1, None).map_err(|e| format!("{}: {e}", p.name))
                 })
                 .collect::<Result<_, _>>()?;
-            let mut steps: HashMap<(u32, u32), usize> = HashMap::new();
+            let mut steps: HashMap<(u32, u32), usize, MixHash> = HashMap::default();
             for mut b in built {
                 let base_word = self.meta.len() as u32;
                 if base_word as usize + b.progs.len() >= 1 << 28 {
@@ -325,8 +393,8 @@ impl Scene {
             boxed[(self.meta[r + 1] & !COMPILED) as usize] = true;
         }
         let m = crate::shapes::Moving { t0: shapes.t0, t1: shapes.t1, parts, grids: shapes.grids, boxed };
-        let mut placed: HashMap<(usize, u32), u32> = HashMap::new();
-        let mut held: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut placed: HashMap<(usize, u32), u32, MixHash> = HashMap::default();
+        let mut held: HashMap<usize, (usize, usize), MixHash> = HashMap::default();
         for &(r, i, id) in &set_of {
             let words = sets[i].1.div_ceil(32).max(1);
             let at = match sets[i].0.get(id as usize) {
@@ -351,7 +419,7 @@ impl Scene {
         self.meta.extend(crate::grids::words(&m.grids, grids_at));
         let table_at = self.meta.len() as u32;
         self.interp = crate::interp::table_cached(&m, table_at, self.moment_at, grids_at, &mut self.notes, self.gpu_dir.as_deref()).and_then(|w| {
-            let mut runs = HashMap::new();
+            let mut runs: HashMap<(u32, u32), usize, MixHash> = HashMap::default();
             let mut steps = Vec::with_capacity(records.len());
             for &r in &records {
                 let (k, pieces) = (self.meta[r + 1] & !COMPILED, self.meta[r + 2]);
@@ -384,7 +452,7 @@ impl Scene {
             self.placing[body as usize].deforming = true;
         }
         self.moving = Some(std::sync::Arc::new(m));
-        self.place(&self.xf.clone());
+        self.place_current();
         self.set_time(t0);
         Ok(())
     }

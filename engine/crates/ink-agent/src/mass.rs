@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::checks::{run_ink, sources_of};
+use crate::checks::{run_ink, sources_of, time_arg};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetMass {
@@ -52,17 +52,11 @@ pub fn parse_ink_mass_output(stdout: &str, stderr: &str, success: bool) -> anyho
 }
 
 pub async fn run_ink_mass_importing(ink_bin: &Path, model_path: &Path, target: Option<&str>, time: Option<f64>, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<MassRun> {
-    use std::ffi::{OsStr, OsString};
-    let mut owned: Vec<OsString> = vec![OsString::from("mass"), OsString::from("--compact")];
-    if let Some(t) = target {
-        // `--target=NAME` prevents names starting with `--` from parsing as flags.
-        owned.push(OsString::from(format!("--target={t}")));
-    }
-    if let Some(t) = time.filter(|t| t.is_finite()) {
-        let t = if t == 0.0 { 0.0 } else { t };
-        owned.push(OsString::from(format!("--t={t}")));
-    }
-    let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+    let mut owned = vec!["mass".to_owned(), "--compact".to_owned()];
+    // `--target=NAME` prevents names starting with `--` from parsing as flags.
+    owned.extend(target.map(|t| format!("--target={t}")));
+    owned.extend(time_arg(time));
+    let args: Vec<&std::ffi::OsStr> = owned.iter().map(std::ffi::OsStr::new).collect();
     let (stdout, stderr, status) = run_ink(ink_bin, &args, model_path, dirs, timeout).await?;
     parse_ink_mass_output(&stdout, &stderr, status.success())
 }
@@ -110,24 +104,17 @@ mod tests {
         assert_eq!((bare.targets.len(), bare.sources), (0, None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn the_runner_passes_the_target_and_a_dropped_run_reaps_ink() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let ink = dir.path().join("ink");
         let pid_file = dir.path().join("pid");
-        // Write via child so parallel test forks cannot inherit an open write fd (ETXTBSY).
-        let mut sh = std::process::Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&ink).stdin(std::process::Stdio::piped()).spawn().unwrap();
         let script = format!(
-            r#"#!/bin/sh
-case "$*" in *slow*) echo $$ > '{}'; exec sleep 60;; esac
-printf '{{"ok":true,"targets":[{{"target":"%s","mass":1.5}}],"sources":"0000000000000000000000000000000a"}}' "$*"
-"#,
+            r#"case "$*" in *slow*) echo $$ > '{}'; exec sleep 60;; esac
+printf '{{"ok":true,"targets":[{{"target":"%s","mass":1.5}}],"sources":"0000000000000000000000000000000a"}}' "$*""#,
             pid_file.display()
         );
-        sh.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-        assert!(sh.wait().unwrap().success());
+        let ink = crate::checks::fake_ink(dir.path(), &script);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let run = rt.block_on(run_ink_mass_importing(&ink, Path::new("m.ink"), Some("--arm"), Some(1.5), &[], Duration::from_secs(10))).unwrap();
         assert_eq!(run.targets[0].target, "mass --compact --target=--arm --t=1.5 -- m.ink");
@@ -146,6 +133,6 @@ printf '{{"ok":true,"targets":[{{"target":"%s","mass":1.5}}],"sources":"00000000
             }
         });
         let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_owned();
-        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "ink {pid} is gone, not left a zombie");
+        assert_eq!(crate::checks::process_state(&pid), None, "ink {pid} is gone, not left a zombie");
     }
 }

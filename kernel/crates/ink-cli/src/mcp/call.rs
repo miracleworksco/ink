@@ -365,6 +365,9 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
         answer = json!({"ok":false,"error":{"code":"execution_error","message":text.trim()}});
         text = answer.to_string();
     }
+    if !ok && enrich_error_hint(cmd, &mut answer) {
+        text = answer.to_string();
+    }
     if let Some(summarized) = format_clash_answer(cmd, &answer, &clash_opts) {
         text = summarized.to_string();
         answer = summarized;
@@ -446,6 +449,31 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
     Some(Ok(res))
 }
 
+fn enrich_error_hint(cmd: &str, answer: &mut J) -> bool {
+    if cmd != "step" {
+        return false;
+    }
+    let msg = answer["error"]["message"].as_str().or_else(|| answer["error"].as_str()).unwrap_or("");
+    let lower = msg.to_ascii_lowercase();
+    let needs_freeform = ["twist", "ribbon", "non-elementary", "freeform", "spline", "analytic"].iter().any(|k| lower.contains(k));
+    if !needs_freeform {
+        return false;
+    }
+    let existing = answer["error"]["hint"].as_str().or_else(|| answer["hint"].as_str()).unwrap_or("");
+    if existing.contains("--freeform") {
+        return false;
+    }
+    let hint = "Retry step.export with freeform: true (--freeform) for twisted ribbons or non-elementary surfaces, and threads: \"nominal\" or \"tap-drill\" for catalog threads.";
+    if let Some(err) = answer.get_mut("error").and_then(J::as_object_mut) {
+        err.insert("hint".into(), json!(hint));
+    } else if let Some(obj) = answer.as_object_mut() {
+        obj.insert("hint".into(), json!(hint));
+    } else {
+        return false;
+    }
+    true
+}
+
 fn crash_reason(status: std::process::ExitStatus, _err: &str) -> Option<String> {
     match status.code() {
         Some(101) => Some("panicked".into()),
@@ -474,10 +502,28 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn step_freeform_error_hint_enrichment() {
+        let mut ans = json!({"ok": false, "error": {"message": "twisted ribbon surface cannot export analytically"}});
+        assert!(enrich_error_hint("step", &mut ans));
+        let hint = ans["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("--freeform") && hint.contains("threads"), "{hint}");
+
+        // Does not overwrite an existing hint that already mentions --freeform.
+        assert!(!enrich_error_hint("step", &mut ans));
+
+        // Ignores non-step commands and unrelated errors.
+        let mut other = json!({"ok": false, "error": {"message": "twisted ribbon"}});
+        assert!(!enrich_error_hint("check", &mut other));
+        let mut io_err = json!({"ok": false, "error": {"message": "file not found"}});
+        assert!(!enrich_error_hint("step", &mut io_err));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_child_status_preserves_the_exception_code() {
         use std::os::windows::process::ExitStatusExt;

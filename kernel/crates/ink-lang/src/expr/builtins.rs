@@ -218,34 +218,52 @@ impl Doc {
         Ok(Value::Field(id, said))
     }
 
-    fn radians(&mut self, f: NodeId) -> Option<NodeId> {
+    fn radians(&mut self, mut f: NodeId) -> Option<NodeId> {
         use crate::graph::Node;
-        match self.g.nodes[f as usize] {
-            Node::Bin(BinOp::Mul, a, b) => {
-                let (k, y) = match (self.g.as_const(a), self.g.as_const(b)) {
-                    (Some(_), None) => (a, b),
-                    (None, Some(_)) => (b, a),
-                    _ => return None,
-                };
-                Some(match self.radians(y) {
-                    Some(inner) => self.g.mul(k, inner),
-                    None => {
-                        let kv = self.g.as_const(k).expect("a constant");
-                        let pi = ink_core::interval::I::new(std::f64::consts::PI.next_down(), std::f64::consts::PI.next_up());
-                        let kr = self.g.real_value(k).map_or(ink_core::interval::I::point(kv), |e| e.band);
-                        let band = ink_core::interval::bin(BinOp::Mul, kr, ink_core::interval::bin(BinOp::Div, pi, ink_core::interval::I::point(180.0)).0).0;
-                        let turned = self.g.constant(kv * (std::f64::consts::PI / 180.0));
-                        let turned = self.g.real_constant(turned, ink_core::exact::Exact { ratio: None, band });
-                        self.g.mul(turned, y)
-                    }
-                })
-            }
-            Node::Bin(BinOp::Div, a, b) => {
-                let over = self.radians(a)?;
-                Some(self.g.bin(BinOp::Div, over, b))
-            }
-            _ => None,
+        enum Step {
+            Mul(NodeId),
+            Div(NodeId),
         }
+        let mut steps = Vec::new();
+        loop {
+            match self.g.nodes[f as usize] {
+                Node::Bin(BinOp::Mul, a, b) => {
+                    let (k, y) = match (self.g.as_const(a), self.g.as_const(b)) {
+                        (Some(_), None) => (a, b),
+                        (None, Some(_)) => (b, a),
+                        _ => break,
+                    };
+                    steps.push(Step::Mul(k));
+                    f = y;
+                }
+                Node::Bin(BinOp::Div, a, b) => {
+                    steps.push(Step::Div(b));
+                    f = a;
+                }
+                _ => break,
+            }
+        }
+        let mul_idx = steps.iter().rposition(|s| matches!(s, Step::Mul(_)))?;
+        let Step::Mul(k) = steps[mul_idx] else { unreachable!() };
+        let kv = self.g.as_const(k).expect("a constant");
+        let pi = ink_core::interval::I::new(std::f64::consts::PI.next_down(), std::f64::consts::PI.next_up());
+        let kr = self.g.real_value(k).map_or(ink_core::interval::I::point(kv), |e| e.band);
+        let band = ink_core::interval::bin(BinOp::Mul, kr, ink_core::interval::bin(BinOp::Div, pi, ink_core::interval::I::point(180.0)).0).0;
+        let turned = self.g.constant(kv * (std::f64::consts::PI / 180.0));
+        let turned = self.g.real_constant(turned, ink_core::exact::Exact { ratio: None, band });
+        let mut y = f;
+        for step in steps[mul_idx + 1..].iter().rev() {
+            let Step::Div(b) = *step else { unreachable!() };
+            y = self.g.bin(BinOp::Div, y, b);
+        }
+        let mut out = self.g.mul(turned, y);
+        for step in steps[..mul_idx].iter().rev() {
+            out = match *step {
+                Step::Mul(k) => self.g.mul(k, out),
+                Step::Div(b) => self.g.bin(BinOp::Div, out, b),
+            };
+        }
+        Some(out)
     }
 
     pub(crate) fn scaled(&mut self, id: NodeId, times: f64) -> NodeId {

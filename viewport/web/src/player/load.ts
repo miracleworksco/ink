@@ -2,7 +2,7 @@
 // formulas swapped in later), and a delta applied in place.
 
 import { checkGeometry, type PendingBundle, type SceneBundle, type SceneDelta, type SceneManifest } from '../bundle';
-import { NO_TREE, SceneState, fitPose, type V3 } from '../nav';
+import { NO_TREE, SceneState, fitPose } from '../nav';
 import { CLEAR_WGSL, liveWgsl } from '../shaders';
 import { COMPILE_BATCH, FIRST_FORMULA_ROUNDS } from '../frame';
 import { buildOpsReg64, rewritePatchOpsReg64 } from '../ops_reg64';

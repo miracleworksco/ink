@@ -51,18 +51,16 @@ pub fn arc_polygon_level(input: &[[f64; 3]], level: f64) -> Result<([[f64; 2]; 2
             }
             &T::Disc(x, y, r, _) => PolygonLevel::Disc { center: [x, y], radius: r + level },
             &T::Round { c, r, n0, n1, .. } => {
-                let (n0, n1, e0, e1, l, radial) = if let Some((b, w, ca, sa, scale)) = round_frame(n0, n1) {
-                    let (v, u) = (mul(b, ca), mul(w, sa));
-                    let (s, t) = (mul(b, sa), mul(w, ca));
-                    (sub(v, u), add(v, u), add(s, t), sub(s, t), r + level / scale, norm(b) * ca.hypot(sa))
-                } else {
-                    (n0, n1, n0, n1, r + level, 1.0)
+                let hp = |n: P, d: f64| {
+                    let k = if n[0] == 0.0 && n[1].abs() == 1.0 || n[1] == 0.0 && n[0].abs() == 1.0 { 1.0 } else { ink_core::interval::inv_norm_down(&n).min(1.0) };
+                    PolygonLevel::HalfPlane { normal: n, offset: dot(n, c) + d / k }
                 };
-                let hp = |n: P, d: f64| PolygonLevel::HalfPlane { normal: n, offset: dot(n, c) + d };
+                let l = r + level;
                 if l <= 0.0 {
                     PolygonLevel::All(vec![hp(n0, l), hp(n1, l)])
                 } else {
-                    PolygonLevel::All(vec![hp(n0, l), hp(n1, l), PolygonLevel::Any(vec![hp(e0, 0.0), hp(e1, 0.0), PolygonLevel::Disc { center: c, radius: l / radial }])])
+                    let (e0, e1) = if dot(n0, n1).abs() <= 1e-12 { (n0, n1) } else { ([-n0[1], n0[0]], [n1[1], -n1[0]]) };
+                    PolygonLevel::All(vec![hp(n0, l), hp(n1, l), PolygonLevel::Any(vec![hp(e0, 0.0), hp(e1, 0.0), PolygonLevel::Disc { center: c, radius: l }])])
                 }
             }
             T::Max(v) => PolygonLevel::All(v.iter().map(|a| at(a, level)).collect()),

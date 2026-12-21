@@ -11,6 +11,13 @@ pub struct Ratio {
 }
 
 pub(crate) fn gcd(mut a: u128, mut b: u128) -> u128 {
+    if a <= u64::MAX as u128 && b <= u64::MAX as u128 {
+        let (mut x, mut y) = (a as u64, b as u64);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        return x as u128;
+    }
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -22,6 +29,12 @@ impl Ratio {
         if d == 0 {
             return None;
         }
+        if d == 1 {
+            return Some(Ratio { n, d: 1 });
+        }
+        if n == 0 {
+            return Some(Ratio { n: 0, d: 1 });
+        }
         let g = gcd(n.unsigned_abs(), d.unsigned_abs());
         // A gcd of 2^127 requires d = i128::MIN and n = 0 or i128::MIN.
         let Ok(g) = i128::try_from(g) else {
@@ -32,30 +45,40 @@ impl Ratio {
     }
 
     pub fn of_decimal(s: &str) -> Option<Ratio> {
-        let (m, e) = match s.find(['e', 'E']) {
-            Some(i) => (&s[..i], s[i + 1..].parse::<i32>().ok()?),
-            None => (s, 0),
+        let b = s.as_bytes();
+        let (m, e) = match b.iter().position(|&c| matches!(c, b'e' | b'E')) {
+            Some(i) => (&b[..i], s[i + 1..].parse::<i32>().ok()?),
+            None => (b, 0),
         };
-        let (neg, m) = match m.strip_prefix('-') {
-            Some(r) => (true, r),
-            None => (false, m.strip_prefix('+').unwrap_or(m)),
+        let (neg, m) = match m.first() {
+            Some(&b'-') => (true, &m[1..]),
+            Some(&b'+') => (false, &m[1..]),
+            _ => (false, m),
         };
-        let (int, frac) = m.split_once('.').unwrap_or((m, ""));
-        if int.is_empty() && frac.is_empty() || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        let (int, frac) = match m.iter().position(|&c| c == b'.') {
+            Some(i) => (&m[..i], &m[i + 1..]),
+            None => (m, &[][..]),
+        };
+        if int.is_empty() && frac.is_empty() {
             return None;
         }
-        let digits: String = format!("{int}{frac}");
-        let digits = digits.trim_start_matches('0');
-        let n: i128 = if digits.is_empty() {
+        let mut mag: u128 = 0;
+        for &c in int.iter().chain(frac) {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            mag = mag.checked_mul(10)?.checked_add((c - b'0') as u128)?;
+        }
+        let n: i128 = if mag == 0 {
             0
         } else if neg {
-            format!("-{digits}").parse().ok()?
+            if mag == (i128::MAX as u128) + 1 { i128::MIN } else { -(i128::try_from(mag).ok()?) }
         } else {
-            digits.parse().ok()?
+            i128::try_from(mag).ok()?
         };
         let exp = e.checked_sub(i32::try_from(frac.len()).ok()?)?;
         let pow = |k: i32| 10i128.checked_pow(k.unsigned_abs());
-        if exp >= 0 { Ratio::new(n.checked_mul(pow(exp)?)?, 1) } else { Ratio::new(n, pow(exp)?) }
+        if exp >= 0 { Some(Ratio { n: n.checked_mul(pow(exp)?)?, d: 1 }) } else { Ratio::new(n, pow(exp)?) }
     }
 
     pub fn of_f64(v: f64) -> Option<Ratio> {

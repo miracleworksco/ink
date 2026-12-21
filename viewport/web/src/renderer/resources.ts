@@ -9,21 +9,12 @@ import { DisplayTargets, type DisplaySources } from '../display';
 import { AoFilters } from '../ao_filter';
 import { ArrowOverlay } from '../arrows';
 import { SimOverlayGpu } from '../overlay_gpu';
-import {
-  BAND_MS,
-  COMPILE_BATCH,
-  FIRST_FORMULA_ROUNDS,
-  MAX_INTERNAL_PIXELS,
-  MOVING_IN_FLIGHT,
-  STAT_BANDS,
-  WATCHDOG_BAND_MS,
-} from '../frame';
+import { COMPILE_BATCH, FIRST_FORMULA_ROUNDS, MAX_INTERNAL_PIXELS, STAT_BANDS } from '../frame';
 import { writeGeoHi } from '../geometry';
 import {
   F_WALK_ARGS,
   FORMULA_ARGS_BYTES,
   FORMULA_CTL_BYTES,
-  FORMULA_ROUNDS,
   GBUF_BYTES,
   LEFT_BYTES,
   VEIL_BYTES,
@@ -173,6 +164,8 @@ export abstract class RendererResources {
   protected dispH = 0;
   protected movingFrame = 0;
   protected lastJitter: [number, number] = [0, 0];
+  protected orthographic = false;
+  protected lastOrthoDistance = 0;
   protected lastRenderPose: Pose | null = null;
   protected lastRenderAspect = 1;
   protected histIdx = 0;

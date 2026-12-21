@@ -181,37 +181,7 @@ pub(super) fn published_reach(v: &ModelView, rho: NodeId) -> Option<f64> {
 }
 
 pub(super) fn own_published_mass(v: &ModelView, it: &ink_lang::Item, attrs: &[(String, Value)], rho: NodeId) -> Option<f64> {
-    let d = &v.doc;
-    let Node::Var(Var::Param(k)) = d.g.nodes[rho as usize] else { return None };
-    let (name, _) = it.instance.as_ref()?;
-    let mass = attrs.iter().find_map(|(a, x)| match x {
-        Value::Field(f, _) if a == "mass" => Some(*f),
-        _ => None,
-    })?;
-    if d.body(name)?.shape != it.shape || d.params[k as usize].name != format!("{name}.mass-density") || d.g.depends_on(mass, |x| x == Var::T) {
-        return None;
-    }
-    let given: Vec<(usize, f64)> = match attrs.iter().find(|(a, _)| a == "mass-params") {
-        None => Vec::new(),
-        Some((_, Value::Data(g))) => {
-            let pairs = g.value().as_object()?.iter().map(|(n, x)| Some((d.params.iter().position(|p| p.name == *n).or_else(|| d.param_index(n))?, x.as_f64()?)));
-            pairs.collect::<Option<_>>()?
-        }
-        Some(_) => return None,
-    };
-    let follows = d.params_read(&[mass]);
-    let ranged = |p: usize| v.ctx.p_spans.get(p as u32).is_some();
-    if follows.iter().any(|&p| ranged(p)) {
-        return None;
-    }
-    for p in d.params_read(&[it.shape]).into_iter().filter(|p| !follows.contains(p) && !d.solves.iter().any(|s| s.owns.contains(p))) {
-        let published = given.iter().rev().find(|g| g.0 == p).map_or(d.params[p].default, |g| g.1);
-        if v.ctx.params[p] != published || ranged(p) {
-            return None;
-        }
-    }
-    let m = d.scalar(mass, &v.ctx);
-    (m.is_finite() && m > 0.0).then_some(m)
+    v.doc.own_published_mass(&v.ctx, it, attrs, rho)
 }
 
 /// The params each node depends on (`Graph::params_depended_on`): a node is walked once

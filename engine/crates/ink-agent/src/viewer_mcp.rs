@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use axum::extract::Request;
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::serve::Listener;
 use base64::Engine;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -27,8 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-pub const VIEWER_SERVER_NAME: &str = "ink-viewer";
-pub const INK_SERVER_NAME: &str = "ink";
+const VIEWER_SERVER_NAME: &str = "ink-viewer";
+const INK_SERVER_NAME: &str = "ink";
 /// The header a host sets on its viewer MCP connection to name the bot thread behind each call.
 pub const ORIGIN_HEADER: &str = "x-ink-thread";
 
@@ -648,7 +648,7 @@ impl ViewerMcpServer {
         let expected = format!("Bearer {token}");
         let router = axum::Router::new().nest_service("/mcp", service).layer(axum::middleware::from_fn(move |req: Request, next: Next| {
             let ok = req.headers().get(AUTHORIZATION).is_some_and(|v| v == expected.as_str());
-            async move { if ok { next.run(req).await } else { unauthorized() } }
+            async move { if ok { next.run(req).await } else { (StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response() } }
         }));
         let listener = ViewerListener { tcp: TcpListener::bind("127.0.0.1:0").await?, cancel: cancel.clone() };
         let url = format!("http://{}/mcp", listener.local_addr()?);
@@ -730,10 +730,6 @@ impl AsyncWrite for ViewerSocket {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.tcp).poll_shutdown(cx)
     }
-}
-
-fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response()
 }
 
 const INK_BIN_NAME: &str = if cfg!(windows) { "ink.exe" } else { "ink" };

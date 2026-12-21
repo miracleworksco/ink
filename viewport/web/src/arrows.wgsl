@@ -57,6 +57,10 @@ fn vs(
     view.win.w,
     dot(v, view.fwd.xyz),
   );
+  if view.win.z > 0.0 {
+    // Reversed depth with a constant homogeneous divisor.
+    o.pos = vec4f(o.pos.xy, view.win.z * view.win.z / (max(0.0, o.pos.w) + view.win.z), view.win.z);
+  }
   o.rel = v;
   o.n = side.xyz * n.x + across * n.y + dir.xyz * n.z;
   o.color = color.xyz;
@@ -72,9 +76,9 @@ fn fs(o: Out) -> @location(0) vec4f {
   let i = u32(p.y) * u32(src_size.x) + u32(p.x);
   var behind = false;
   if (gbuf[8u * i + 6u] & UNFINISHED) == 0u && bitcast<i32>(gbuf[8u * i + 4u]) >= 0 {
-    behind = length(o.rel) > bitcast<f32>(gbuf[8u * i]) * SLACK;
+    behind = select(length(o.rel), dot(o.rel, view.fwd.xyz), view.win.z > 0.0) > bitcast<f32>(gbuf[8u * i]) * SLACK;
   }
-  let d = normalize(o.rel);
+  let d = select(normalize(o.rel), view.fwd.xyz, view.win.z > 0.0);
   let n = normalize(o.n);
   let l = normalize(-d + 0.35 * view.up.xyz - 0.25 * view.right.xyz);
   let lit = max(dot(n, l), 0.0);

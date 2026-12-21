@@ -172,14 +172,19 @@ impl CellTerms<'_> {
                 })
             })
             .collect();
-        let mut gram = vec![0.0; ne * ne];
-        let mut held: Vec<Option<hold::Terms>> = Vec::new();
-        if !traces.is_empty() {
+        let pass = match (alone, constants) {
+            (true, _) => hold::Nitsche::Both,
+            (false, None) => hold::Nitsche::Bound,
+            (false, Some(_)) => hold::Nitsche::Terms,
+        };
+        let (held, mut gram) = if traces.is_empty() {
+            (Vec::new(), vec![0.0; ne * ne])
+        } else {
             let flux = |t: &hold::Trace| fluxes[trace_mask(trace_axes(t))].as_ref().map_or_else(|| vec![0.0; ndof * ne], |f| f(t.xi, t.n));
-            (held, gram) = hold::nitsche(ndof, &traces, &flux, on.len(), &gammas);
-        }
+            hold::nitsche(ndof, &traces, &flux, on.len(), &gammas, pass)
+        };
         // Symmetric to the bit (`hold::nitsche`): the upper triangle summed, then mirrored.
-        let lenders = lent_to.get(&ci).map_or(&[][..], |v| &v[..]);
+        let lenders = if constants.is_none() { lent_to.get(&ci).map_or(&[][..], |v| &v[..]) } else { &[] };
         for l in lenders.iter().map(|&i| &lent[i]) {
             for i in 0..ne {
                 for j in i..ne {

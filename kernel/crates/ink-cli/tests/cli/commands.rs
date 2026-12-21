@@ -1,6 +1,6 @@
 mod access;
 mod claims;
-mod fasteners;
+pub mod fasteners;
 mod interfere;
 mod loose;
 mod mesh;

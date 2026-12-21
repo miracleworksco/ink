@@ -603,3 +603,29 @@ fn a_misspelt_material_or_attr_warns_with_the_nearest() {
     assert!(warned("(body b (shape (sphere 1)) (attr grain 2) (attr colour (vec 1 0 0)))").iter().any(|w| w.contains("'colour': did you mean 'color'?")));
     assert!(warned("(body b (shape (sphere 1)) (attr grain 2) (attr material-note \"x\"))").is_empty());
 }
+
+/// `(attr threads ...)` reads at load as every tool reads it: several entries run into one string
+/// are refused with the vec that writes them, and an entry no tool would read warns.
+#[test]
+fn attr_threads_are_one_entry_per_string() {
+    let plate = |threads: &str| {
+        let src = format!("(import \"std\")\n(body plate (shape (box 40 20 10))\n  (attr threads {threads})\n  (frame a-0 (at (move -10 0 0))) (frame b-0 (at (move 10 0 0))))");
+        Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[])
+    };
+    for ok in ["\"a-*=M3x0.5-6H ↧7\"", "(vec \"a-*=M3x0.5-6H ↧7\" \"b-*=M4x0.7-6H ↧8\")", "\"*-0=1/4-20 UNC\""] {
+        let d = plate(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert!(d.load_warnings.is_empty(), "{ok}: {:?}", d.load_warnings);
+    }
+    let e = plate("\"a-*=M3x0.5-6H ↧7; b-*=M4x0.7-6H ↧8\"").err().expect("two entries in one string load");
+    assert!(e.message.contains("body 'plate': multiple thread entries in one string") && e.line == 3, "{e:?}");
+    assert_eq!(e.hint.as_deref(), Some(r#"(attr threads (vec "a-*=M3x0.5-6H ↧7" "b-*=M4x0.7-6H ↧8"))"#));
+    for bad in ["\"a-*=M3 b-*=M4\"", "(vec \"a-0=M3\" \"b-0=M4=M5\")", "(vec \"a-0=M3\" 4)", "3"] {
+        let e = plate(bad).err().unwrap_or_else(|| panic!("{bad} loads"));
+        assert!(e.message.contains("body 'plate'") && e.hint.as_deref().is_some_and(|h| h.contains("(vec ")), "{bad}: {e:?}");
+    }
+    // Refused by each tool that reads it, with the part's path: here a warning in the edit loop.
+    for (warned, says) in [("\"c-*=M3\"", "names no frame of body plate"), ("\"a-*=M7\"", "no ISO coarse pitch"), ("\"a-*M3\"", "is not FRAMES=SPEC")] {
+        let w = plate(warned).unwrap_or_else(|e| panic!("{warned}: {e:?}")).load_warnings;
+        assert!(w.len() == 1 && w[0].starts_with("t:3: (attr threads") && w[0].contains(says), "{warned}: {w:?}");
+    }
+}

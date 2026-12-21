@@ -187,6 +187,9 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, check_loose: bool, planned: &
         scope_fields(&mut out, s);
         return Ok(out);
     }
+    if s.motion.is_some() {
+        let _ = s.t_param();
+    }
     let names = param_names(s);
     let rows = Rows {
         names: &names,
@@ -219,7 +222,9 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, check_loose: bool, planned: &
     let mut pairs: Vec<J> = checked.iter().map(row).collect();
     for f in &fastened {
         pairs[f.pair]["auto_fastener_contact"] = json!(true);
-        pairs[f.pair]["allowed_overlap"] = f.overlap_json(&names);
+        if let Some(overlap) = f.overlap_json(&names) {
+            pairs[f.pair]["allowed_overlap"] = overlap;
+        }
         if let Some(c) = f.certificate {
             pairs[f.pair]["rigid_carrier_proof"] = json!(format!("{c:032x}"));
         }

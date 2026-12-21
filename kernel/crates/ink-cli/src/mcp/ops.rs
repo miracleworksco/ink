@@ -101,7 +101,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             (v, help)
         }
         (_, "param" | "keys" | "hide" | "only") => (list(), help),
-        (_, "t" | "res" | "density" | "at" | "max-res" | "die-opening" | "polygon-level" | "at-time" | "max-overhang" | "layer-height" | "bead-width") => {
+        (_, "t" | "res" | "density" | "at" | "max-res" | "die-opening" | "cable-clearance" | "polygon-level" | "at-time" | "max-overhang" | "layer-height" | "bead-width") => {
             (json!({"type":["number","string"]}), help)
         }
         (_, "size") => (json!({"type":["integer","string"]}), help),
@@ -116,7 +116,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
     if let Some((unit, default)) = match (cmd, k) {
         (_, "t" | "at-time") => Some(("s", json!(0))),
         (_, "t-span") => Some(("s", J::Null)),
-        (_, "res" | "max-res" | "at" | "die-opening" | "polygon-level" | "accuracy") => Some(("mm", J::Null)),
+        (_, "res" | "max-res" | "at" | "die-opening" | "cable-clearance" | "polygon-level" | "accuracy") => Some(("mm", J::Null)),
         (_, "max-overhang") => Some(("deg", json!(45))),
         (_, "layer-height") => Some(("mm", json!(0.2))),
         (_, "bead-width") => Some(("mm", json!(0.4))),
@@ -312,9 +312,21 @@ pub(super) fn normalize(cmd: &str, given: &Map<String, J>, schema: &J) -> Result
             false => _ = call["options"].as_object_mut().unwrap().insert(k.clone(), norm),
         }
     }
+    let has = |k: &str| call.get(k).is_some() || call["options"].get(k).is_some();
     for req in schema["required"].as_array().into_iter().flatten().filter_map(J::as_str) {
-        if !given.contains_key(req) {
+        if !has(req) {
             return Err(if req == "file" { format!("'{cmd}' needs a file") } else { format!("'{cmd}' needs {req}") });
+        }
+    }
+    // Alternatives (`oneOf` exactly one, `anyOf` at least one), each a set of arguments given together.
+    for (keyword, exactly) in [("oneOf", true), ("anyOf", false)] {
+        let Some(alts) = schema[keyword].as_array() else { continue };
+        let sets: Vec<Vec<&str>> = alts.iter().map(|alt| alt["required"].as_array().into_iter().flatten().filter_map(J::as_str).collect()).collect();
+        let named = sets.iter().map(|s| s.join(" and ")).collect::<Vec<_>>().join(" or ");
+        match sets.iter().filter(|s| s.iter().all(|&k| has(k))).count() {
+            0 => return Err(format!("'{cmd}' needs {named}")),
+            n if exactly && n > 1 => return Err(format!("'{cmd}' takes {named}, not both")),
+            _ => {}
         }
     }
     Ok(call)

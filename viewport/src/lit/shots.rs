@@ -74,12 +74,6 @@ fn sky(d: V, ground: bool) -> V {
 
 pub fn light(h: &Shot, lo: V, hi: V, yaw: f32, row: u32, roots: [u32; 2]) -> Lit {
     let pi = std::f32::consts::PI;
-    let e = sub(hi, lo);
-    let scene_centre = mul(add(lo, hi), 0.5);
-    let scene_radius = 0.5 * dot(e, e).sqrt();
-    let v4 = |v: V, w: f32| [v[0], v[1], v[2], w];
-    let (az, el) = ((yaw + h.sunaz) * pi / 180.0, h.sunel * pi / 180.0);
-    let sun = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
     let mut sum = [0f64; 3];
     let ground = h.flags & GROUND != 0;
     for a in 0..64 {
@@ -93,38 +87,28 @@ pub fn light(h: &Shot, lo: V, hi: V, yaw: f32, row: u32, roots: [u32; 2]) -> Lit
         }
     }
     let sky_e = sum.map(|s| (pi as f64 * s / 8192.0) as f32);
-    let flags = h.flags;
-    Lit {
-        sun: v4(sun, h.sun_e),
-        sky_e: v4(sky_e, lo[2]),
-        centre: v4(scene_centre, scene_radius * h.fade),
-        exposure: h.exposure,
-        eps: 2e-5 * scene_radius,
-        flags,
-        row,
-        solid: if flags & CLEAR != 0 { roots[0] } else { 0 },
-        clear: roots[1],
-        sample: 0,
-        spare: 0,
-        slice: [0.0; 4],
-    }
+    lit_of(h.flags, (h.sunaz, h.sunel, h.sun_e, h.exposure, sky_e), h.fade, lo, hi, yaw, row, roots)
 }
 
 /// Studio-IBL `Lit` uniform matching `viewport/web/src/studio.ts` `STUDIO_PRESETS`.
 pub fn light_studio(h: &Shot, preset: super::studio::StudioPreset, lo: V, hi: V, yaw: f32, row: u32, roots: [u32; 2]) -> Lit {
+    lit_of(h.flags, preset.lighting(), h.fade.max(2.4), lo, hi, yaw, row, roots)
+}
+
+/// The lighting as `StudioPreset::lighting` gives it (sun angles in degrees).
+#[allow(clippy::too_many_arguments)]
+fn lit_of(flags: u32, (sun_az, sun_el, sun_e, exposure, sky_e): (f32, f32, f32, f32, V), fade: f32, lo: V, hi: V, yaw: f32, row: u32, roots: [u32; 2]) -> Lit {
     let pi = std::f32::consts::PI;
     let e = sub(hi, lo);
     let scene_centre = mul(add(lo, hi), 0.5);
     let scene_radius = 0.5 * dot(e, e).sqrt();
     let v4 = |v: V, w: f32| [v[0], v[1], v[2], w];
-    let (sun_az, sun_el, sun_e, exposure, sky_e) = preset.lighting();
     let (az, el) = ((yaw + sun_az) * pi / 180.0, sun_el * pi / 180.0);
     let sun = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
-    let flags = h.flags;
     Lit {
         sun: v4(sun, sun_e),
         sky_e: v4(sky_e, lo[2]),
-        centre: v4(scene_centre, scene_radius * h.fade.max(2.4)),
+        centre: v4(scene_centre, scene_radius * fade),
         exposure,
         eps: 2e-5 * scene_radius,
         flags,

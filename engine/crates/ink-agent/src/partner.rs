@@ -212,7 +212,7 @@ impl Partner {
             context.push(extra.trim().to_string());
         }
         if let Scope::Subsystem(s) = &self.scope
-            && bot.role != BotRole::Subsystem(s.clone())
+            && !matches!(&bot.role, BotRole::Subsystem(owned) if owned == s)
         {
             context.push(format!("[Scope: the {} subsystem]", sanitize_label(s, true)));
         }

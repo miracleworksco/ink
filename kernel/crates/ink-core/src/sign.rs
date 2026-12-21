@@ -144,16 +144,57 @@ fn corner_refutes(tape: &Tape, ctx: &Ctx, b: [I; 3], want_positive: bool) -> boo
 }
 
 pub fn solid(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
-    let r = crate::eval::eval_interval_sign(tape, ctx, b);
-    r.all_inside()
-        || r.may_be_inside()
-            && (r.hi <= 0.0 || (!corner_refutes(tape, ctx, b, true) && holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.hi <= 0.0)))
-            && tape.zeros_thin(&crate::eval::eval_interval_grad_every(tape, ctx, b))
+    solid_in(tape, ctx, b, None, false)
+}
+
+/// As `solid`, for a box whose 8 corners are already known to be inside and optionally with a
+/// precomputed sound interval enclosure `bound` (skipping redundant `eval_interval_sign` and
+/// `corner_refutes`).
+pub fn solid_uncrossed(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>) -> bool {
+    solid_in(tape, ctx, b, bound, true)
+}
+
+fn solid_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, skip_corners: bool) -> bool {
+    let r = bound.unwrap_or_else(|| crate::eval::eval_interval_sign(tape, ctx, b));
+    if r.all_inside() {
+        return true;
+    }
+    if !r.may_be_inside() {
+        return false;
+    }
+    let ok = if r.hi <= 0.0 {
+        true
+    } else {
+        if !skip_corners && corner_refutes(tape, ctx, b, true) {
+            return false;
+        }
+        holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.hi <= 0.0, Some(&|r: I| r.clear_of_surface()))
+    };
+    ok && tape.zeros_thin(&crate::eval::eval_interval_grad_every(tape, ctx, b))
 }
 
 pub fn air(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
-    let r = crate::eval::eval_interval_sign(tape, ctx, b);
-    r.none_inside() || !r.all_inside() && !corner_refutes(tape, ctx, b, false) && holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.none_inside())
+    air_in(tape, ctx, b, None, false)
+}
+
+/// As `air`, for a box whose 8 corners are already known to be air and optionally with a
+/// precomputed sound interval enclosure `bound`.
+pub fn air_uncrossed(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>) -> bool {
+    air_in(tape, ctx, b, bound, true)
+}
+
+fn air_in(tape: &Tape, ctx: &Ctx, b: [I; 3], bound: Option<I>, skip_corners: bool) -> bool {
+    let r = bound.unwrap_or_else(|| crate::eval::eval_interval_sign(tape, ctx, b));
+    if r.none_inside() {
+        return true;
+    }
+    if r.all_inside() {
+        return false;
+    }
+    if !skip_corners && corner_refutes(tape, ctx, b, false) {
+        return false;
+    }
+    holds_by_cuts_levels(tape, ctx, b, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))
 }
 
 /// No point of the box is inside, shown where its bounds alone cannot: a cut's side on the outline's edge
@@ -163,7 +204,7 @@ pub fn air(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
 /// hair apart is in one of the parts, and keeps that part's bound below 0.
 pub fn none_inside_where_faces_meet(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> bool {
     let ls = meeting_cuts(tape, ctx, b);
-    !ls.is_empty() && !corner_refutes(tape, ctx, b, false) && holds_by_cuts_at(tape, ctx, b, &ls, &[], &|r: I| r.none_inside())
+    !ls.is_empty() && !corner_refutes(tape, ctx, b, false) && holds_by_cuts_at(tape, ctx, b, &ls, &[], &|r: I| r.none_inside(), Some(&|r: I| r.all_inside()))
 }
 
 /// Candidate cut planes `(ssa_idx, value)` where two opposite faces of `tape` meet in `b`.
@@ -327,7 +368,7 @@ pub fn solid_where(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)]) -> 
     }
     let mut vals = Vec::new();
     let Some(r) = crate::eval::eval_interval_clamped(tape, ctx, b, clamps, &mut vals) else { return true };
-    if !(r.may_be_inside() && (r.hi <= 0.0 || holds_by_cuts_levels(tape, ctx, b, clamps, &|r: I| r.hi <= 0.0))) {
+    if !(r.may_be_inside() && (r.hi <= 0.0 || holds_by_cuts_levels(tape, ctx, b, clamps, &|r: I| r.hi <= 0.0, None))) {
         return false;
     }
     let mut g = crate::eval::eval_interval_grad_every(tape, ctx, b);
@@ -480,33 +521,135 @@ pub const SPLITS: usize = 3;
 /// part is within one piece or the other.
 pub fn holds_by_cuts(tape: &Tape, ctx: &Ctx, b: [I; 3], test: &dyn Fn(I) -> bool) -> bool {
     let r = crate::eval::eval_interval(tape, ctx, b, None);
-    test(r) || holds_by_cuts_levels(tape, ctx, b, &[], test)
+    test(r) || holds_by_cuts_levels(tape, ctx, b, &[], test, None)
 }
 
-fn holds_by_cuts_levels(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)], test: &dyn Fn(I) -> bool) -> bool {
-    holds_by_cuts_at(tape, ctx, b, levels(tape), clamps, test)
+fn holds_by_cuts_levels(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)], test: &dyn Fn(I) -> bool, refute: Option<&dyn Fn(I) -> bool>) -> bool {
+    holds_by_cuts_at(tape, ctx, b, levels(tape), clamps, test, refute)
 }
 
-fn holds_by_cuts_at(tape: &Tape, ctx: &Ctx, b: [I; 3], ls: &[(u32, f64)], clamps: &[(usize, I)], test: &dyn Fn(I) -> bool) -> bool {
+/// Compute which SSA instructions can affect the root or any clamped instruction given
+/// per-instruction interval bounds `vals`. Dead branches of decided `Min`/`Max`/`Emax`/`Select`
+/// nodes cannot change the root under any sub-box or clamp.
+pub fn live_from_vals(tape: &Tape, vals: &[I], clamps: &[(usize, I)], live: &mut Vec<bool>) {
+    use crate::graph::BinOp;
+    let ssa = &tape.ssa;
+    live.clear();
+    live.resize(ssa.len(), false);
+    if ssa.is_empty() {
+        return;
+    }
+    live[ssa.len() - 1] = true;
+    for &(k, _) in clamps {
+        if k < live.len() {
+            live[k] = true;
+        }
+    }
+    for i in (0..ssa.len()).rev() {
+        if !live[i] {
+            continue;
+        }
+        let ins = &ssa[i];
+        match ins.op {
+            Op::Bin(BinOp::Min) => {
+                let (a, b) = (vals[ins.a as usize], vals[ins.b as usize]);
+                let ok = !a.lo.is_nan() && !b.hi.is_nan() && !b.lo.is_nan() && !a.hi.is_nan();
+                if ok && a.hi < b.lo {
+                    live[ins.a as usize] = true;
+                } else if ok && b.hi < a.lo {
+                    live[ins.b as usize] = true;
+                } else {
+                    live[ins.a as usize] = true;
+                    live[ins.b as usize] = true;
+                }
+            }
+            Op::Bin(BinOp::Max) => {
+                let (a, b) = (vals[ins.a as usize], vals[ins.b as usize]);
+                let ok = !a.lo.is_nan() && !b.hi.is_nan() && !b.lo.is_nan() && !a.hi.is_nan();
+                if ok && a.lo > b.hi {
+                    live[ins.a as usize] = true;
+                } else if ok && b.lo > a.hi {
+                    live[ins.b as usize] = true;
+                } else {
+                    live[ins.a as usize] = true;
+                    live[ins.b as usize] = true;
+                }
+            }
+            Op::Bin(BinOp::Emax) => {
+                let (a, b) = (vals[ins.a as usize], vals[ins.b as usize]);
+                let ok = !a.lo.is_nan() && !b.hi.is_nan() && !b.lo.is_nan() && !a.hi.is_nan();
+                if ok && b.hi <= 0.0 && a.lo > b.hi {
+                    live[ins.a as usize] = true;
+                } else if ok && a.hi <= 0.0 && b.lo > a.hi {
+                    live[ins.b as usize] = true;
+                } else {
+                    live[ins.a as usize] = true;
+                    live[ins.b as usize] = true;
+                }
+            }
+            Op::Select => {
+                let c = vals[ins.a as usize];
+                live[ins.a as usize] = true;
+                if c.hi < 0.0 {
+                    live[ins.b as usize] = true;
+                } else if c.lo >= 0.0 {
+                    live[ins.c as usize] = true;
+                } else {
+                    live[ins.b as usize] = true;
+                    live[ins.c as usize] = true;
+                }
+            }
+            _ => {
+                let (args, n) = Tape::reads(ssa, i);
+                for &a in &args[..n] {
+                    live[a as usize] = true;
+                }
+                if matches!(ins.op, Op::Bin(BinOp::Sub)) && ins.c != 0 {
+                    live[(ins.c - 1) as usize] = true;
+                }
+            }
+        }
+    }
+}
+
+fn holds_by_cuts_at(tape: &Tape, ctx: &Ctx, b: [I; 3], ls: &[(u32, f64)], clamps: &[(usize, I)], test: &dyn Fn(I) -> bool, refute: Option<&dyn Fn(I) -> bool>) -> bool {
     #[allow(clippy::too_many_arguments)]
-    fn split_cuts(tape: &Tape, ctx: &Ctx, b: [I; 3], ls: &[(u32, f64)], clamps: &mut Vec<(usize, I)>, depth: usize, test: &dyn Fn(I) -> bool, vals: &mut Vec<I>) -> bool {
+    fn split_cuts(
+        tape: &Tape,
+        ctx: &Ctx,
+        b: [I; 3],
+        ls: &[(u32, f64)],
+        live: &[bool],
+        rot_tight: &[I],
+        clamps: &mut Vec<(usize, I)>,
+        depth: usize,
+        test: &dyn Fn(I) -> bool,
+        refute: Option<&dyn Fn(I) -> bool>,
+        refuted: &mut bool,
+        vals: &mut Vec<I>,
+    ) -> bool {
         if depth == SPLITS {
             return false;
         }
-        let Some(&(i, c)) = ls.iter().find(|&&(i, c)| vals[i as usize].lo < c && c < vals[i as usize].hi) else { return false };
+        let Some(&(i, c)) = ls.iter().find(|&&(i, c)| live[i as usize] && vals[i as usize].lo < c && c < vals[i as usize].hi) else { return false };
         let i = i as usize;
         match axis(tape, i) {
             Some(k) => {
                 let (mut lo, mut hi) = (b, b);
                 lo[k] = I::new(b[k].lo, c);
                 hi[k] = I::new(c, b[k].hi);
-                all(tape, ctx, lo, ls, clamps, depth + 1, test, vals) && all(tape, ctx, hi, ls, clamps, depth + 1, test, vals)
+                all(tape, ctx, lo, ls, live, None, clamps, depth + 1, 0, test, refute, refuted, vals)
+                    && all(tape, ctx, hi, ls, live, None, clamps, depth + 1, 0, test, refute, refuted, vals)
             }
             None => {
                 let v = vals[i];
-                for part in [I { lo: v.lo, hi: c }, I { lo: c, hi: v.hi }] {
+                let saved = vals.clone();
+                for (side_idx, part) in [I { lo: v.lo, hi: c }, I { lo: c, hi: v.hi }].into_iter().enumerate() {
+                    if side_idx == 1 {
+                        vals.copy_from_slice(&saved);
+                    }
                     clamps.push((i, part));
-                    let ok = all(tape, ctx, b, ls, clamps, depth + 1, test, vals);
+                    let ok = all(tape, ctx, b, ls, live, Some(rot_tight), clamps, depth + 1, i, test, refute, refuted, vals);
                     clamps.pop();
                     if !ok {
                         return false;
@@ -517,45 +660,114 @@ fn holds_by_cuts_at(tape: &Tape, ctx: &Ctx, b: [I; 3], ls: &[(u32, f64)], clamps
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn all(tape: &Tape, ctx: &Ctx, b: [I; 3], ls: &[(u32, f64)], clamps: &mut Vec<(usize, I)>, depth: usize, test: &dyn Fn(I) -> bool, vals: &mut Vec<I>) -> bool {
-        let Some(r) = crate::eval::eval_interval_clamped(tape, ctx, b, clamps, vals) else { return true };
-        test(r) || split_cuts(tape, ctx, b, ls, clamps, depth, test, vals)
+    fn all(
+        tape: &Tape,
+        ctx: &Ctx,
+        b: [I; 3],
+        ls: &[(u32, f64)],
+        live: &[bool],
+        rot_tight: Option<&[I]>,
+        clamps: &mut Vec<(usize, I)>,
+        depth: usize,
+        start: usize,
+        test: &dyn Fn(I) -> bool,
+        refute: Option<&dyn Fn(I) -> bool>,
+        refuted: &mut bool,
+        vals: &mut Vec<I>,
+    ) -> bool {
+        let owned_rot;
+        let rot = match rot_tight {
+            Some(r) => r,
+            None => {
+                owned_rot = crate::eval::rotation_tights(tape, ctx, b);
+                &owned_rot
+            }
+        };
+        let Some(r) = crate::eval::eval_interval_clamped_ssa(tape, ctx, b, clamps, rot, start, Some(live), vals) else { return true };
+        if test(r) {
+            return true;
+        }
+        // On a non-empty pure axis sub-box (`clamps.is_empty()`), a proven-opposite enclosure
+        // certifies a counterexample inside the original box so no other cut can succeed either.
+        if clamps.is_empty() && refute.is_some_and(|rf| rf(r)) {
+            *refuted = true;
+            return false;
+        }
+        split_cuts(tape, ctx, b, ls, live, rot, clamps, depth, test, refute, refuted, vals)
     }
     if ls.is_empty() {
         return false;
     }
     thread_local! {
-        static CUT_VALS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
+        static CUT_SCRATCH: std::cell::Cell<(Vec<I>, Vec<I>, Vec<bool>)> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
     }
-    let mut vals = CUT_VALS.with(std::cell::Cell::take);
+    let (mut vals, mut base_vals, mut live) = CUT_SCRATCH.with(std::cell::Cell::take);
     let res = (|| {
-        let Some(r) = crate::eval::eval_interval_clamped(tape, ctx, b, clamps, &mut vals) else { return true };
+        let rot_tight = crate::eval::rotation_tights(tape, ctx, b);
+        let Some(r) = crate::eval::eval_interval_clamped_ssa(tape, ctx, b, clamps, &rot_tight, 0, None, &mut base_vals) else { return true };
         if test(r) {
             return true;
         }
-        if !ls.iter().any(|&(i, c)| vals[i as usize].lo < c && c < vals[i as usize].hi) {
+        live_from_vals(tape, &base_vals, clamps, &mut live);
+        // Snapshot candidate fallback cuts from live instructions only, using a fixed stack buffer.
+        let mut others = [(0usize, 0.0f64, I::point(0.0)); CUTS];
+        let mut n_others = 0usize;
+        for &(i, c) in ls.iter() {
+            let iu = i as usize;
+            if !live[iu] {
+                continue;
+            }
+            let v = base_vals[iu];
+            if v.lo < c && c < v.hi {
+                if n_others == 0 {
+                    // First crossing live level is tried by `split_cuts`.
+                    n_others = 1;
+                } else {
+                    others[n_others - 1] = (iu, c, v);
+                    n_others += 1;
+                    if n_others > CUTS {
+                        break;
+                    }
+                }
+            }
+        }
+        if n_others == 0 {
             return false;
         }
-        // The first level to cut a part may be no face of it (an axis through the origin
-        // uses up a cut): then one of the next few whose two sides each hold outright.
-        let others: Vec<(usize, f64, I)> = ls.iter().map(|&(i, c)| (i as usize, c, vals[i as usize])).filter(|&(_, c, v)| v.lo < c && c < v.hi).skip(1).take(CUTS).collect();
-        let mut clamps = clamps.to_vec();
-        split_cuts(tape, ctx, b, ls, &mut clamps, 0, test, &mut vals)
-            || others.into_iter().any(|(i, c, v)| {
-                [I { lo: v.lo, hi: c }, I { lo: c, hi: v.hi }].into_iter().all(|side| {
-                    let (mut h, n) = (b, clamps.len());
-                    match axis(tape, i) {
-                        Some(k) => h[k] = I::new(b[k].lo.max(side.lo), b[k].hi.min(side.hi)),
-                        None => clamps.push((i, side)),
+        let other_len = n_others - 1;
+        vals.clear();
+        vals.extend_from_slice(&base_vals);
+        let mut clamps_vec = clamps.to_vec();
+        let mut refuted = false;
+        if split_cuts(tape, ctx, b, ls, &live, &rot_tight, &mut clamps_vec, 0, test, refute, &mut refuted, &mut vals) {
+            return true;
+        }
+        if refuted {
+            return false;
+        }
+        others[..other_len].iter().any(|&(i, c, v)| {
+            [I { lo: v.lo, hi: c }, I { lo: c, hi: v.hi }].into_iter().all(|side| {
+                let (mut h, n) = (b, clamps_vec.len());
+                let held = match axis(tape, i) {
+                    Some(k) => {
+                        h[k] = I::new(b[k].lo.max(side.lo), b[k].hi.min(side.hi));
+                        let r_sub = crate::eval::rotation_tights(tape, ctx, h);
+                        crate::eval::eval_interval_clamped_ssa(tape, ctx, h, &clamps_vec, &r_sub, 0, Some(&live), &mut vals).is_none_or(test)
                     }
-                    let held = crate::eval::eval_interval_clamped(tape, ctx, h, &clamps, &mut vals).is_none_or(test);
-                    clamps.truncate(n);
-                    held
-                })
+                    None => {
+                        clamps_vec.push((i, side));
+                        vals.clear();
+                        vals.extend_from_slice(&base_vals);
+                        crate::eval::eval_interval_clamped_ssa(tape, ctx, h, &clamps_vec, &rot_tight, i, Some(&live), &mut vals).is_none_or(test)
+                    }
+                };
+                clamps_vec.truncate(n);
+                held
             })
+        })
     })();
-    if vals.capacity() <= 65536 {
-        CUT_VALS.with(|c| c.set(vals));
+    if vals.capacity() <= 65536 && base_vals.capacity() <= 65536 && live.capacity() <= 65536 {
+        CUT_SCRATCH.with(|c| c.set((vals, base_vals, live)));
     }
     res
 }

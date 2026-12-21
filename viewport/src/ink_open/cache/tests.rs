@@ -132,6 +132,36 @@ fn disk_cache_roundtrips_and_self_heals_corrupt_files() {
 }
 
 #[test]
+fn an_undrawable_cached_surface_is_refitted_and_replaced() {
+    let dir = scratch("undrawable");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
+    let options = Options { grid: 50.0, fit_grid: 50.0, fit_seconds: 0.0, ..Options::default() };
+    let open = || open_cached(&file, &options, Some(&BodyCache::with_disk(dir.clone()))).unwrap();
+    let first = open();
+    let (key, _) = first.keys.bodies[0].unwrap();
+    let raw = read_disk_raw(&dir, &key, FIT, true).unwrap();
+    let mut fit = decode_fitted_disk(FIT.body(&raw)).unwrap();
+    let Fitted::Fitted { store, .. } = &mut fit else { unreachable!() };
+    // p + sqrt(q) with p = q = x² + y². All indices and numbers are valid,
+    // but p isn't a plane and q isn't a squared plane.
+    let i = store.quads.len() as i32;
+    store.quads.push(crate::scene::Quad { c: [0., 0., 0., 0., 1., 1., 0., 0., 0., 0.] });
+    store.atoms[0] = crate::scene::Atom { p: i, q: i, k: 1.0 };
+    std::fs::remove_file(key_path(&dir, &key, FIT)).unwrap();
+    save_disk(&dir, &key, FIT, &encode_fitted(&fit).unwrap()).unwrap();
+
+    let healed = open();
+    let counts = healed.fit.cache;
+    healed.scene().expect("the replacement fit builds a scene");
+    assert_eq!(counts, Counts { made: 1, reused: 0 });
+    let warm = open();
+    assert_eq!(warm.fit.cache, Counts { made: 0, reused: 1 });
+    assert_eq!(warm.fit.boxes, first.fit.boxes);
+    warm.scene().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_projects_cache_and_a_pack_serve_an_empty_cache_and_a_pack_is_only_read() {
     let dir = scratch("layers");
     let (proj, user, pack) = (dir.join("proj"), dir.join("user"), dir.join("pack"));
@@ -231,12 +261,13 @@ fn moving_windows_and_motion_come_back_from_disk_and_any_edit_misses() {
 
 #[test]
 fn made_and_motion_files_read_back_whole_or_not_at_all() {
+    let constant = || program::Program { code: vec![program::Node { op: 0, a: 0, b: 0, c: 0, v: 1.0 }] };
     let made = Made {
         s: 0.5,
-        whole: program::Program { code: vec![program::Node { op: 0, a: 0, b: 0, c: 0, v: 1.0 }] },
+        whole: constant(),
         grids: vec![],
-        own: vec![(7, program::Program { code: vec![] }, 3)],
-        paint: Some(vec![(2, program::Program { code: vec![] }, vec![])]),
+        own: vec![(7, constant(), 3)],
+        paint: Some(vec![(2, constant(), vec![])]),
         leaves: vec![vec![Leaf { lo: [0.0; 3], hi: [1.0; 3], hash: Some(7), slope: 2.0, mask: 1 }], vec![]],
         sets: vec![vec![1, 2]],
     };
@@ -381,6 +412,71 @@ fn paint_disk_cache_roundtrips_and_self_heals() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn paint_disk_reload_reuses_gpu_program_cache() {
+    use crate::compiled::{Changing, Step};
+    use crate::paint::{Cells, Node, Paint};
+    use crate::shapes::{Moving, MovingPart};
+
+    let dir = scratch("paint-gpu-reuse");
+    let key = Keyed::new("paint-gpu-reuse").u64(7).done();
+    // Leaf with a constant-folded subexpression (0.25 + 0.5) combined with x:
+    // in-memory `Changing` records the folded step in `folded`, whereas reloading
+    // from the `.paint` disk cache reconstructs from already-folded `code`.
+    let leaf_code = vec![
+        Step { op: 0, a: 0, b: 0, c: 0, v: 0.25 },
+        Step { op: 0, a: 0, b: 0, c: 0, v: 0.5 },
+        Step { op: 15, a: 0, b: 1, c: 0, v: 0.0 },
+        Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 },
+        Step { op: 15, a: 3, b: 2, c: 0, v: 0.0 },
+    ];
+    let leaf = Changing::read(leaf_code, Arc::new(Vec::new())).unwrap();
+    assert!(matches!(leaf.given(), std::borrow::Cow::Owned(_)), "leaf must carry a folded step");
+    let roots = [4, 4, 4, -1, -1, -1];
+    let cells = Some(Arc::new(Cells { nodes: vec![Node::Leaf(0)], leaves: vec![(leaf.clone(), roots)] }));
+
+    let c1 = BodyCache::with_disk(dir.clone());
+    let g1 = c1.begin();
+    c1.keep_paint(key, g1, Arc::new(cells.clone()));
+    c1.end(g1);
+
+    let c2 = BodyCache::with_disk(dir.clone());
+    let g2 = c2.begin();
+    let reloaded = c2.paint(&key, g2).expect("paint hit from disk");
+    let reloaded_cells = reloaded.as_ref().clone();
+    assert!(matches!(reloaded_cells.as_ref().unwrap().leaves[0].0.given(), std::borrow::Cow::Borrowed(_)), "disk-reloaded leaf is already folded");
+
+    let moving_with = |cells: Option<Arc<Cells>>| Moving {
+        t0: 0.0,
+        t1: 0.0,
+        parts: vec![MovingPart {
+            body: 0,
+            bodies: Vec::new(),
+            formula: Changing::new(vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }]),
+            name: "painted".into(),
+            paint: Some(Paint { f: leaf.clone(), roots, cells }),
+            own: Vec::new(),
+            first: 0,
+        }],
+        grids: Arc::new(Vec::new()),
+        boxed: Vec::new(),
+    };
+    let gpu_count = || {
+        std::fs::read_dir(&dir).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).filter(|f| f.path().extension().is_some_and(|e| e == "gpu")).count()
+    };
+
+    let mut notes1 = Vec::new();
+    let t1 = crate::interp::table_cached(&moving_with(cells), 0, 0, 0, &mut notes1, Some(&dir)).unwrap();
+    let count_after_cold = gpu_count();
+    assert_eq!(count_after_cold, 1, "cold run writes one gpu program blob");
+
+    let mut notes2 = Vec::new();
+    let t2 = crate::interp::table_cached(&moving_with(reloaded_cells), 0, 0, 0, &mut notes2, Some(&dir)).unwrap();
+    assert_eq!(t2, t1);
+    assert_eq!(gpu_count(), count_after_cold, "warm reload with disk-cached paint must hit existing gpu blob");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A body deforming over many moments beside a fitted one whose leaves list steps
 /// (tests/ink/press-and-star.ink), and the designs INK_TEST_BELTS names (paths as PATH separates
 /// them, relative to this crate: routed belts): the same test on a checkout's own.
@@ -408,9 +504,24 @@ fn packed_and_routed_match_uncached(file: &Path, name: &str) {
         assert!(s.interp.is_ok() && s.marched > 0);
         (s, t)
     };
+    let size = |ext: &str| {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .filter(|f| f.path().extension().is_some_and(|e| e == ext))
+            .map(|f| f.metadata().unwrap().len())
+            .sum::<u64>()
+    };
     let (mut reference, looks) = scene(None);
+    let mut first_gpu = None;
     for _ in 0..2 {
         let (mut s, t) = scene(Some(BodyCache::with_disk(dir.clone())));
+        let gpu_now = size("gpu");
+        match first_gpu {
+            None => first_gpu = Some(gpu_now),
+            Some(prev) => assert_eq!(gpu_now, prev, "{}: warm reload wrote duplicate .gpu blobs", file.display()),
+        }
         assert_eq!(s.tree, reference.tree);
         assert_eq!(bytemuck::cast_slice::<_, u32>(&s.surf), bytemuck::cast_slice::<_, u32>(&reference.surf));
         assert_eq!((s.meta_aidx, s.meta_ops, s.boxes, s.marched, s.refused), (reference.meta_aidx, reference.meta_ops, reference.boxes, reference.marched, reference.refused));
@@ -436,15 +547,6 @@ fn packed_and_routed_match_uncached(file: &Path, name: &str) {
             assert_eq!(bytemuck::cast_slice::<_, u32>(&s.inst), bytemuck::cast_slice::<_, u32>(&reference.inst));
         }
     }
-    let size = |ext: &str| {
-        std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
-            .filter(|f| f.path().extension().is_some_and(|e| e == ext))
-            .map(|f| f.metadata().unwrap().len())
-            .sum::<u64>()
-    };
     assert!(size("gpu") > 0 && size("gpu") < size("fit") + size("made"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -473,4 +575,321 @@ fn packed_blobs_reject_damage_wrong_keys_and_other_versions() {
         assert_eq!(read().unwrap(), payload);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batched_keyed_hashing_matches_elementwise_sha256() {
+    let vals: Vec<f64> = (0..137).map(|i| (i as f64) * 0.375 - 12.25).collect();
+    let mut batched = Keyed::new("f64s-test");
+    batched.f64s(&vals);
+    let mut elem = Keyed::new("f64s-test");
+    elem.u64(vals.len() as u64);
+    for &x in &vals {
+        elem.f64(x);
+    }
+    assert_eq!(batched.done(), elem.done());
+
+    let steps: Vec<crate::compiled::Step> = (0..41).map(|i| crate::compiled::Step { op: i % 24, a: i, b: i + 1, c: i + 2, v: (i as f64) * 1.25 }).collect();
+    let mut batched_code = Keyed::new("code-test");
+    batched_code.code(&steps);
+    let mut elem_code = Keyed::new("code-test");
+    elem_code.u64(steps.len() as u64);
+    for s in &steps {
+        elem_code.u64(s.op as u64).u64(s.a as u64).u64(s.b as u64).u64(s.c as u64).f64(s.v);
+    }
+    assert_eq!(batched_code.done(), elem_code.done());
+
+    let folded: Vec<(u32, crate::compiled::Step)> = steps.iter().enumerate().step_by(2).map(|(i, &s)| (i as u32, s)).collect();
+    let mut k1 = Keyed::new("folded-test");
+    k1.folded_steps(&folded);
+    let mut k2 = Keyed::new("folded-test");
+    k2.folded_steps(&folded[..folded.len() - 1]);
+    assert_ne!(k1.done(), k2.done());
+}
+
+#[test]
+fn formula_cache_misses_when_boxes_budget_changes() {
+    let dir = std::env::temp_dir().join(format!("ink-boxes-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deform.ink");
+    std::fs::write(&path, "(t-span 0 1s)\n(def u (/ t 1s))\n(body a (shape (- (sqrt (+ (* (- x (* 10 u)) (- x (* 10 u))) (* y y) (* z z))) 4)))").unwrap();
+    let cache = BodyCache::new();
+    let mut o1 = Options { boxes: 128, ..Options::default() };
+    let r1 = open_cached(&path, &o1, Some(&cache)).unwrap();
+    assert_eq!(r1.fit.cache.reused, 0);
+    assert_eq!(r1.fit.cache.made, 1);
+
+    // Same options -> formula cache hit.
+    let r1_hit = open_cached(&path, &o1, Some(&cache)).unwrap();
+    assert_eq!(r1_hit.fit.cache.reused, 1);
+    assert_eq!(r1_hit.fit.cache.made, 0);
+
+    // Changing `Options::boxes` must miss the formula cache rather than serving stale coarse boxes.
+    o1.boxes = 8192;
+    let r2 = open_cached(&path, &o1, Some(&cache)).unwrap();
+    assert_eq!(r2.fit.cache.reused, 0, "changing Options::boxes must invalidate formula cache");
+    assert_eq!(r2.fit.cache.made, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn corrupt_disk_cache_huge_counts_return_none_without_oom() {
+    // Huge u64 length prefixes must be rejected cleanly by every codec decoder without OOMing.
+    let huge = u64::MAX.to_le_bytes();
+    let mut bad_fit = Vec::new();
+    bad_fit.extend_from_slice(&0u64.to_le_bytes()); // boxes
+    bad_fit.extend_from_slice(&0u64.to_le_bytes()); // refused
+    bad_fit.extend_from_slice(&[0u8; 28]); // lo, hi, cell
+    bad_fit.extend_from_slice(&huge); // comp_len = u64::MAX
+    assert!(decode_fitted_disk(&bad_fit).is_none());
+
+    let mut bad_made = Vec::new();
+    bad_made.extend_from_slice(&1.0f64.to_le_bytes()); // s
+    bad_made.extend_from_slice(&huge); // whole.code.len = u64::MAX
+    assert!(decode_made(&bad_made).is_none());
+
+    let mut bad_paint = vec![1u8];
+    bad_paint.extend_from_slice(&huge); // n_nodes = u64::MAX
+    assert!(decode_paint(&bad_paint).is_none());
+
+    let mut bad_motion = Vec::new();
+    bad_motion.extend_from_slice(&huge); // times.len = u64::MAX
+    assert!(decode_motion(&bad_motion).is_none());
+}
+
+/// A pack or a project's cache is anyone's: a file that decodes but could not have been made
+/// (a step reading one after it, a paint tree that loops or names a missing leaf, a root past
+/// its program's end) is a miss, not a panic later in a walk or an evaluation.
+#[test]
+fn unsound_programs_on_disk_are_misses() {
+    let node = |op, a, b| program::Node { op, a, b, c: 0, v: 1.0 };
+    let made = |whole: Vec<program::Node>| {
+        let m = Made { s: 0.5, whole: program::Program { code: whole }, grids: vec![], own: vec![], paint: None, leaves: vec![], sets: vec![] };
+        decode_made(&encode_made(&m).unwrap())
+    };
+    assert!(made(vec![node(1, 0, 0), node(2, 0, 0), node(15, 0, 1)]).is_some(), "a sound program reads back");
+    assert!(made(vec![node(15, 0, 1), node(1, 0, 0)]).is_none(), "a step reading itself or later");
+    assert!(made(vec![node(1, 0, 0), node(5, 7, 0)]).is_none(), "a step reading past the program");
+    assert!(made(vec![node(26, 0, 0)]).is_none(), "a step of no known kind");
+    assert!(made(vec![node(1, 0, 0), node(2, 0, 0), node(3, 0, 0), node(25, 0, 1)]).is_none(), "a grid read where none is kept");
+    let paint_channel = |k| {
+        let p = program::Program { code: vec![node(0, 0, 0)] };
+        let m = Made { s: 0.5, whole: p.clone(), grids: vec![], own: vec![], paint: Some(vec![(k, p, vec![])]), leaves: vec![], sets: vec![] };
+        decode_made(&encode_made(&m).unwrap())
+    };
+    assert!(paint_channel(5).is_some() && paint_channel(6).is_none(), "a paint has six channels");
+}
+
+/// Every program a made body keeps has a root (`Program::from_tape` keeps it): one on disk with
+/// no steps is a miss, not a panic merging a paint's channels on every later open of the model.
+#[test]
+fn a_kept_program_with_no_steps_is_a_miss() {
+    let dir = scratch("empty-program");
+    let file = dir.join("model.ink");
+    std::fs::write(&file, "(import \"std\")\n(body block (shape (box 20 10 4)) (attr color (select (- z 1) (vec 1 0 0) (vec 0 0 1))))\n").unwrap();
+    let o = Options { grid: 50.0, fit: false, boxes: 0, seconds: 0.0, ..Options::default() };
+    let open = || open_cached(&file, &o, Some(&BodyCache::with_disk(dir.join("cache"))));
+    assert_eq!(open().unwrap().fit.cache.made, 1);
+    let made_file = std::fs::read_dir(dir.join("cache"))
+        .unwrap()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+        .map(|f| f.path())
+        .find(|f| f.extension().is_some_and(|e| e == "made"))
+        .expect("the painted body's windows on disk");
+    let raw = std::fs::read(&made_file).unwrap();
+    let (magic, body) = raw.split_at(8);
+    let m = decode_made(body).expect("a made body as it was kept");
+    assert!(m.paint.as_ref().is_some_and(|p| !p.is_empty()), "a painted body keeps its channels");
+    let none = || program::Program { code: vec![] };
+    let emptied = [
+        Made { paint: m.paint.as_ref().map(|p| p.iter().map(|(k, _, g)| (*k, none(), g.clone())).collect()), ..copy_made(&m) },
+        Made { whole: none(), ..copy_made(&m) },
+        Made { own: vec![(7, none(), 1)], ..copy_made(&m) },
+    ];
+    std::fs::write(&made_file, [magic, &encode_made(&emptied[0]).unwrap()].concat()).unwrap();
+    let healed = open().expect("a model opens whatever its cache holds");
+    assert_eq!(healed.fit.cache.made, 1, "the body made again");
+    for e in &emptied {
+        assert!(decode_made(&encode_made(e).unwrap()).is_none(), "a program with no root");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn copy_made(m: &Made) -> Made {
+    Made {
+        s: m.s,
+        whole: m.whole.clone(),
+        grids: m.grids.clone(),
+        own: m.own.clone(),
+        paint: m.paint.clone(),
+        leaves: m.leaves.iter().map(|w| w.iter().map(|l| Leaf { lo: l.lo, hi: l.hi, hash: l.hash, slope: l.slope, mask: l.mask }).collect()).collect(),
+        sets: m.sets.clone(),
+    }
+}
+
+#[test]
+fn unsound_paint_trees_on_disk_are_misses() {
+    let constant = crate::compiled::Step { op: 0, a: 0, b: 0, c: 0, v: 0.5 };
+    let paint = |nodes: Vec<crate::paint::Node>, roots: [i32; 6]| {
+        let leaf = (crate::compiled::Changing::read(vec![constant], Arc::new(Vec::new())).unwrap(), roots);
+        let cells = Some(Arc::new(crate::paint::Cells { nodes, leaves: vec![leaf] }));
+        decode_paint(&encode_paint(&cells).unwrap())
+    };
+    use crate::paint::Node::{Leaf as L, Split};
+    let split = |axis, left| Split { axis, at: 1.0, left };
+    assert!(paint(vec![split(0, 1), L(0), L(0)], [0, -1, -1, -1, -1, -1]).is_some(), "a sound tree reads back");
+    assert!(paint(vec![split(0, 0), L(0), L(0)], [0; 6]).is_none(), "a split that is its own child loops");
+    assert!(paint(vec![split(0, 2), L(0), L(0)], [0; 6]).is_none(), "a split's right child past the tree");
+    assert!(paint(vec![split(3, 1), L(0), L(0)], [0; 6]).is_none(), "a split on no axis");
+    assert!(paint(vec![L(1)], [0; 6]).is_none(), "a leaf naming no program");
+    assert!(paint(vec![], [0; 6]).is_none(), "a tree with no root");
+    assert!(paint(vec![L(0)], [1, -1, -1, -1, -1, -1]).is_none(), "a root past its program");
+}
+
+/// A fitted store as `fit::Store::finish` makes one: in an 8 mm body, two boxes of a truth table
+/// over six planes, one of steps over two of them, and one refused box the body's formula marches.
+fn sound_store() -> (crate::scene::Dump, Option<Refused>) {
+    use crate::scene::{Atom, Body, Cell, Dump, Program, Quad};
+    let plane = |k: usize, s: f64| {
+        let mut c = [0.0; 10];
+        c[0] = -s * 6.0;
+        c[1 + k] = s;
+        Quad { c }
+    };
+    let quads: Vec<Quad> = (0..6).map(|i| plane(i / 2, if i % 2 == 0 { 1.0 } else { -1.0 })).collect();
+    let atoms = (0..6).map(|p| Atom { p, q: -1, k: 0.0 }).collect();
+    let mut ops = vec![255, 0, 0, 0, 0, 0, 0, 0, 0x80];
+    ops.extend([254, 3, 2, 0, 0, 2, 1, 0, 3, 0, 1]);
+    let tree = |offset, count, qcount| Program { offset, count, slots: 0, root: 0, qoffset: 0, qcount, closed: 3 };
+    let programs = vec![tree(0, 9, 6), tree(9, 11, 2), bytemuck::Zeroable::zeroed()];
+    let cell = |lo: [f32; 3], s: f32, program, lipschitz| Cell { lo, hi: lo.map(|v| v + s), program, lipschitz };
+    let cells = vec![cell([0.0; 3], 4.0, 0, 0.0), cell([4.0; 3], 4.0, 1, 0.0), cell([0.0, 4.0, 0.0], 4.0, 2, 1.0), cell([4.0, 0.0, 0.0], 2.0, 0, 0.0)];
+    let (lo, hi) = ([0.0; 3], [8.0; 3]);
+    let body = Body { start: 0, count: cells.len() as u32, full: 0, lo, hi };
+    let store = Dump {
+        lo,
+        hi,
+        cell: 0.0,
+        compiled: HashMap::from([(2, (0, u32::MAX))]),
+        bodies: vec![body],
+        instances: vec![],
+        cells,
+        programs,
+        quads,
+        atoms,
+        atom_idx: (0..6).collect(),
+        ops,
+    };
+    let whole = program::Program { code: vec![program::Node { op: 0, a: 0, b: 0, c: 0, v: 1.0 }] };
+    (store, Some(Refused { whole, own: vec![], sets: vec![] }))
+}
+
+fn fit_bytes(store: crate::scene::Dump, formulas: Option<Refused>, boxes: usize, refused: usize) -> Vec<u8> {
+    encode_fitted(&Fitted::Fitted { store: Box::new(store), boxes, refused, formulas }).unwrap()
+}
+
+/// A fit kept in a project's `.ink/cache` or a catalog's pack is anyone's: one that decodes but
+/// could not have been fitted (a table index past its end, a number not finite, a box overlapping
+/// another or not one of its body's halvings, a blob cut short) is a miss, never a panic, a loop or
+/// a failed open when its scene is built.
+#[test]
+fn unsound_fits_on_disk_are_misses() {
+    use crate::scene::{Anchor, Atom, Cell, Dump, Instance};
+    let read = |s: Dump, f: Option<Refused>| {
+        let n = s.cells.len();
+        decode_fitted_disk(&fit_bytes(s, f, n, 1))
+    };
+    let (store, formulas) = sound_store();
+    let good = fit_bytes(store, formulas, 4, 1);
+    let Some(Fitted::Fitted { store, .. }) = decode_fitted_disk(&good) else { panic!("a sound fit reads back") };
+    let built = crate::scene::build_body(&store, &store.bodies[0], Anchor::Block(3)).expect("and builds");
+    assert_eq!((built.boxes, built.marched), (4, 1));
+    for n in 0..good.len() {
+        assert!(decode_fitted_disk(&good[..n]).is_none(), "cut short at byte {n}");
+    }
+    let mut longer = good.clone();
+    longer.push(0);
+    assert!(decode_fitted_disk(&longer).is_none(), "a byte past its end");
+
+    let unsound = |why: &str, edit: &dyn Fn(&mut Dump, &mut Option<Refused>)| {
+        let (mut s, mut f) = sound_store();
+        edit(&mut s, &mut f);
+        if s.cells.len() != 4 {
+            s.bodies[0].count = s.cells.len() as u32;
+        }
+        assert!(read(s, f).is_none(), "{why}");
+    };
+    let cell = |i: usize, edit: fn(&mut Cell)| move |s: &mut Dump, _: &mut Option<Refused>| edit(&mut s.cells[i]);
+    unsound("a box naming no program", &cell(0, |c| c.program = 3));
+    unsound("a box bound not a number", &cell(0, |c| c.lo[1] = f32::NAN));
+    unsound("a box bound infinite", &cell(1, |c| c.hi[2] = f32::INFINITY));
+    unsound("a box inside out", &cell(1, |c| (c.lo, c.hi) = (c.hi, c.lo)));
+    unsound("a box past its body", &cell(1, |c| c.hi[0] = 16.0));
+    unsound("a slope not a number", &cell(2, |c| c.lipschitz = f32::NAN));
+    unsound("a slope below zero", &cell(2, |c| c.lipschitz = -1.0));
+    unsound("a box not one of its body's halvings", &cell(3, |c| c.hi[0] = 7.0));
+    unsound("a box cut unevenly", &cell(3, |c| c.hi[2] = 4.0));
+    unsound("a box more halvings deep than the tree's 7 levels", &cell(3, |c| c.hi = c.lo.map(|v| v + 8.0 / (1 << 15) as f32)));
+    unsound("a box on another", &|s, _| s.cells.push(s.cells[1]));
+    unsound("a box inside another", &|s, _| s.cells.push(Cell { lo: [1.0; 3], hi: [2.0; 3], ..s.cells[0] }));
+    unsound("a refused box inside a fitted one", &|s, _| s.cells.push(Cell { lo: [5.0; 3], hi: [6.0; 3], ..s.cells[2] }));
+    unsound("a program's atom past the atoms", &|s, _| s.atom_idx[3] = 6);
+    unsound("an atom's surface past the surfaces", &|s, _| s.atoms[2].p = 6);
+    unsound("an atom's root surface below none", &|s, _| s.atoms[2] = Atom { q: -2, ..s.atoms[2] });
+    unsound("a surface not finite", &|s, _| s.quads[4].c[7] = f64::INFINITY);
+    unsound("a root's factor not a number", &|s, _| s.atoms[0].k = f64::NAN);
+    unsound("more than 32 atoms", &|s, _| s.programs[0].qcount = 33);
+    unsound("atoms past the list", &|s, _| s.programs[1].qoffset = 5);
+    unsound("an ops blob past the ops", &|s, _| s.programs[1].offset = 10);
+    unsound("an ops blob below zero", &|s, _| s.programs[1].offset = -1);
+    unsound("a truth table cut short", &|s, _| s.programs[0].count = 8);
+    unsound("a truth table over fewer atoms than its bytes", &|s, _| s.programs[0].qcount = 5);
+    unsound("steps past the blob", &|s, _| s.ops[10] = 4);
+    unsound("a step reading itself", &|s, _| s.ops[18] = 2);
+    unsound("a step reading an atom past its own", &|s, _| s.ops[12] = 2);
+    unsound("a step of no known kind", &|s, _| s.ops[17] = 7);
+    unsound("a blob of no known kind", &|s, _| s.ops[9] = 253);
+    unsound("a refused box's program past the programs", &|s, _| s.compiled = HashMap::from([(2, (0, u32::MAX)), (3, (0, 0))]));
+    unsound("a refused box marched by a formula it lacks", &|s, _| s.compiled = HashMap::from([(2, (1, u32::MAX))]));
+    unsound("refused boxes and no formula", &|_, f| *f = None);
+    unsound("a formula with no steps", &|_, f| f.as_mut().unwrap().whole.code.clear());
+    unsound("a formula reading a grid it does not keep", &|_, f| {
+        let node = |op, a, b, c, v| program::Node { op, a, b, c, v };
+        f.as_mut().unwrap().whole.code = vec![node(1, 0, 0, 0, 0.0), node(2, 0, 0, 0, 0.0), node(3, 0, 0, 0, 0.0), node(25, 0, 1, 2, 0.0)];
+    });
+    unsound("two bodies", &|s, _| s.bodies.push(s.bodies[0]));
+    unsound("a body counting other boxes", &|s, _| s.bodies[0].count = 3);
+    unsound("a body bound not a number", &|s, _| s.bodies[0].lo[0] = f32::NAN);
+    unsound("an instance", &|s, _| s.instances.push(Instance { body: 0, xf: [0.0; 12] }));
+    let (s, f) = sound_store();
+    assert!(decode_fitted_disk(&fit_bytes(s, f, 5, 1)).is_none(), "more boxes than it keeps");
+    let (s, f) = sound_store();
+    assert!(decode_fitted_disk(&fit_bytes(s, f, 4, 5)).is_none(), "more refused boxes than boxes");
+}
+
+/// What the fitter makes of real shapes reads back whole:
+/// the checks above refuse nothing it makes.
+#[test]
+fn fits_of_real_shapes_read_back() {
+    let dir = std::env::temp_dir().join(format!("ink-fit-sound-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shapes.ink");
+    std::fs::write(
+        &file,
+        "(import \"std\")\n(body a (shape (min (sphere 3) (move (box 4 4 4) 2.5 0 0))))\n(body b (shape (torus-z 5 1.2)))\n\
+         (body d (shape (fillet-intersect (box 8 6 4) (neg (move (cylinder-z 1.5 8) 1 1 0)) 0.5 90)))\n\
+         (assembly root (instance a a) (instance b b (at (move 12 0 0))) (instance d d (at (move 12 12 0))))\n",
+    )
+    .unwrap();
+    let opened = crate::ink_open::open(&file, &Options { grid: 60.0, fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() }).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let fits: Vec<_> = opened.fitted.iter().flatten().filter(|f| matches!(f.as_ref(), Fitted::Fitted { .. })).collect();
+    assert_eq!(fits.len(), 3);
+    for f in fits {
+        let Fitted::Fitted { store, .. } = f.as_ref() else { unreachable!() };
+        let Some(Fitted::Fitted { store: back, .. }) = decode_fitted_disk(&encode_fitted(f.as_ref()).unwrap()) else { panic!("a real fit of {} boxes refused", store.cells.len()) };
+        assert_eq!(back.geometry_key(0..back.cells.len()), store.geometry_key(0..store.cells.len()));
+    }
 }

@@ -6,6 +6,7 @@ use super::spatial::parse_v3;
 use super::target::{bound_all, bounded_local, whole_placed_field};
 use crate::{Arc, Args, CliView, InkError, Item, J, Mesh, Session, Tape, V3, export, json, n, paint, render, union_bounds, v3};
 use ink::lang::look::{Look, METALLIC, ROUGHNESS};
+use rayon::prelude::*;
 use std::borrow::Cow;
 
 // Only spatial channels need a tape. Put them in world space once, sharing their common
@@ -121,24 +122,25 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     // Surface sampling costs roughly div². Grow that allowance with image width
     // (at most 4×), keeping previews and the shared assembly budget unchanged.
     let div = SEEN.div * (size as f64 / DEFAULT_SIZE).max(1.0).sqrt();
-    let (meshed, _) = mesh_items(s, a, &items, MeshHow { div, finest, by_area: false, paint: seams, ..SEEN })?;
+    let (meshed, _) = mesh_items(s, a, &items, MeshHow { div, finest, by_area: false, paint: seams, paint_transmission_only: true, first_color_only: true, ..SEEN })?;
     // Only what is drawn frames the views: a target meshed empty, or a vertex no triangle uses, would widen them.
     let shown: Vec<usize> = (0..meshed.len()).filter(|&k| !meshed[k].mesh.tris.is_empty()).collect();
-    let (worlds, paints): (Vec<Mesh>, Vec<Cow<[[u32; 3]]>>) = meshed.iter().map(|m| used_only(m.world(), &m.paint)).unzip();
+    let (worlds, paints): (Vec<Mesh>, Vec<Cow<[[u32; 3]]>>) = meshed.par_iter().map(|m| used_only(m.world(), &m.paint)).unzip();
     let z_min = worlds.iter().flat_map(|m| m.verts.iter().map(|v| v[2])).fold(f64::INFINITY, f64::min);
     // What print-check counts: the limit asked, a face exactly at it not highlighted.
     let overhang_cos = overhangs.map(|o| (counted(o).max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));
     let normals: Vec<Vec<[f32; 3]>> = meshed
-        .iter()
+        .par_iter()
         .map(|m| match &m.place {
             None => m.normals.to_vec(),
             Some(rg) => m.normals.iter().map(|n| std::array::from_fn(|i| (0..3).map(|j| rg.r[i][j] * n[j] as f64).sum::<f64>() as f32)).collect(),
         })
         .collect();
+    let item_idx: std::collections::HashMap<&str, usize> = items.iter().enumerate().map(|(i, it)| (it.label.as_str(), i)).collect();
     let (materials, transmission): (Vec<Paint>, Vec<Vec<f32>>) = meshed
         .iter()
         .map(|m| {
-            let it = items.iter().find(|it| it.label == m.label).unwrap();
+            let it = &items[item_idx[m.label.as_str()]];
             let material = Paint::new(s, it, m.colors.first().copied().unwrap_or([0.5; 3]));
             let attrs = match m.place {
                 Some(_) => it.attrs.clone(),
@@ -148,18 +150,49 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             (material, tr)
         })
         .unzip();
-    let fields: Vec<Option<(Arc<Tape>, V3, V3, f64)>> = meshed
+    // Only opaque shown objects whose bounding box overlaps another opaque shown object's box
+    // (padded by `reach`) can participate in coincident-surface field resolution.
+    let opaque_bounds: Vec<Option<(V3, V3, f64)>> = meshed
         .iter()
         .zip(&transmission)
         .map(|(m, tr)| {
-            let it = items.iter().find(|it| it.label == m.label).unwrap();
-            let (lo, hi, _) = s.item_bounds(it).filter(|_| tr.is_empty())?;
-            let f = s.doc.placed_field(it);
-            Some((Arc::new(Tape::new(&s.doc.g, f)), lo, hi, (8.0 * m.quality.res).max(1e-3)))
+            if m.mesh.tris.is_empty() || !tr.is_empty() {
+                return None;
+            }
+            let it = &items[item_idx[m.label.as_str()]];
+            let (lo, hi, _) = s.item_bounds(it)?;
+            Some((lo, hi, 2.0 * m.quality.res + m.off))
         })
         .collect();
+    let mut needs_solid = vec![false; meshed.len()];
+    for i in 0..meshed.len() {
+        let Some((lo_i, hi_i, _)) = opaque_bounds[i] else { continue };
+        for j in (i + 1)..meshed.len() {
+            let Some((lo_j, hi_j, reach_j)) = opaque_bounds[j] else { continue };
+            if (0..3).all(|a| hi_j[a] >= lo_i[a] - reach_j && lo_j[a] <= hi_i[a] + reach_j) {
+                needs_solid[i] = true;
+                needs_solid[j] = true;
+            }
+        }
+    }
+    let placed_fields: Vec<Option<(u32, V3, V3, f64)>> = meshed
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            if !needs_solid[k] {
+                return None;
+            }
+            let (lo, hi, _) = opaque_bounds[k]?;
+            let it = &items[item_idx[m.label.as_str()]];
+            let f = s.doc.placed_field(it);
+            Some((f, lo, hi, (8.0 * m.quality.res).max(1e-3)))
+        })
+        .collect();
+    let g = &s.doc.g;
+    let fields: Vec<Option<(Arc<Tape>, V3, V3, f64)>> = placed_fields.into_par_iter().map(|opt| opt.map(|(f, lo, hi, block)| (Arc::new(Tape::new(g, f)), lo, hi, block))).collect();
     let ctx = &s.ctx;
-    let locals: Vec<Option<ink::octree::Local>> = fields.iter().map(|f| f.as_ref().map(|(tape, lo, _, block)| ink::octree::Local::new(tape, ctx, *lo, *block))).collect();
+    let locals: Vec<Option<ink::octree::Local>> =
+        fields.par_iter().map(|f| f.as_ref().map(|(tape, lo, hi, block)| ink::octree::Local::new(tape, ctx, *lo, *block).with_bounds(*hi))).collect();
     type Field<'a> = Box<dyn Fn(&[V3]) -> Vec<[f64; 4]> + Sync + 'a>;
     type Clear<'a> = Box<dyn Fn(V3, V3, f64) -> bool + Sync + 'a>;
     let reads: Vec<Option<(Field, Clear)>> = locals
@@ -188,7 +221,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             Some((d, c))
         })
         .collect();
-    let samplers: Vec<_> = materials.iter().zip(&worlds).map(|(p, mesh)| p.sampler(ctx, mesh)).collect();
+    let samplers: Vec<_> = materials.par_iter().zip(&worlds).map(|(p, mesh)| p.sampler(ctx, mesh)).collect();
     let objs: Vec<render::Object> = shown
         .iter()
         .map(|&k| render::Object {

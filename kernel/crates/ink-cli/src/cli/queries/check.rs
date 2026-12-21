@@ -242,6 +242,14 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let profile = a.get("brake-profile").unwrap_or("standard");
     let rules = brake::Rules::named(profile, a.f64("die-opening")?).map_err(InkError::msg)?;
     let requested = a.get("brake-profile").is_some() || rules.opening_mm.is_some();
+    if let Some(margin) = a.f64("cable-clearance")? {
+        if requested || load || all || a.get("name").is_some() || a.get("polygon-level").is_some() {
+            return Err(InkError::msg("--cable-clearance checks the default assembly on its own"));
+        }
+        let items = s.doc.default_items()?;
+        let report = ink::claims::cable_clearance(s, &items, margin)?;
+        return Ok(json!({"cable_clearance":report}));
+    }
     if requested && (load || a.get("name").is_some()) {
         return Err(InkError::msg("press-brake options check bodies, omit --load and --name"));
     }
@@ -441,6 +449,12 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
         all
     };
+    // Both params and numeric defs report canonical values, whatever unit the model wrote.
+    let report_unit = |j: &mut J, unit: Option<&ink::units::Unit>| {
+        if let Some(u) = unit.filter(|u| u.quantity != ink::units::Quantity::Other) {
+            j["unit"] = json!(u.quantity.unit());
+        }
+    };
     let failed = s.unsolved_params();
     let params: Vec<J> = d
         .params
@@ -459,6 +473,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 }
                 false => json!({"name": p.name, "default": n(p.default), "value": n(*v)}),
             };
+            report_unit(&mut j, d.param_unit_at(k));
             if let Some((lo, hi)) = p.tol {
                 j["tol"] = bounds(lo, hi);
                 j["band"] = p.band(*v).map_or(J::Null, |(a, b)| bounds(a, b));
@@ -509,7 +524,15 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
         match called(v) {
             Some(p) if own(d.written_in(k), "fns", None) => fns.push((k, p)),
-            None if own(d.written_in(k), "defs", None) => defs.push(json!({"name": k, "value": brief(s.describe(v))})),
+            None if own(d.written_in(k), "defs", None) => {
+                let mut j = json!({"name": k, "value": brief(s.describe(v))});
+                if let Value::Field(_, Some(said)) = v
+                    && j["value"].is_number()
+                {
+                    report_unit(&mut j, Some(said.unit));
+                }
+                defs.push(j);
+            }
             _ => {}
         }
     }

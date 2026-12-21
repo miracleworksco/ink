@@ -2,6 +2,7 @@ use super::*;
 
 mod forms;
 mod geometry;
+mod hardening;
 mod imports;
 mod providers;
 mod quantities;

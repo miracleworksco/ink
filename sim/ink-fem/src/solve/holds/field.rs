@@ -26,16 +26,70 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
         let pad = 1e-9 * grid.h;
         b.map(|i| interval::I::new(i.lo - pad, i.hi + pad))
     };
+    // Pre-screen each field fix on coarse 8x8x8 grid blocks so cells far outside skip per-cell
+    // interval evals and cells strictly inside skip both per-cell interval evals and `region_faces`.
+    const BLOCK: i64 = 8;
+    let block_key = |idx: [i64; 3]| idx.map(|v| v.div_euclid(BLOCK));
+    let block_states: Vec<ink_core::hash::FxMap<[i64; 3], u8>> = if classified.len() >= 512 && !field.is_empty() {
+        let mut uniq_blocks: Vec<[i64; 3]> = classified.iter().map(|c| block_key(c.idx)).collect();
+        uniq_blocks.sort_unstable();
+        uniq_blocks.dedup();
+        field
+            .iter()
+            .map(|&fi| {
+                let RegionSel::Field(rt) = &s.fixes[fi].region else {
+                    return ink_core::hash::FxMap::default();
+                };
+                uniq_blocks
+                    .par_iter()
+                    .map(|&bk| {
+                        let lo = grid.pos(bk.map(|v| v * BLOCK));
+                        let hi = grid.pos(bk.map(|v| (v + 1) * BLOCK));
+                        let bx: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(lo[a], hi[a]));
+                        let iv = eval_interval(rt, ctx, padded_box(bx), None);
+                        let state = if iv.lo > 0.0 {
+                            0u8 // strictly outside
+                        } else if iv.hi < 0.0 {
+                            2u8 // strictly inside
+                        } else {
+                            1u8 // boundary / crossing
+                        };
+                        (bk, state)
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let found: Vec<(usize, CellHolds, Vec<HeldPart>, Option<(usize, usize, V3, f64, f64)>)> = classified
         .par_iter()
         .enumerate()
         .filter_map(|(ci, c)| {
             let (ctr, size) = place(grid, c);
             let cell_box = cell_box(ctr, size);
+            let bk = block_key(c.idx);
             // Padded a rounding past the box: a region face on the cell plane, a rounding short,
             // is this cell's to trace. Coordinate-space, so downscaled far fields never slip in.
-            let reach: Vec<usize> =
-                field.iter().copied().filter(|&fi| matches!(&s.fixes[fi].region, RegionSel::Field(rt) if eval_interval(rt, ctx, padded_box(cell_box), None).lo <= 0.0)).collect();
+            let mut reach: Vec<usize> = Vec::new();
+            let mut inside_all: Vec<bool> = Vec::new();
+            for (fj, &fi) in field.iter().enumerate() {
+                let RegionSel::Field(rt) = &s.fixes[fi].region else { continue };
+                let bstate = block_states.get(fj).and_then(|m| m.get(&bk).copied()).unwrap_or(1);
+                if bstate == 0 {
+                    continue;
+                }
+                if bstate == 2 {
+                    reach.push(fi);
+                    inside_all.push(true);
+                } else {
+                    let iv = eval_interval(rt, ctx, padded_box(cell_box), None);
+                    if iv.lo <= 0.0 {
+                        reach.push(fi);
+                        inside_all.push(iv.hi < 0.0);
+                    }
+                }
+            }
             if reach.is_empty() {
                 return None;
             }
@@ -74,12 +128,19 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
                 vec![c.coef; pts.len()]
             };
             // No share is rounded to all or none: a sample 3% free counted all held left seams.
+            // A cell its bound proves strictly inside is held whole, without `region_faces`: exact,
+            // where a sample's tangent plane past a concave rim could cut a corner of it free.
             let regs: Vec<(Vec<f64>, Vec<V3>, Vec<Faces>)> = rts
                 .iter()
-                .map(|&rt| {
-                    let (share, faces) = region_faces(rt, ctx, &pts, size, c.lam.is_none(), false);
-                    let shares = share.iter().map(|x| x.0.clamp(0.0, 1.0)).collect();
-                    (shares, share.iter().map(|x| x.1).collect(), faces)
+                .zip(&inside_all)
+                .map(|(&rt, &all_in)| {
+                    if all_in {
+                        (vec![1.0; pts.len()], vec![[0.0; 3]; pts.len()], (0..pts.len()).map(|_| Faces { planes: Vec::new(), any: false, read: Vec::new() }).collect())
+                    } else {
+                        let (share, faces) = region_faces(rt, ctx, &pts, size, c.lam.is_none(), false);
+                        let shares = share.iter().map(|x| x.0.clamp(0.0, 1.0)).collect();
+                        (shares, share.iter().map(|x| x.1).collect(), faces)
+                    }
                 })
                 .collect();
             // The free part is summed over samples too: as the cell's less the held samples, a

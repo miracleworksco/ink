@@ -5,38 +5,33 @@ use super::{Assembly, Found, Part, common_path};
 impl Assembly {
     pub fn find(&self, name: &str) -> Option<Found> {
         let product_found = |target: &str| -> Option<Found> {
-            let ids: Vec<String> = self.parts.iter().filter(|p| p.product.as_ref().is_some_and(|q| q.id == target)).map(|p| p.id.clone()).collect();
+            let ids = self.product_part_ids(target);
             if ids.is_empty() {
                 return None;
             }
             let path = self.frame_path(&ids).or_else(|| common_path(ids.iter().filter_map(|id| self.part(id)).map(|p| p.path.as_str())))?;
             Some(Found { path, ids })
         };
-        if let Some(found) = product_found(name) {
+        let part_found = |id: &str| self.part(id).map(|p| Found { path: p.path.clone(), ids: vec![p.id.clone()] });
+        if let Some(found) = product_found(name).or_else(|| part_found(name)) {
             return Some(found);
-        }
-        if let Some(p) = self.part(name) {
-            return Some(Found { path: p.path.clone(), ids: vec![p.id.clone()] });
         }
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if trimmed != name {
-            if let Some(found) = product_found(trimmed) {
-                return Some(found);
-            }
-            if let Some(p) = self.part(trimmed) {
-                return Some(Found { path: p.path.clone(), ids: vec![p.id.clone()] });
-            }
+        if trimmed != name
+            && let Some(found) = product_found(trimmed).or_else(|| part_found(trimmed))
+        {
+            return Some(found);
         }
         let anchored = trimmed.starts_with('/');
         let name = trimmed.trim_matches(['/', ' ']);
         if name.is_empty() {
             return None;
         }
-        if let Some(p) = self.part(name) {
-            return Some(Found { path: p.path.clone(), ids: vec![p.id.clone()] });
+        if let Some(found) = part_found(name) {
+            return Some(found);
         }
         let ends = |path: &str| {
             let sep = if path.contains('/') { b'/' } else { b'.' };

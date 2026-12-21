@@ -34,23 +34,71 @@ pub(super) fn max_eigen(sys: &System, inv: &[f64]) -> f64 {
             }
         }
         sys.applies_precond([&scaled], [&mut w]);
-        if n >= PAR_DOFS {
-            w.par_iter_mut().with_min_len(GRAIN).zip(&half).zip(&last).for_each(|((x, h), l)| *x = *x * h - b * l);
+        // Fused `w = w * half - b * last` and `a = dot(w, v)` in deterministic chunk order.
+        let a = if n >= PAR_DOFS {
+            let sums: Vec<f64> = w
+                .par_chunks_mut(GRAIN)
+                .enumerate()
+                .map(|(ci, wc)| {
+                    let lo = ci * GRAIN;
+                    let hc = &half[lo..lo + wc.len()];
+                    let lc = &last[lo..lo + wc.len()];
+                    let vc = &v[lo..lo + wc.len()];
+                    let mut s = 0.0;
+                    for i in 0..wc.len() {
+                        let wi = wc[i] * hc[i] - b * lc[i];
+                        wc[i] = wi;
+                        s += wi * vc[i];
+                    }
+                    s
+                })
+                .collect();
+            sums.into_iter().sum()
         } else {
-            for ((x, &h), &l) in w.iter_mut().zip(&half).zip(&last) {
-                *x = *x * h - b * l;
+            let mut s = 0.0;
+            for i in 0..n {
+                let wi = w[i] * half[i] - b * last[i];
+                w[i] = wi;
+                s += wi * v[i];
             }
-        }
-        let a = dot(&w, &v);
-        each_pair(&mut w, &v, |x, y| *x -= a * y);
+            s
+        };
         diagonal.push(a);
-        b = dot(&w, &w).sqrt();
+        // Fused `w -= a * v` and `b = norm(w)` in deterministic chunk order.
+        let w2: f64 = if n >= PAR_DOFS {
+            let sums: Vec<f64> = w
+                .par_chunks_mut(GRAIN)
+                .enumerate()
+                .map(|(ci, wc)| {
+                    let lo = ci * GRAIN;
+                    let vc = &v[lo..lo + wc.len()];
+                    let mut s = 0.0;
+                    for i in 0..wc.len() {
+                        let wi = wc[i] - a * vc[i];
+                        wc[i] = wi;
+                        s += wi * wi;
+                    }
+                    s
+                })
+                .collect();
+            sums.into_iter().sum()
+        } else {
+            let mut s = 0.0;
+            for i in 0..n {
+                let wi = w[i] - a * v[i];
+                w[i] = wi;
+                s += wi * wi;
+            }
+            s
+        };
+        b = w2.sqrt();
         if b <= 1e-12 * a.abs() {
             break;
         }
         beside.push(b);
         std::mem::swap(&mut last, &mut v);
-        each_pair(&mut v, &w, |x, y| *x = y / b);
+        let inv_b = 1.0 / b;
+        each_pair(&mut v, &w, |x, y| *x = y * inv_b);
     }
     beside.truncate(diagonal.len() - 1);
     1.1 * largest_of_tridiagonal(&diagonal, &beside)

@@ -1,9 +1,10 @@
 //! The geometric (stress) stiffness K_G: per-cell matrices from the prestress, assembled into one CSR.
 
-use crate::cells::SimCell;
 use crate::element::{poly_basis, shape_dn};
-use crate::system::{PAR_CELLS, Ptr, Simd, System, chunked_rows, incident_cells, rows, simd_tier};
+use crate::multigrid::{Coarsest, Multigrid, Transfer};
+use crate::system::{PAR_CELLS, Ptr, Simd, System, chunked_rows, incident_of, rows, simd_tier};
 use ink_core::V3;
+use ink_core::hash::FxMap;
 use rayon::prelude::*;
 
 /// Coefficients of dN_i/dxi_a dN_j/dxi_b over the 27 monomials (`poly_basis`), per axis pair and node pair.
@@ -26,88 +27,44 @@ pub(super) fn geometric(g: &[f64], sigma: &[f64; 6], h: f64) -> [f64; 64] {
     })
 }
 
-#[inline]
-fn gather_cell_3<const M: usize>(sys: &System, c: &SimCell, x: &[&[f64]; M], hanging: bool) -> [[f64; 24]; M] {
-    let mut ue = [[0.0; 24]; M];
-    if !hanging {
-        for v in 0..M {
-            let xv = x[v];
-            for (i, &n) in c.nodes.iter().enumerate() {
-                let base = n as usize * 3;
-                let dst = i * 3;
-                ue[v][dst] = xv[base];
-                ue[v][dst + 1] = xv[base + 1];
-                ue[v][dst + 2] = xv[base + 2];
-            }
-        }
-    } else {
-        let mut single = [(0u32, 1.0)];
-        for (i, &n) in c.nodes.iter().enumerate() {
-            let masters = sys.node_masters(n, &mut single);
-            let dst = i * 3;
-            for v in 0..M {
-                let xv = x[v];
-                for d in 0..3 {
-                    let mut sum = 0.0;
-                    for &(m, w) in masters {
-                        sum += w * xv[m as usize * 3 + d];
-                    }
-                    ue[v][dst + d] = sum;
-                }
-            }
-        }
-    }
-    ue
-}
-
-#[inline]
-unsafe fn scatter_cell_3<const M: usize>(sys: &System, c: &SimCell, ye: &[[f64; 24]; M], yp: &[Ptr; M], hanging: bool) {
-    if !hanging {
-        for (p, ye_v) in yp.iter().zip(ye) {
-            for (i, &n) in c.nodes.iter().enumerate() {
-                let base = n as usize * 3;
-                let src = i * 3;
-                unsafe {
-                    *p.0.add(base) += ye_v[src];
-                    *p.0.add(base + 1) += ye_v[src + 1];
-                    *p.0.add(base + 2) += ye_v[src + 2];
-                }
-            }
-        }
-    } else {
-        let mut single = [(0u32, 1.0)];
-        for (i, &n) in c.nodes.iter().enumerate() {
-            let masters = sys.node_masters(n, &mut single);
-            let src = i * 3;
-            for (p, ye_v) in yp.iter().zip(ye) {
-                for d in 0..3 {
-                    let yval = ye_v[src + d];
-                    for &(m, w) in masters {
-                        unsafe { *p.0.add(m as usize * 3 + d) += w * yval };
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Assembled scalar CSR for `K_G = (I_3 ⊗ G_base) + delta_free`, folded through hanging nodes.
-/// One parallel row pass computes all 3 displacement axes simultaneously per CSR load with zero color barriers.
-pub(super) struct GeometricOp {
+/// A scalar nodal CSR assembled from per-cell 8x8 matrices, folded through hanging nodes: K_G's part
+/// on every axis alike, or a held cell's override on one axis.
+#[derive(Clone)]
+pub(super) struct AxisCsr {
     row_nodes: Vec<u32>,
     row_ptr: Vec<u32>,
     col_idx: Vec<u32>,
     vals: Vec<f64>,
-    /// Axis-specific held-cell overrides `(cell_idx, delta_per_axis, axes)` where `delta[d] = g_free[d] - g_base`.
-    delta_free: Vec<(u32, Box<[[f64; 64]; 3]>, [bool; 3])>,
 }
 
-impl GeometricOp {
-    pub(super) fn build(sys: &System, matrices: &[[f64; 64]], free: Vec<Option<(Box<[[f64; 64]; 3]>, [bool; 3])>>) -> Self {
-        let (row_nodes, act_id) = rows(sys, sys.ndofs / 3, |_| true);
-        let n_act = row_nodes.len();
-        let (cell_off, cell_list) = incident_cells(sys, &act_id, n_act);
-        let (row_ptr, col_idx, vals) = chunked_rows(n_act, 24, 1, |rows, lens, cols, vals| {
+impl AxisCsr {
+    fn empty() -> Self {
+        Self { row_nodes: Vec::new(), row_ptr: vec![0], col_idx: Vec::new(), vals: Vec::new() }
+    }
+
+    /// Rows for every node (`every_row`: each output entry written) or only those the cells reach.
+    fn build(sys: &System, cells: &[(u32, &[f64; 64])], every_row: bool) -> Self {
+        let nn = sys.ndofs / 3;
+        let (row_nodes, row_of) = if every_row {
+            rows(sys, nn, |_| true)
+        } else {
+            let mut touched = vec![false; nn];
+            let mut single = [(0u32, 1.0)];
+            for &(ci, _) in cells {
+                for &n in &sys.cells[ci as usize].nodes {
+                    for &(m, _) in sys.node_masters(n, &mut single) {
+                        touched[m as usize] = true;
+                    }
+                }
+            }
+            rows(sys, nn, |n| touched[n])
+        };
+        let n_rows = row_nodes.len();
+        if n_rows == 0 {
+            return Self::empty();
+        }
+        let (cell_off, cell_list) = incident_of(sys, &row_of, n_rows, cells.iter().map(|c| c.0));
+        let (row_ptr, col_idx, vals) = chunked_rows(n_rows, 24, 1, |rows, lens, cols, vals| {
             let mut nbrs: Vec<(u32, f64)> = Vec::with_capacity(32);
             let mut single_a = [(0u32, 1.0)];
             let mut single_b = [(0u32, 1.0)];
@@ -120,12 +77,12 @@ impl GeometricOp {
                 }
             }
 
-            for aid in rows {
-                let ga = row_nodes[aid];
+            for rid in rows {
+                let ga = row_nodes[rid];
                 nbrs.clear();
-                for &ci in &cell_list[cell_off[aid] as usize..cell_off[aid + 1] as usize] {
+                for &li in &cell_list[cell_off[rid] as usize..cell_off[rid + 1] as usize] {
+                    let (ci, g) = cells[li as usize];
                     let c = &sys.cells[ci as usize];
-                    let g = &matrices[ci as usize];
                     if !sys.hangs(c) {
                         for a in 0..8 {
                             if c.nodes[a] == ga {
@@ -161,34 +118,272 @@ impl GeometricOp {
                 lens.push(count);
             }
         });
+        Self { row_nodes, row_ptr, col_idx, vals }
+    }
 
-        let mut delta_free = Vec::new();
-        for (ci, f) in free.into_iter().enumerate() {
-            if let Some((mut g, axes)) = f
-                && axes.iter().any(|&a| a)
-            {
-                let base = &matrices[ci];
-                for d in 0..3 {
-                    if axes[d] {
-                        for k in 0..64 {
-                            g[d][k] -= base[k];
+    fn apply_add_axis<const M: usize>(&self, axis: usize, xs: &[&[f64]; M], scale: f64, yp: &[Ptr; M]) {
+        let n_rows = self.row_nodes.len();
+        if n_rows == 0 {
+            return;
+        }
+        let run_range = |lo: usize, hi: usize| {
+            let ptr = &self.row_ptr;
+            let cols = &self.col_idx;
+            let vals = &self.vals;
+            let rnodes = &self.row_nodes;
+            for r in lo..hi {
+                let s = ptr[r] as usize;
+                let e = ptr[r + 1] as usize;
+                let mut acc = [0.0f64; M];
+                for idx in s..e {
+                    let g = vals[idx];
+                    let dof = cols[idx] as usize * 3 + axis;
+                    for v in 0..M {
+                        acc[v] += g * xs[v][dof];
+                    }
+                }
+                let dst = rnodes[r] as usize * 3 + axis;
+                for (p, &av) in yp.iter().zip(&acc) {
+                    // SAFETY: each row has a distinct node id.
+                    unsafe { *p.0.add(dst) += scale * av };
+                }
+            }
+        };
+        if n_rows >= PAR_CELLS {
+            const CHUNK: usize = 256;
+            let n_chunks = n_rows.div_ceil(CHUNK);
+            (0..n_chunks).into_par_iter().for_each(|c| {
+                let lo = c * CHUNK;
+                let hi = (lo + CHUNK).min(n_rows);
+                run_range(lo, hi);
+            });
+        } else {
+            run_range(0, n_rows);
+        }
+    }
+    /// Restricts a scalar nodal CSR matrix `G` through one multigrid transfer `P` to `P^T G P`.
+    fn restrict(&self, t: &Transfer) -> Self {
+        if self.row_nodes.is_empty() || self.vals.is_empty() {
+            return Self::empty();
+        }
+        let n_fine = t.rows.len() - 1;
+        let n_coarse = t.t_rows.len() - 1;
+        let mut row_of = vec![u32::MAX; n_fine];
+        for (r, &node) in self.row_nodes.iter().enumerate() {
+            row_of[node as usize] = r as u32;
+        }
+        // Build `P^T G P` row-by-row in parallel chunks over coarse rows.
+        const CHUNK: usize = 256;
+        let n_chunks = n_coarse.div_ceil(CHUNK);
+        let build_chunk = |ci: usize| {
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(n_coarse);
+            let mut rnodes = Vec::with_capacity(hi - lo);
+            let mut lens = Vec::with_capacity(hi - lo);
+            let mut cols = Vec::with_capacity((hi - lo) * 24);
+            let mut vals = Vec::with_capacity((hi - lo) * 24);
+            let mut tmp_fine: FxMap<u32, f64> = FxMap::default();
+            let mut tmp_coarse: Vec<(u32, f64)> = Vec::with_capacity(32);
+            for c in lo..hi {
+                tmp_fine.clear();
+                let ts = t.t_rows[c] as usize;
+                let te = t.t_rows[c + 1] as usize;
+                for idx in ts..te {
+                    let f = t.t_cols[idx] as usize;
+                    let r = row_of[f];
+                    if r == u32::MAX {
+                        continue;
+                    }
+                    let wf = t.t_w[idx];
+                    let gs = self.row_ptr[r as usize] as usize;
+                    let ge = self.row_ptr[r as usize + 1] as usize;
+                    for gidx in gs..ge {
+                        let j = self.col_idx[gidx];
+                        *tmp_fine.entry(j).or_insert(0.0) += wf * self.vals[gidx];
+                    }
+                }
+                if tmp_fine.is_empty() {
+                    continue;
+                }
+                tmp_coarse.clear();
+                for (&j, &vj) in &tmp_fine {
+                    if vj == 0.0 {
+                        continue;
+                    }
+                    let ps = t.rows[j as usize] as usize;
+                    let pe = t.rows[j as usize + 1] as usize;
+                    for pidx in ps..pe {
+                        let c2 = t.cols[pidx];
+                        let add = vj * t.w[pidx];
+                        match tmp_coarse.iter_mut().find(|x| x.0 == c2) {
+                            Some((_, acc)) => *acc += add,
+                            None => tmp_coarse.push((c2, add)),
                         }
                     }
                 }
-                delta_free.push((ci as u32, g, axes));
+                tmp_coarse.sort_unstable_by_key(|x| x.0);
+                let mut count = 0u32;
+                for &(c2, v) in &tmp_coarse {
+                    if v != 0.0 {
+                        cols.push(c2);
+                        vals.push(v);
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    rnodes.push(c as u32);
+                    lens.push(count);
+                }
+            }
+            (rnodes, lens, cols, vals)
+        };
+        let parts: Vec<_> = if n_coarse >= PAR_CELLS { (0..n_chunks).into_par_iter().map(build_chunk).collect() } else { (0..n_chunks).map(build_chunk).collect() };
+        let total_rows: usize = parts.iter().map(|p| p.0.len()).sum();
+        let total_nnz: usize = parts.iter().map(|p| p.2.len()).sum();
+        let mut row_nodes = Vec::with_capacity(total_rows);
+        let mut row_ptr = Vec::with_capacity(total_rows + 1);
+        let mut col_idx = Vec::with_capacity(total_nnz);
+        let mut vals = Vec::with_capacity(total_nnz);
+        let mut acc = 0u32;
+        row_ptr.push(0);
+        for (rn, ls, cs, vs) in parts {
+            row_nodes.extend_from_slice(&rn);
+            for l in ls {
+                acc += l;
+                row_ptr.push(acc);
+            }
+            col_idx.extend_from_slice(&cs);
+            vals.extend_from_slice(&vs);
+        }
+        Self { row_nodes, row_ptr, col_idx, vals }
+    }
+}
+
+/// Exact Galerkin coarsest-level geometric stiffness `K_{G,L} = P^T K_G P` (plus restricted free-turn forces).
+pub(super) struct CoarsestKg {
+    base: AxisCsr,
+    delta: [AxisCsr; 3],
+    turns: Vec<Vec<f64>>,
+}
+
+impl CoarsestKg {
+    pub(super) fn build(mg: &Multigrid, g_op: &GeometricOp, turns: &[(Vec<f64>, Vec<f64>)]) -> Self {
+        let transfers = mg.transfers();
+        let (mut base, mut delta) = (g_op.base.clone(), g_op.delta.clone());
+        let mut turns_c: Vec<Vec<f64>> = turns.iter().map(|(_, f)| f.clone()).collect();
+        for t in transfers {
+            let n_coarse = t.t_rows.len() - 1;
+            base = base.restrict(t);
+            for d in 0..3 {
+                if !delta[d].row_nodes.is_empty() {
+                    delta[d] = delta[d].restrict(t);
+                }
+            }
+            for f in &mut turns_c {
+                *f = t.restrict(3, f, n_coarse);
             }
         }
-        GeometricOp { row_nodes, row_ptr, col_idx, vals, delta_free }
+        Self { base, delta, turns: turns_c }
     }
 
-    pub(super) fn apply_add_scaled<const M: usize>(&self, sys: &System, xs: &[&[f64]; M], scale: f64, ygs: &mut [&mut [f64]; M]) {
-        let n_rows = self.row_nodes.len();
+    /// Builds an SPD Cholesky factor for `A_L = K_L + (sign * x) * K_{G,L} - x * sum (t_k t_k^T)`.
+    pub(super) fn shifted_coarsest(&self, sys: &System, mg: &Multigrid, sign: f64, x: f64) -> Option<Coarsest> {
+        let scale = sign * x;
+        let scaled_turns: Vec<Vec<f64>> = if x > 0.0 {
+            let sx = x.sqrt();
+            self.turns.iter().map(|f| f.iter().map(|&v| sx * v).collect()).collect()
+        } else {
+            Vec::new()
+        };
+        mg.build_shifted_coarsest(
+            sys,
+            |add| {
+                for r in 0..self.base.row_nodes.len() {
+                    let nr = self.base.row_nodes[r] as usize * 3;
+                    let s = self.base.row_ptr[r] as usize;
+                    let e = self.base.row_ptr[r + 1] as usize;
+                    for idx in s..e {
+                        let nc = self.base.col_idx[idx] as usize * 3;
+                        let v = scale * self.base.vals[idx];
+                        add(nr, nc, v);
+                        add(nr + 1, nc + 1, v);
+                        add(nr + 2, nc + 2, v);
+                    }
+                }
+                for d in 0..3 {
+                    let dc = &self.delta[d];
+                    for r in 0..dc.row_nodes.len() {
+                        let nr = dc.row_nodes[r] as usize * 3 + d;
+                        let s = dc.row_ptr[r] as usize;
+                        let e = dc.row_ptr[r + 1] as usize;
+                        for idx in s..e {
+                            let nc = dc.col_idx[idx] as usize * 3 + d;
+                            add(nr, nc, scale * dc.vals[idx]);
+                        }
+                    }
+                }
+            },
+            scaled_turns,
+        )
+    }
+}
+
+/// Assembled scalar CSR for `K_G = (I_3 ⊗ base) + sum_d (e_d e_d^T ⊗ delta[d])`, folded through hanging nodes.
+/// One parallel row pass computes all 3 displacement axes simultaneously per CSR load with zero color barriers.
+pub(super) struct GeometricOp {
+    base: AxisCsr,
+    /// Held cells' per-axis overrides, less `base`'s part.
+    delta: [AxisCsr; 3],
+}
+
+impl GeometricOp {
+    pub(super) fn build(sys: &System, matrices: &[[f64; 64]], free: Vec<Option<(Box<[[f64; 64]; 3]>, [bool; 3])>>) -> Self {
+        let cells: Vec<(u32, &[f64; 64])> = matrices.par_iter().enumerate().filter(|(_, g)| g.iter().any(|&v| v != 0.0)).map(|(ci, g)| (ci as u32, g)).collect();
+        let base = AxisCsr::build(sys, &cells, true);
+        let mut per_axis: [Vec<(u32, [f64; 64])>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (ci, f) in free.into_iter().enumerate() {
+            let Some((g, axes)) = f else { continue };
+            for d in (0..3).filter(|&d| axes[d]) {
+                let delta: [f64; 64] = std::array::from_fn(|k| g[d][k] - matrices[ci][k]);
+                if delta.iter().any(|&v| v != 0.0) {
+                    per_axis[d].push((ci as u32, delta));
+                }
+            }
+        }
+        let delta = per_axis.map(|cells| AxisCsr::build(sys, &cells.iter().map(|(ci, g)| (*ci, g)).collect::<Vec<_>>(), false));
+        GeometricOp { base, delta }
+    }
+
+    /// Writes `ygs[v] = scale * K_G * xs[v]` directly (overwriting `ygs`, avoiding a separate zero-fill pass).
+    pub(super) fn apply_scaled<const M: usize>(&self, sys: &System, xs: &[&[f64]; M], scale: f64, ygs: &mut [&mut [f64]; M]) {
+        if !sys.hang_of.is_empty() {
+            for yg in ygs.iter_mut() {
+                for (n, &h) in sys.hang_of.iter().enumerate() {
+                    if h != u32::MAX {
+                        let base = n * 3;
+                        yg[base] = 0.0;
+                        yg[base + 1] = 0.0;
+                        yg[base + 2] = 0.0;
+                    }
+                }
+            }
+        }
+        self.apply_inner::<M, false>(xs, scale, ygs);
+    }
+
+    /// Adds `ygs[v] += scale * K_G * xs[v]`.
+    pub(super) fn apply_add_scaled<const M: usize>(&self, xs: &[&[f64]; M], scale: f64, ygs: &mut [&mut [f64]; M]) {
+        self.apply_inner::<M, true>(xs, scale, ygs);
+    }
+
+    fn apply_inner<const M: usize, const ADD: bool>(&self, xs: &[&[f64]; M], scale: f64, ygs: &mut [&mut [f64]; M]) {
+        let n_rows = self.base.row_nodes.len();
         let yp: [Ptr; M] = std::array::from_fn(|v| Ptr(ygs[v].as_mut_ptr()));
         let tier = simd_tier();
         let run_range = |lo: usize, hi: usize| match tier {
             #[cfg(target_arch = "x86_64")]
-            Simd::Avx512 | Simd::Avx2 => unsafe { apply_kg_csr_avx2::<M>(self, lo, hi, xs, scale, &yp) },
-            Simd::Scalar => apply_kg_csr_scalar::<M>(self, lo, hi, xs, scale, &yp),
+            Simd::Avx512 | Simd::Avx2 => unsafe { apply_kg_csr_avx2::<M, ADD>(&self.base, lo, hi, xs, scale, &yp) },
+            Simd::Scalar => apply_kg_csr_scalar::<M, ADD>(&self.base, lo, hi, xs, scale, &yp),
         };
         if n_rows >= PAR_CELLS {
             const CHUNK: usize = 256;
@@ -202,38 +397,13 @@ impl GeometricOp {
             run_range(0, n_rows);
         }
 
-        if !self.delta_free.is_empty() {
-            for &(ci, ref delta, axes) in &self.delta_free {
-                let c = &sys.cells[ci as usize];
-                let hanging = sys.hangs(c);
-                let ue = gather_cell_3(sys, c, xs, hanging);
-                let mut yg = [[0.0; 24]; M];
-                for d in 0..3 {
-                    if !axes[d] {
-                        continue;
-                    }
-                    let cols = delta[d].as_chunks::<8>().0;
-                    for v in 0..M {
-                        let mut sum = [-0.0; 8];
-                        for (column, j) in cols.iter().zip(0..8) {
-                            let u = ue[v][j * 3 + d];
-                            for (a, gv) in sum.iter_mut().zip(column) {
-                                *a += gv * u;
-                            }
-                        }
-                        for i in 0..8 {
-                            yg[v][i * 3 + d] = scale * sum[i];
-                        }
-                    }
-                }
-                // SAFETY: serial loop over held-override cells.
-                unsafe { scatter_cell_3(sys, c, &yg, &yp, hanging) };
-            }
+        for (d, delta) in self.delta.iter().enumerate() {
+            delta.apply_add_axis::<M>(d, xs, scale, &yp);
         }
     }
 }
 
-fn apply_kg_csr_scalar<const M: usize>(op: &GeometricOp, lo: usize, hi: usize, xs: &[&[f64]; M], scale: f64, yp: &[Ptr; M]) {
+fn apply_kg_csr_scalar<const M: usize, const ADD: bool>(op: &AxisCsr, lo: usize, hi: usize, xs: &[&[f64]; M], scale: f64, yp: &[Ptr; M]) {
     let ptr = &op.row_ptr;
     let cols = &op.col_idx;
     let vals = &op.vals;
@@ -255,9 +425,15 @@ fn apply_kg_csr_scalar<const M: usize>(op: &GeometricOp, lo: usize, hi: usize, x
         let dst = rnodes[r] as usize * 3;
         for (p, av) in yp.iter().zip(&acc) {
             unsafe {
-                *p.0.add(dst) += scale * av[0];
-                *p.0.add(dst + 1) += scale * av[1];
-                *p.0.add(dst + 2) += scale * av[2];
+                if ADD {
+                    *p.0.add(dst) += scale * av[0];
+                    *p.0.add(dst + 1) += scale * av[1];
+                    *p.0.add(dst + 2) += scale * av[2];
+                } else {
+                    *p.0.add(dst) = scale * av[0];
+                    *p.0.add(dst + 1) = scale * av[1];
+                    *p.0.add(dst + 2) = scale * av[2];
+                }
             }
         }
     }
@@ -265,7 +441,7 @@ fn apply_kg_csr_scalar<const M: usize>(op: &GeometricOp, lo: usize, hi: usize, x
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn apply_kg_csr_avx2<const M: usize>(op: &GeometricOp, lo: usize, hi: usize, xs: &[&[f64]; M], scale: f64, yp: &[Ptr; M]) {
+unsafe fn apply_kg_csr_avx2<const M: usize, const ADD: bool>(op: &AxisCsr, lo: usize, hi: usize, xs: &[&[f64]; M], scale: f64, yp: &[Ptr; M]) {
     use std::arch::x86_64::*;
     let ptr = op.row_ptr.as_ptr();
     let cols = op.col_idx.as_ptr();
@@ -291,9 +467,15 @@ unsafe fn apply_kg_csr_avx2<const M: usize>(op: &GeometricOp, lo: usize, hi: usi
             unsafe {
                 _mm256_storeu_pd(tmp.as_mut_ptr(), _mm256_mul_pd(sv, acc[v]));
                 let dstp = yp[v].0.add(dst);
-                *dstp += tmp[0];
-                *dstp.add(1) += tmp[1];
-                *dstp.add(2) += tmp[2];
+                if ADD {
+                    *dstp += tmp[0];
+                    *dstp.add(1) += tmp[1];
+                    *dstp.add(2) += tmp[2];
+                } else {
+                    *dstp = tmp[0];
+                    *dstp.add(1) = tmp[1];
+                    *dstp.add(2) = tmp[2];
+                }
             }
         }
     }

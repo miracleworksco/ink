@@ -20,11 +20,11 @@ export const STUDIO_PRESETS: StudioPreset[] = [
     name: 'Lightbox',
     dark: false,
     sunAz: -48,
-    sunEl: 52,
-    sunE: 3.5,
-    exposure: 0.65,
-    skyDiffuse: [1.85, 1.92, 2.02],
-    floorBase: [0.54, 0.55, 0.57],
+    sunEl: 50,
+    sunE: 3.7,
+    exposure: 0.68,
+    skyDiffuse: [1.95, 2.02, 2.12],
+    floorBase: [0.72, 0.73, 0.75],
   },
   {
     id: 1,
@@ -33,26 +33,26 @@ export const STUDIO_PRESETS: StudioPreset[] = [
     sunAz: -45,
     sunEl: 46,
     sunE: 3.5,
-    exposure: 0.76,
-    skyDiffuse: [0.65, 0.72, 0.86],
-    floorBase: [0.015, 0.017, 0.023],
+    exposure: 0.74,
+    skyDiffuse: [0.62, 0.68, 0.80],
+    floorBase: [0.011, 0.013, 0.018],
   },
   {
     id: 2,
     name: 'Workshop',
     dark: false,
     sunAz: -40,
-    sunEl: 55,
-    sunE: 3.4,
-    exposure: 0.66,
-    skyDiffuse: [1.95, 1.90, 1.82],
-    floorBase: [0.46, 0.45, 0.43],
+    sunEl: 54,
+    sunE: 3.5,
+    exposure: 0.68,
+    skyDiffuse: [2.02, 1.96, 1.85],
+    floorBase: [0.52, 0.50, 0.47],
   },
 ];
 
-// A cube face's side at mip 0: mips 64, 32, 16, 8, 4, 2 (shade.wgsl `mirrored`'s `r * 5`).
-const ENV_SIZE = 64;
-const ENV_MIPS = 6;
+// A cube face's side at mip 0: mips 128, 64, 32, 16, 8, 4, 2 (shade.wgsl `mirrored`'s `r * 6`).
+const ENV_SIZE = 128;
+const ENV_MIPS = 7;
 
 export class StudioEnv {
   readonly texture: GPUTexture;

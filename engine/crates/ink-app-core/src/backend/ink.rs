@@ -119,7 +119,7 @@ impl InkViewportBackend {
                     })
                     .collect();
                 let instances: Vec<u32> = m.parts.iter().map(|p| p.instance).collect();
-                let mut a = assembly::from_parts(&file, &placed, self.vp.time_span());
+                let mut a = assembly::from_placed_parts(&file, placed, self.vp.time_span());
                 a.set_undrawn(&m.undrawn);
                 (a, instances)
             }
@@ -317,14 +317,6 @@ impl ViewportBackend for InkViewportBackend {
 
     fn set_arrows(&mut self, arrows: &[ink_viewport::Arrow]) {
         self.vp.set_arrows(arrows);
-    }
-
-    fn set_sim_overlays(&mut self, overlays: Vec<ink_viewport::SimOverlay>) {
-        self.vp.set_sim_overlays(overlays);
-    }
-
-    fn focus_witness(&mut self, overlay_id: &str, witness_id: &str) -> Option<CameraPose> {
-        self.vp.focus_witness(overlay_id, witness_id)
     }
 
     fn set_slice_plane(&mut self, plane: Option<SlicePlane>) {

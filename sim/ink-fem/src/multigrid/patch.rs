@@ -149,14 +149,23 @@ fn solve(l: &[f64; PACKED], y: &mut [f64; N]) {
 
 impl Patches {
     /// The cut cells whose scaled block has an eigenvalue under `tau` (Chebyshev's floor), at most one
-    /// per `DOFS_PER_PATCH` dofs (the first, in cell order), or None if there are none or a low-rank hold
-    /// (which reaches every dof) is part of the level's operator.
+    /// per `DOFS_PER_PATCH` dofs (the first, in cell order), skipping cells that touch any low-rank term
+    /// (since `scaled_block` and `sweep` read the sparse assembled matrix alone).
     pub(crate) fn build(sys: &System, inv: &[f64], tau: f64) -> Option<Patches> {
-        if sys.ndof != 3 || !sys.lowrank.is_empty() || sys.fast.is_none() {
+        if sys.ndof != 3 || !sys.has_fast_op() {
+            return None;
+        }
+        let lowrank_touched = (!sys.lowrank.is_empty()).then(|| sys.lowrank.touched_nodes(sys.ndofs / 3, 3));
+        if lowrank_touched.as_ref().is_some_and(|t| t.iter().all(|&b| b)) {
             return None;
         }
         let patch = |c: &crate::cells::SimCell| -> Option<Patch> {
             if c.cut == u32::MAX || c.level > 0 || sys.hangs(c) {
+                return None;
+            }
+            if let Some(touched) = &lowrank_touched
+                && c.nodes.iter().any(|&n| touched[n as usize])
+            {
                 return None;
             }
             let mut rows = [0u32; 8];

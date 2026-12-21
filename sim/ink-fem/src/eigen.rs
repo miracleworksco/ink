@@ -109,8 +109,9 @@ pub(crate) fn lobpcg(
     max_iter: usize,
     away: &[Vec<f64>],
     start_weights: Option<&[f64]>,
+    warm_start: &[Vec<f64>],
 ) -> (Vec<f64>, Vec<Vec<f64>>, usize, bool) {
-    let (lam, x, _, it, converged) = lobpcg_extra(n, products, t, (block, want), error, max_iter, away, start_weights, false);
+    let (lam, x, _, it, converged) = lobpcg_extra(n, products, t, (block, want), error, max_iter, away, start_weights, warm_start, false);
     (lam, x, it, converged)
 }
 
@@ -125,6 +126,7 @@ pub(crate) fn lobpcg_extra(
     max_iter: usize,
     away: &[Vec<f64>],
     start_weights: Option<&[f64]>,
+    warm_start: &[Vec<f64>],
     want_extra: bool,
 ) -> (Vec<f64>, Vec<Vec<f64>>, Vec<(f64, Vec<f64>)>, usize, bool) {
     // The step's own vectors of n (its residuals, the combinations it replaces, and its operator's and
@@ -171,9 +173,25 @@ pub(crate) fn lobpcg_extra(
         z.iter_mut().for_each(|z| clear(z, None, None));
         z
     };
-    let stream = uniform(0x2545_F491_4F6C_DD1D, block * n);
-    let random: Vec<Vec<f64>> = (0..block).map(|b| stream[b * n..(b + 1) * n].iter().enumerate().map(|(i, v)| v * start_weights.map_or(1.0, |w| w[i])).collect()).collect();
-    let start = apply_t(&random, &mut spare);
+    let mut start: Vec<Vec<f64>> = Vec::with_capacity(block);
+    for wv in warm_start.iter().take(block) {
+        if wv.len() == n && wv.iter().all(|v| v.is_finite()) && dot(wv, wv) > 0.0 {
+            let mut v = wv.clone();
+            clear(&mut v, None, None);
+            if dot(&v, &v) > 0.0 {
+                start.push(v);
+            }
+        }
+    }
+    let random: Vec<Vec<f64>> = if start.len() < block {
+        let stream = uniform(0x2545_F491_4F6C_DD1D, block * n);
+        let r: Vec<Vec<f64>> =
+            (start.len()..block).map(|b| stream[b * n..(b + 1) * n].iter().enumerate().map(|(i, v)| v * start_weights.map_or(1.0, |w| w[i])).collect()).collect();
+        start.extend(apply_t(&r, &mut spare));
+        r
+    } else {
+        Vec::new()
+    };
     let (sa, sb) = products(&start, &mut spare);
     let ritz_all = |s: &[&Vec<f64>], sa: &[&Vec<f64>], sb: &[&Vec<f64>]| -> (Vec<f64>, Vec<Vec<f64>>) {
         let m = s.len();
@@ -356,7 +374,7 @@ mod tests {
             (a, b)
         };
         let mut t = |rs: &[Vec<f64>], _: &mut Vec<Vec<f64>>| -> Vec<Vec<f64>> { rs.to_vec() };
-        let (vals, vecs, _, it, _) = lobpcg_extra(n, &mut products, &mut t, (2, 2), &|_, _, _, _| 2.0, steps, &[], None, false);
+        let (vals, vecs, _, it, _) = lobpcg_extra(n, &mut products, &mut t, (2, 2), &|_, _, _, _| 2.0, steps, &[], None, &[], false);
         assert_eq!(it, steps);
         (vals, vecs, fresh.get())
     }

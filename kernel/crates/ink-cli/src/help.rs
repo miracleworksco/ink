@@ -16,6 +16,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("name"),
             Opt::reads("polygon-level"),
             Opt::reads("brake-profile"),
+            Opt::reads("cable-clearance"),
             Opt::reads("die-opening"),
             Opt::reads("stage"),
             Opt::reads("readiness"),
@@ -160,6 +161,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("name", r#""fit""#, "require: only this requirement. check: only this def's value, whole (to see a value, def it). Repeatable: those named, the file loaded once."),
     ("die-opening", "10", "check: V-die opening in mm, overriding the nominal eight stock thicknesses."),
     ("brake-profile", r#""oshcut-5052""#, "check: press-brake rules for named native sheets. standard (default) or oshcut-5052 for 0.063 inch 5052-H32."),
+    ("cable-clearance", "4", "check: measure unretained cable spans against moving parts at this pose, in mm."),
     ("polygon-level", "0.5", "With check --name on (vec x y bulge) vertices, return the raw arc polygon sublevel in mm. Regularized 'not' keeps the boundary."),
     ("plain", "true", "require: the answer in words, not JSON."),
     ("rays", "[[[0, 0, 50], [0, 0, -1]]]", "Rays [[[ox,oy,oz],[dx,dy,dz]],...], or @file.json, or - (stdin)."),
@@ -369,7 +371,7 @@ fn pointer_with(cmd: &str, names: &[&str], hint: impl Fn(&str) -> Option<&'stati
     if let Some(p) = lacks(cmd) {
         return Some(match hint(p.0) {
             Some(how) => format!("`ink {cmd}` is the {} plugin, which this ink lacks.\n{how}", p.0),
-            None => format!("`ink {cmd}` requires the {} plugin, available at https://ink.build.", p.0),
+            None => format!("`ink {cmd}` requires the {} plugin, available at https://inkbuild.com.", p.0),
         });
     }
     let (_, to) = MEANS.iter().find(|m| m.0.contains(&cmd))?;
@@ -377,7 +379,7 @@ fn pointer_with(cmd: &str, names: &[&str], hint: impl Fn(&str) -> Option<&'stati
     let add = to.iter().filter_map(|(c, what)| {
         lacks(c).map(|p| match hint(p.0) {
             Some(_) => format!("ink help {c} ({what}; not in this ink, that says how to add it)"),
-            None => format!("ink {c} ({what}, at https://ink.build)"),
+            None => format!("ink {c} ({what}, at https://inkbuild.com)"),
         })
     });
     let ways: Vec<String> = here.chain(add).collect();
@@ -529,11 +531,11 @@ mod tests {
         let names = kernel();
         assert_eq!(
             pointer("export", &names).unwrap(),
-            "'export' is no command; for that: ink help mesh (STL, 3MF or GLB), ink help slice (a DXF cross-section), ink step (STEP, at https://ink.build), ink drawing (an SVG and DXF drawing, at https://ink.build)"
+            "'export' is no command; for that: ink help mesh (STL, 3MF or GLB), ink help slice (a DXF cross-section), ink step (STEP, at https://inkbuild.com), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)"
         );
         assert_eq!(
             pointer("stats", &names).unwrap(),
-            "'stats' is no command; for that: ink help bounds (bounding box), ink help mass (mass, volume, centre of mass), ink help components (cavities and shells), ink help check (what the model defines), ink verify (clearances, clashes, walls, at https://ink.build)"
+            "'stats' is no command; for that: ink help bounds (bounding box), ink help mass (mass, volume, centre of mass), ink help components (cavities and shells), ink help check (what the model defines), ink verify (clearances, clashes, walls, at https://inkbuild.com)"
         );
         assert_eq!(pointer("info", &names), pointer("stats", &names).map(|h| h.replace("'stats'", "'info'")));
 
@@ -553,17 +555,17 @@ mod tests {
         let with_step: Vec<&str> = names.iter().copied().chain(["step"]).collect();
         let export = pointer("export", &with_step).unwrap();
         assert!(export.contains("ink help step (STEP)") && !export.contains("install step"), "{export}");
-        assert_eq!(pointer("step", &names).unwrap(), "`ink step` requires the step plugin, available at https://ink.build.");
+        assert_eq!(pointer("step", &names).unwrap(), "`ink step` requires the step plugin, available at https://inkbuild.com.");
         // A distribution with its own word on STEP: that, and never an install that cannot work.
         let said = |n: &str| (n == "step").then_some("Build it in: HOW");
         assert_eq!(pointer_with("step", &names, said).unwrap(), "`ink step` is the step plugin, which this ink lacks.\nBuild it in: HOW");
         assert_eq!(
             pointer_with("cad", &names, said).unwrap(),
-            "'cad' is no command; for that: ink help step (STEP; not in this ink, that says how to add it), ink drawing (an SVG and DXF drawing, at https://ink.build)"
+            "'cad' is no command; for that: ink help step (STEP; not in this ink, that says how to add it), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)"
         );
         assert_eq!(pointer_with("cad", &with_step, said), pointer("cad", &with_step));
-        assert_eq!(pointer("cad", &with_step).unwrap(), "'cad' is no command; for that: ink help step (STEP), ink drawing (an SVG and DXF drawing, at https://ink.build)");
-        assert_eq!(pointer("drawings", &names).unwrap(), "'drawings' is no command; for that: ink drawing (an SVG and DXF drawing, at https://ink.build)");
+        assert_eq!(pointer("cad", &with_step).unwrap(), "'cad' is no command; for that: ink help step (STEP), ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
+        assert_eq!(pointer("drawings", &names).unwrap(), "'drawings' is no command; for that: ink drawing (an SVG and DXF drawing, at https://inkbuild.com)");
         assert_eq!(pointer("frobnicate", &names), None);
     }
 

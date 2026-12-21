@@ -1364,7 +1364,7 @@ fn instance(ii: u32, d: vec3f) {
   if FAST_F32 {
     dg = vec3f(dot(I.m0.xyz, d), dot(I.m1.xyz, d), dot(I.m2.xyz, d));
     og = vec3f(I.m0.w, I.m1.w, I.m2.w);
-    if !EYE_RAY && any(ray_from != vec3f(0.0)) {
+    if (!EYE_RAY || cam.eye.w > 0.0) && any(ray_from != vec3f(0.0)) {
       og += vec3f(dot(I.m0.xyz, ray_from), dot(I.m1.xyz, ray_from), dot(I.m2.xyz, ray_from));
     }
   } else {
@@ -1375,7 +1375,7 @@ fn instance(ii: u32, d: vec3f) {
     var og_f = vec3f(I.m0.w, I.m1.w, I.m2.w);
     let m_l1 = vec3f(dot(abs(I.m0.xyz), vec3f(1.0)), dot(abs(I.m1.xyz), vec3f(1.0)), dot(abs(I.m2.xyz), vec3f(1.0)));
     var from_pad = vec3f(0.0);
-    if !EYE_RAY && any(ray_from != vec3f(0.0)) {
+    if (!EYE_RAY || cam.eye.w > 0.0) && any(ray_from != vec3f(0.0)) {
       og_f += vec3f(dot(I.m0.xyz, ray_from), dot(I.m1.xyz, ray_from), dot(I.m2.xyz, ray_from));
       from_pad = 1e-5 * m_l1 * (abs(ray_from.x) + abs(ray_from.y) + abs(ray_from.z));
     }
@@ -1407,7 +1407,7 @@ fn instance(ii: u32, d: vec3f) {
     dx = dir[0];
     dy = dir[1];
     dz = dir[2];
-    if !EYE_RAY && any(ray_from != vec3f(0.0)) {
+    if (!EYE_RAY || cam.eye.w > 0.0) && any(ray_from != vec3f(0.0)) {
       let offset = map_ray(ii, ray_from);
       ex = pair_add(ex, offset[0]);
       ey = pair_add(ey, offset[1]);

@@ -41,6 +41,12 @@ pub fn solve_setup<'a>(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: impl I
     Ok(solve_kept(doc, ctx, name, setup.into())?.0)
 }
 
+/// A warm-start static solution kept in `Doc::solved` under `SetupRef::warm_key`, shared across
+/// grid resolutions `h` of the same study (e.g. a multi-grid `require` ladder).
+struct WarmSolution {
+    sol: Solution,
+}
+
 /// `solve_setup` with the solve's `Readings`: the document's where it keeps the solve, else this run's own.
 pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: SetupRef<'_>) -> Result<(Solution, Arc<Readings>), InkError> {
     let key = setup.key(ctx);
@@ -56,15 +62,45 @@ pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: Setu
         }
         return Ok((named(kept.sol.clone(), doc), kept.reads.clone()));
     }
+    let cells_key = setup.cells_mem_key(ctx);
+    let cells_in = cells_key.and_then(|k| doc.solved.get(&k)).and_then(|v| v.clone().downcast::<SampledCells>().ok());
+    let warm_key = warm_key(doc, ctx, name, setup);
+    let warm_in = warm_key.and_then(|k| doc.solved.get(&k)).and_then(|v| v.clone().downcast::<WarmSolution>().ok());
     // Kept at the tolerance it was solved to, which a tighter stored solve that served it sets.
-    let (sol, tol) = solve_cached_at(setup, ctx).map_err(|e| solve_error(name, e))?;
+    let (sol, tol, sampled) = solve_cached_with_hints(setup, ctx, cells_in.as_deref(), warm_in.as_ref().map(|w| &w.sol)).map_err(|e| solve_error(name, e))?;
+    if let (Some(ck), Some(sc)) = (cells_key, sampled) {
+        doc.solved.insert(ck, sc);
+    }
     let reads = Arc::new(Readings::new());
     if let Some((k, _)) = key
         && sol.report.failure.is_none()
     {
         doc.solved.insert(k, Arc::new(Kept { tol, sol: sol.clone(), reads: reads.clone() }));
+        if let Some(wk) = warm_key
+            && sol.valid().is_ok()
+        {
+            // Keep the finest valid static solution seen so far as the warm-start donor.
+            let replace = warm_in.as_ref().is_none_or(|prev| sol.h < prev.sol.h);
+            if replace {
+                doc.solved.insert(wk, Arc::new(WarmSolution { sol: sol.clone() }));
+            }
+        }
     }
     Ok((named(sol, doc), reads))
+}
+
+/// `SetupRef::warm_key_for` over the study's own shape, before its clip, which pads by the
+/// resolution, so a `require` ladder's grids share one key. Tagged as `study_setup` tags it: a
+/// face region is keyed by its tag's place in the shape, which an untagged shape has none of.
+fn warm_key(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: SetupRef<'_>) -> Option<u128> {
+    let (shape, faces) = doc.form::<Study>(name).map(|st| (st.shape, reads_faces(st)))?;
+    let shape = if faces { shape } else { doc.g.untagged(shape) };
+    setup.warm_key_for(ctx, Some(&Tape::new(&doc.g, shape)))
+}
+
+/// Whether any of the study's fixes or loads acts on a named face.
+fn reads_faces(st: &Study) -> bool {
+    st.fixes.iter().map(|f| &f.region).chain(st.loads.iter().map(|l| &l.region)).any(|r| matches!(r, forms::Region::Face { .. }))
 }
 
 /// A solve stopped by the call's time limit is the claim's stop (`Open::Stopped`: `ink require` says
@@ -215,6 +251,7 @@ pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
 /// IR units: mm, N, MPa; density kg/m^3, gravity m/s^2; conductivity W/(m K), power W.
 pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f64) -> Result<(RefinedSetup, StudyPhysics, Option<u32>), InkError> {
     let st = doc.pick::<Study>("study", Some(name))?;
+    let faces = reads_faces(st);
     let (shape, physics, res0, gravity, margin, modes, transient) = (st.shape, st.physics, st.res, st.gravity, st.support_margin, st.modes, st.transient);
     let fixes = st.fixes.clone();
     let mut loads = st.loads.clone();
@@ -252,7 +289,6 @@ pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>,
     let pad = 2.0 * if loads.iter().any(|l| l.pressure.is_some()) { pressure_grid } else { h };
     let clipped = doc.clip(bounded, [lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad]);
     // Untagged so a def-named field keys as its inlined twin; only face regions need the tags.
-    let faces = fixes.iter().map(|f| &f.region).chain(loads.iter().map(|l| &l.region)).any(|r| matches!(r, forms::Region::Face { .. }));
     let tape = |d: &mut lang::Doc, f: u32| {
         let f = d.g.untagged(f);
         Arc::new(Tape::new(&d.g, f))
@@ -428,6 +464,26 @@ mod tests {
             assert!((size(g) / want - 1.0).abs() < 1e-15, "{g:?}: {}", size(g));
         }
         assert_eq!(size([0.0; 3]), 0.0);
+    }
+
+    #[test]
+    fn a_ladders_grids_share_a_warm_key_and_a_study_on_other_faces_does_not() {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let src = "(import \"std\")
+(def part (max (tag left (- -10 x)) (tag right (- x 10)) (- (abs y) 3) (- (abs z) 3)))
+(study a (shape part) (elastic (material aluminum-6061)) (fix wall (face left)) (load push (force 0 0 -100N) (region (face right))) (res 2))
+(study b (shape part) (elastic (material aluminum-6061)) (fix wall (face right)) (load push (force 0 0 -100N) (region (face left))) (res 2))";
+        let mut doc = ink_lang::Doc::load_str_in(&REGISTRY, src, "warm-faces", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let mut key = |name: &str, res: f64| {
+            let (setup, _, _) = study_setup(&mut doc, &ctx, name, Some(res), ink_lang::RunOpts::default().tol).unwrap();
+            warm_key(&mut doc, &ctx, name, (&setup).into())
+        };
+        let (a2, a1, b2) = (key("a", 2.0), key("a", 1.0), key("b", 2.0));
+        assert!(a2.is_some());
+        assert_eq!(a2, a1, "a ladder's grids share one warm key");
+        // An untagged shape keyed every face as none: the two studies shared one.
+        assert_ne!(a2, b2, "a study holding and loading the other faces has its own");
     }
 
     #[test]

@@ -4,7 +4,6 @@
 use super::super::Step;
 use super::super::algebra::*;
 use super::*;
-use std::f64::consts::TAU;
 
 impl TreeBuilder<'_> {
     #[inline]
@@ -506,6 +505,94 @@ impl TreeBuilder<'_> {
     }
 }
 
+#[test]
+fn polar_samples_and_jet_agree_with_kernel_at_negative_zero() {
+    let step = Step { op: 21, a: 0, b: 1, c: 0, v: 0.0 };
+    let angle = crate::compiled::value_of(21, -0.0, -1.0, 0.0);
+    for (k, expected) in [(1, angle), (2, angle - std::f64::consts::TAU)] {
+        let (values, _) = numbers_axes(&step, k, (1, 0, 0), &[-0.0; 27], &[-1.0; 27], &[0.0; 27], &[[0.0; 3]; 27]);
+        assert_eq!(values[0], expected);
+        assert_eq!(numbers(&step, k, &[-0.0], &[-1.0], &[0.0], &[[0.0; 3]])[0], expected);
+        assert_eq!(jet_step(&step, k, &jconst(-0.0), &jconst(-1.0), &jconst(0.0), &[0.0; 3])[0], expected);
+    }
+}
+
+pub(super) fn numbers_axes<const N: usize>(x: &Step, k: i32, (ax_a, ax_b, ax_c): (u8, u8, u8), a: &[f64; N], b: &[f64; N], c3: &[f64; N], pt: &[[f64; 3]; N]) -> ([f64; N], u8) {
+    let ax = match x.op {
+        0 | 4 | 14 => 0,
+        1..=3 => 1u8 << (x.op - 1),
+        5 | 6 | 8 | 9 | 11 | 12 | 13 => ax_a,
+        7 | 10 => {
+            if k == 0 {
+                0
+            } else {
+                ax_a
+            }
+        }
+        15..=18 | 21 | 22 => ax_a | ax_b,
+        19 | 20 => {
+            if k == 0 {
+                ax_a
+            } else {
+                ax_b
+            }
+        }
+        23 => {
+            if k == 3 {
+                ax_a | ax_b
+            } else if k == 1 || k == 4 {
+                ax_a
+            } else {
+                ax_b
+            }
+        }
+        24 => {
+            if k == 0 {
+                ax_b
+            } else {
+                ax_c
+            }
+        }
+        _ => 0,
+    };
+    if ax == 0b111
+        || matches!(x.op, 0..=4 | 6 | 14 | 19 | 20 | 24)
+        || (ax != 0 && matches!(x.op, 5 | 8 | 15..=18))
+        || (x.op == 23 && k != 3)
+        || ((x.op == 7 || x.op == 10) && k == 0)
+    {
+        return (numbers(x, k, a, b, c3, pt), ax);
+    }
+    let mut out = [0.0; N];
+    macro_rules! by_axes {
+        (|$a:ident, $b:ident| $e:expr) => {
+            fill_axes(ax, &mut out, |n| {
+                let ($a, $b) = (a[n], b[n]);
+                $e
+            })
+        };
+    }
+    match x.op {
+        5 => by_axes!(|a, _b| -a),
+        7 => by_axes!(|a, _b| a.sqrt()),
+        8 => by_axes!(|a, _b| a * a),
+        9 => by_axes!(|a, _b| a.exp()),
+        10 => by_axes!(|a, _b| a.ln()),
+        11 => by_axes!(|a, _b| a.sin()),
+        12 => by_axes!(|a, _b| a.cos()),
+        13 => by_axes!(|a, _b| a.tan()),
+        15 => by_axes!(|a, b| a + b),
+        16 => by_axes!(|a, b| a - b),
+        17 => by_axes!(|a, b| a * b),
+        18 => by_axes!(|a, b| if b != 0.0 { a / b } else { 0.0 }),
+        21 => by_axes!(|a, b| polar_angle(x, k, a, b)),
+        22 => by_axes!(|a, b| a.powf(b)),
+        23 => by_axes!(|a, b| (a * a + b * b).sqrt()),
+        _ => {}
+    }
+    (out, ax)
+}
+
 pub(super) fn numbers<const N: usize>(x: &Step, k: i32, a: &[f64; N], b: &[f64; N], c3: &[f64; N], pt: &[[f64; 3]; N]) -> [f64; N] {
     macro_rules! each {
         (|$a:ident, $b:ident| $e:expr) => {
@@ -538,14 +625,7 @@ pub(super) fn numbers<const N: usize>(x: &Step, k: i32, a: &[f64; N], b: &[f64; 
         18 => each!(|a, b| if b != 0.0 { a / b } else { 0.0 }),
         19 | 20 if k == 0 => *a,
         19 | 20 => *b,
-        21 => each!(|a, b| {
-            let mut r = a.atan2(b);
-            let here = branch(x, a, b);
-            if k != 0 && here != 0 && k != here {
-                r += if k == 1 { TAU } else { -TAU };
-            }
-            r
-        }),
+        21 => each!(|a, b| polar_angle(x, k, a, b)),
         22 => each!(|a, b| a.powf(b)),
         23 if k == 3 => each!(|a, b| (a * a + b * b).sqrt()),
         23 if k == 1 || k == 4 => *a,

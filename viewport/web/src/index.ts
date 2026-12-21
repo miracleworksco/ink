@@ -43,7 +43,14 @@ import {
   type WitnessSeverity,
 } from './overlay';
 import { ColorbarHud } from './overlay_colorbar';
-import { SpaceMouse, type ViewPresetName } from './spacemouse';
+import {
+  isSpaceMouseHidDevice,
+  SpaceMouse,
+  VENDOR_3DCONNEXION,
+  VENDOR_LOGITECH,
+  type HidDeviceDescriptor,
+  type ViewPresetName,
+} from './spacemouse';
 import { STUDIO_PRESETS } from './studio';
 
 export {
@@ -61,6 +68,9 @@ export {
   WebGpuPlayer,
   normalizeQualityTier,
   SpaceMouse,
+  isSpaceMouseHidDevice,
+  VENDOR_3DCONNEXION,
+  VENDOR_LOGITECH,
   STUDIO_PRESETS,
   parseInkvAsync,
   colormapSrgb,
@@ -77,6 +87,7 @@ export type {
   LegacyQualityTier,
   ResolvedQualityTier,
   ViewPresetName,
+  HidDeviceDescriptor,
   FitInsets,
   PartOverride,
   PartOverrideMap,
@@ -125,6 +136,8 @@ export interface ViewportOptions {
   quality?: QualityTier | LegacyQualityTier;
   /** Called whenever the quality, or the one 'auto' resolved to, changes. */
   onQualityChange?: (info: { tier: QualityTier; resolved: ResolvedQualityTier }) => void;
+  /** Called when SpaceMouse input starts/ends moving the camera or triggers a view button. */
+  onSpaceMouseInput?: (phase: 'move' | 'end' | 'action') => void;
   /** Called on uncaptured WebGPU validation errors or device loss. */
   onError?: (message: string) => void;
 }
@@ -232,6 +245,19 @@ export async function createViewport(
   syncSize();
 
   const player = await WebGpuPlayer.create(canvas, { onError: options.onError });
+  try {
+    if (options.studio !== undefined) player.setStudio(resolveStudio(options.studio));
+    if (options.fitInsets) player.setFitInsets(options.fitInsets);
+    if (options.nativeHiRes !== undefined) player.setNativeHiRes(options.nativeHiRes);
+    if (options.lowPowerMode !== undefined) player.setLowPowerMode(options.lowPowerMode);
+    if (options.onQualityChange) player.setOnQualityChange(options.onQualityChange);
+    if (options.quality !== undefined) player.setQuality(options.quality);
+  } catch (e) {
+    // (An option refused, an unknown quality: the device opened for it is let go, not leaked.)
+    player.destroy();
+    throw e;
+  }
+  let alive = true;
   // Every frame polls the device. Only applied motion or a view change
   // invalidates the picture, so idle HID reports cannot restart a settle.
   const spaceMouse = new SpaceMouse();
@@ -248,24 +274,6 @@ export async function createViewport(
     options.onStudioChange?.({ index: player.presetIndex, name: p.name, dark: p.dark });
   };
 
-  if (options.studio !== undefined) {
-    player.setStudio(resolveStudio(options.studio));
-  }
-  if (options.fitInsets) {
-    player.setFitInsets(options.fitInsets);
-  }
-  if (options.nativeHiRes !== undefined) {
-    player.setNativeHiRes(options.nativeHiRes);
-  }
-  if (options.lowPowerMode !== undefined) {
-    player.setLowPowerMode(options.lowPowerMode);
-  }
-  if (options.onQualityChange) {
-    player.setOnQualityChange(options.onQualityChange);
-  }
-  if (options.quality !== undefined) {
-    player.setQuality(options.quality);
-  }
   notifyStudio();
 
   // Sync canvas backing size at the start of every rAF tick before rendering so
@@ -279,15 +287,18 @@ export async function createViewport(
   ro?.observe(canvas);
   window.addEventListener('resize', onContainerResize);
 
-  // Pointer orbit / pan / wheel zoom / click-to-pick
-  let dragging = false;
+  // Pointer orbit / pan / wheel zoom / click-to-pick, by one pointer at a time: a second finger
+  // neither steals the drag nor jumps the camera (a new primary pointer starts one, so a lost
+  // pointerup never wedges it), and a drag the browser cancels ends.
+  let dragId: number | null = null;
   let panning = false;
   let moved = false;
   let lastX = 0;
   let lastY = 0;
 
   const onPointerDown = (e: PointerEvent) => {
-    dragging = true;
+    if (dragId !== null && !e.isPrimary) return;
+    dragId = e.pointerId;
     panning = e.button === 1 || e.button === 2 || e.shiftKey;
     moved = false;
     lastX = e.clientX;
@@ -296,7 +307,7 @@ export async function createViewport(
     canvas.setPointerCapture(e.pointerId);
   };
   const onPointerMove = (e: PointerEvent) => {
-    if (!dragging) return;
+    if (e.pointerId !== dragId) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
     if (Math.hypot(dx, dy) > 2) moved = true;
@@ -305,15 +316,22 @@ export async function createViewport(
     if (panning) player.pan(dx, dy);
     else player.orbit(dx, dy);
   };
-  const onPointerUp = async (e: PointerEvent) => {
-    if (!dragging) return;
-    dragging = false;
+  /** The drag by `e`'s pointer ended: whether it was one (and so may pick). */
+  const endDrag = (e: PointerEvent) => {
+    if (e.pointerId !== dragId) return false;
+    dragId = null;
     canvas.classList.remove('dragging');
     player.endDrag();
-    if (!moved && e.button === 0) {
+    return true;
+  };
+  const onPointerUp = async (e: PointerEvent) => {
+    if (endDrag(e) && !moved && e.button === 0) {
       const hit = await player.pick(e.clientX, e.clientY);
-      options.onPick?.(hit);
+      if (alive) options.onPick?.(hit);
     }
+  };
+  const onPointerCancel = (e: PointerEvent) => {
+    endDrag(e);
   };
   const onContextMenu = (e: MouseEvent) => e.preventDefault();
   const onWheel = (e: WheelEvent) => {
@@ -324,12 +342,17 @@ export async function createViewport(
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerCancel);
+  canvas.addEventListener('lostpointercapture', onPointerCancel);
   canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('wheel', onWheel, { passive: false });
 
   let hasMotion = false;
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    // (A chord is the browser's or the host's, Ctrl+S or Cmd+F, and so is a key typed into a field.)
+    if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || e.isComposing) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
     if (e.key === 'h' || e.key === 'H' || e.key === 'f' || e.key === 'F') {
       player.resetHome(true);
     } else if (e.key === 's' || e.key === 'S') {
@@ -347,11 +370,14 @@ export async function createViewport(
     window.addEventListener('keydown', onKeyDown);
   }
 
-  let alive = true;
   let rafId = 0;
+  let stepBusy = false;
   let prev = performance.now();
-  const loop = async () => {
+  let wasSpaceMouseMoving = false;
+  const loop = () => {
     if (!alive) return;
+    rafId = requestAnimationFrame(loop);
+    if (stepBusy) return;
     const now = performance.now();
     const dt = Math.min((now - prev) / 1000, 0.1);
     prev = now;
@@ -362,9 +388,20 @@ export async function createViewport(
       }
       const { axes, actions } = spaceMouse.poll();
       player.applySpaceMouse(axes, actions, dt);
-      await player.step(dt);
+      const movingNow = player.isSpaceMouseMoving;
+      if (movingNow) {
+        if (!wasSpaceMouseMoving) options.onSpaceMouseInput?.('move');
+      } else if (wasSpaceMouseMoving) {
+        options.onSpaceMouseInput?.('end');
+      } else if (actions.length > 0) {
+        options.onSpaceMouseInput?.('action');
+      }
+      wasSpaceMouseMoving = movingNow;
+      stepBusy = true;
+      void player.step(dt).finally(() => {
+        stepBusy = false;
+      });
     }
-    if (alive) rafId = requestAnimationFrame(loop);
   };
   rafId = requestAnimationFrame(loop);
 
@@ -625,6 +662,8 @@ export async function createViewport(
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
+      canvas.removeEventListener('lostpointercapture', onPointerCancel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('wheel', onWheel);
       colorbar.remove();

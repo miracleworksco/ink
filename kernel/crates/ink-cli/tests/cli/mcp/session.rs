@@ -201,7 +201,7 @@ fn mcp_2026_stateless_discover_resource_link_and_minimal_mode() {
             && dr["supportedVersions"].as_array().is_some_and(|v| v.first() == Some(&json!("2026-07-28")) && v.contains(&json!("2025-11-25")))
             && dr["ttlMs"].as_u64().is_some_and(|t| t > 0)
             && dr["cacheScope"] == "public"
-            && dr["_meta"]["io.modelcontextprotocol/serverInfo"]["websiteUrl"] == "https://ink.build"
+            && dr["_meta"]["io.modelcontextprotocol/serverInfo"]["websiteUrl"] == "https://inkbuild.com"
             && dr["instructions"].as_str().is_some_and(|i| i.contains("Tour")),
         "server/discover: {}",
         pretty(&disc)

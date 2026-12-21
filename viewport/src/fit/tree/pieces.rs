@@ -493,8 +493,8 @@ impl TreeBuilder<'_> {
                 p.coef = p.f.p[0];
             }
         }
-        if x.op == 7 && k == 1 && p.f.jet {
-            p.via_op = 7;
+        if (x.op == 11 || x.op == 12 || (x.op == 7 && k == 1)) && p.f.jet {
+            p.via_op = x.op;
             p.via_idx = ar;
         } else if x.op == 5 && a.via_op != 0 {
             p.via_op = a.via_op;
@@ -544,7 +544,6 @@ impl TreeBuilder<'_> {
                 continue;
             }
             self.l.seen[j] = true;
-            t.grown.push(j);
             need.push(j);
             let x = self.s[j];
             if x.op >= 5 {
@@ -568,7 +567,7 @@ impl TreeBuilder<'_> {
             };
             let one = match x.op {
                 0..=4 => Some(self.leaf_piece(j)),
-                5 | 8 if lone(x.a).is_some() => Some(self.piece_simple(&t.pp, j, 0)),
+                5 | 8 | 9 | 11 | 12 | 13 if lone(x.a).is_some() => Some(self.piece_simple(&t.pp, j, 0)),
                 6 if lone(x.a).is_some_and(|a| a.lo >= 0.0 || a.hi < 0.0) => {
                     let k = i32::from(lone(x.a).unwrap().lo >= 0.0);
                     Some(self.piece_simple(&t.pp, j, k))

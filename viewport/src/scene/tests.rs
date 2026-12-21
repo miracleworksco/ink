@@ -2,6 +2,7 @@ use super::body::{build_body_aligned, build_body_shared};
 use super::pack::{Slices, hash_words, pack_slices};
 use super::tlas::tlas;
 use super::*;
+use ink_core::hash::MixHash;
 use std::collections::HashMap;
 
 /// The packing as it was first written (one hash map entry for every run of every chain), which
@@ -11,7 +12,7 @@ fn pack_slices_as_first_written(unique_slices: &[Vec<u32>]) -> (Vec<u32>, Vec<u3
     let mut slice_order: Vec<usize> = (0..unique_slices.len()).collect();
     slice_order.sort_by(|&a, &b| unique_slices[b].len().cmp(&unique_slices[a].len()).then_with(|| unique_slices[a].cmp(&unique_slices[b])));
     let mut slice_offs = vec![0u32; unique_slices.len()];
-    let mut sub_index: HashMap<u64, (usize, u32, u8), Fast> = HashMap::with_hasher(Fast);
+    let mut sub_index: HashMap<u64, (usize, u32, u8), MixHash> = HashMap::default();
     let mut chains: Vec<Vec<u32>> = Vec::new();
     let mut chain_first_sid: Vec<usize> = Vec::new();
     let mut slice_in_chain: Vec<(usize, u32)> = vec![(0, 0); unique_slices.len()];
@@ -42,7 +43,7 @@ fn pack_slices_as_first_written(unique_slices: &[Vec<u32>]) -> (Vec<u32>, Vec<u3
     let mut alive = vec![true; n_chains];
     let mut chain_parent: Vec<(usize, u32)> = (0..n_chains).map(|i| (i, 0)).collect();
     for k in (2..=8).rev() {
-        let mut pref_map: HashMap<u64, Vec<usize>, Fast> = HashMap::with_hasher(Fast);
+        let mut pref_map: HashMap<u64, Vec<usize>, MixHash> = HashMap::default();
         for (i, ch) in chains.iter().enumerate() {
             if alive[i] && ch.len() >= k {
                 pref_map.entry(hash_u32s(k as u32, &ch[..k])).or_default().push(i);
@@ -518,4 +519,105 @@ fn packed_geometry_tracks_the_fit_even_when_its_bounds_do_not_change() {
     d.compiled.insert(4, (1, 2));
     assert_ne!(address(&d), mapping);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn place_skips_singular_and_non_finite_instance_transforms_without_nan_tlas() {
+    let mut d = body_of(8.0, &[([0.0; 3], [4.0; 3])]);
+    let ok_xf = [1.0f32, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let singular_xf = [0.0f32; 12];
+    let nan_xf = [f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    d.instances = vec![Instance { body: 0, xf: ok_xf }, Instance { body: 0, xf: singular_xf }, Instance { body: 0, xf: nan_xf }];
+    let mut scene = Scene::build(&d, &[None], Anchor::Block(3)).unwrap();
+    scene.set_eye([0.0, 0.0, 100.0]);
+    for inst in &scene.inst {
+        for row in inst.m.iter().chain(&inst.s) {
+            assert!(row.iter().all(|v| v.is_finite()), "non-finite GpuInst row: {row:?}");
+        }
+    }
+    // Only the valid instance (0) should appear in the TLAS, with finite bounds.
+    assert_eq!(scene.tlas.len(), 1);
+    assert_eq!(scene.tlas[0].a, 0);
+    assert_eq!(scene.tlas[0].b, u32::MAX);
+    assert!(scene.tlas[0].lo.iter().chain(&scene.tlas[0].hi).all(|v| v.is_finite()));
+}
+
+#[test]
+fn patch_handles_edge_cases_and_rejects_invalid_inputs_without_mutation() {
+    let s0 = body_of(8.0, &[([0.0; 3], [4.0; 3]), ([4.0; 3], [8.0; 3])]);
+    let s1 = body_of(8.0, &[([0.0; 3], [2.0; 3])]);
+    let mut d = Dump {
+        lo: [0.0; 3],
+        hi: [20.0, 8.0, 8.0],
+        cell: 1.0,
+        bodies: vec![Body { start: 0, count: 0, full: 0, lo: [0.0; 3], hi: [8.0; 3] }, Body { start: 0, count: 0, full: 0, lo: [0.0; 3], hi: [8.0; 3] }],
+        instances: vec![Instance { body: 0, xf: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.] }, Instance { body: 1, xf: [1., 0., 0., 10., 0., 1., 0., 0., 0., 0., 1., 0.] }],
+        ..Dump::default()
+    };
+    let stores = [Some(&s0), Some(&s1)];
+    let mut scene = Scene::build(&d, &stores, Anchor::Block(3)).unwrap();
+    let orig_surf_len = scene.surf.len();
+    let orig_boxes = scene.boxes;
+    let orig_xf = scene.xf.clone();
+
+    // 1. Out-of-bounds instance body index must fail cleanly without mutating `scene`.
+    let bad_inst =
+        Dump { lo: d.lo, hi: d.hi, cell: d.cell, bodies: d.bodies.clone(), instances: vec![d.instances[0], Instance { body: 99, xf: d.instances[1].xf }], ..Dump::default() };
+    assert!(scene.patch(&bad_inst, &stores, &[0], Anchor::Block(3)).is_err());
+    assert_eq!(scene.surf.len(), orig_surf_len);
+    assert_eq!(scene.boxes, orig_boxes);
+    assert_eq!(scene.xf, orig_xf);
+
+    // 2. Switched body (`shown[k] != k`, e.g. formula body) must fail cleanly without mutating `scene`.
+    let mut switched = scene.clone();
+    switched.shown[1] = 0;
+    assert!(switched.patch(&d, &stores, &[1], Anchor::Block(3)).is_err());
+    assert_eq!(switched.surf.len(), orig_surf_len);
+    assert_eq!(switched.boxes, orig_boxes);
+
+    // 3. Empty `changed` fast-path updates instance transforms cleanly without growing geometry.
+    d.instances[1].xf[3] = 12.0;
+    let p_empty = scene.patch(&d, &stores, &[], Anchor::Block(3)).unwrap();
+    assert!(p_empty.words.is_empty());
+    assert_eq!(scene.surf.len(), orig_surf_len);
+    assert_eq!(scene.xf[1][3], 12.0);
+
+    // 4. Patching a body to an empty/zero-cell `Dump` succeeds without panicking.
+    let empty_store = Dump { lo: [0.0; 3], hi: [8.0; 3], bodies: vec![Body { start: 0, count: 0, full: 0, lo: [0.0; 3], hi: [8.0; 3] }], ..Dump::default() };
+    let stores_empty = [Some(&s0), Some(&empty_store)];
+    let _ = scene.patch(&d, &stores_empty, &[1], Anchor::Block(3)).unwrap();
+    assert_eq!(scene.boxes, s0.cells.len());
+}
+
+/// A patch counts boxes as `build` does: once for each body, or for copies of one (one store, one
+/// box). Two bodies patched to alike trees from stores of their own are two bodies, so editing
+/// one of them again takes only its own boxes away, however often it is edited.
+#[test]
+fn patched_box_counts_stay_those_of_a_whole_build() {
+    let anchor = Anchor::Block(3);
+    let xf = |x: f32| [1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 0.];
+    let body = Body { start: 0, count: 0, full: 0, lo: [0.0; 3], hi: [8.0; 3] };
+    let d = Dump {
+        lo: [0.0; 3],
+        hi: [30.0, 8.0, 8.0],
+        cell: 1.0,
+        bodies: vec![body; 3],
+        instances: (0..3).map(|k| Instance { body: k, xf: xf(10.0 * k as f32) }).collect(),
+        ..Dump::default()
+    };
+    let corners = |n: usize| body_of(8.0, &[([0.0; 3], [2.0; 3]), ([6.0; 3], [8.0; 3]), ([0.0, 6.0, 0.0], [2.0, 8.0, 2.0])][..n]);
+    let (one, twin_a, twin_b, three, still) = (corners(1), corners(2), corners(2), corners(3), corners(3));
+    let whole = |stores: [&Dump; 3]| Scene::build(&d, &stores.map(Some), anchor).unwrap().boxes;
+    let mut scene = Scene::build(&d, &[Some(&one), Some(&one), Some(&still)], anchor).unwrap();
+    // (Words no box reads, so each patch is a small share of the scene's: `MOST_PATCHED`.)
+    scene.surf.resize(1 << 16, 0.0);
+    assert_eq!(scene.boxes, whole([&one, &one, &still]));
+    scene.patch(&d, &[Some(&twin_a), Some(&twin_b), Some(&still)], &[0, 1], anchor).unwrap();
+    assert_eq!(scene.boxes, whole([&twin_a, &twin_b, &still]));
+    let twins = (scene.placing[0].root, scene.placing[1].root);
+    for (again, n) in [(&three, 3), (&one, 1), (&twin_a, 2)] {
+        scene.patch(&d, &[Some(again), Some(&twin_b), Some(&still)], &[0], anchor).unwrap();
+        assert_eq!(scene.boxes, whole([again, &twin_b, &still]), "body 0 edited again to {n} boxes");
+    }
+    assert_ne!(twins.0, twins.1, "bodies of stores of their own share no root");
 }

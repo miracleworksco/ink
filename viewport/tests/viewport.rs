@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "support/host.rs"]
+mod host;
 #[path = "support/shader_regressions.rs"]
 mod shader_regressions;
 
@@ -12,22 +14,10 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One device for the whole program (`host::host_gpu` for a device of a test's own).
 fn host_gpu() -> Option<Arc<Gpu>> {
     static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
-    GPU.get_or_init(make_host_gpu).clone()
-}
-
-fn make_host_gpu() -> Option<Arc<Gpu>> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    let instance = wgpu::Instance::new(desc);
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).ok()?;
-    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-        return None;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&Gpu::device_descriptor(&adapter))).ok()?;
-    Some(Arc::new(Gpu::from_shared(SharedGpu { device, queue, adapter: Some(adapter), info: None, pipeline_cache: None })))
+    GPU.get_or_init(host::host_gpu).clone()
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -694,7 +684,7 @@ fn repairing_an_import_recovers_a_failed_first_open() {
 #[test]
 fn losing_a_shared_device_reports_errors_and_the_model_can_be_unloaded() {
     let _one = one_at_a_time();
-    let Some(gpu) = make_host_gpu() else { return };
+    let Some(gpu) = host::host_gpu() else { return };
     let (lost, host_notified) = std::sync::mpsc::channel();
     gpu.device.set_device_lost_callback(move |reason, _| {
         let _ = lost.send(reason);
@@ -728,7 +718,7 @@ fn opening_on_a_shared_device_lost_unseen_is_an_error_not_a_panic() {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let opts = OpenOptions { fit_in_background: false, ..Default::default() };
 
-    let Some(gpu) = make_host_gpu() else { return };
+    let Some(gpu) = host::host_gpu() else { return };
     gpu.device.set_device_lost_callback(|_, _| {});
     let mut vp = Viewport::new_in_memory(gpu.clone(), format, (W, H), 1.0);
     let info = vp.load_ink_with(&fixture("solid.ink"), opts.clone()).unwrap();
@@ -738,7 +728,7 @@ fn opening_on_a_shared_device_lost_unseen_is_an_error_not_a_panic() {
     assert_eq!(vp.model(), Some(&info), "the model shown before stays");
     drop((vp, gpu));
 
-    let Some(gpu) = make_host_gpu() else { return };
+    let Some(gpu) = host::host_gpu() else { return };
     gpu.device.set_device_lost_callback(|_, _| {});
     let mut vp = Viewport::new_in_memory(gpu.clone(), format, (W, H), 1.0);
     gpu.device.destroy();
@@ -746,7 +736,7 @@ fn opening_on_a_shared_device_lost_unseen_is_an_error_not_a_panic() {
     assert_eq!(e.stage, Stage::Gpu, "{e:?}");
     drop((vp, gpu));
 
-    let Some(gpu) = make_host_gpu() else { return };
+    let Some(gpu) = host::host_gpu() else { return };
     gpu.device.set_device_lost_callback(|_, _| {});
     let target = render_target(&gpu, format);
     gpu.device.destroy();

@@ -572,7 +572,7 @@ fn turns_composed_are_as_near_rotations_as_their_factors() {
         let e = |i: usize, j: usize| (0..3).map(|k| a[k][i] * a[k][j]).sum::<f64>() - if i == j { 1.0 } else { 0.0 };
         (0..3).map(|i| (0..3).map(|j| e(i, j).abs()).sum::<f64>()).fold(0.0, f64::max)
     };
-    let det = |a: &M| a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let det = ink_core::v3::det3;
     let id: M = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut rand = move || {

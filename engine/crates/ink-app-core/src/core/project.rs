@@ -90,7 +90,7 @@ impl AppCore {
             save_failed: false,
             catalog_index: None,
             title: String::new(),
-            paste_dir: pasted_dir().join(format!("{}-{}", std::process::id(), PASTES.fetch_add(1, Ordering::Relaxed))),
+            paste_dir: fresh_paste_dir(),
             paste_dir_owned: false,
             cancelling: false,
             window_active: false,
@@ -190,7 +190,7 @@ impl AppCore {
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        self.paste_dir = pasted_dir().join(format!("{}-{}", std::process::id(), PASTES.fetch_add(1, Ordering::Relaxed)));
+                        self.paste_dir = fresh_paste_dir();
                     }
                     Err(e) => {
                         self.state.note("Ink", format!("The pasted model could not be saved to {}: {e}", self.paste_dir.display()));
@@ -238,4 +238,8 @@ static PASTES: AtomicU64 = AtomicU64::new(0);
 
 fn pasted_dir() -> PathBuf {
     std::env::temp_dir().join("ink-app")
+}
+
+fn fresh_paste_dir() -> PathBuf {
+    pasted_dir().join(format!("{}-{}", std::process::id(), PASTES.fetch_add(1, Ordering::Relaxed)))
 }

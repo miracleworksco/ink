@@ -100,7 +100,7 @@ impl Engine {
             .env("INK_NO_PLUGINS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(s.0.join("engine.log")).unwrap())
             .spawn()
             .unwrap();
         let out = child.stdout.take().unwrap();
@@ -261,4 +261,6 @@ fn the_engine_serves_a_shipped_model_live_through_an_edit_and_stops_cleanly() {
 
     let status = engine.stop();
     assert!(status.success(), "the engine exits cleanly when its stdin closes: {status}");
+    let log = std::fs::read_to_string(s.0.join("engine.log")).unwrap();
+    assert!(!log.contains("stopped with requests still open"), "the event stream should drain on shutdown: {log}");
 }

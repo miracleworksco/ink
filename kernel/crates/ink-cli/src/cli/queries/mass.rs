@@ -87,7 +87,14 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
         };
         let mut r = match density {
             Some((rho, _)) => {
-                let own = found.moments();
+                let mut own = found.moments();
+                if fixed.is_none()
+                    && own.m[0] > 0.0
+                    && let Some(pub_mass) = s.doc.own_published_mass(&s.ctx, it, &it.attrs, rho)
+                {
+                    let to = pub_mass / own.m[0];
+                    own.m.iter_mut().for_each(|v| *v *= to);
+                }
                 total = Some(total.map_or(own, |t| t.plus(&own)));
                 let mut m = mass_json(Some(&own), &shape);
                 if whole && exact_shape {

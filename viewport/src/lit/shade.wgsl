@@ -21,7 +21,7 @@
 //G: }
 //G: @group(0) @binding(33) var<uniform> ground_map: Ground;
 //G: @group(0) @binding(30) var ground_shade: texture_2d<f32>;
-//G: const FLOOR_KEY: f32 = 0.6;
+//G: const FLOOR_KEY: f32 = 0.52;
 //G: fn ground_shade_at(p: vec3f) -> f32 {
 //G:   let uv = (cam.eye.xy + p.xy - ground_map.centre) / (2.0 * ground_map.half) + 0.5;
 //G:   // (None past the map's edge, and none of its last texels' smeared beyond it.)
@@ -30,8 +30,8 @@
 //G:     return 0.0;
 //G:   }
 //G:   let kept = textureSampleLevel(ground_shade, studio_samp, uv, 0.0).r * (1.0 - smoothstep(0.44, 0.5, off));
-//G:   // (A little deeper than the even sky it is worked out for: a studio's light is mostly overhead.)
-//G:   return 1.0 - pow(clamp(1.0 - kept, 0.0, 1.0), 1.5);
+//G:   // (Slightly tighter contact curve: parts touching the sweep anchor firmly while overhead parts stay soft.)
+//G:   return 1.0 - pow(clamp(1.0 - kept, 0.0, 1.0), 1.85);
 //G: }
 
 fn sum_load(i: u32) -> vec4f {
@@ -115,21 +115,32 @@ fn returns(s: Surf, v: vec3f, l: vec3f) -> vec3f {
   let a2 = a * a;
   let q = nh * nh * (a2 - 1.0) + 1.0;
   var D = a2 / (PI * q * q);
+  var Gs = 0.5 / (nl_s * sqrt(a2 + (1.0 - a2) * nv * nv) + nv * sqrt(a2 + (1.0 - a2) * nl_s * nl_s));
 //B:   if s.aniso != 0.0 {
 //B:     // (Burley's stretched GGX: brushed metal's highlight is a streak across its lines.)
 //B:     let at = max(a * (1.0 + s.aniso), 1e-3);
 //B:     let ab = max(a * (1.0 - s.aniso), 1e-3);
-//B:     let w = vec3f(ab * dot(s.t, h), at * dot(cross(s.n, s.t), h), at * ab * nh);
+//B:     let b_ax = cross(s.n, s.t);
+//B:     let w = vec3f(ab * dot(s.t, h), at * dot(b_ax, h), at * ab * nh);
 //B:     let k = at * ab / dot(w, w);
 //B:     D = at * ab * k * k / PI;
+//B: //I:     let tv = dot(s.t, v);
+//B: //I:     let bv = dot(b_ax, v);
+//B: //I:     let tl = dot(s.t, l);
+//B: //I:     let bl = dot(b_ax, l);
+//B: //I:     let lv = nl_s * length(vec3f(at * tv, ab * bv, nv));
+//B: //I:     let ll = nv * length(vec3f(at * tl, ab * bl, nl_s));
+//B: //I:     Gs = 0.5 / max(lv + ll, 1e-5);
 //B:   }
-  let Gs = 0.5 / (nl_s * sqrt(a2 + (1.0 - a2) * nv * nv) + nv * sqrt(a2 + (1.0 - a2) * nl_s * nl_s));
   let fr = pow5(1.0 - vh);
   let f0 = f0_of(s);
   let F = f0 + (vec3f(1.0) - f0) * fr;
   var matte = s.base * ((1.0 - s.metal) / PI);
-//I:   // (What the mirror part returns of this light the matte part cannot.)
-//I:   matte *= vec3f(1.0) - F;
+//I:   // (What the mirror part returns of this light the matte part cannot,
+//I:   // plus Disney/Burley rough-diffuse retro-reflection for matte plastics, rubber and FR-4.)
+//I:   let fd90 = 0.5 + 2.0 * s.rough * vh * vh;
+//I:   let fd = (1.0 + (fd90 - 1.0) * pow5(1.0 - nl_s)) * (1.0 + (fd90 - 1.0) * pow5(1.0 - nv));
+//I:   matte *= (vec3f(1.0) - F) * fd;
   return (matte + F * (D * Gs)) * nl;
 }
 // Mirror strength over all directions, without rays (Karis's fit): f0
@@ -197,7 +208,7 @@ fn sheen_ab(s: Surf, v: vec3f) -> vec2f {
 //I: }
 //I: fn edge_at(px: vec2u, p: vec3f, n: vec3f, d: vec3f, inst: i32, t: f32) -> Edge {
 //I:   var e = Edge(vec3f(0.0), 0.0, vec2f(0.0), 0.0, false);
-//I:   let tol = 4.0 * t * cam.scale / f32(cam.height);
+//I:   let tol = 4.0 * select(t, cam.eye.w, cam.eye.w > 0.0) * cam.scale / f32(cam.height);
 //I:   // (How far over the floor, where there is one: a part meets it in a fold inwards.)
 //I:   let over = select(1e30, abs(cam.eye.z + p.z - lit.sky_e.w), (lit.flags & GROUND) != 0u);
 //I:   // (`pixel_dir`'s ray before it is made a unit, and a pixel's step of it each way.)
@@ -231,11 +242,11 @@ fn sheen_ab(s: Surf, v: vec3f) -> vec2f {
 //I:       continue;
 //I:     }
 //I:     let dq0 = dd + sx * hop.x + sy * hop.y;
-//I:     let dq = dq0 * inverseSqrt(dot(dq0, dq0));
+//I:     let dq = select(dq0 * inverseSqrt(dot(dq0, dq0)), d, cam.eye.w > 0.0);
 //I:     let tq = (*Q).t;
 //I:     var nq = vec3f((*Q).nx, (*Q).ny, (*Q).nz);
 //I:     nq = select(nq, -nq, dot(nq, dq) > 0.0);
-//I:     let dp = dq * tq - p;
+//I:     let dp = select(dq * tq - p, d * (tq - t) + (sx * hop.x + sy * hop.y) * cam.eye.w, cam.eye.w > 0.0);
 //I:     // (Two faces that meet between the pixels: each point within a pixel
 //I:     // or two, as the other face shows it, of the other's plane. Else one
 //I:     // is in front of the other.)
@@ -276,7 +287,7 @@ fn sheen_ab(s: Surf, v: vec3f) -> vec2f {
 // inside, the point is in one piece and out of the other by twice `inward`.
 fn paint_point(g: G, d: vec3f, n: vec3f, inward: f32) -> vec3f {
   let I = &insts[u32(g.inst)];
-  let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w);
+  let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w) + vec3f(dot((*I).m0.xyz, pixel_origin), dot((*I).m1.xyz, pixel_origin), dot((*I).m2.xyz, pixel_origin));
   let dg = vec3f(dot((*I).m0.xyz, d), dot((*I).m1.xyz, d), dot((*I).m2.xyz, d));
   let ng = vec3f(dot((*I).m0.xyz, n), dot((*I).m1.xyz, n), dot((*I).m2.xyz, n)) * (*I).unit.xyz;
   return (*I).lo.xyz + (og + dg * g.t) * (*I).unit.xyz - ng * (inward * inverseSqrt(max(dot(ng, ng), 1e-30)));
@@ -287,7 +298,7 @@ fn paint_point(g: G, d: vec3f, n: vec3f, inward: f32) -> vec3f {
 // tests/lit.rs `pieces_ending_on_one_face_paint_it_one_colour`), and far
 // under any piece drawn to be seen (a fan's blade is half a millimetre).
 fn paint_inward(t: f32) -> f32 {
-  return max(0.004, 0.1 * t * 2.0 * cam.scale / f32(cam.height));
+  return max(0.004, 0.1 * select(t, cam.eye.w, cam.eye.w > 0.0) * 2.0 * cam.scale / f32(cam.height));
 }
 
 // A look's seventh number (looks.rs `Finish`): its grain (bits 0..2; the
@@ -347,7 +358,7 @@ fn grained(s: ptr<function, Surf>, g: G, d: vec3f, t: f32, finish: u32) {
   // (A pixel's width where the ray lands, stretched along the surface as it
   // turns away: up to ten times, past which the grain is gone anyway.)
   let facing = max(abs(dot((*s).n, d)), 0.1);
-  let pixel = max(t * 2.0 * cam.scale / f32(cam.height) / facing, 1e-7);
+  let pixel = max(select(t, cam.eye.w, cam.eye.w > 0.0) * 2.0 * cam.scale / f32(cam.height) / facing, 1e-7);
   let ii = u32(g.inst);
   var n = normalize((*s).n);
   var axis = vec3f(0.0);
@@ -380,7 +391,7 @@ fn grained(s: ptr<function, Surf>, g: G, d: vec3f, t: f32, finish: u32) {
     // Brushed: slow along the axis; turned: slow across it.
     let stretch = select(select(vec3f(1.0), mix(vec3f(0.025), vec3f(1.0), e), kind == 2u), mix(vec3f(1.0), vec3f(0.025), e), kind == 1u);
     // (`body_point`, from the one read of the body above.)
-    let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w);
+    let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w) + vec3f(dot((*I).m0.xyz, pixel_origin), dot((*I).m1.xyz, pixel_origin), dot((*I).m2.xyz, pixel_origin));
     let dg = vec3f(dot((*I).m0.xyz, d), dot((*I).m1.xyz, d), dot((*I).m2.xyz, d));
     let bp = (*I).lo.xyz + (og + dg * g.t) * (*I).unit.xyz;
     var slope = vec3f(0.0);
@@ -421,14 +432,16 @@ fn grained(s: ptr<function, Surf>, g: G, d: vec3f, t: f32, finish: u32) {
 // The centre's own dip is the caller's.
 fn streaked(s: Surf, v: vec3f, n0: vec3f) -> vec3f {
   let b = cross(s.n, s.t);
-  let spread = abs(s.aniso) * clamp(s.rough * 1.4, 0.10, 0.55);
+  let spread = abs(s.aniso) * clamp(s.rough * 1.45, 0.11, 0.58);
   var sum = vec3f(0.0);
   var weight = 0.0;
-  for (var k = 0; k < 3; k++) {
-    let m = normalize(s.n + (f32(k - 1) * spread) * b);
+  for (var k = -2; k <= 2; k++) {
+    let frac = f32(k) * 0.5;
+    let m = normalize(s.n + (frac * spread) * b);
     let d = m * (2.0 * dot(m, v)) - v;
     let under = clamp(1.0 + 1.2 * dot(d, n0), 0.0, 1.0);
-    let w = select(0.25, 0.5, k == 1) * under * under;
+    let kw = select(select(0.11, 0.22, abs(k) == 1), 0.34, k == 0);
+    let w = kw * under * under;
     sum += mirrored(d, s.rough) * w;
     weight += w;
   }
@@ -439,7 +452,7 @@ fn streaked(s: Surf, v: vec3f, n0: vec3f) -> vec3f {
 // faces are written for the very direction a lookup sends, studio_env.wgsl
 // `cube_dir`).
 fn mirrored(d: vec3f, r: f32) -> vec3f {
-//I:   return textureSampleLevel(studio_env, studio_samp, d, clamp(r, 0.0, 1.0) * 5.0).rgb;
+//I:   return textureSampleLevel(studio_env, studio_samp, d, clamp(r, 0.0, 1.0) * 6.0).rgb;
 //I:   /*
   let hs = 361.0;
   let rs = 17.0;
@@ -456,25 +469,28 @@ fn mirrored(d: vec3f, r: f32) -> vec3f {
 //I:   */
 }
 //I: fn studio_floor_base() -> vec3f {
-//I:   if lay.spare0 == 1u { return vec3f(0.015, 0.017, 0.023); }
-//I:   if lay.spare0 == 2u { return vec3f(0.46, 0.45, 0.43); }
-//I:   return vec3f(0.54, 0.55, 0.57);
+//I:   if lay.spare0 == 1u { return vec3f(0.011, 0.013, 0.018); }
+//I:   if lay.spare0 == 2u { return vec3f(0.52, 0.50, 0.47); }
+//I:   return vec3f(0.72, 0.73, 0.75);
 //I: }
 //I: fn studio_backdrop(d: vec3f) -> vec3f {
 //I:   let fb = studio_floor_base();
 //I:   let base = (WARM * (lit.sun.w * lit.sun.z) + lit.sky_e.xyz) * (fb / PI);
 //I:   let grad = clamp(d.z * 0.5 + 0.5, 0.0, 1.0);
-//I:   return base * (POOL_EDGE * mix(0.84, 1.15, grad));
+//I:   let edge = select(POOL_EDGE, 0.72, lay.spare0 == 1u);
+//I:   return base * (edge * mix(0.90, 1.08, grad));
 //I: }
 //I: // The pool of light a part stands in on the sweep: the floor a little
 //I: // brighter under it and dimmer away from it, as far as where it has faded
 //I: // into the backdrop (`faded`), which is as dim as the pool's edge. So the
 //I: // part sits in the picture's brightest place and not in an even grey.
-//I: const POOL_EDGE: f32 = 0.82;
+//I: const POOL_EDGE: f32 = 0.90;
 //I: fn studio_pool(p: vec3f) -> f32 {
 //I:   let q = cam.eye.xyz + p - lit.centre.xyz;
 //I:   let x = min(1.0, sqrt(q.x * q.x + q.y * q.y) / lit.centre.w);
-//I:   return mix(1.05, POOL_EDGE, smoothstep(0.1, 1.0, x));
+//I:   let edge = select(POOL_EDGE, 0.72, lay.spare0 == 1u);
+//I:   let peak = select(1.06, 1.02, lay.spare0 == 1u);
+//I:   return mix(peak, edge, smoothstep(0.08, 1.0, x));
 //I: }
 // The floor with nothing on it: the floor fades into this far away, so
 // there is no horizon, only what the machine does to the floor.
@@ -485,20 +501,33 @@ fn backdrop() -> vec3f {
 fn film(c: vec3f) -> vec3f {
   return clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
 }
-fn curve(lin: vec3f) -> vec3f {
-  var c = lin;
-//I:   // (Never below black: the mirror's fit (`sheen_ab`) dips a little under
-//I:   // zero on a dark rough metal, and the roll-off below would carry it to
-//I:   // the display's curve, a power of a negative.)
-//I:   c = max(c, vec3f(0.0));
-  var x = film(c);
-//I:   // Rolled off by its brightest channel too, and the two met half way: a
-//I:   // grey is as it was, while a bright colour keeps half its hue rather than
-//I:   // sliding towards yellow and white as each channel rolls off alone
-//I:   // (copper stays copper, blue anodising blue, an LED its colour).
+//I: // Studio PBR Neutral tone map (Khronos PBR Neutral + smooth AgX-style highlight
+//I: // desaturation): preserves deep blacks on anodised aluminium and rubber without
+//I: // milky lift, keeps exact hues on PETG/FR-4/anodising, and rolls bright metallic
+//I: // speculars and LEDs cleanly to luminous white with zero hue skew.
+//I: fn studio_neutral(lin: vec3f) -> vec3f {
+//I:   var c = max(lin, vec3f(0.0));
+//I:   let lo = min(c.x, min(c.y, c.z));
+//I:   let offset = select(0.018, 0.45 * (lo - 6.25 * lo * lo), lo < 0.08);
+//I:   c = max(c - vec3f(offset), vec3f(0.0));
 //I:   let peak = max(c.x, max(c.y, c.z));
-//I:   x = mix(x, c * (film(vec3f(peak)).x / max(peak, 1e-6)), 0.5);
+//I:   const START: f32 = 0.68;
+//I:   if peak > START {
+//I:     let d = 1.0 - START;
+//I:     let new_peak = 1.0 - (d * d) / (peak + d - START);
+//I:     c *= new_peak / peak;
+//I:     let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+//I:     c = mix(c, vec3f(new_peak), g);
+//I:   }
+//I:   return clamp(c, vec3f(0.0), vec3f(1.0));
+//I: }
+fn curve(lin: vec3f) -> vec3f {
+//I:   let x = studio_neutral(lin);
+//I:   return select(1.055 * pow(x, vec3f(1.0 / 2.4)) - 0.055, 12.92 * x, x <= vec3f(0.0031308));
+//I:   /*
+  let x = film(lin);
   return select(1.055 * pow(x, vec3f(1.0 / 2.4)) - 0.055, 12.92 * x, x <= vec3f(0.0031308));
+//I:   */
 }
 
 // The mirror's strength head on (Schlick's f0): a dielectric's 4%, a metal's own colour.
@@ -519,7 +548,11 @@ fn shade_solid(s: Surf, v: vec3f, n0: vec3f, ground: bool, sunlit: bool, shadowe
   // The sky as if nothing were in the way: its matte part and its mirror
   // part, blurred by the part's roughness.
   let k = 0.5 + 0.5 * s.n.z;
-  let e = sky(vec3f(0.0, 0.0, -1.0)) * PI * (1.0 - k) + lit.sky_e.xyz * k;
+  var e = sky(vec3f(0.0, 0.0, -1.0)) * PI * (1.0 - k) + lit.sky_e.xyz * k;
+//I:   // Studio floor bounce matches the actual studio sweep (dark sweep in Dark Studio,
+//I:   // bright luminous sweep in Lightbox) instead of legacy daytime floor bounce.
+//I:   let floor_e = (WARM * (lit.sun.w * max(lit.sun.z, 0.0)) + lit.sky_e.xyz) * studio_floor_base() * 0.85;
+//I:   e = floor_e * (1.0 - k) + lit.sky_e.xyz * k;
   var diffuse = s.base * e * ((1.0 - s.metal) / PI);
 //I:   if !ground {
 //I:     let env_diff = mirrored(s.n, 1.0) * (0.55 * PI);
@@ -581,8 +614,23 @@ fn shade_solid(s: Surf, v: vec3f, n0: vec3f, ground: bool, sunlit: bool, shadowe
 //A:   var occlusion = f32((sun >> AO_SHIFT) & 255u) * (0.8 / 255.0);
 //A: //G:   // (The floor's shade is its map's alone, `ground_shade_at`: its short rays are not cast, ao.wgsl `ao_cast`.)
 //A: //G:   occlusion = select(occlusion, 0.0, ground);
+//A: //I:   if occlusion > 0.0 {
+//A: //I:     let vis = clamp(1.0 - occlusion * 1.12, 0.0, 1.0);
+//A: //I:     // Jimenez multi-bounce colored diffuse AO keeps crevices on anodised parts and PETG rich in hue.
+//A: //I:     let ao_a = 2.0404 * s.base - vec3f(0.3324);
+//A: //I:     let ao_b = -4.7951 * s.base + vec3f(0.6417);
+//A: //I:     let ao_c = 2.7552 * s.base + vec3f(0.6903);
+//A: //I:     let diff_ao = clamp(vis * (vis * (vis * ao_a + ao_b) + ao_c), vec3f(0.0), vec3f(1.0));
+//A: //I:     // Lagarde/Frostbite specular occlusion darkens metallic crevices, heatsink fins, and bores realistically.
+//A: //I:     let nv_ao = max(dot(s.n, v), 0.0);
+//A: //I:     let spec_ao = clamp(pow(nv_ao + vis, exp2(-16.0 * s.rough - 1.0)) - 1.0 + vis, 0.0, 1.0);
+//A: //I:     diffuse *= diff_ao;
+//A: //I:     reflection *= mix(0.22, 1.0, mix(vis, spec_ao, 0.72));
+//A: //I:   }
+//A: //I:   /*
 //A:   diffuse *= 1.0 - occlusion;
 //A:   reflection *= 1.0 - occlusion * smoothstep(0.08, 0.65, s.rough);
+//A: //I:   */
 //G:   if ground {
 //G:     // The sweep is lit as a photographer lights one: mostly by the
 //G:     // studio from all round, the lamp only FLOOR_KEY of what it gives a
@@ -603,13 +651,15 @@ fn shade_solid(s: Surf, v: vec3f, n0: vec3f, ground: bool, sunlit: bool, shadowe
 //G:     }
 //G:     diffuse *= 1.0 - dim;
 //G:     reflection *= 1.0 - dim;
-//G:     lamp *= 1.0 - 0.4 * dim;
+//G:     lamp *= 1.0 - 0.52 * dim;
 //G:   }
 //I:   if ground {
-//I:     // (The pool: of the floor's matte light, not of what it mirrors.)
+//I:     // (The pool: of the floor's matte light, and damped floor glare in Dark Studio so the
+//I:     // obsidian sweep stays sleek without a bright grey circular spotlight blob.)
 //I:     let pool = studio_pool(s.p);
 //I:     diffuse *= pool;
 //I:     lamp *= pool;
+//I:     reflection *= select(1.0, 0.28, lay.spare0 == 1u);
 //I:   }
   return lamp * WARM * lit.sun.w + diffuse + reflection;
 }
@@ -697,7 +747,7 @@ fn shade_pixel(px: vec2u) {
     s.metal = 0.0;
     s.rough = 0.9;
 //I:     s.base = studio_floor_base();
-//I:     s.rough = select(0.75, 0.34, lay.spare0 == 1u);
+//I:     s.rough = select(0.78, 0.38, lay.spare0 == 1u);
   } else if hit {
     let l = look_at(g.look);
 //Y:     // Painted: left to `shade_paint`, which draws it with its paint after
@@ -746,14 +796,14 @@ fn shade_pixel(px: vec2u) {
 //B:       grained(&s, g, d, seen.t, finish);
 //B:     }
   }
-  s.p = d * seen.t;
+  s.p = pixel_origin + d * seen.t;
   var c = backdrop();
 //I:   c = studio_backdrop(d);
 //I:   var edge = Edge(vec3f(0.0), 0.0, vec2f(0.0), 0.0, false);
 //I:   var edge_cover = 0.0;
 //I:   if hit && !ground {
 //I:     // (How much of the pixel a break of EDGE_MM is.)
-//I:     edge_cover = clamp(EDGE_MM * f32(cam.height) / max(seen.t * 2.0 * cam.scale, 1e-6), 0.0, 1.0);
+//I:     edge_cover = clamp(EDGE_MM * f32(cam.height) / max(select(seen.t, cam.eye.w, cam.eye.w > 0.0) * 2.0 * cam.scale, 1e-6), 0.0, 1.0);
 //I:     edge = edge_at(px, s.p, seen.n, d, g.inst, seen.t);
 //I:   }
   if hit {
@@ -778,11 +828,12 @@ fn shade_pixel(px: vec2u) {
 //I:       var break_s = s;
 //I:       break_s.n = normalize(mid);
 //I:       break_s.aniso = 0.0;
-//I:       let lit_break = shade_solid(break_s, v, break_s.n, false, sunlit || edge.lamp, shadowed && !edge.lamp, 0.6, lighting);
+//I:       let edge_blur = mix(0.42, 0.22, s.metal);
+//I:       let lit_break = shade_solid(break_s, v, break_s.n, false, sunlit || edge.lamp, shadowed && !edge.lamp, edge_blur, lighting);
 //I:       c = mix(c, lit_break, ridge);
 //I:     }
 //I:     if !ground {
-//I:       c *= 1.0 - 0.3 * edge.crease * edge_cover;
+//I:       c *= 1.0 - 0.36 * edge.crease * edge_cover;
 //I:       // An outline's break turns edge-on to the eye, and mirrors the
 //I:       // studio from behind the part, a little to the outline's side.
 //I:       // (Not a round part's limb: its own shading has that already. Nor
@@ -791,7 +842,8 @@ fn shade_pixel(px: vec2u) {
 //I:       let sharp = smoothstep(0.15, 0.5, dot(seen.n, v)) * edge_cover;
 //I:       if rl > 0.5 && sharp > 0.0 {
 //I:         let side = (cam.right.xyz * edge.rim.x - cam.up.xyz * edge.rim.y) * inverseSqrt(rl);
-//I:         c += mirrored(normalize(d + side * 0.45), 0.3) * (vec3f(1.0) - f0_of(s)) * (RIM * sharp);
+//I:         let rim_k = select(RIM, 0.30, lay.spare0 == 1u);
+//I:         c += mirrored(normalize(d + side * 0.45), 0.28) * (vec3f(1.0) - f0_of(s)) * (rim_k * sharp);
 //I:       }
 //I:     }
     // Light of its own (an LED's lens): neither shadowed nor occluded.
@@ -820,9 +872,10 @@ fn shade_pixel(px: vec2u) {
 //W:     film_px += round.more.xy;
 //W:     film_size = round.more.zw;
 //W:   }
-//I:   // A lens's fall-off towards the picture's corners, a tenth at most.
+//I:   // A lens's fall-off towards the picture's corners: clean bright sweep in Lightbox, subtle studio frame in Dark.
 //I:   let vg = (vec2f(film_px) + 0.5) / vec2f(film_size) - 0.5;
-//I:   c *= 1.0 - 0.10 * smoothstep(0.08, 0.5, dot(vg, vg));
+//I:   let vig = select(0.05, 0.11, lay.spare0 == 1u);
+//I:   c *= 1.0 - vig * smoothstep(0.08, 0.5, dot(vg, vg));
   var shown = curve(c * lit.exposure);
   // At rest the window draws the picture again from eyes moved by parts of
   // a pixel and shows the mean (view.rs): each pixel becomes the share of

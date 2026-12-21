@@ -9,10 +9,13 @@
 //!   of thread engagement** (deeper for a nylon insert);
 //! - for a screw in another part: that annulus, only where the part surrounds it with a 360° coaxial
 //!   tap-drill bore (air on the axis, wall all round just outside the major diameter, material inside it
-//!   to thread depth).
+//!   to thread depth). A plain tap-drill bore stands for a thread all the way down. Where the part models
+//!   the thread's helix, the annulus stops half a pitch below the helix's last groove: the plain pilot
+//!   under a blind thread is not thread.
 //!
 //! The zone is hollow, so a screw in undrilled metal, bottoming in a blind hole, in an undersized hole,
-//! tilted, or with its head in a wall still overlaps outside it. Two screws or two nuts never get a zone.
+//! driven past the end of a blind thread, tilted, or with its head in a wall still overlaps outside it.
+//! Two screws or two nuts never get a zone.
 
 use ink_core::V3;
 use ink_core::graph::{BinOp, Graph, Node, NodeId, UnOp, Var};
@@ -360,9 +363,15 @@ fn thread_top(s: &FastenerSpec, p: f64, band: f64) -> f64 {
     (-(s.length_mm - s.thread_length_mm) + p).min(band)
 }
 
-/// The annulus of thread engagement from `r_in` out past the major diameter, along a screw's threaded stem.
-fn thread(s: &FastenerSpec, r_in: f64, d: f64, p: f64, band: f64) -> AnnularCylZ {
-    AnnularCylZ { r_in, r_out: 0.5 * d + RADIAL_MARGIN, z_lo: -(s.length_mm + 0.05), z_hi: thread_top(s, p, band) }
+/// Just past a screw's tip in its frame: as far down as its thread can engage.
+fn thread_bottom(s: &FastenerSpec) -> f64 {
+    -(s.length_mm + 0.05)
+}
+
+/// The annulus of thread engagement from `r_in` out past the major diameter, along a screw's threaded stem
+/// down to `z_lo`.
+fn thread(s: &FastenerSpec, r_in: f64, d: f64, p: f64, band: f64, z_lo: f64) -> AnnularCylZ {
+    AnnularCylZ { r_in, r_out: 0.5 * d + RADIAL_MARGIN, z_lo, z_hi: thread_top(s, p, band) }
 }
 
 fn disk(r: f64, z: f64, band: f64) -> AnnularCylZ {
@@ -387,15 +396,20 @@ fn named_as_screw(name: &str) -> bool {
     leaf.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "bolt" | "screw" | "stud" | "rivet" | "shcs" | "bhcs" | "fhcs"))
 }
 
-/// Whether `mate` (a field in world space) surrounds screw `s` at `pose` with a 360° coaxial tapped bore at some
+const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// Directions about a screw's axis: the 4 orthogonal ones, then the 4 between.
+const DIRS: [[f64; 2]; 8] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [H, H], [-H, H], [H, -H], [-H, -H]];
+
+/// Where `mate` (a field in world space) surrounds screw `s` at `pose` with a 360° coaxial tapped bore at some
 /// station along their threaded overlap (near the witness, then 5 spread along it): air on the axis, wall at 7 of
 /// 8 points (all 4 orthogonal) just outside the major diameter, and material inside it to thread depth in all 4
-/// orthogonal directions within a pitch (a helical thread's crest phase shifts with azimuth).
-fn tapped_bore(mate: &dyn Fn(V3) -> f64, s: &FastenerSpec, pose: &Rigid, region: (V3, V3), witness: Option<V3>, d: f64, p: f64, band: f64) -> bool {
+/// orthogonal directions within a pitch (a helical thread's crest phase shifts with azimuth). Gives how far down
+/// the screw's frame that bore is thread ([`modelled_thread_end`]); `None` for no such bore.
+fn tapped_bore(mate: &dyn Fn(V3) -> f64, s: &FastenerSpec, pose: &Rigid, region: (V3, V3), witness: Option<V3>, d: f64, p: f64, band: f64) -> Option<f64> {
     let (lo, hi) = local_box(pose, region);
-    let (z0, z1) = (lo[2].max(-(s.length_mm + 0.05)), hi[2].min(thread_top(s, p, band)));
+    let (z0, z1) = (lo[2].max(thread_bottom(s)), hi[2].min(thread_top(s, p, band)));
     if !(z0.is_finite() && z1.is_finite() && z1 - z0 >= 0.05) {
-        return false;
+        return None;
     }
     let mut stations = Vec::with_capacity(8);
     if let Some(w) = witness.map(|w| local(pose, w)[2]).filter(|z| z.is_finite()) {
@@ -403,13 +417,11 @@ fn tapped_bore(mate: &dyn Fn(V3) -> f64, s: &FastenerSpec, pose: &Rigid, region:
     }
     stations.extend([0.15, 0.32, 0.50, 0.68, 0.85].map(|f| z0 + f * (z1 - z0)));
     let (r_wall, r_engage) = (0.5 * d + (0.25 * p).clamp(0.15, 0.40), (0.5 * d - 0.08 * p).max(tapped_inner(d, p)));
-    const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
-    const DIRS: [[f64; 2]; 8] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [H, H], [-H, H], [H, -H], [-H, -H]];
     let solid = |r: f64, dir: [f64; 2], z: f64| {
         let f = mate(pose.apply([r * dir[0], r * dir[1], z]));
         f.is_finite() && f < 0.0
     };
-    stations.into_iter().any(|z| {
+    let tapped = stations.into_iter().any(|z| {
         let centre = mate(pose.apply([0.0, 0.0, z]));
         if !(centre.is_finite() && centre > 0.2 * d) {
             return false;
@@ -419,7 +431,62 @@ fn tapped_bore(mate: &dyn Fn(V3) -> f64, s: &FastenerSpec, pose: &Rigid, region:
             return false;
         }
         DIRS[..4].iter().all(|&dir| [0.0, 0.25, -0.25, 0.5, -0.5].iter().any(|&f| solid(r_engage, dir, (z + f * p).clamp(z0, z1))))
-    })
+    });
+    tapped.then(|| modelled_thread_end(mate, pose, (z0, z1), d, p).map_or(thread_bottom(s), |end| (end - 0.5 * p).max(thread_bottom(s))))
+}
+
+/// The most steps [`modelled_thread_end`] climbs in one direction: 512 pitches.
+const CLIMB: usize = 4096;
+
+/// How far down the frame at `pose` the helix `mate` models about its z axis runs, from `z1` down to a pitch
+/// and a half under `z0`: the floor of its lowest groove. `None` where `mate` models no helix of pitch `p`
+/// there: a plain bore, where nothing says the thread ends short.
+///
+/// A modelled internal thread is solid out to the major diameter but for one groove a pitch: at the radius read
+/// here, 0.15 p inside the major diameter and well outside any tap drill, air 0.3 of each pitch and metal the
+/// rest. Climbing from below in each orthogonal direction, the helix is two groove floors (metal under air) a
+/// pitch apart, and it ends at the lower of them, or at a floor closer under that: the last groove, cut short
+/// where the thread stops. A plain pilot shows metal all the way, a clearance bore air: neither has a floor. The
+/// helix turns a quarter pitch between directions, so the lowest floor of the 4 is within a quarter pitch of the
+/// thread's end; 3 of them must show it, since a slot or cross hole may open one. A thread under two pitches
+/// long shows no two floors, and reads as a plain bore.
+fn modelled_thread_end(mate: &dyn Fn(V3) -> f64, pose: &Rigid, (z0, z1): (f64, f64), d: f64, p: f64) -> Option<f64> {
+    let (r, h) = (0.5 * d - 0.15 * p, 0.125 * p);
+    let from = z0 - 1.5 * p;
+    let steps = ((z1 - from) / h).ceil();
+    if !(steps.is_finite() && steps >= 1.0 && r > 0.0) {
+        return None;
+    }
+    let steps = (steps as usize).min(CLIMB);
+    let ends: Vec<f64> = DIRS[..4]
+        .iter()
+        .filter_map(|dir| {
+            let solid = |i: usize| {
+                let f = mate(pose.apply([r * dir[0], r * dir[1], from + i as f64 * h]));
+                f.is_finite() && f < 0.0
+            };
+            // The last two groove floors met.
+            let (mut under, mut last): (Option<f64>, Option<f64>) = (None, None);
+            let mut below = solid(0);
+            for i in 1..=steps {
+                let here = solid(i);
+                if below && !here {
+                    let floor = from + (i - 1) as f64 * h;
+                    if let Some(l) = last
+                        && (floor - l - p).abs() <= 1.5 * h
+                    {
+                        return Some(under.filter(|u| l - u < p).unwrap_or(l));
+                    }
+                    (under, last) = (last, Some(floor));
+                }
+                below = here;
+            }
+            None
+        })
+        .collect();
+    // The direction that showed none may have held the lowest floor, a quarter pitch under the next.
+    let unseen = if ends.len() == 4 { 0.0 } else { 0.25 * p };
+    (ends.len() >= 3).then(|| ends.into_iter().fold(f64::INFINITY, f64::min) - unseen)
 }
 
 fn screw_nut(s: &FastenerPart, ss: &FastenerSpec, n: &FastenerPart, ns: &FastenerSpec, band: f64) -> Option<AutoFastenerZone> {
@@ -434,7 +501,7 @@ fn screw_nut(s: &FastenerPart, ss: &FastenerSpec, n: &FastenerPart, ns: &Fastene
         return None;
     }
     let r_in = (0.5 * d - if ns.has_nylon_insert { 0.72 } else { 0.62 } * p).max(0.25 * d);
-    Some(AutoFastenerZone { anchor_part: s.index, pieces: vec![thread(ss, r_in, d, p, band)] })
+    Some(AutoFastenerZone { anchor_part: s.index, pieces: vec![thread(ss, r_in, d, p, band, thread_bottom(ss))] })
 }
 
 /// Fastener `f` seated coaxially on washer `w` (or a washer on a washer).
@@ -464,8 +531,8 @@ fn in_part(f: &FastenerPart, s: &FastenerSpec, m: &FastenerPart, mate: &dyn Fn(u
             }
             let (d, p) = (s.thread_diameter_mm?, s.thread_pitch_mm?);
             let mut v = if s.has_planar_seat { screw_seat(s, r, band)? } else { Vec::new() };
-            if tapped_bore(&|x| mate(m.index, x), s, &f.pose, region, witness, d, p, band) {
-                v.push(thread(s, tapped_inner(d, p), d, p, band));
+            if let Some(z_lo) = tapped_bore(&|x| mate(m.index, x), s, &f.pose, region, witness, d, p, band) {
+                v.push(thread(s, tapped_inner(d, p), d, p, band, z_lo));
             }
             v
         }

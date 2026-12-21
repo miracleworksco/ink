@@ -4,7 +4,7 @@ mod builtins;
 mod forms;
 
 // A belt's stations share its route, and repeated placements share link frames.
-// Only these two std functions of plain constants qualify. Their checks are
+// Keys take constants, plus a static obstacle field for routing. Checks are
 // recorded once per set of nodes (Doc::state). Node ids distinguish numbers
 // with the same float and different exact bounds. Depth preserves call limits.
 #[derive(Hash, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub(super) struct PathCall {
 
 impl Doc {
     fn path_call(&self, name: &str, args: &[Value]) -> Option<PathCall> {
-        let name = ["belt-loop-path", "path-link-at"].into_iter().find(|&n| n == name)?;
+        let name = ["belt-loop-path", "path-link-at", "routed-paths"].into_iter().find(|&n| n == name)?;
         // A package can intercept a call made by std.
         if self.registry.packages.iter().flat_map(|p| p.values()).any(|n| self.files[0].bindings.contains_key(*n)) || !self.undefined_at_load.borrow().is_empty() {
             return None;
@@ -41,8 +41,18 @@ impl Doc {
             Some(())
         }
         let mut words = Vec::new();
-        for v in args {
-            append(&self.g, &mut words, v)?;
+        for (i, v) in args.iter().enumerate() {
+            if name == "routed-paths"
+                && i == 2
+                && let Value::Field(n, None) = v
+            {
+                if self.g.depends_on(*n, |v| v.axis().is_none()) {
+                    return None;
+                }
+                words.push(u64::from(*n));
+            } else {
+                append(&self.g, &mut words, v)?;
+            }
         }
         Some(PathCall { name, args: words, rules: self.g.rules(), depth: self.depth })
     }
@@ -295,6 +305,9 @@ impl Doc {
                 J::Null => return Err("null is not a value".into()),
             })
         };
+        if d.is_object() {
+            return Ok(Value::Data(d.clone()));
+        }
         match d.value() {
             J::Object(_) => Ok(Value::Data(d.clone())),
             J::Array(a) => Ok(Value::list(a.iter().enumerate().map(|(i, v)| at(v, &|| d.nth(i), self)).collect::<Result<_, _>>()?)),
@@ -361,7 +374,9 @@ impl Doc {
         }
         if args.len() != params.len() {
             let (n, ps) = if rest { (format!("{} or more", params.len() - 1), format!("{} ...", params.join(" "))) } else { (params.len().to_string(), params.join(" ")) };
-            return Err(self.err(at, format!("'{label}' takes {n} argument(s) ({ps}), got {}", args.len())));
+            let shape_arg = matches!(args.first(), Some(Value::Field(f, _)) if self.g.as_const(*f).is_none());
+            let hint = (label == "move" && args.len() == 3 && shape_arg).then(|| "move takes (move shape dx dy dz) with dz even in 2D (use 0)".into());
+            return Err(self.err_hint(at, format!("'{label}' takes {n} argument(s) ({ps}), got {}", args.len()), hint));
         }
         for (p, a) in params.iter().zip(args) {
             env.push((p.clone(), a));
@@ -525,6 +540,7 @@ impl Doc {
             "attr-of" => return self.eval_attr_of(e, args),
             "attr" => return self.eval_attr(e, args),
             "grid-bake" | "import-stl" | "redistance" | "bounds" | "profile-reach" => return self.eval_services(name, e, args, env),
+            "route-pieces" if self.scope == Scope::STD => return self.route_pieces(e, args, env),
             "print-overhang" if self.scope == Scope::STD => return self.eval_print_overhang(e, args, env),
             "print-bridge" if self.scope == Scope::STD => return self.eval_print_bridge(e, args, env),
             "material" | "by-body" => return self.eval_materials(name, e, args, env),

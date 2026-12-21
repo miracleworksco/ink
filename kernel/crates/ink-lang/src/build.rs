@@ -186,6 +186,7 @@ impl Doc {
         let mut density = None;
         let mut frames = Vec::new();
         let mut marks = Vec::new();
+        let mut threads_line = None;
         for c in clauses {
             let parts = c.list().ok_or_else(|| self.err(c, what))?;
             match parts.first().and_then(|h| h.sym()) {
@@ -241,6 +242,10 @@ impl Doc {
                         }
                         _ => {}
                     }
+                    if k == "threads" {
+                        crate::threads::entry_texts(&v).map_err(|(msg, hint)| self.err_hint(c, format!("body '{}': {msg}", of.as_deref().unwrap_or(&n)), Some(hint)))?;
+                        threads_line = Some(c.line);
+                    }
                     if let (true, Value::Str(m)) = (k == "material", &v)
                         && materials::lookup(m).is_none()
                     {
@@ -271,6 +276,13 @@ impl Doc {
             }
         }
         let shape = shape.ok_or_else(|| self.err(at, format!("body '{n}' needs a (shape expr) clause")))?;
+        // What the threads say of the body's own frames: each tool reading them refuses this.
+        if let (Some(line), Some((_, v))) = (threads_line, attrs.iter().find(|(k, _)| k == "threads")) {
+            let names: Vec<&str> = frames.iter().map(|(f, _)| f.as_str()).collect();
+            if let Err(e) = crate::threads::parse_entries(v, of.as_deref().unwrap_or(&n), &names) {
+                self.warn_once(format!("{}:{line}: {e}", self.file));
+            }
+        }
         if let Some((at, f)) = density {
             self.guard_magnitude(at, f, Some(shape), materials::DENSITY)?;
         }
@@ -278,8 +290,13 @@ impl Doc {
         self.published_mass(at, &n, of.as_deref(), shape, &mut attrs)?;
         let NativeSheet { value: sheet, folded } = native.unwrap_or_default();
         let flat_bends = sheet.as_ref().filter(|s| !folded && self.marks_sheet(clauses, s)).and_then(|s| Self::flat_bends(s)).unwrap_or_default();
+        // A def names its shape with a tag: an outline given by name is the polygon under the name.
         let sheet_outline = sheet.as_ref().and_then(|s| match s.first()? {
-            Value::Field(id, _) => self.sheet_polygons.get(id).cloned(),
+            Value::Field(id, _) => std::iter::successors(Some(*id), |f| match self.g.nodes[*f as usize] {
+                graph::Node::Tag(_, named) => Some(named),
+                _ => None,
+            })
+            .find_map(|f| self.sheet_polygons.get(&f).cloned()),
             _ => None,
         });
         Ok(Body { name: n, params, of, shape, attrs: Attrs::new(attrs), frames, marks, flat_bends, folded, sheet, sheet_outline, file: self.file.clone(), scope: self.scope })
@@ -444,15 +461,15 @@ impl Doc {
         }
         let name = format!("{}/{iname}", self.building.as_ref().unwrap().asm.name);
         self.calls.push((child.to_string(), self.file.clone(), c.line));
-        let built_env = self.drawing.is_some().then(|| env.clone());
+        let built_env = self.par.as_ref().is_some_and(|p| p.track).then(|| env.clone());
         let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c, swaps);
         self.calls.pop();
         r.map_err(|mut e| {
             e.called_from.push((child.to_string(), self.file.to_string(), c.line, c.col));
             e
         })?;
-        if let (Some(draw), Some(env)) = (&mut self.drawing, built_env) {
-            draw.built_args.push(((child.to_string(), env, site, key.3.clone()), name.clone()));
+        if let (Some(par), Some(env)) = (&mut self.par, built_env) {
+            par.built_args.push(((child.to_string(), env, site, key.3.clone()), name.clone()));
         }
         self.built.insert(key, name.clone());
         Ok(name)

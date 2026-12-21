@@ -41,7 +41,7 @@ export function restJitter(sample: number): [number, number] {
  * exact key-light direction so frame 1 at rest matches moving frames with zero pop, then samples
  * 2..N softly feather shadow edges without speckle.
  */
-export function softLightDir(base: V3, sample: number, coneRad = 0.024): V3 {
+export function softLightDir(base: V3, sample: number, coneRad = 0.052): V3 {
   if (sample <= 1) return base;
   const n = sample - 1;
   const u = (n / R2_G) % 1;

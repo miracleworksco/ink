@@ -471,12 +471,6 @@ pub(crate) fn sample_xi(k: usize) -> Vec<V3> {
     out
 }
 
-pub(crate) type M3 = [[f64; 3]; 3];
-
-pub(crate) fn m3_det(a: &M3) -> f64 {
-    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
-}
-
 pub(crate) fn small_turn(ue: &[f64; 24], h: f64) -> f64 {
     let mut g = [[0.0; 3]; 3];
     for k in 0..8 {

@@ -27,22 +27,78 @@ impl ModelView {
         r
     }
 
-    /// Reach for validity range checks: when no cached or pre-judged reach is
-    /// present, avoid a 4D extent search for a moving rigid body (or an
-    /// intersection containing one) whose interval-transformed static bounds
-    /// already stay inside the window.
-    pub(crate) fn validity_reach(&mut self, f: u32) -> Reach {
+    /// Returns an already-cached reach (or pre-judged ahead reach) without running a new search.
+    pub(crate) fn cached_reach(&mut self, f: u32) -> Option<Reach> {
+        let key = (f, self.scope(&[f]));
+        if let Some(&r) = self.answers.reaches.get(&key) {
+            return Some(r);
+        }
+        if !self.plane
+            && let Some((_, r)) = self.ahead.take_if(|(k, _)| *k == key)
+        {
+            if !r.stopped && !reached() {
+                self.answers.reaches.insert(key, r);
+            }
+            return Some(r);
+        }
+        None
+    }
+
+    pub(crate) fn cached_lost(&mut self, f: u32, ctx: &Ctx, compute: impl FnOnce(&Doc) -> Option<f64>) -> Option<f64> {
+        let key = (f, Scope::of(ctx, Self::inputs_of(&self.doc, &mut self.inputs, f)));
+        if let Some(&v) = self.lost.get(&key) {
+            return v;
+        }
+        let v = compute(&self.doc);
+        self.lost.insert(key, v);
+        v
+    }
+
+    /// Sound upper bound on the reach of `f` using already-cached `whole` reaches of its
+    /// `Max` (intersection) operands: `solid(max(a, b)) ⊆ solid(a) ∩ solid(b)`.
+    fn cached_max_reach(&mut self, f: u32, depth: usize) -> Option<Reach> {
+        use ink_core::graph::BinOp;
+        if self.plane || depth > 8 {
+            return None;
+        }
+        let key = (f, self.scope(&[f]));
+        if let Some(&r) = self.answers.reaches.get(&key) {
+            return r.whole.then_some(r);
+        }
+        match self.doc.g.nodes[f as usize] {
+            Node::Tag(_, a) => self.cached_max_reach(a, depth + 1),
+            Node::Bin(BinOp::Max, a, b) => match (self.cached_max_reach(a, depth + 1), self.cached_max_reach(b, depth + 1)) {
+                (Some(ra), Some(rb)) => {
+                    let far = |r: Reach| r.lo.iter().chain(&r.hi).fold(0.0f64, |m, c| m.max(c.abs()));
+                    Some(if far(ra) <= far(rb) { ra } else { rb })
+                }
+                (Some(r), None) | (None, Some(r)) => Some(r),
+                (None, None) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Reach for validity range checks: returns `(reach, is_upper_bound)`.
+    /// When no cached or pre-judged reach is present, avoids a 4D extent search for
+    /// a moving rigid body (or an intersection containing one) whose interval-transformed
+    /// static bounds already stay inside the window, or a static intersection whose
+    /// operand's proven reach is already cached (`is_upper_bound = true`).
+    pub(crate) fn validity_reach(&mut self, f: u32) -> (Reach, bool) {
         let key = (f, self.scope(&[f]));
         if let Some(r) = self.answers.reaches.get(&key) {
-            return *r;
+            return (*r, false);
         }
         if !self.plane && self.ahead.as_ref().is_some_and(|(k, _)| *k == key) {
-            return self.reach(f);
+            return (self.reach(f), false);
+        }
+        if let Some(r) = self.cached_max_reach(f, 0) {
+            return (r, true);
         }
         if let Some(r) = self.placed_reach(f, 0) {
-            return r;
+            return (r, false);
         }
-        self.reach(f)
+        (self.reach(f), false)
     }
 
     fn placed_reach(&mut self, f: u32, depth: usize) -> Option<Reach> {
@@ -114,6 +170,32 @@ impl ModelView {
         w
     }
 
+    pub(crate) fn param_ways_batch(&mut self, items: &[(u32, Vec<u32>)]) {
+        use rayon::prelude::*;
+        if reached() {
+            return;
+        }
+        let mut todo: Vec<(u32, Vec<u32>)> = items.iter().filter(|k| !self.ways.contains_key(*k)).cloned().collect();
+        todo.sort_unstable();
+        todo.dedup();
+        if todo.is_empty() {
+            return;
+        }
+        let g = &self.doc.g;
+        let found: Vec<((u32, Vec<u32>), Vec<Option<i8>>)> = todo
+            .into_par_iter()
+            .filter_map(|(f, ks)| {
+                if reached() {
+                    return None;
+                }
+                let tape = Tape::new(g, f);
+                let w = ks.iter().map(|&k| tape.param_way(k)).collect();
+                Some(((f, ks), w))
+            })
+            .collect();
+        self.ways.extend(found);
+    }
+
     pub(crate) fn subst(&mut self, f: u32, map: &[(Var, u32)]) -> u32 {
         let key = (f, map.to_vec());
         if let Some(&n) = self.substs.get(&key) {
@@ -161,10 +243,17 @@ impl ModelView {
             })
             .collect();
         let Some(asks) = asks else { return };
-        let found = crate::cache::once_per_key(&asks.iter().map(|a| a.1).collect::<Vec<_>>(), |i| match &asks[i].0 {
-            Field::Solid(t) => crate::reach_of(t, window, ctx),
-            Field::Plane(s) => crate::plane_reach(g, window, *s, ctx),
-        });
+        let found = crate::cache::once_per_key_weighted(
+            &asks.iter().map(|a| a.1).collect::<Vec<_>>(),
+            |i| match &asks[i].0 {
+                Field::Solid(t) => t.len(),
+                Field::Plane(_) => 0,
+            },
+            |i| match &asks[i].0 {
+                Field::Solid(t) => crate::reach_of(t, window, ctx),
+                Field::Plane(s) => crate::plane_reach(g, window, *s, ctx),
+            },
+        );
         if !reached() {
             self.answers.reaches.extend(todo.into_iter().zip(found).filter(|(_, r)| !r.stopped));
         }
@@ -228,10 +317,14 @@ impl ModelView {
             .collect();
         let Some(asked) = asked else { return };
         let keys: Vec<_> = asked.iter().map(|a| a.2).collect();
-        let found = crate::cache::once_per_key(&keys, |i| {
-            let (t, r, _) = &asked[i];
-            if r.stopped { Err(Stopped) } else { ink_kernel::query::bounds_with_limit(t, ctx, r.lo, r.hi, limit) }
-        });
+        let found = crate::cache::once_per_key_weighted(
+            &keys,
+            |i| asked[i].0.len(),
+            |i| {
+                let (t, r, _) = &asked[i];
+                if r.stopped { Err(Stopped) } else { ink_kernel::query::bounds_with_limit(t, ctx, r.lo, r.hi, limit) }
+            },
+        );
         if !reached() {
             for ((key, (t, _, _)), result) in todo.into_iter().zip(asked).zip(found) {
                 if let Ok(b) = result {
@@ -279,16 +372,24 @@ impl ModelView {
     }
 
     pub(crate) fn scope(&mut self, fs: &[u32]) -> Scope {
+        Self::scope_in(&self.doc, &mut self.inputs, &self.ctx, fs)
+    }
+
+    pub(crate) fn scope_at(&mut self, ctx: &Ctx, fs: &[u32]) -> Scope {
+        Self::scope_in(&self.doc, &mut self.inputs, ctx, fs)
+    }
+
+    fn scope_in(doc: &Doc, inputs: &mut HashMap<u32, Vec<u32>>, ctx: &Ctx, fs: &[u32]) -> Scope {
         if let [f] = *fs {
-            return Scope::of(&self.ctx, Self::inputs_of(&self.doc, &mut self.inputs, f));
+            return Scope::of(ctx, Self::inputs_of(doc, inputs, f));
         }
         let mut reads = Vec::new();
         for &f in fs {
-            reads.extend_from_slice(Self::inputs_of(&self.doc, &mut self.inputs, f));
+            reads.extend_from_slice(Self::inputs_of(doc, inputs, f));
         }
         reads.sort_unstable();
         reads.dedup();
-        Scope::of(&self.ctx, &reads)
+        Scope::of(ctx, &reads)
     }
 
     pub fn whole(&mut self, f: u32) -> bool {
@@ -313,7 +414,7 @@ impl ModelView {
         t
     }
 
-    pub(super) fn clip_to(&mut self, f: u32, r: Reach) -> u32 {
+    pub(crate) fn clip_to(&mut self, f: u32, r: Reach) -> u32 {
         let z = if self.flat(f) { (f64::NEG_INFINITY, f64::INFINITY) } else { (r.lo[2], r.hi[2]) };
         self.doc.clip(f, [r.lo[0], r.lo[1], z.0], [r.hi[0], r.hi[1], z.1])
     }

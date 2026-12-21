@@ -219,6 +219,7 @@ fn cells<'a, 't>(n: &Arc<Narrow<'t>>, c: &Cut<'a>, lo: V, hi: V, depth: usize, o
         return;
     }
     let (axis, mid, leaf) = split(c, lo, hi, depth);
+    let mut plain_undecided = false;
     let narrowed;
     let n = if let Some(b) = from.and_then(|f| f.batch(c.ctx)) {
         if !known && !straddles(b.bound::<1>(&[lo], &[hi])[0]) {
@@ -226,24 +227,33 @@ fn cells<'a, 't>(n: &Arc<Narrow<'t>>, c: &Cut<'a>, lo: V, hi: V, depth: usize, o
         }
         n
     } else {
-        let want_narrow = !n.tape.forms.is_empty() || (!leaf && n.tape.len() > SHORT) || (leaf && n.tape.len() > ABOVE && from.is_none());
+        let can_narrow = n.has_branch || n.tape.affine_eligible();
+        let want_narrow = !n.tape.forms.is_empty() || (can_narrow && ((!leaf && n.tape.len() > SHORT) || (leaf && n.tape.len() > ABOVE && from.is_none())));
         let bx = std::array::from_fn(|a| I::new(lo[a], hi[a]));
         narrowed = if !want_narrow {
             let r = if n.fast_plain { eval_tape_plain(&n.tape, c.ctx, bx, None) } else { eval_interval(&n.tape, c.ctx, bx, None) };
-            straddles(r).then(|| n.clone())
+            let ok = straddles(r);
+            if ok && n.fast_plain && !n.has_branch {
+                plain_undecided = true;
+            }
+            ok.then(|| n.clone())
         } else {
             CHOICES.with(|ch| {
                 let (mut spare, mut lent) = (Vec::new(), ch.try_borrow_mut());
                 let ch = lent.as_deref_mut().unwrap_or(&mut spare);
                 ch.clear();
                 ch.resize(n.tape.len(), BOTH);
-                let r = if n.fast_plain && !n.tape.affine_eligible() {
-                    eval_tape_plain(&n.tape, c.ctx, bx, Some(&mut ch[..]))
-                } else {
-                    eval_interval(&n.tape, c.ctx, bx, Some(&mut ch[..]))
-                };
+                let used_plain = n.fast_plain && !n.tape.affine_eligible();
+                let r = if used_plain { eval_tape_plain(&n.tape, c.ctx, bx, Some(&mut ch[..])) } else { eval_interval(&n.tape, c.ctx, bx, Some(&mut ch[..])) };
+                if !straddles(r) {
+                    return None;
+                }
+                if used_plain && ch.iter().all(|&x| x == BOTH) {
+                    plain_undecided = true;
+                    return Some(n.clone());
+                }
                 // (A leaf's tape is only lowered, and one given its formula by a box above is not.)
-                straddles(r).then(|| if leaf && from.is_some() { n.clone() } else { n.narrowed(ch, c.kept, &c.next_id, leaf) })
+                Some(if leaf && from.is_some() { n.clone() } else { n.narrowed(ch, c.kept, &c.next_id, leaf) })
             })
         };
         let Some(n) = &narrowed else { return };
@@ -285,8 +295,22 @@ fn cells<'a, 't>(n: &Arc<Narrow<'t>>, c: &Cut<'a>, lo: V, hi: V, depth: usize, o
         let done = SHORT_BUF.with(|buf_cell| {
             let (mut spare, mut lent) = (Vec::new(), buf_cell.try_borrow_mut());
             let buf = lent.as_deref_mut().unwrap_or(&mut spare);
-            let Some((short, shortened)) = shorten_into(&f.steps, flo, fhi, true, buf) else {
-                return true;
+            // If `eval_tape_plain` just evaluated this exact `[flo, fhi]` box on the uncollapsed
+            // tape and found zero decided branches (and straddling), `shorten_into` is guaranteed
+            // to return `Some((&f.steps, false))` without running the interval pass a second time.
+            let same_f32_box = (flo[0] as f64) == lo[0]
+                && (flo[1] as f64) == lo[1]
+                && (flo[2] as f64) == lo[2]
+                && (fhi[0] as f64) == hi[0]
+                && (fhi[1] as f64) == hi[1]
+                && (fhi[2] as f64) == hi[2];
+            let (short, shortened) = if plain_undecided && from.is_none() && !f.collapsed && same_f32_box {
+                (f.steps.as_slice(), false)
+            } else {
+                let Some(pair) = shorten_into(&f.steps, flo, fhi, true, buf) else {
+                    return true;
+                };
+                pair
             };
             let borrowed = !shortened;
             let short_axes = if borrowed { f.axes } else { boxes::active_axes(short) };
@@ -555,10 +579,26 @@ pub fn lowered(tape: &Tape, ctx: &Ctx) -> Vec<Step> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn body_until(name: &str, tape: &Tape, ctx: &Ctx, lo: V, hi: V, s: f64, o: &Options, late: Option<&Late>, memo: &Memo) -> Option<BodyIn> {
+    body_until_lowered(name, tape, None, ctx, lo, hi, s, o, late, memo)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn body_until_lowered(
+    name: &str,
+    tape: &Tape,
+    lowered: Option<Arc<Vec<Step>>>,
+    ctx: &Ctx,
+    lo: V,
+    hi: V,
+    s: f64,
+    o: &Options,
+    late: Option<&Late>,
+    memo: &Memo,
+) -> Option<BodyIn> {
     let never = Late::new(None);
     let late = late.unwrap_or(&never);
     let next_id = AtomicU32::new(1);
-    let root = Narrow::new(Cow::Borrowed(tape), &next_id);
+    let root = Narrow::new_with_lowered(Cow::Borrowed(tape), &next_id, lowered);
     let programs = Programs::default();
     let mut b = BodyIn { name: name.into(), lo: lo.map(|v| v as f32), hi: hi.map(|v| v as f32), programs: vec![], cells: vec![], full: 0, fitted: vec![] };
     if !fittable(&root.lowered(ctx).0) {

@@ -6,6 +6,7 @@ use crate::memory;
 use crate::occupancy::Classified;
 use crate::octree::Grid;
 use ink_core::V3;
+use rayon::prelude::*;
 
 use super::SolveError;
 use super::classify::{key, left_at_floor};
@@ -24,6 +25,7 @@ pub(super) use kept::{keep, kept};
 use laminates::{glued, interface_shared, laminates, stepped};
 use ties::{dropped_apart, tied};
 
+#[derive(Clone)]
 pub(super) struct Cells {
     pub(super) classified: Vec<Classified>,
     pub(super) depth: u8,
@@ -46,7 +48,7 @@ impl Cells {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Slivers {
     /// Each taken sliver's taker.
     pub(super) taken: std::collections::HashMap<([i64; 3], u8, [u16; 3]), ([i64; 3], u8, [u16; 3])>,
@@ -233,6 +235,7 @@ pub(super) fn surface_cell_or_centre<T: Placed>(
     })
 }
 
+#[derive(Clone)]
 pub(super) struct Unresolved {
     pub(super) stepped: Option<(usize, V3)>,
     pub(super) glued: Option<(usize, V3, f64)>,
@@ -295,9 +298,9 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
         (Numbering { cell_nodes, node_idx, hang, hung_on }, Vec::new())
     } else {
         classified.extend(took);
-        classified.sort_by_key(|c| st.order(c));
-        let at: std::collections::HashMap<_, _> = classified.iter().enumerate().map(|(i, c)| (key(c), i)).collect();
-        let mut pairs: Vec<(usize, usize)> = slivers.taken.iter().map(|(sl, by)| (at[sl], at[by])).collect();
+        classified.par_sort_by_key(|c| st.order(c));
+        let find_key = |k: &([i64; 3], u8, [u16; 3])| -> usize { in_cell(&classified, dims, k.0).rfind(|&i| key(&classified[i]) == *k).expect("taken/taker cell") };
+        let mut pairs: Vec<(usize, usize)> = slivers.taken.iter().map(|(sl, by)| (find_key(sl), find_key(by))).collect();
         pairs.sort_unstable();
         let num = number(&classified, dims, depth, &pairs, taken_alone);
         (num, pairs)

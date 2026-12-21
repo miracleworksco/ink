@@ -54,7 +54,7 @@ impl Out {
         let n = self.next;
         self.next += 1;
         self.pills.insert(key, n);
-        self.send(AgentEvent::HelperStarted(Helper { id: n, label, subsystem: None }));
+        self.send(AgentEvent::HelperStarted(Helper { id: n, label }));
     }
 
     fn unpill(&mut self, session: &str, id: &str) {

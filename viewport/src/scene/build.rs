@@ -1,7 +1,8 @@
 use super::blob::BuiltBody;
 use super::pack::{Slices, encode_surf, local_tree, ops_blob, pack_slices};
-use super::{Anchor, Body, Built, COMPACT, Dump, Fast, MOST_PLACED, REFUSED, Scene, TLAS_DEPTH};
+use super::{Anchor, Body, Built, COMPACT, Dump, MOST_PLACED, REFUSED, Scene, TLAS_DEPTH};
 use crate::ink_open::cache::Key;
+use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,10 +11,10 @@ impl BuiltBody {
     /// Intern only within a body, so adding a part never changes another's
     /// packed representation. Keep the compact shader records and pack
     /// overlapping runs of surface indices once, on a miss.
-    pub(super) fn pack(b: &Built, d: &Dump, body: &Body) -> Result<Self, String> {
+    pub(super) fn pack(b: &Built, d: &Dump, body: &Body) -> Self {
         let mut surf = Vec::new();
-        let mut surfaces = HashMap::with_hasher(Fast);
-        let mut local = HashMap::with_hasher(Fast);
+        let mut surfaces = HashMap::with_hasher(MixHash::default());
+        let mut local = HashMap::with_hasher(MixHash::default());
         let mut surface = |r: u32| {
             *local.entry(r).or_insert_with(|| {
                 let (kind, words, len) = encode_surf(&b.surf_f64, r);
@@ -25,12 +26,12 @@ impl BuiltBody {
             })
         };
         let mut slices = Slices::default();
-        let mut slice_ids = HashMap::with_hasher(Fast);
+        let mut slice_ids = HashMap::with_hasher(MixHash::default());
         let mut ops = Vec::new();
         let mut offsets = Vec::new();
-        let mut blobs = HashMap::with_hasher(Fast);
+        let mut blobs = HashMap::with_hasher(MixHash::default());
         let mut progs = Vec::new();
-        let mut records = HashMap::with_hasher(Fast);
+        let mut records = HashMap::with_hasher(MixHash::default());
         let mut programs = Vec::with_capacity(b.progs.len());
         let mut fix = Vec::new();
         for &p in &b.progs {
@@ -94,7 +95,7 @@ impl BuiltBody {
         if !offsets.iter().all(|&off| ops[off as usize] == 255 || super::rewrite_ops_blob_reg64(&mut reg64, off as usize, ops.len())) {
             reg64.clear();
         }
-        Ok(Self { tree, nodes, placing, progs, surf, aidx, ops, reg64, offsets, marched: b.marched, refused: b.refused })
+        Self { tree, nodes, placing, progs, surf, aidx, ops, reg64, offsets, marched: b.marched, refused: b.refused }
     }
 
     fn relocate(&mut self, base: Bases, body: usize) -> Vec<(usize, u32)> {
@@ -297,7 +298,7 @@ impl Scene {
         jobs.sort_unstable_by_key(|&(weight, _)| std::cmp::Reverse(weight));
         s.fitted_refused = jobs.into_iter().par_bridge().flat_map_iter(|(_, run)| run()).collect();
         s.fitted_refused.sort_unstable();
-        s.place(&s.xf.clone());
+        s.place_current();
         Ok(s)
     }
 }

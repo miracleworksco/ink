@@ -334,6 +334,10 @@ fn format_json(v: &J, a: &Args) -> String {
     }
 }
 
+pub(crate) fn round_ms(ms: f64) -> J {
+    n((ms * 10.0).round() / 10.0)
+}
+
 fn publish(mut v: J, a: &Args, ms: f64, request: &stage::Request) -> J {
     if let J::Object(m) = &mut v {
         let mut out = serde_json::Map::new();
@@ -346,7 +350,7 @@ fn publish(mut v: J, a: &Args, ms: f64, request: &stage::Request) -> J {
         if a.cmd == "interfere" && out.get("stopped") == Some(&J::Bool(true)) {
             out.insert("all_pairs_proven_clear".into(), json!(false));
         }
-        out.insert("ms".into(), n(ms));
+        out.insert("ms".into(), round_ms(ms));
         v = J::Object(out);
     }
     request.reconcile(a, &mut v);

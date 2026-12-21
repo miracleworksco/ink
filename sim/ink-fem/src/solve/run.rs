@@ -1,5 +1,5 @@
 use crate::eigen::{lobpcg, spare_of, unit_peak};
-use crate::multigrid::{Multigrid, pcg};
+use crate::multigrid::{Multigrid, PcgScratch, pcg_with_scratch};
 use crate::numerics::{dot, expansion_sum, grow_expansion, max_nonfinite, two_sum, worse_rhs_pair};
 use crate::system::System;
 use crate::{MAX_ITER, MODAL_ITER};
@@ -46,7 +46,7 @@ impl Run {
 }
 
 /// The lowest modes of K x = w^2 M x, mass-orthogonal to the free rigid motions.
-pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid) -> Result<Modes, SolveError> {
+pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid, warm: Option<&crate::Solution>) -> Result<Modes, SolveError> {
     let Study { s, ndof, .. } = *model.st;
     let Mesh { nn, ref final_pos, .. } = *model.mesh;
     if s.modes == 0 {
@@ -149,8 +149,30 @@ pub(super) fn modal(model: &Model, sys: &System, mg: &Multigrid, rigid: &Rigid) 
         let relative = dot(r, z) / lambda;
         if lambda > 0.0 && relative.is_finite() && relative >= 0.0 { relative.sqrt() / 1e-4 } else { f64::INFINITY }
     };
+    // Warm-start from a coarser/finer grid's converged mode shapes when available.
+    let warm_start: Vec<Vec<f64>> = match warm {
+        Some(prev) if prev.physics.ndof() == ndof && prev.mode_shapes.len() == s.modes && prev.report.modes.len() == s.modes => prev
+            .mode_shapes
+            .iter()
+            .map(|shape| {
+                let mut v = vec![0.0; sys.ndofs];
+                prev.interpolate_field_into(shape, final_pos, &mut v);
+                if !sys.hang_of.is_empty() {
+                    for (n, &h) in sys.hang_of.iter().enumerate() {
+                        if h != u32::MAX {
+                            for d in 0..ndof {
+                                v[n * ndof + d] = 0.0;
+                            }
+                        }
+                    }
+                }
+                v
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     // Start from mass-proportional body forces: equal nodal forces let near-massless slivers dominate.
-    let (vals, vecs, iters_used, modal_converged) = lobpcg(sys.ndofs, &mut products, &mut precond, (s.modes, s.modes), &error, MODAL_ITER, &free, Some(&mdiag));
+    let (vals, vecs, iters_used, modal_converged) = lobpcg(sys.ndofs, &mut products, &mut precond, (s.modes, s.modes), &error, MODAL_ITER, &free, Some(&mdiag), &warm_start);
     let modal_ok = modal_converged && vals.len() == s.modes;
     // Effective mass fractions along translations x y z, then rotations about the centre of mass.
     let com: V3 = std::array::from_fn(|k| m.iter().zip(final_pos).map(|(m, p)| m * p[k]).sum::<f64>() / total_mass);
@@ -237,6 +259,7 @@ pub(super) fn solve_static(
     mut rhs_exact: RhsExact,
     lift_opt: &[Option<f64>],
     tol: f64,
+    warm: Option<(&crate::Solution, &[V3])>,
     run: &mut Run,
 ) -> LiftedStats {
     use ink_core::interval::add_dir;
@@ -319,9 +342,27 @@ pub(super) fn solve_static(
         (Vec::new(), Vec::new())
     };
     drop(rhs_exact);
+    if let Some((prev, final_pos)) = warm
+        && prev.physics.ndof() == ndof
+    {
+        prev.interpolate_into(final_pos, x);
+        if has_lift {
+            x.iter_mut().zip(&lift).for_each(|(xv, &l)| *xv -= l);
+        }
+        if !sys.hang_of.is_empty() {
+            for (n, &h) in sys.hang_of.iter().enumerate() {
+                if h != u32::MAX {
+                    for d in 0..ndof {
+                        x[n * ndof + d] = 0.0;
+                    }
+                }
+            }
+        }
+    }
     let mut scratch = mg.scratch::<1>(sys);
     let mut precond = |r: &[f64], z: &mut [f64]| mg.vcycle_into(sys, r, z, &mut scratch);
-    let (it, r) = pcg(sys, &[], &mut precond, &b, x, tol, MAX_ITER);
+    let mut pcg_scratch = PcgScratch::new(b.len());
+    let (it, r) = pcg_with_scratch(sys, &[], &mut precond, &b, x, tol, MAX_ITER, &mut pcg_scratch);
     (*iters, *res) = (*iters + it, r);
     if has_lift {
         x.iter_mut().zip(&lift).for_each(|(x, l)| *x += l);

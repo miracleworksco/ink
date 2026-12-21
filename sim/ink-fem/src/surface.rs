@@ -12,7 +12,7 @@ mod measure;
 mod strips;
 
 use cut::clip_poly;
-pub(crate) use cut::{CUT_DEPTH, ON_SURFACE, SPLIT_BLOCK, facet_cut_tape, facet_in_cells, integrate_pressure, part_surface, six_points, split_cells};
+pub(crate) use cut::{CUT_DEPTH, ON_SURFACE, SPLIT_BLOCK, facet_cut_tape, facet_in_cells, integrate_pressure, part_surface, part_surface_filtered, six_points, split_cells};
 use measure::centroid;
 pub(crate) use measure::{Patch, SHARE_READ, facet_samples, region_facets, region_share, surface_measure, surface_samples};
 pub(crate) use strips::{RIM, Strip, face_strips, onto_face, onto_surface, rim_pieces};

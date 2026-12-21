@@ -6,9 +6,10 @@ use super::proof::{CROSSED, FOUND, PROVEN, SEAM};
 use super::report::{BRICK_TRIANGLES, Limit, MAX_REGIONS, Ran, Regions, Unresolved};
 use super::search::{finest_length, search};
 use super::solid::{Solid, untangle};
-use crate::octree::{Cell, CellHash, Grid, Local, root_for};
+use crate::octree::{Cell, Grid, Local, root_for};
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval};
+use ink_core::hash::MixHash;
 use ink_core::interval::I;
 use ink_core::tape::{Pass, Tape};
 use rayon::prelude::*;
@@ -16,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Each cell holding patches: its first patch's place among the owners, and how many it holds.
-pub(super) type Cells = HashMap<[i64; 3], (u32, u8), CellHash>;
-pub(super) type CellSet = HashSet<[i64; 3], CellHash>;
+pub(super) type Cells = HashMap<[i64; 3], (u32, u8), MixHash>;
+pub(super) type CellSet = HashSet<[i64; 3], MixHash>;
 
 pub fn mesh(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64) -> Mesh {
     sample(tape, ctx, lo, hi, h, None, 0.0, None, false).unwrap().0
@@ -32,6 +33,23 @@ pub fn mesh_checked(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, limit: 
 }
 
 pub fn mesh_whole(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, limit: Limit, within: f64, even: Option<&Even<'_>>) -> Option<(Mesh, Unresolved)> {
+    sample(tape, ctx, lo, hi, h, Some(limit), within, even.filter(|_| within > 0.0), false).map(|(m, u, _)| (m, u))
+}
+
+/// As `mesh_whole`, also returning the warmed `Local` octree (block size `8 * h`, seeded with
+/// every brick's already-narrowed tape) so callers can reuse it for simplification, paint, and
+/// deviation without re-narrowing the field from scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_whole_with_local<'a>(
+    tape: &'a Arc<Tape>,
+    ctx: &'a Ctx,
+    lo: V3,
+    hi: V3,
+    h: f64,
+    limit: Limit,
+    within: f64,
+    even: Option<&Even<'_>>,
+) -> Option<(Mesh, Unresolved, Local<'a>)> {
     sample(tape, ctx, lo, hi, h, Some(limit), within, even.filter(|_| within > 0.0), false)
 }
 
@@ -90,15 +108,43 @@ fn descend(
     parts.into_iter().flatten().collect()
 }
 
-fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Limit>, within: f64, even: Option<&Even<'_>>, timed: bool) -> Option<(Mesh, Unresolved)> {
+fn sample<'a>(
+    tape: &'a Arc<Tape>,
+    ctx: &'a Ctx,
+    lo: V3,
+    hi: V3,
+    h: f64,
+    check: Option<Limit>,
+    within: f64,
+    even: Option<&Even<'_>>,
+    timed: bool,
+) -> Option<(Mesh, Unresolved, Local<'a>)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let pad = [lo[0] - h, lo[1] - h, lo[2] - h];
     let (grid, root) = root_for(pad, [hi[0] + h, hi[1] + h, hi[2] + h], h, B);
     let local = Local::new(tape, ctx, grid.origin, B as f64 * h).with_bounds([hi[0] + h, hi[1] + h, hi[2] + h]);
     let (reached, most, ran) = (AtomicUsize::new(0), check.map_or(usize::MAX, |l| l.bricks.saturating_mul(N * N * N)), Ran::default());
     let go = || reached.load(Relaxed) <= most && !(timed && crate::stop::reached());
-    let leaf = |t: &Arc<Tape>, c: Cell, _: Option<(Cell, usize)>| brick(t, tape, ctx, &grid, c, None, (&reached, most), check.is_some().then_some(&ran), true);
-    let whole = |t: &Arc<Tape>, c| even.and_then(|e| flat(t, &local, ctx, &grid, c, within, e, &ran));
+    let leaf = |t: &Arc<Tape>, c: Cell, _: Option<(Cell, usize)>| {
+        if c.size == B {
+            let k = c.i.map(|x| x.div_euclid(B));
+            let dom = padded_box(&grid, c);
+            if local.domain_covers_block(0, k, &dom) {
+                local.seed_block(0, k, t.clone());
+            }
+        }
+        brick(t, tape, ctx, &grid, c, None, (&reached, most), check.is_some().then_some(&ran), true)
+    };
+    let whole = |t: &Arc<Tape>, c: Cell| {
+        if c.size == B {
+            let k = c.i.map(|x| x.div_euclid(B));
+            let dom = padded_box(&grid, c);
+            if local.domain_covers_block(0, k, &dom) {
+                local.seed_block(0, k, t.clone());
+            }
+        }
+        even.and_then(|e| flat(t, &local, ctx, &grid, c, within, e, &ran))
+    };
     let none = |_: &Arc<Tape>, _: Cell| None;
     // Each brick's tape holds half a cell round it: `qef` may place a vertex that far out of its cell.
     let (mut bricks, mut flats): (Vec<Brick>, Vec<Flat>) = (Vec::new(), Vec::new());
@@ -144,7 +190,7 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
     let (mut cells, mut owners, mut verts, mut cell_of_vert, mut safe, mut quads_of, mut tris, stray, whole_regions);
     loop {
         let total: usize = bricks.iter().map(|b| b.patches.len()).sum();
-        cells = Cells::with_capacity_and_hasher(total, CellHash);
+        cells = Cells::with_capacity_and_hasher(total, MixHash::default());
         owners = Vec::with_capacity(total);
         verts = Vec::with_capacity(total);
         cell_of_vert = Vec::with_capacity(total);
@@ -258,25 +304,34 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
                 let c: [i64; 3] = std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64);
                 failing.extend((0..27).map(|q| [c[0] + q % 3 - 1, c[1] + q / 3 % 3 - 1, c[2] + q / 9 - 1]));
             }
-            let mut untried_cells: HashMap<[i64; 3], (usize, u16), CellHash> =
+            let mut untried_cells: HashMap<[i64; 3], (usize, u16), MixHash> =
                 bricks.iter().enumerate().flat_map(|(bi, b)| b.untried.iter().map(move |&(k, _)| (cell_of(b.i0, k), (bi, k)))).collect();
             let (found, searched, samples, spacing) = search(&mut bricks, tape, ctx, &grid, limit.search, finest_length(lo, hi), &cells, &mut failing, &mut untried_cells, &ran);
             let mut regions = Regions::default();
             let around = |c: [i64; 3]| (0..27).filter(|&q| q != 13).map(move |q| [c[0] + q % 3 - 1, c[1] + q / 3 % 3 - 1, c[2] + q / 9 - 1]);
-            let reported = found.iter().map(|f| f.0).chain(bricks.iter().flat_map(|b| {
-                let open = b.open.iter().filter(|o| o.1 & (PROVEN | FOUND) == 0).map(|o| o.0);
-                open.chain(b.untried.iter().map(|u| u.0)).map(move |k| cell_of(b.i0, k))
-            }));
-            let zero_cells = bricks.iter().flat_map(|b| &b.zeros).map(|p| std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64));
-            // Cells a step or more past every drawn block's box have no drawn neighbour.
             let (near_lo, near_hi) = flats.iter().filter(|f| !f.plain).fold(([i64::MAX; 3], [i64::MIN; 3]), |(lo, hi), f| {
                 (std::array::from_fn(|k| lo[k].min(f.cell.i[k] - 1)), std::array::from_fn(|k| hi[k].max(f.cell.i[k] + f.cell.size)))
             });
             let near = |c: &[i64; 3]| (0..3).all(|k| near_lo[k] <= c[k] && c[k] <= near_hi[k]);
-            let mut whole_beside: Vec<[i64; 3]> =
-                reported.chain(zero_cells).filter(near).flat_map(around).filter(|n| !cells.contains_key(n) && blocks.region(&flats, *n).is_some()).collect();
-            whole_beside.sort_unstable();
-            whole_beside.dedup();
+            let whole_beside: Vec<[i64; 3]> = if near_lo[0] <= near_hi[0] && near_lo[1] <= near_hi[1] && near_lo[2] <= near_hi[2] {
+                let mut wb: Vec<[i64; 3]> =
+                    found.par_iter().map(|f| f.0).filter(|c| near(c)).flat_map_iter(around).filter(|n| !cells.contains_key(n) && blocks.region(&flats, *n).is_some()).collect();
+                let wb_bricks: Vec<[i64; 3]> = bricks
+                    .par_iter()
+                    .flat_map_iter(|b| {
+                        let open = b.open.iter().filter(|o| o.1 & (PROVEN | FOUND) == 0).map(|o| cell_of(b.i0, o.0));
+                        let untried = b.untried.iter().map(|u| cell_of(b.i0, u.0));
+                        let zeros = b.zeros.iter().map(|p| std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64));
+                        open.chain(untried).chain(zeros).filter(near).flat_map(around).filter(|n| !cells.contains_key(n) && blocks.region(&flats, *n).is_some())
+                    })
+                    .collect();
+                wb.extend(wb_bricks);
+                wb.par_sort_unstable();
+                wb.dedup();
+                wb
+            } else {
+                Vec::new()
+            };
             let crossed_whole: CellSet = whole_beside
                 .par_iter()
                 .filter(|&&n| {
@@ -300,10 +355,15 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
                 whole_within: stray,
                 ..Default::default()
             };
-            let solid = if found.is_empty() { None } else { Solid::new(&verts, &tris, 4.0 * h) };
+            let solid = if found.is_empty() {
+                None
+            } else {
+                let query_pts: Vec<V3> = found.iter().map(|f| f.1).collect();
+                Solid::new_for_queries(&verts, &tris, 4.0 * h, &query_pts, within)
+            };
+            let found_near: Vec<bool> = found.par_iter().map(|&(c, _, _, _)| beside(c)).collect();
             let mut far = None;
-            for &(c, p, material, across) in &found {
-                let near = beside(c);
+            for (&(c, p, material, across), near) in found.iter().zip(found_near) {
                 u.cells += 1;
                 u.beside += near as usize;
                 u.at = u.at.or(Some(p));
@@ -340,35 +400,42 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
                     }
                 });
             }
-            for (bi, b) in bricks.iter().enumerate() {
-                for (oi, &(k, state)) in b.open.iter().enumerate().filter(|o| o.1.1 & (PROVEN | FOUND) == 0) {
-                    let c = cell_of(b.i0, k);
-                    let near = beside(c);
-                    u.cells += 1;
-                    u.undecided += 1;
-                    u.beside += near as usize;
-                    u.away += !near as usize;
-                    u.seams += (state & SEAM != 0) as usize;
-                    let centre = grid.pos(c).map(|x| x + 0.5 * h);
-                    u.at = u.at.or(Some(centre));
-                    far = far.or((!near).then_some(centre));
-                    let s = spacing.get(&(bi as u32, k)).copied().unwrap_or(h);
-                    let thinner = match state & CROSSED != 0 {
-                        true => b.thin[oi],
-                        false => 3f64.sqrt() * s,
-                    };
-                    u.thinner_than = u.thinner_than.max(thinner);
-                    regions.add(&grid, c, |r| {
-                        r.undecided += 1;
-                        r.thinner_than = r.thinner_than.max(thinner);
-                        r.seams += (state & SEAM != 0) as usize;
-                        r.beside += near as usize;
-                        r.searched = r.searched.max(s);
-                        if r.cells == 1 {
-                            r.at = centre;
-                        }
-                    });
-                }
+            let open_items: Vec<(usize, usize, u16, u8, [i64; 3], bool)> = bricks
+                .par_iter()
+                .enumerate()
+                .flat_map_iter(|(bi, b)| {
+                    b.open.iter().enumerate().filter(|o| o.1.1 & (PROVEN | FOUND) == 0).map(move |(oi, &(k, state))| {
+                        let c = cell_of(b.i0, k);
+                        (bi, oi, k, state, c, beside(c))
+                    })
+                })
+                .collect();
+            for (bi, oi, k, state, c, near) in open_items {
+                let b = &bricks[bi];
+                u.cells += 1;
+                u.undecided += 1;
+                u.beside += near as usize;
+                u.away += !near as usize;
+                u.seams += (state & SEAM != 0) as usize;
+                let centre = grid.pos(c).map(|x| x + 0.5 * h);
+                u.at = u.at.or(Some(centre));
+                far = far.or((!near).then_some(centre));
+                let s = spacing.get(&(bi as u32, k)).copied().unwrap_or(h);
+                let thinner = match state & CROSSED != 0 {
+                    true => b.thin[oi],
+                    false => 3f64.sqrt() * s,
+                };
+                u.thinner_than = u.thinner_than.max(thinner);
+                regions.add(&grid, c, |r| {
+                    r.undecided += 1;
+                    r.thinner_than = r.thinner_than.max(thinner);
+                    r.seams += (state & SEAM != 0) as usize;
+                    r.beside += near as usize;
+                    r.searched = r.searched.max(s);
+                    if r.cells == 1 {
+                        r.at = centre;
+                    }
+                });
             }
             for p in bricks.iter().flat_map(|b| &b.zeros) {
                 let c: [i64; 3] = std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64);
@@ -389,17 +456,22 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
                     }
                 });
             }
-            for b in &bricks {
-                for &(k, _) in &b.untried {
-                    let c = cell_of(b.i0, k);
-                    let near = beside(c);
-                    (u.cells, u.untried, u.beside, u.away) = (u.cells + 1, u.untried + 1, u.beside + near as usize, u.away + !near as usize);
-                    u.thinner_than = u.thinner_than.max(2.0 * h);
-                    regions.add(&grid, c, |r| {
-                        (r.untried, r.beside) = (r.untried + 1, r.beside + near as usize);
-                        r.thinner_than = r.thinner_than.max(2.0 * h);
-                    });
-                }
+            let untried_items: Vec<([i64; 3], bool)> = bricks
+                .par_iter()
+                .flat_map_iter(|b| {
+                    b.untried.iter().map(move |&(k, _)| {
+                        let c = cell_of(b.i0, k);
+                        (c, beside(c))
+                    })
+                })
+                .collect();
+            for (c, near) in untried_items {
+                (u.cells, u.untried, u.beside, u.away) = (u.cells + 1, u.untried + 1, u.beside + near as usize, u.away + !near as usize);
+                u.thinner_than = u.thinner_than.max(2.0 * h);
+                regions.add(&grid, c, |r| {
+                    (r.untried, r.beside) = (r.untried + 1, r.beside + near as usize);
+                    r.thinner_than = r.thinner_than.max(2.0 * h);
+                });
             }
             u.at = far.or(u.at);
             u.regions = regions.merged(MAX_REGIONS);
@@ -407,5 +479,5 @@ fn sample(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, h: f64, check: Option<Lim
         }
         None => Default::default(),
     };
-    Some((Mesh { verts, tris }, unresolved))
+    Some((Mesh { verts, tris }, unresolved, local))
 }

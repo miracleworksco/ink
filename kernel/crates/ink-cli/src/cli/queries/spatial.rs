@@ -38,11 +38,8 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 }
             })
             .collect();
-        let at = |v: &Value| match v {
-            Value::Field(f, _) if s.doc.g.as_const(*f).is_none() && s.doc.unmeasured(&[*f]).is_empty() => Attr::Field(*f),
-            _ => Attr::Each(pts.iter().map(|&p| s.value_at(v, p)).collect()),
-        };
-        attrs.push(named.iter().map(|(k, v)| (k.clone(), at(v))).collect());
+        let build_attr = |v: &Value| build_attr_tree(s, v);
+        attrs.push(named.iter().map(|(k, v)| (k.clone(), build_attr(v))).collect());
     }
     let (g, ctx, tags) = (&s.doc.g, &s.ctx, &s.doc.g.tag_names);
     let all_params = a.flag("all-params")?;
@@ -64,8 +61,7 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .enumerate()
         .map(|(i, &f)| {
             let tape = Tape::new(g, f);
-            let attrs: Option<Vec<(&String, &Attr, Option<Tape>)>> =
-                attrs.get(i).map(|a| a.iter().map(|(k, a)| (k, a, if let Attr::Field(f) = a { Some(Tape::new(g, *f)) } else { None })).collect());
+            let compiled_attrs: Option<Vec<(&String, CompiledAttr<'_>)>> = attrs.get(i).map(|a| a.iter().map(|(k, a)| (k, a.compile(g))).collect());
             let read = if params.is_some() { tape.params_read() } else { Vec::new() };
             let duals: Vec<Vec<f64>> = pts.iter().map(|&p| ink::eval::eval_dual_params(&tape, ctx, p, &read)).collect();
             // Each param answered and its rate's place in a dual, None where the tape does not read it.
@@ -82,10 +78,13 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
             let res: Vec<J> = pts
                 .iter()
                 .zip(&duals)
-                .enumerate()
-                .map(|(j, (&p, d))| {
-                    let b = ink::eval::eval_interval(&tape, ctx, p.map(ink::interval::I::point), None);
-                    let band = (d[0] != 0.0 && b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b);
+                .map(|(&p, d)| {
+                    let band = if d[0] != 0.0 {
+                        let b = ink::eval::eval_interval(&tape, ctx, p.map(ink::interval::I::point), None);
+                        (b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b)
+                    } else {
+                        None
+                    };
                     let inside = if band.is_some() { None } else { ink::sign::at(&tape, ctx, p, d[0]) };
                     let mut r = json!({"point": v3(p), "value": n(d[0]), "inside": inside, "grad": v3([d[1], d[2], d[3]]), "d_dt": n(d[4])});
                     if let Some(b) = band {
@@ -94,18 +93,8 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                     if params.is_some() {
                         r["d_dparams"] = rated.iter().map(|&(name, lane)| (name.clone(), n(lane.map_or(0.0, |l| d[l])))).collect::<serde_json::Map<_, _>>().into();
                     }
-                    if let Some(a) = &attrs {
-                        r["attrs"] = a
-                            .iter()
-                            .map(|(k, a, tape)| {
-                                let v = match (a, tape) {
-                                    (Attr::Each(v), _) => v[j].clone(),
-                                    (_, tape) => n(tape.as_ref().map_or(f64::NAN, |t| ink::eval::eval_point(t, ctx, p))),
-                                };
-                                ((*k).clone(), v)
-                            })
-                            .collect::<serde_json::Map<_, _>>()
-                            .into();
+                    if let Some(a) = &compiled_attrs {
+                        r["attrs"] = a.iter().map(|(k, a)| ((*k).clone(), a.eval(ctx, p))).collect::<serde_json::Map<_, _>>().into();
                     }
                     let undefined: Vec<J> = ink::eval::undefined_cases(&tape, ctx, &[p])
                         .iter()
@@ -142,11 +131,46 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
     Ok(J::Object([("targets".to_string(), J::Array(out))].into_iter().collect()))
 }
 
-/// An attribute at the points: a field's evaluated on its target's thread
-/// (as `value_at` would, its tape compiled once), the rest here.
+/// An attribute at the points: fields (including inside vectors such as `color`) compile their
+/// tapes once on their target's parallel worker instead of per point on the main thread.
 enum Attr {
-    Each(Vec<J>),
+    Const(J),
     Field(u32),
+    Vec(Vec<Attr>),
+}
+
+enum CompiledAttr<'a> {
+    Const(&'a J),
+    Field(Tape),
+    Vec(Vec<CompiledAttr<'a>>),
+}
+
+fn build_attr_tree(s: &Session, v: &Value) -> Attr {
+    match v {
+        Value::Field(f, _) if s.doc.g.as_const(*f).is_none() && s.doc.unmeasured(&[*f]).is_empty() => Attr::Field(*f),
+        Value::Vec(items) => Attr::Vec(items.iter().map(|i| build_attr_tree(s, i)).collect()),
+        _ => Attr::Const(s.value_at(v, [0.0; 3])),
+    }
+}
+
+impl Attr {
+    fn compile<'a>(&'a self, g: &ink::graph::Graph) -> CompiledAttr<'a> {
+        match self {
+            Attr::Const(j) => CompiledAttr::Const(j),
+            Attr::Field(f) => CompiledAttr::Field(Tape::new(g, *f)),
+            Attr::Vec(items) => CompiledAttr::Vec(items.iter().map(|i| i.compile(g)).collect()),
+        }
+    }
+}
+
+impl CompiledAttr<'_> {
+    fn eval(&self, ctx: &ink::eval::Ctx, p: V3) -> J {
+        match self {
+            CompiledAttr::Const(j) => (*j).clone(),
+            CompiledAttr::Field(t) => n(ink::eval::eval_point(t, ctx, p)),
+            CompiledAttr::Vec(items) => J::Array(items.iter().map(|i| i.eval(ctx, p)).collect()),
+        }
+    }
 }
 
 pub(crate) fn cmd_bounds(s: &mut Session, a: &Args) -> Result<J, InkError> {
@@ -185,9 +209,7 @@ pub(crate) fn bounds_for_items(s: &mut Session, items: &[crate::Item], res: f64)
 }
 
 /// What a bounds box is, said in its answer: read as a part's size, 31 x 31 x 5 was printed for a 30 x 30 x 4 plate.
-const ENVELOPE: &str = "outer: each box encloses its target (one marked unbounded, only what its search window held) and stands off it. \
-`cell` is the search's resolution, not the padding: a face may stand a cell or several off the part. \
-Not the part's dimensions: measure a face with ink ray, or read mesh_extents from ink mesh";
+const ENVELOPE: &str = "outer: each box encloses its target with cell standoff. Not the part's dimensions; use ink ray or mesh_extents.";
 
 pub(super) fn parse_v3(a: &Args, key: &str) -> Result<V3, InkError> {
     let v = json_arg(a, key)?.ok_or_else(|| InkError::msg(format!("needs --{key} '[x,y,z]'")))?;

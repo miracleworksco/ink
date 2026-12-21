@@ -7,10 +7,10 @@ use super::eval::Batch;
 use super::plain::is_fast_plain;
 use super::tree::Tables;
 use crate::ink_open::program::Program;
-use crate::scene::Fast;
 use ink::eval::Ctx;
-use ink::graph::{UnOp, Var};
+use ink::graph::{BinOp, UnOp, Var};
 use ink::tape::{BOTH, Op, Tape};
+use ink_core::hash::{Fx, MixHash};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -50,6 +50,9 @@ pub(super) struct Narrow<'t> {
     pub(super) floor: bool,
     /// True iff `eval_tape_plain` is bit-identical to `ink::eval::eval_interval_plain_in`.
     pub(super) fast_plain: bool,
+    /// True iff `tape` contains any op that can record a non-`BOTH` choice (`Min`, `Max`, `Emax`,
+    /// `Select`, `Abs`). Branchless tapes never simplify and skip choice tracking completely.
+    pub(super) has_branch: bool,
     /// 3-bit mask of spatial coordinates read by `tape` (or its nested forms).
     pub(super) axes: u8,
     /// Lowers straight into `Vec<Step>` without keeping a 40 B/node `Program` copy.
@@ -58,7 +61,7 @@ pub(super) struct Narrow<'t> {
     batch: OnceLock<Option<Batch>>,
     /// Sparse `(step_index, choice)` keys for `ch[i] != BOTH` (10-100x smaller than dense `Vec<u8>`
     /// on large tapes like `mk5n.frame`).
-    kids: Mutex<HashMap<SparseChoiceKey, Kid<'t>, Fast>>,
+    kids: Mutex<HashMap<SparseChoiceKey, Kid<'t>, MixHash>>,
 }
 
 #[derive(Default)]
@@ -66,14 +69,14 @@ pub(super) struct Programs(Mutex<Made>);
 
 #[derive(Default)]
 struct Made {
-    by: HashMap<u64, Vec<u32>, Fast>,
+    by: HashMap<u64, Vec<u32>, MixHash>,
     all: Vec<Arc<Vec<Step>>>,
 }
 
 impl Programs {
     pub(super) fn intern(&self, s: Arc<Vec<Step>>) -> (u32, Arc<Vec<Step>>) {
         use std::hash::{Hash, Hasher};
-        let mut h = crate::scene::FastHasher::default();
+        let mut h = Fx::<true>::default();
         for x in s.iter() {
             bits(x).hash(&mut h);
         }
@@ -151,11 +154,20 @@ pub(super) const ABOVE: usize = 256;
 
 impl<'t> Narrow<'t> {
     pub(super) fn new(tape: Cow<'t, Tape>, next_id: &AtomicU32) -> Arc<Narrow<'t>> {
+        Self::new_with_lowered(tape, next_id, None)
+    }
+
+    pub(super) fn new_with_lowered(tape: Cow<'t, Tape>, next_id: &AtomicU32, lowered: Option<Arc<Vec<Step>>>) -> Arc<Narrow<'t>> {
         let floor = tape.ssa.iter().any(|x| matches!(x.op, Op::Un(UnOp::Floor)));
         let fast_plain = !floor && is_fast_plain(&tape);
+        let has_branch = tape.ssa.iter().any(|x| matches!(x.op, Op::Bin(BinOp::Min | BinOp::Max | BinOp::Emax) | Op::Select | Op::Un(UnOp::Abs)));
         let axes = tape_axes(&tape);
         let id = next_id.fetch_add(1, Relaxed);
-        Arc::new(Narrow { id, tape, floor, fast_plain, axes, program: OnceLock::new(), batch: OnceLock::new(), kids: Mutex::default() })
+        let program = OnceLock::new();
+        if let Some(steps) = lowered {
+            let _ = program.set((steps, OnceLock::new()));
+        }
+        Arc::new(Narrow { id, tape, floor, fast_plain, has_branch, axes, program, batch: OnceLock::new(), kids: Mutex::default() })
     }
 
     pub(super) fn lowered(&self, ctx: &Ctx) -> &(Arc<Vec<Step>>, OnceLock<u32>) {

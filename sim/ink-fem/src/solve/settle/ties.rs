@@ -286,27 +286,26 @@ pub(super) fn tied(
     let n = k << MAX_DEPTH;
     let unit = h / n as f64;
     let finest = h / f64::from(1u32 << MAX_DEPTH);
-    let samples = |p: V3| -> Vec<[i64; 3]> {
+    let samples = |p: V3| {
         let at = |e: f64| -> [i64; 3] { std::array::from_fn(|a| ((p[a] - o[a]) / unit + e).floor() as i64) };
         let (lo, hi) = (at(-1e-6), at(1e-6));
-        (0..8usize).filter(|m| (0..3).all(|a| m >> a & 1 == 0 || hi[a] != lo[a])).map(|m| std::array::from_fn(|a| if m >> a & 1 == 1 { hi[a] } else { lo[a] })).collect()
+        (0..8usize).filter(move |m| (0..3).all(|a| m >> a & 1 == 0 || hi[a] != lo[a])).map(move |m| std::array::from_fn(|a| if m >> a & 1 == 1 { hi[a] } else { lo[a] }))
     };
-    let cells_at = |q: [i64; 3]| -> Vec<(u32, bool)> {
-        in_cell(cells, dims, q.map(|v| v.div_euclid(n)))
-            .filter_map(|i| {
-                let c = &cells[i];
-                let (lo, side) = lattice(c, MAX_DEPTH);
-                let rel: [i64; 3] = std::array::from_fn(|a| q[a] - k * lo[a]);
-                rel.iter().all(|v| (0..k * side).contains(v)).then(|| {
-                    let j = rel.map(|v| v / side);
-                    (i as u32, c.mask >> (j[0] + k * j[1] + k * k * j[2]) & 1 == 1)
-                })
+    // Each cell at lattice point `q`, and whether its sample there holds it.
+    let cells_at = |q: [i64; 3]| {
+        in_cell(cells, dims, q.map(|v| v.div_euclid(n))).filter_map(move |i| {
+            let c = &cells[i];
+            let (lo, side) = lattice(c, MAX_DEPTH);
+            let rel: [i64; 3] = std::array::from_fn(|a| q[a] - k * lo[a]);
+            rel.iter().all(|v| (0..k * side).contains(v)).then(|| {
+                let j = rel.map(|v| v / side);
+                (i as u32, c.mask >> (j[0] + k * j[1] + k * k * j[2]) & 1 == 1)
             })
-            .collect()
+        })
     };
-    let seen = |p: V3| samples(p).into_iter().any(|q| cells_at(q).iter().any(|c| c.1));
+    let seen = |p: V3| samples(p).any(|q| cells_at(q).any(|c| c.1));
     let held_by = |p: V3| -> Vec<u32> {
-        let mut all: Vec<u32> = samples(p).into_iter().flat_map(&cells_at).filter(|c| c.1).map(|c| c.0).collect();
+        let mut all: Vec<u32> = samples(p).flat_map(cells_at).filter(|c| c.1).map(|c| c.0).collect();
         all.sort_unstable();
         all.dedup();
         all
@@ -319,13 +318,10 @@ pub(super) fn tied(
     if let Some(told) = follow_deferred(&mut follow, deferred, &seen) {
         return Some(told);
     }
-    for &x in taken {
-        follow.from(x, &seen);
-    }
+    follow.each_from(taken, &seen);
     // Where a kept cell's sample holds it, the cells have it: followed only where none does.
-    for &x in apart.iter().filter(|x| !seen(**x)) {
-        follow.from(x, &seen);
-    }
+    let apart_unseen: Vec<V3> = apart.par_iter().copied().filter(|x| !seen(*x)).collect();
+    follow.each_from(&apart_unseen, &seen);
     let led = follow.followed();
     if let Some(at) = led.short {
         return Some((rounded(at), "is more than can be followed to all it joins".into()));

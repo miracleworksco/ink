@@ -313,9 +313,8 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
         obj.insert("top_undecided".into(), J::Array(undecided));
     }
     let hint = format!(
-        "Grouped summary of {matched_total} pair rows, with {n_overlaps} overlapping, {undecided_count} undecided and {holding_pairs} holding ({estimated_holds} estimated). \
-         all_pairs_proven_clear covers the full verification_scope before filtering. Showing {} overlaps ranked by penetration depth. \
-         Pass {{\"details\": true}} for all raw pairs, {{\"filter\": \"<subsystem_or_part>\"}} to drill into one subsystem/part, or {{\"target\": \"<subassembly>\"}} to scope the check.",
+        "{matched_total} pairs: {n_overlaps} overlapping (top {} shown), {undecided_count} undecided, {holding_pairs} holding ({estimated_holds} estimated). \
+         all_pairs_proven_clear reflects full scope. Drill down: {{\"details\": true}}, {{\"filter\": \"<part>\"}}, or {{\"target\": \"<subassembly>\"}}.",
         n_overlaps.min(TOP_OVERLAPS),
     );
     obj.insert("hint".into(), json!(hint));
@@ -376,8 +375,7 @@ fn format_verify_clash(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
     let n_overlaps = apply_grouped_summary(obj, overlaps, pairs.len(), matched_total, opts, false);
     obj.insert("passing_pairs".into(), json!(passing_pairs));
     let hint = format!(
-        "Compact grouped summary ({n_overlaps} failing, {passing_pairs} passing of {matched_total} checked pairs; showing top {} worst clashes by penetration depth). \
-         Pass options {{\"details\": true}} for all raw pairs or {{\"filter\": \"<subsystem_or_part>\"}} to inspect a specific subsystem/part.",
+        "{n_overlaps} failing, {passing_pairs} passing of {matched_total} pairs (top {} shown). Drill down: {{\"details\": true}} or {{\"filter\": \"<part>\"}}.",
         n_overlaps.min(TOP_OVERLAPS),
     );
     obj.insert("hint".into(), json!(hint));

@@ -16,6 +16,42 @@ pub fn stl(objects: &[Object], note: &str) -> Vec<u8> {
     stl_meshes(objects.iter().map(|o| o.mesh), objects.iter().map(|o| o.mesh.tris.len()).sum(), note)
 }
 
+/// Encode one mesh's triangles as 50-byte binary STL facets (no header/count).
+pub fn stl_facets(mesh: &Mesh) -> Vec<u8> {
+    let mut out = Vec::with_capacity(50 * mesh.tris.len());
+    for t in &mesh.tris {
+        let v = t.map(|i| mesh.verts[i as usize]);
+        let mut nrm = normal(v);
+        let l = norm(nrm);
+        if l > 0.0 {
+            nrm = nrm.map(|c| c / l);
+        }
+        for c in nrm.iter().chain(v.iter().flatten()) {
+            out.extend_from_slice(&(*c as f32).to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    out
+}
+
+/// Assemble binary STL bytes from pre-encoded per-mesh facet chunks.
+pub fn stl_from_chunks(chunks: &[Vec<u8>], note: &str) -> Vec<u8> {
+    let body_len: usize = chunks.iter().map(Vec::len).sum();
+    let count = u32::try_from(body_len / 50).expect("STL triangle count");
+    let mut out = Vec::with_capacity(84 + body_len);
+    // An STL header must not start with "solid", which marks ASCII STL.
+    let mut header = [b' '; 80];
+    let tag = format!("ink {note}");
+    let tag = &tag.as_bytes()[..tag.len().min(80)];
+    header[..tag.len()].copy_from_slice(tag);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&count.to_le_bytes());
+    for c in chunks {
+        out.extend_from_slice(c);
+    }
+    out
+}
+
 /// Write one placed mesh at a time. `n` estimates capacity before collapsed facets are removed.
 pub fn stl_meshes(meshes: impl IntoIterator<Item = impl Borrow<Mesh>>, n: usize, note: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(84 + 50 * n);
@@ -260,34 +296,47 @@ pub fn three_mf_prepared(objects: &[Object], files: &[ThreeMfMesh], items: &[Pla
         let _ = writeln!(m, "<metadata name=\"Description\">{}</metadata>", xml_escape(description));
     }
     m.push_str("<resources>\n");
-    for (k, (o, file)) in objects.iter().zip(files).enumerate() {
-        let (cg, obj) = (2 * k + 1, 2 * k + 2);
-        let (mesh, paint) = file.repair.as_ref().map_or((o.mesh, o.paint), |(mesh, paint)| (mesh, paint.as_slice()));
-        let _ = writeln!(m, "<m:colorgroup id=\"{cg}\">");
-        xml_rows(&mut m, o.colors.len(), 27, |s, i| {
-            let [r, g, b] = o.colors[i].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-            let _ = writeln!(s, "<m:color color=\"#{r:02X}{g:02X}{b:02X}\"/>");
-        });
-        m.push_str("</m:colorgroup>\n");
-        let _ = writeln!(m, "<object id=\"{obj}\" type=\"model\" name=\"{}\" pid=\"{cg}\" pindex=\"0\"><mesh><vertices>", xml_escape(o.name));
-        let full = file.full_precision;
-        xml_rows(&mut m, mesh.verts.len(), 48, |s, i| {
-            let [x, y, z] = mesh.verts[i];
-            if full {
-                let _ = writeln!(s, "<vertex x=\"{x}\" y=\"{y}\" z=\"{z}\"/>");
-            } else {
-                let _ = writeln!(s, "<vertex x=\"{x:.PLACES$}\" y=\"{y:.PLACES$}\" z=\"{z:.PLACES$}\"/>");
-            }
-        });
-        m.push_str("</vertices><triangles>\n");
-        // A corner's colour is its own (`p1` to `p3`), so the vertices are shared where a colour steps.
-        let paint = if paint.is_empty() { &mesh.tris } else { paint };
-        xml_rows(&mut m, mesh.tris.len().min(paint.len()), 80, |s, i| {
-            let [a, b, c] = mesh.tris[i];
-            let [p, q, r] = paint[i];
-            let _ = writeln!(s, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\" pid=\"{cg}\" p1=\"{p}\" p2=\"{q}\" p3=\"{r}\"/>");
-        });
-        m.push_str("</triangles></mesh></object>\n");
+    use rayon::prelude::*;
+    let obj_xml: Vec<String> = objects
+        .par_iter()
+        .zip(files.par_iter())
+        .enumerate()
+        .map(|(k, (o, file))| {
+            let mut s = String::new();
+            let (cg, obj) = (2 * k + 1, 2 * k + 2);
+            let (mesh, paint) = file.repair.as_ref().map_or((o.mesh, o.paint), |(mesh, paint)| (mesh, paint.as_slice()));
+            let _ = writeln!(s, "<m:colorgroup id=\"{cg}\">");
+            xml_rows(&mut s, o.colors.len(), 27, |s, i| {
+                let [r, g, b] = o.colors[i].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                let _ = writeln!(s, "<m:color color=\"#{r:02X}{g:02X}{b:02X}\"/>");
+            });
+            s.push_str("</m:colorgroup>\n");
+            let _ = writeln!(s, "<object id=\"{obj}\" type=\"model\" name=\"{}\" pid=\"{cg}\" pindex=\"0\"><mesh><vertices>", xml_escape(o.name));
+            let full = file.full_precision;
+            xml_rows(&mut s, mesh.verts.len(), 48, |s, i| {
+                let [x, y, z] = mesh.verts[i];
+                if full {
+                    let _ = writeln!(s, "<vertex x=\"{x}\" y=\"{y}\" z=\"{z}\"/>");
+                } else {
+                    let _ = writeln!(s, "<vertex x=\"{x:.PLACES$}\" y=\"{y:.PLACES$}\" z=\"{z:.PLACES$}\"/>");
+                }
+            });
+            s.push_str("</vertices><triangles>\n");
+            // A corner's colour is its own (`p1` to `p3`), so the vertices are shared where a colour steps.
+            let paint = if paint.is_empty() { &mesh.tris } else { paint };
+            xml_rows(&mut s, mesh.tris.len().min(paint.len()), 80, |s, i| {
+                let [a, b, c] = mesh.tris[i];
+                let [p, q, r] = paint[i];
+                let _ = writeln!(s, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\" pid=\"{cg}\" p1=\"{p}\" p2=\"{q}\" p3=\"{r}\"/>");
+            });
+            s.push_str("</triangles></mesh></object>\n");
+            s
+        })
+        .collect();
+    let total_obj: usize = obj_xml.iter().map(String::len).sum();
+    m.reserve(total_obj + items.len() * 128 + 64);
+    for s in obj_xml {
+        m.push_str(&s);
     }
     m.push_str("</resources>\n<build>\n");
     for it in items {

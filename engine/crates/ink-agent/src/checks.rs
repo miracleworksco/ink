@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,9 @@ pub struct CheckRun {
     pub sources: Option<u128>,
     pub case_sources: Vec<(PathBuf, Option<u128>)>,
     pub case_load_failed: bool,
+    /// Ink answered with an error rather than a report: one failure, no
+    /// verdicts and no fingerprint of the files it read.
+    pub reported_error: bool,
     pub declared_requirements: Vec<DeclaredRequirement>,
     pub has_cases: bool,
     pub stopped: bool,
@@ -85,21 +88,21 @@ pub fn parse_ink_check_output(stdout: &str, stderr: &str, success: bool) -> Chec
     let mut results = Vec::new();
     let mut add = |id, name, status, detail, part, target| results.push(CheckResult { id, name, status, detail, part, target });
     let mut run = CheckRun::default();
-    let document = serde_json::from_str::<Value>(stdout).unwrap_or(Value::Null);
+    let parsed = serde_json::from_str::<Value>(stdout);
+    let malformed = parsed.is_err() && !stdout.trim().is_empty();
+    let document = parsed.unwrap_or(Value::Null);
     let warnings = document["warnings"].as_array().filter(|warnings| warnings.iter().all(Value::is_string));
-    if !success || document["ok"].as_bool() != Some(true) || warnings.is_none() {
-        let detail = match error_detail(&document["error"]) {
-            Some(detail) => detail,
-            None if !success => "Ink stopped before it could finish checking the model. Try again.".into(),
-            None => "Ink returned an unreadable check report. Try again.".into(),
-        };
-        add("ink-check".into(), "Model check".into(), Fail, detail, None, CheckTarget::PathOrName);
-    } else if let Some(warnings) = warnings {
+    // Older reports can omit the inventory. Never silently discard a malformed
+    // declaration and tell the viewer that there was nothing left to check.
+    let requirements = document.get("requirements").map(Vec::<DeclaredRequirement>::deserialize).transpose();
+    if success
+        && document["ok"] == true
+        && document["error"].is_null()
+        && let (Some(warnings), Ok(requirements)) = (warnings, requirements)
+    {
         run.sources = sources_of(&document["sources"]);
         run.has_cases = document["has_cases"] == true;
-        if let Some(requirements) = document["requirements"].as_array() {
-            run.declared_requirements = requirements.iter().filter_map(|r| DeclaredRequirement::deserialize(r).ok()).collect();
-        }
+        run.declared_requirements = requirements.unwrap_or_default();
         run.stopped = document["stopped"].as_bool() == Some(true);
         run.coverage_line = document["coverage_line"].as_str().map(str::to_owned);
         run.not_checked_note = document["not_checked_note"].as_str().map(str::to_owned);
@@ -172,6 +175,14 @@ pub fn parse_ink_check_output(stdout: &str, stderr: &str, success: bool) -> Chec
                 target: CheckTarget::PathOrName,
             });
         }
+    } else {
+        let detail = match error_detail(&document["error"]) {
+            Some(detail) => detail,
+            None if !success && !malformed => "Ink stopped before it could finish checking the model. Try again.".into(),
+            None => "Ink returned an unreadable check report. Try again.".into(),
+        };
+        add("ink-check".into(), "Model check".into(), Fail, detail, None, CheckTarget::PathOrName);
+        run.reported_error = true;
     }
     // Some messages also quote a source inside the explanation, including
     // imported files and names with spaces. Keep the full paths in raw_output.
@@ -334,7 +345,7 @@ fn warning_detail(warning: &str, body: Option<&str>) -> String {
 }
 
 fn error_detail(error: &Value) -> Option<String> {
-    let message = error["message"].as_str()?;
+    let message = error["message"].as_str().filter(|s| !s.trim().is_empty())?;
     let at = &error["at"];
     let mut detail = match (at["file"].as_str(), at["line"].as_u64()) {
         (Some(file), Some(line)) => location(file, line, at["col"].as_u64()),
@@ -369,11 +380,7 @@ fn error_detail(error: &Value) -> Option<String> {
     Some(detail)
 }
 
-pub async fn run_ink_check(ink_bin: &Path, model_path: &Path, timeout: Duration) -> anyhow::Result<CheckRun> {
-    run_ink_check_importing(ink_bin, model_path, &[], timeout).await
-}
-
-pub fn ink_path_with(dirs: &[PathBuf], existing: Option<OsString>) -> Option<OsString> {
+fn ink_path_with(dirs: &[PathBuf], existing: Option<OsString>) -> Option<OsString> {
     if dirs.is_empty() {
         return None;
     }
@@ -383,7 +390,7 @@ pub fn ink_path_with(dirs: &[PathBuf], existing: Option<OsString>) -> Option<OsS
 }
 
 pub async fn run_ink_check_importing(ink_bin: &Path, model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<CheckRun> {
-    let (stdout, stderr, status) = run_ink(ink_bin, &[std::ffi::OsStr::new("check")], model_path, dirs, timeout).await?;
+    let (stdout, stderr, status) = run_ink(ink_bin, &[OsStr::new("check")], model_path, dirs, timeout).await?;
     Ok(parse_ink_check_output(&stdout, &stderr, status.success()))
 }
 
@@ -393,9 +400,9 @@ pub async fn run_ink_require(ink: &Path, model: &Path, names: &[String], dirs: &
     anyhow::ensure!(!names.is_empty(), "no requirements selected");
     // The search gets the interactive budget. Loading the model and writing
     // the report have the same process deadline as the initial check.
-    let mut args = vec![OsString::from("require"), OsString::from("--timeout=2")];
-    args.extend(names.iter().map(|name| OsString::from(format!("--name={name}"))));
-    let args: Vec<_> = args.iter().map(OsString::as_os_str).collect();
+    let mut args = vec!["require".to_owned(), "--timeout=2".to_owned()];
+    args.extend(names.iter().map(|name| format!("--name={name}")));
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     let (stdout, stderr, status) = run_ink(ink, &args, model, dirs, timeout).await?;
     // A case that failed to load can still identify inputs to watch. Never
     // take a verdict from an error, even if it also contains partial rows.
@@ -485,12 +492,20 @@ fn parse_require(stdout: &str, names: &[String]) -> anyhow::Result<CheckRun> {
     Ok(run)
 }
 
-pub async fn run_ink(ink_bin: &Path, args: &[&std::ffi::OsStr], model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<(String, String, ExitStatus)> {
+/// `--t=T` for a finite time, with -0 written as 0.
+pub(crate) fn time_arg(time: Option<f64>) -> Option<String> {
+    time.filter(|t| t.is_finite()).map(|t| format!("--t={}", if t == 0.0 { 0.0 } else { t }))
+}
+
+pub async fn run_ink(ink_bin: &Path, args: &[&OsStr], model_path: &Path, dirs: &[PathBuf], timeout: Duration) -> anyhow::Result<(String, String, ExitStatus)> {
     let what = args.first().map_or_else(String::new, |a| a.to_string_lossy().into_owned());
     // Separate tempfiles avoid pipe deadlocks on stdout/stderr.
     let stdout = tempfile::tempfile().with_context(|| format!("creating a file for ink {what} stdout"))?;
     let stderr = tempfile::tempfile().with_context(|| format!("creating a file for ink {what} stderr"))?;
     let mut command = Command::new(ink_bin);
+    // Plugins inherit this group, separate from the viewer's own processes.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     if let Some(path) = ink_path_with(dirs, std::env::var_os("INK_PATH")) {
         command.env("INK_PATH", path);
     }
@@ -503,7 +518,7 @@ pub async fn run_ink(ink_bin: &Path, args: &[&std::ffi::OsStr], model_path: &Pat
         .stderr(stderr.try_clone().with_context(|| format!("opening ink {what} stderr for writing"))?)
         .spawn()
         .with_context(|| format!("launching ink {what} with {}", ink_bin.display()))?;
-    let mut child = KillOnDrop(child);
+    let child = KillOnDrop { child, reaped: false };
     let status = tokio::time::timeout(timeout, child.wait())
         .await
         .with_context(|| format!("ink {what} timed out after {timeout:?} for {}", model_path.display()))?
@@ -525,27 +540,99 @@ fn read_output(mut file: File) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-// Avoids tokio/process Cargo.lock churn; reaps std::process::Child on drop/cancel.
-struct KillOnDrop(Child);
+struct KillOnDrop {
+    child: Child,
+    reaped: bool,
+}
 
 impl KillOnDrop {
-    async fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.0.try_wait()? {
-                return Ok(status);
-            }
+    // Ink can exit and leave a plugin running in its group. Find the exit
+    // without reaping, so the PID still names the group, and kill the rest.
+    async fn wait(mut self) -> io::Result<ExitStatus> {
+        while !self.exited()? {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.kill_group();
+        let status = self.child.wait();
+        self.reaped = true;
+        status
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn exited(&mut self) -> io::Result<bool> {
+        unsafe extern "C" {
+            fn waitid(idtype: i32, id: u32, info: *mut u64, options: i32) -> i32;
+        }
+        const P_PID: i32 = 1;
+        const WNOHANG: i32 = 1;
+        const WEXITED: i32 = 4;
+        #[cfg(target_os = "linux")]
+        const WNOWAIT: i32 = 0x0100_0000;
+        #[cfg(target_vendor = "apple")]
+        const WNOWAIT: i32 = 0x20;
+        // Larger than any siginfo_t. A ready child sets si_signo, its first field.
+        let mut info = [0u64; 32];
+        // SAFETY: the buffer outlives the call and is larger and as aligned as siginfo_t.
+        if unsafe { waitid(P_PID, self.child.id(), info.as_mut_ptr(), WEXITED | WNOHANG | WNOWAIT) } != 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(error) };
+        }
+        // SAFETY: si_signo is a C int at offset 0.
+        Ok(unsafe { info.as_ptr().cast::<i32>().read() } != 0)
+    }
+
+    // Elsewhere checking reaps, and a reaped PID can name another group.
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    fn exited(&mut self) -> io::Result<bool> {
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(self.reaped)
+    }
+
+    fn kill_group(&self) {
+        #[cfg(unix)]
+        if !self.reaped
+            && let Ok(pid) = i32::try_from(self.child.id())
+        {
+            unsafe extern "C" {
+                fn killpg(pgrp: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // SAFETY: killpg takes only integers. Signal before reaping, while the
+            // child's PID still identifies our group even if the leader has exited.
+            unsafe { killpg(pid, SIGKILL) };
         }
     }
 }
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.reaped {
+            return;
         }
+        self.kill_group();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+/// Writes an executable `/bin/sh` script as a fake `ink`. Written via a child so parallel
+/// test forks cannot inherit an open write fd (ETXTBSY).
+#[cfg(all(test, unix))]
+pub(crate) fn fake_ink(dir: &Path, script: &str) -> PathBuf {
+    use std::io::Write;
+    let bin = dir.join("ink");
+    let mut sh = Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 700 \"$0\""]).arg(&bin).stdin(Stdio::piped()).spawn().unwrap();
+    sh.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{script}\n").as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+    bin
+}
+
+/// The state letter `ps` gives `pid` (`Z` a zombie), or None once it is reaped: alike on Linux and macOS.
+#[cfg(all(test, unix))]
+pub(crate) fn process_state(pid: &str) -> Option<char> {
+    let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().chars().next()
 }
 
 #[cfg(test)]

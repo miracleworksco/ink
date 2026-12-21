@@ -120,7 +120,7 @@ fn a_box_is_not_settled_by_a_slope_that_stops_at_its_face() {
     let bx20: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(lat5_o[a] + 20.0 * lat5_s, lat5_o[a] + 21.0 * lat5_s));
     assert!(eval_interval(&local2, &ctx, bx20, None).lo < 0.0, "local tape invents material in 1-ULP overshoot");
     let lat5 = Lattice { o: lat5_o, s: lat5_s, cell: &none, shape: &full2, local: None, planes: Planes::new() };
-    let nb5 = Near::of(&lat5, [5, 5, 5], cell5, &local2, false, false, [0; 3]);
+    let nb5 = Near::of(&lat5, [5, 5, 5], cell5, &local2, false, false, [0; 3], true);
     assert_eq!(nb5.whole(&lat5, &local2, &ctx, [20, 20, 20]), Some(false));
     assert!(missed_in_cell(&local2, &ctx, [5, 5, 5], ctr5, cell5, 0.3, &lat5, false).found.is_empty());
 
@@ -162,7 +162,7 @@ fn a_box_is_not_settled_by_a_slope_that_stops_at_its_face() {
     let probe_o = crate::occupancy::center(&probe_grid, [0, 0, 0]).map(|v| v - 0.5 * 0.003);
     let probe_s = 0.003 / 4.0;
     let lat_p = Lattice { o: probe_o, s: probe_s, cell: &none, shape: &full4, local: None, planes: Planes::new() };
-    let nb_p = Near::of(&lat_p, [0, 0, 0], probe_cell, &full4, false, false, [0; 3]);
+    let nb_p = Near::of(&lat_p, [0, 0, 0], probe_cell, &full4, false, false, [0; 3], true);
     let up = [2, 1, 1];
     let sb = nb_p.sample_box(&lat_p, up);
     let p = (sb[0].lo + 1e-6 * probe_s).max(sb[0].lo.next_up()).min(sb[0].hi);

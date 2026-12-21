@@ -520,10 +520,11 @@ export function buildLitFormulaBin(fused: boolean, groups: string, entry: 'fbin_
 /**
  * The eye's pass as drawn (frame.rs `eye_text`): with the moving picture's body guesses
  * (`//P:`, binding 32), written first by `REPROJ_SEED_WGSL` (lit/pre.rs). `RAW_PASSES.eye`,
- * without them, is the formula pass's `eye_again`.
+ * without them, is the formula pass's `eye_again`. Marked pure so a bundle that uses no shader
+ * (the desktop app's SpaceMouse device check) drops them.
  */
-export const EYE_WITH_SEEDS = cut(eyeWgsl, ['//P:']);
-export const LAMP_WITH_SEEDS = cut(lampWgsl, ['//P:']);
+export const EYE_WITH_SEEDS = /* @__PURE__ */ cut(eyeWgsl, ['//P:']);
+export const LAMP_WITH_SEEDS = /* @__PURE__ */ cut(lampWgsl, ['//P:']);
 export const REPROJ_SEED_WGSL = reprojSeedWgsl;
 
 export const RAW_PASSES = {

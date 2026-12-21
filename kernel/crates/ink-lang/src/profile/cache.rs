@@ -154,7 +154,7 @@ pub(crate) fn prefetch(key: u128) -> std::sync::Arc<std::sync::OnceLock<Hints>> 
                 _ = std::panic::catch_unwind(|| solve_ahead(job));
             }
         };
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)).clamp(1, jobs.len().max(1));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)).clamp(1, jobs.len().clamp(1, 4));
         std::thread::scope(|s| {
             for _ in 1..threads {
                 if std::thread::Builder::new().name("ink-prefetch".into()).spawn_scoped(s, work).is_err() {

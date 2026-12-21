@@ -47,7 +47,7 @@ pub fn trace_velocity_streamlines(
     radius_override: Option<f32>,
 ) -> Vec<PolylineOverlay> {
     let [nx, ny, nz] = dims;
-    let n = nx * ny * nz;
+    let Some(n) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)) else { return Vec::new() };
     if n == 0 || velocity_mm_s.len() != n || scalar_values.len() != n || !(h.is_finite() && h > 0.0) || max_streamlines == 0 {
         return Vec::new();
     }
@@ -366,6 +366,13 @@ fn decimate_streamline(raw: &[[f64; 3]], max_step: f64, cos_turn: f64) -> Vec<[f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dims whose cell count overflows `usize` trace nothing, as dims that disagree with the fields do.
+    #[test]
+    fn overflowing_dims_trace_nothing() {
+        let lines = trace_velocity_streamlines([0.0; 3], 1.0, [usize::MAX, 2, 1], &[], &[], 0.0, 1.0, Colormap::Viridis, 4, None);
+        assert!(lines.is_empty());
+    }
 
     #[test]
     fn flow_streamlines_trace_poiseuille_and_stay_inside_walls() {

@@ -45,6 +45,22 @@ impl ModelView {
 
     pub fn prove_except(&mut self, f: u32, except: Option<(u32, u32)>, res: Option<f64>, tol: f64) -> (Proof, bool, Arc<Tape>) {
         let opts = self.proof_options(res, tol);
+        if !self.plane && !self.prefetched.is_empty() {
+            let scope = match except {
+                Some((a, b)) => self.scope(&[f, a, b]),
+                None => self.scope(&[f]),
+            };
+            if let Some((_, reach, tape, proof)) = self.prefetched.get(&(f, except, scope)).filter(|e| e.0 == opts).cloned() {
+                let reach_node = except.map_or(f, |(a, b)| crate::claims::subset_reach(a, b));
+                let rkey = (reach_node, self.scope(&[reach_node]));
+                let tkey = (f, self.scope(&[f]));
+                if !reach.stopped && !reached() {
+                    self.answers.reaches.insert(rkey, reach);
+                    self.answers.tapes.insert(tkey, tape.clone());
+                }
+                return (proof, reach.whole, tape);
+            }
+        }
         let Some(except) = except else {
             let (p, whole) = self.prove_with(f, &opts);
             return (p, whole, self.clipped(f));
@@ -58,6 +74,16 @@ impl ModelView {
     }
 
     pub fn prove_with(&mut self, f: u32, opts: &ProofOptions) -> (Proof, bool) {
+        if !self.plane && !self.prefetched.is_empty() {
+            let scope = self.scope(&[f]);
+            if let Some((_, reach, tape, proof)) = self.prefetched.get(&(f, None, scope.clone())).filter(|e| e.0 == *opts).cloned() {
+                if !reach.stopped && !reached() {
+                    self.answers.reaches.insert((f, scope.clone()), reach);
+                    self.answers.tapes.insert((f, scope), tape);
+                }
+                return (proof, reach.whole);
+            }
+        }
         if (self.finding.is_some() || !self.ahead_at.is_empty()) && !self.plane {
             let key = (f, self.scope(&[f]));
             let at = (f, key.1.clone(), self.ctx.t.to_bits());
@@ -138,8 +164,108 @@ impl ModelView {
         true
     }
 
+    pub(crate) fn prove_batch_ahead(&mut self, items: Vec<(u32, Option<(u32, u32)>, Ctx, ProofOptions, Option<Reach>)>) {
+        use rayon::prelude::*;
+        if self.plane || reached() || items.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut reach_keys: HashMap<(u32, Scope), usize> = HashMap::new();
+        let mut reach_jobs: Vec<(u32, Scope, Ctx, Option<Reach>)> = Vec::new();
+        for (f, except, ctx, opts, known_reach) in items {
+            let scope = match except {
+                Some((a, b)) => self.scope_at(&ctx, &[f, a, b]),
+                None => self.scope_at(&ctx, &[f]),
+            };
+            let key = (f, except, scope);
+            if self.prefetched.contains_key(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let ridx = match known_reach {
+                Some(r) => Err(r),
+                None => {
+                    let rnode = except.map_or(f, |(a, b)| crate::claims::subset_reach(a, b));
+                    let rscope = self.scope_at(&ctx, &[rnode]);
+                    let idx = *reach_keys.entry((rnode, rscope.clone())).or_insert_with(|| {
+                        let cached = (ctx == self.ctx).then(|| self.answers.reaches.get(&(rnode, rscope.clone())).copied()).flatten();
+                        let idx = reach_jobs.len();
+                        reach_jobs.push((rnode, rscope, ctx.clone(), cached));
+                        idx
+                    });
+                    Ok(idx)
+                }
+            };
+            prepared.push((key, f, except, ctx, opts, ridx));
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        let (g, window) = (&self.doc.g, self.doc.domain());
+        let reaches: Vec<Reach> = reach_jobs
+            .par_iter()
+            .map(|(node, _, ctx, cached)| {
+                if let Some(r) = cached {
+                    return *r;
+                }
+                if reached() {
+                    return Reach { lo: window.0, hi: window.1, whole: false, stopped: true };
+                }
+                let tape = Arc::new(Tape::new(g, *node));
+                crate::reach_of(&tape, window, ctx)
+            })
+            .collect();
+        let jobs: Vec<_> = prepared
+            .into_iter()
+            .map(|(key, f, except, ctx, opts, ridx)| {
+                let reach = match ridx {
+                    Ok(i) => reaches[i],
+                    Err(r) => r,
+                };
+                let clip = (!reach.stopped && !reached()).then(|| {
+                    let cf = self.clip_to(f, reach);
+                    let ca = except.map(|(a, _)| self.clip_to(a, reach));
+                    (cf, ca)
+                });
+                (key, except, ctx, opts, reach, clip)
+            })
+            .collect();
+        let g = &self.doc.g;
+        let found: Vec<_> = jobs
+            .into_par_iter()
+            .filter_map(|(key, except, ctx, opts, reach, clip)| {
+                if reached() {
+                    return None;
+                }
+                let (clip_f, clip_a) = clip?;
+                let tape = Arc::new(Tape::new(g, clip_f));
+                let ex = except.zip(clip_a).map(|((_, b), ca)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, ca)), b: Arc::new(Tape::new(g, b)) });
+                let proof = prove_in(&tape, ex.as_ref(), &ctx, reach, &opts);
+                let stopped = reach.stopped || proof.stopped();
+                (!stopped || reached()).then_some((key, (opts, reach, tape, proof)))
+            })
+            .collect();
+        self.prefetched.extend(found);
+    }
+
+    pub(crate) fn insert_reach(&mut self, f: u32, r: Reach) {
+        if !self.plane && !r.stopped && !reached() {
+            let key = (f, self.scope(&[f]));
+            self.answers.reaches.entry(key).or_insert(r);
+        }
+    }
+
+    pub(crate) fn prefetched_proof(&mut self, f: u32, except: Option<(u32, u32)>, ctx: &Ctx) -> Option<Proof> {
+        let scope = match except {
+            Some((a, b)) => self.scope_at(ctx, &[f, a, b]),
+            None => self.scope_at(ctx, &[f]),
+        };
+        self.prefetched.get(&(f, except, scope)).map(|e| e.3.clone())
+    }
+
     pub(crate) fn forget_ahead(&mut self) {
         self.finding = None;
+        self.prefetched.clear();
     }
 }
 

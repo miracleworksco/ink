@@ -14,9 +14,15 @@
 //! - Die: only its opening is known (`Strip::opening`, between the V's sharp
 //!   corners). OSH Cut publishes no die drawing, so the die is Wila's 30 degree
 //!   OZU series by its product pages (wilatooling.com .../ozu-051 to ozu-054):
-//!   30 degree V, 55 mm tall, shoulder radius 1 mm to a 12 mm opening, 1.5 at
-//!   16, 2 at 20, 2.5 at 24. Its body width is on no page read: `DIE_LAND` is
-//!   an assumption.
+//!   30 degree V, 55 mm tall, 40 mm body width (V8..V24; 8 mm minimum land on
+//!   wider openings), shoulder radius 1 mm to a 12 mm opening, 1.5 at 16, 2 at
+//!   20, 2.5 at 24.
+//! - Upper clamp, ram and lower bed: modeled as finite cross-sections rather
+//!   than infinite horizontal planes. Above the 220 mm punch shoulder sits a
+//!   standard Wila New Standard Pro (`NSCL-I-HC/UPB`) / Wilson WT punch clamp
+//!   envelope (`88 mm` wide = `±44 mm` × `80 mm` high, `y = 220..300 mm`), topped
+//!   by a `200 mm` wide (`±100 mm`) upper beam (ram) above `y = 300 mm`. Below
+//!   the 55 mm die sits a `200 mm` wide (`±100 mm`) lower bed envelope.
 //!
 //! What is approximated
 //! - Motion is ideal symmetric air bending: both legs turn half the angle
@@ -29,9 +35,9 @@
 //! - Arcs are chords, and each chord's sagitta is added to the clearance asked
 //!   for and taken off the overlap needed to call a collision.
 //! - The die's shoulders are sharp for collision (larger than the real die),
-//!   and everything above the punch's 220 mm shoulder (clamp, ram) and below the
-//!   die (bed) is solid at any width. None of that is measured, so a hit on it
-//!   is `uncertain`, like any clearance under `MARGIN`.
+//!   and the punch clamp, upper ram, die body and lower bed are assumed
+//!   nominal envelopes rather than a specific shop's CAD, so hits on them are
+//!   `uncertain`, like any clearance under `MARGIN`.
 //! - Not looked at: the back gauge, anything along the bend line, taking the
 //!   part off the punch afterwards.
 //!
@@ -135,11 +141,26 @@ const SWAN_TIP: usize = 7;
 
 /// The punch's shoulder above its tip, where the clamp begins (both profiles).
 const SHOULDER: f64 = 220.0;
+/// Wila New Standard Pro (`NSCL-I-HC/UPB`) / Wilson WT upper tool clamp envelope:
+/// 88 mm wide (`±44 mm`) × 80 mm working height above the punch shoulder (`y = 220..300 mm`).
+const CLAMP_HALF_WIDTH: f64 = 44.0;
+const CLAMP_HEIGHT: f64 = 80.0;
+const CLAMP_TOP: f64 = SHOULDER + CLAMP_HEIGHT;
+/// Upper beam (ram) envelope above the tool clamp: 200 mm front-to-back depth (`±100 mm`).
+const RAM_HALF_WIDTH: f64 = 100.0;
+const RAM_HEIGHT: f64 = 2000.0;
+const RAM_TOP: f64 = CLAMP_TOP + RAM_HEIGHT;
 /// Wila OZU 30 degree dies: the V's faces stand this far off the horizontal.
 const DIE_FACE: f64 = 75.0;
 const DIE_HEIGHT: f64 = 55.0;
-/// ASSUMED, on no drawing read: die body beyond each sharp corner of the V.
-const DIE_LAND: f64 = 10.0;
+/// Wila OZU-051..054 published body width is 40 mm (`±20 mm`) for V8..V24; wider openings
+/// keep at least `DIE_LAND` (8 mm, matching OZU-054 at V24) beyond each V corner.
+const DIE_MIN_HALF_WIDTH: f64 = 20.0;
+const DIE_LAND: f64 = 8.0;
+/// Press bed / lower beam envelope below the 55 mm die: 200 mm front-to-back depth (`±100 mm`).
+const BED_HALF_WIDTH: f64 = 100.0;
+const BED_HEIGHT: f64 = 2000.0;
+const BED_BOTTOM: f64 = -DIE_HEIGHT - BED_HEIGHT;
 /// ASSUMED: the least gap called clear. It stands in for what is not modelled
 /// (springback overbend, the real bend zone) and is not derived from them.
 const MARGIN: f64 = 0.5;
@@ -151,6 +172,33 @@ const WIDE: f64 = 1e5;
 const BUDGET: usize = 4096;
 const FINEST: f64 = 2048.0;
 const WITNESSES: usize = 256;
+
+/// Stepped upper tool-clamp + ram cross-section in punch coordinates (`y = 0` at tip).
+const RAM_PROFILE: [[f64; 2]; 8] = [
+    [-CLAMP_HALF_WIDTH, SHOULDER],
+    [CLAMP_HALF_WIDTH, SHOULDER],
+    [CLAMP_HALF_WIDTH, CLAMP_TOP],
+    [RAM_HALF_WIDTH, CLAMP_TOP],
+    [RAM_HALF_WIDTH, RAM_TOP],
+    [-RAM_HALF_WIDTH, RAM_TOP],
+    [-RAM_HALF_WIDTH, CLAMP_TOP],
+    [-CLAMP_HALF_WIDTH, CLAMP_TOP],
+];
+
+/// Lower press-bed cross-section below the die (`y = 0` at die top).
+const BED_PROFILE: [[f64; 2]; 4] = [[-BED_HALF_WIDTH, -DIE_HEIGHT], [BED_HALF_WIDTH, -DIE_HEIGHT], [BED_HALF_WIDTH, BED_BOTTOM], [-BED_HALF_WIDTH, BED_BOTTOM]];
+
+fn die_half_width(opening: f64) -> f64 {
+    (opening / 2.0 + DIE_LAND).max(DIE_MIN_HALF_WIDTH)
+}
+
+fn in_ram(p: [f64; 2]) -> bool {
+    (p[1] >= SHOULDER && p[0].abs() <= CLAMP_HALF_WIDTH) || (p[1] >= CLAMP_TOP && p[0].abs() <= RAM_HALF_WIDTH)
+}
+
+fn in_bed(p: [f64; 2]) -> bool {
+    p[1] <= -DIE_HEIGHT && p[0].abs() <= BED_HALF_WIDTH
+}
 
 /// Wila's shoulder radii, which follow (opening - 4) / 8 from 12 mm up.
 fn die_radius(opening: f64) -> f64 {
@@ -525,18 +573,22 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
     edges.retain(|e| e.a[1].max(e.b[1]) <= SHOULDER + 1e-6);
     let (w, face) = (strip.opening / 2.0, DIE_FACE.to_radians().tan());
     let depth = (w * face).min(DIE_HEIGHT - 5.0);
-    let (floor, wall) = (w - depth / face, w + DIE_LAND);
+    let (floor, wall) = (w - depth / face, die_half_width(strip.opening));
     let die = [[-wall, -DIE_HEIGHT], [-wall, 0.0], [-w, 0.0], [-floor, -depth], [floor, -depth], [w, 0.0], [wall, 0.0], [wall, -DIE_HEIGHT]];
     edges.extend(die.windows(2).map(|p| Edge { a: p[0], b: p[1], part: Part::Die }));
-    edges.push(Edge { a: [-WIDE, SHOULDER], b: [WIDE, SHOULDER], part: Part::Ram });
-    edges.push(Edge { a: [-WIDE, -DIE_HEIGHT], b: [WIDE, -DIE_HEIGHT], part: Part::Bed });
+    for i in 0..RAM_PROFILE.len() {
+        edges.push(Edge { a: RAM_PROFILE[i], b: RAM_PROFILE[(i + 1) % RAM_PROFILE.len()], part: Part::Ram });
+    }
+    for i in 0..BED_PROFILE.len() {
+        edges.push(Edge { a: BED_PROFILE[i], b: BED_PROFILE[(i + 1) % BED_PROFILE.len()], part: Part::Bed });
+    }
 
     let label = |part: Part| match part {
         Part::Tip => format!("{name} tip"),
         Part::Punch => format!("{name} body"),
-        Part::Ram => "ram and punch clamp (not measured)".to_string(),
-        Part::Die => "V die body (width assumed)".to_string(),
-        Part::Bed => "press bed below the die (not measured)".to_string(),
+        Part::Ram => "ram and punch clamp (assumed envelope)".to_string(),
+        Part::Die => "V die body (Wila OZU width)".to_string(),
+        Part::Bed => "press bed below the die (assumed envelope)".to_string(),
     };
     let skip = |p: &Piece, part: Part| (p.held && part == Part::Tip) || (p.over && part.lower());
 
@@ -545,12 +597,8 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
     for p in &pieces {
         let mid = p.ends.map(|e| b.place(e, p.side, &flat).map(|v| v.mid()));
         let m = [(mid[0][0] + mid[1][0]) / 2.0, (mid[0][1] + mid[1][1]) / 2.0];
-        let within = [
-            (Part::Punch, inside(&punch, [m[0], m[1] - t])),
-            (Part::Ram, m[1] >= SHOULDER + t),
-            (Part::Die, !p.over && inside(&die, m)),
-            (Part::Bed, !p.over && m[1] <= -DIE_HEIGHT),
-        ];
+        let within =
+            [(Part::Punch, inside(&punch, [m[0], m[1] - t])), (Part::Ram, in_ram([m[0], m[1] - t])), (Part::Die, !p.over && inside(&die, m)), (Part::Bed, !p.over && in_bed(m))];
         if let Some((part, _)) = within.iter().find(|w| w.1) {
             return Err(Hit { flange: p.flange, obstacle: format!("{} at 0 of {total:.0} degrees", label(*part)), uncertain: !part.measured() });
         }
@@ -742,5 +790,72 @@ mod tests {
         assert!(hit.uncertain && hit.obstacle.contains("flattening"), "{hit:?}");
         let hit = sweep(&strip(100.0, &[(4.0, 90.0)]), 0, 0, Tool::StraightRight).unwrap_err();
         assert!(hit.uncertain && hit.flange == 0 && hit.obstacle.starts_with("V die shoulder"), "{hit:?}");
+    }
+
+    /// 0.063 in 5052 sheet (`1.6002 mm`, `R=1.65 mm`, `K=0.4`, 8T = `12.8016 mm` die).
+    fn enclosure_strip(length: f64, bends: &[(f64, f64)]) -> Strip {
+        let th = 1.6002;
+        let r = 1.65;
+        let ba = std::f64::consts::FRAC_PI_2 * (r + 0.4 * th);
+        let bends = bends.iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: r, allowance: ba * angle.abs() / 90.0 }).collect();
+        Strip { thickness: th, length, bends, opening: 8.0 * th }
+    }
+
+    #[test]
+    fn long_first_stroke_and_wide_u_channel_clear_finite_clamp_and_ram() {
+        // Task 13 cover geometry: 221.1 mm web, 154.15 mm walls (total blank 529.4 mm).
+        let (web, wall) = (221.10, 154.15);
+        let s = enclosure_strip(web + 2.0 * wall, &[(wall, 90.0), (wall + web, 90.0)]);
+        // First stroke swings the 375 mm leg past y = 220 mm at x > 265 mm: well outside the 88 mm clamp and 200 mm ram.
+        for tool in TOOLS {
+            sweep(&s, 0, 0, tool).unwrap_or_else(|e| panic!("stroke 1 {tool}: {e:?}"));
+        }
+        // Second stroke puts the first wall's tip at x ≈ 47.8 mm, y ≈ 265 mm: clears the ±44 mm clamp.
+        sweep(&s, 0b01, 1, Tool::StraightRight).unwrap_or_else(|e| panic!("stroke 2: {e:?}"));
+    }
+
+    #[test]
+    fn deep_c_channel_with_return_lips_hits_punch_clamp_on_final_wall_not_first_stroke() {
+        // Task 13 chassis geometry: 207.1 mm base, 151.1 mm walls, 15.8 mm return lips (total 540.9 mm).
+        let (base, wall, lip) = (207.10, 151.10, 15.80);
+        let s = enclosure_strip(base + 2.0 * (wall + lip), &[(lip, 90.0), (lip + wall, 90.0), (lip + wall + base, 90.0), (lip + 2.0 * wall + base, 90.0)]);
+        // First 3 strokes (lips first, then first wall) clear the finite clamp and ram.
+        sweep(&s, 0b0000, 0, Tool::StraightRight).unwrap();
+        sweep(&s, 0b0001, 3, Tool::StraightLeft).unwrap();
+        sweep(&s, 0b1001, 1, Tool::StraightRight).unwrap();
+        // Final wall stroke swings the formed return lip to x ≈ 28 mm, y ≈ 242 mm: inside the ±44 mm clamp.
+        for tool in TOOLS {
+            let hit = sweep(&s, 0b1011, 2, tool).unwrap_err();
+            assert!(hit.uncertain && hit.obstacle.starts_with("ram and punch clamp"), "{tool}: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn medium_c_channel_clears_lips_first_and_catches_wall_before_lips_collision() {
+        // Task 16 chassis geometry: 165.1 mm base, 119.1 mm walls, 15.8 mm return lips (total 434.9 mm).
+        let (base, wall, lip) = (165.10, 119.10, 15.80);
+        let s = enclosure_strip(base + 2.0 * (wall + lip), &[(lip, 90.0), (lip + wall, 90.0), (lip + wall + base, 90.0), (lip + 2.0 * wall + base, 90.0)]);
+        // Lips-first order clears every stroke with the relieved acute punch (lip ends at x ≈ 21 mm, y ≈ 189 mm, below the 220 mm shoulder).
+        sweep(&s, 0b0000, 0, Tool::StraightRight).unwrap();
+        sweep(&s, 0b0001, 3, Tool::StraightLeft).unwrap();
+        sweep(&s, 0b1001, 1, Tool::StraightRight).unwrap();
+        sweep(&s, 0b1011, 2, Tool::StraightLeft).unwrap();
+        // Forming a wall before the opposite wall's lip still triggers a proven measured collision against the punch.
+        for tool in TOOLS {
+            let hit = sweep(&s, 0b0010, 2, tool).unwrap_err();
+            assert!(!hit.uncertain && hit.obstacle.contains("punch body"), "{tool}: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn tight_opposing_hat_bends_still_hit_v_die_body() {
+        // Task 16 teensy-pedestal hat bracket: 21.6 mm top, 11.5 mm legs between opposite 90° bends, 15.3 mm feet.
+        let (foot, leg, top) = (15.30, 11.50, 21.60);
+        let s = enclosure_strip(top + 2.0 * (leg + foot), &[(foot, 90.0), (foot + leg, -90.0), (foot + leg + top, -90.0), (foot + 2.0 * leg + top, 90.0)]);
+        // After forming one foot and the opposite top bend, the adjacent opposite bend hits the 40 mm Wila OZU V-die body.
+        for tool in TOOLS {
+            let hit = sweep(&s, 0b0101, 1, tool).unwrap_err();
+            assert!(hit.uncertain && hit.obstacle.starts_with("V die body"), "{tool}: {hit:?}");
+        }
     }
 }

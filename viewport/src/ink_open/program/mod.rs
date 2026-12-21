@@ -101,18 +101,13 @@ pub struct Program {
     pub code: Vec<Node>,
 }
 
-pub(super) type Seen = HashMap<(u8, usize, usize, usize, u64), usize, crate::scene::Fast>;
+pub(super) type Seen = HashMap<(u8, usize, usize, usize, u64), usize, ink_core::hash::MixHash>;
 
+#[derive(Default)]
 struct LowerScratch {
     code: Vec<Node>,
     seen: Seen,
     cmap: Vec<usize>,
-}
-
-impl Default for LowerScratch {
-    fn default() -> Self {
-        Self { code: Vec::new(), seen: Seen::with_hasher(crate::scene::Fast), cmap: Vec::new() }
-    }
 }
 
 fn with_scratch<R>(f: impl FnOnce(&mut LowerScratch) -> R) -> R {
@@ -129,7 +124,7 @@ fn with_scratch<R>(f: impl FnOnce(&mut LowerScratch) -> R) -> R {
             sc.code.shrink_to_fit();
         }
         if sc.seen.capacity() > 65536 {
-            sc.seen = Seen::with_hasher(crate::scene::Fast);
+            sc.seen = Seen::default();
         }
         out
     })
@@ -145,7 +140,7 @@ impl Program {
             let mut p = Self { code: Vec::with_capacity(t.ssa.len()) };
             let mut bnds = bounds.map(|(lo, hi)| CodeBounds::new(lo, hi, ctx));
             let root = emit_tape(t, ctx, &mut p.code, &mut sc.seen, None, bnds.as_mut());
-            p.compact_with(root, &mut sc.cmap);
+            compact_code(&mut p.code, root, &mut sc.cmap);
             if p.code.len() < p.code.capacity() / 2 {
                 p.code.shrink_to_fit();
             }
@@ -166,29 +161,36 @@ impl Program {
 
     #[cfg(test)]
     fn compact(&mut self, root: usize) {
-        let mut map = Vec::new();
-        self.compact_with(root, &mut map);
-    }
-
-    fn compact_with(&mut self, root: usize, map: &mut Vec<usize>) {
-        compact_code(&mut self.code, root, map);
+        compact_code(&mut self.code, root, &mut Vec::new());
     }
 
     pub fn hash(&self, literals: bool) -> u64 {
-        let mut hs: Vec<u64> = Vec::with_capacity(self.code.len());
-        for n in &self.code {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            n.op.hash(&mut h);
-            if (n.op == 0 && literals) || n.op == 25 {
-                n.v.to_bits().hash(&mut h)
-            }
-            let (a, k) = n.args();
-            for &j in &a[..k] {
-                hs[j].hash(&mut h)
-            }
-            hs.push(h.finish())
+        thread_local! {
+            static HS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        *hs.last().unwrap()
+        HS.with(|cell| {
+            let (mut spare, mut lent) = (Vec::new(), cell.try_borrow_mut());
+            let hs = lent.as_deref_mut().unwrap_or(&mut spare);
+            hs.clear();
+            hs.reserve(self.code.len());
+            for n in &self.code {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                n.op.hash(&mut h);
+                if (n.op == 0 && literals) || n.op == 25 {
+                    n.v.to_bits().hash(&mut h)
+                }
+                let (a, k) = n.args();
+                for &j in &a[..k] {
+                    hs[j].hash(&mut h)
+                }
+                hs.push(h.finish())
+            }
+            let out = *hs.last().unwrap();
+            if hs.capacity() > 65_536 {
+                *hs = Vec::new();
+            }
+            out
+        })
     }
 
     pub fn lipschitz(&self, lo: [f64; 3], hi: [f64; 3]) -> f64 {

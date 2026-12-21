@@ -64,7 +64,9 @@ impl DriveWitness {
 fn witness_at(e: &mut Evidence) -> Option<(&mut Vec<(u32, f64)>, &mut f64)> {
     use ink_kernel::query::Verdict;
     match e {
-        Evidence::Empty(Found { verdict, .. }) | Evidence::Overlaps(Found { verdict, .. }, _) | Evidence::ClearanceSearch { verdict, .. } => {
+        Evidence::Empty(ink_kernel::ranged::Proof { verdict, .. })
+        | Evidence::Overlaps(ink_kernel::ranged::Proof { verdict, .. }, _)
+        | Evidence::ClearanceSearch { verdict, .. } => {
             let Verdict::Disproven { params, t, .. } = verdict else { return None };
             Some((params, t))
         }

@@ -4,11 +4,12 @@ use super::{DEAD, Field, NONE, Quadric, State, centroid};
 use ink_core::V3;
 use ink_core::v3::{norm, sub};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 const BLOCK_EDGES: f64 = 48.0;
 
-struct Block {
+pub(super) struct Block {
     verts: Vec<u32>,
     tris: Vec<u32>,
     out: Vec<[u32; 3]>,
@@ -17,6 +18,20 @@ struct Block {
     owner: Vec<u32>,
     moved: Vec<f64>,
     vert_planes: Vec<[u32; 3]>,
+}
+
+/// Caches per-block simplification outputs across `simplify_uncrossed` retries so blocks whose
+/// vertices and triangles are untouched by newly-kept vertices reuse their exact prior result.
+pub(super) struct RetryCache {
+    pub(super) planes: Arc<[(V3, f64)]>,
+    pub(super) grid: (V3, f64),
+    pub(super) pos: Vec<V3>,
+    pub(super) fixed: Vec<bool>,
+    pub(super) quad: Vec<Quadric>,
+    pub(super) vert_planes: Vec<[u32; 3]>,
+    pub(super) pass0: FxHashMap<[i64; 3], Arc<Block>>,
+    pub(super) tris_after0: Vec<[u32; 3]>,
+    pub(super) pass1: FxHashMap<[i64; 3], Arc<Block>>,
 }
 
 impl State<'_> {
@@ -35,7 +50,14 @@ impl State<'_> {
     /// thread: whole-mesh passes sync all threads every step and scale badly.
     /// Vertices spanning blocks have open fans and stay; the half-shifted
     /// pass and the final `run` take them.
-    pub(super) fn by_blocks(&mut self, tol: f64, field: Option<Field>, (lo, side): (V3, f64), shift: f64) {
+    pub(super) fn by_blocks(
+        &mut self,
+        tol: f64,
+        field: Option<Field>,
+        (lo, side): (V3, f64),
+        shift: f64,
+        mut cache: Option<(&mut FxHashMap<[i64; 3], Arc<Block>>, Option<&[[u32; 3]]>, &mut [bool])>,
+    ) {
         if !(side > 0.0) {
             return;
         }
@@ -45,12 +67,47 @@ impl State<'_> {
         };
         let mut keyed: Vec<([i64; 3], u32)> = (0..self.tris.len() as u32).into_par_iter().filter(|&t| self.tris[t as usize] != DEAD).map(|t| (key(t), t)).collect();
         keyed.par_sort_unstable();
-        let blocks: Vec<&[([i64; 3], u32)]> = keyed.chunk_by(|a, b| a.0 == b.0).collect();
+        let mut blocks: Vec<&[([i64; 3], u32)]> = keyed.chunk_by(|a, b| a.0 == b.0).collect();
         if blocks.len() < 2 {
             return;
         }
-        let done: Vec<Block> = blocks.par_iter().with_min_len(1).map(|b| self.alone(&b.iter().map(|x| x.1).collect::<Vec<_>>(), tol, field)).collect();
-        for b in done {
+        // Schedule heaviest blocks first (LPT) to avoid single-block straggler tails.
+        blocks.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].0.cmp(&b[0].0)));
+        let done: Vec<([i64; 3], Arc<Block>, bool)> = match cache.as_ref() {
+            Some((prev_map, prev_tris, dirty_v)) if !prev_map.is_empty() => blocks
+                .par_iter()
+                .with_min_len(1)
+                .map(|b| {
+                    let bkey = b[0].0;
+                    let cur_tris: Vec<u32> = b.iter().map(|x| x.1).collect();
+                    if let Some(cached) = prev_map.get(&bkey)
+                        && cached.tris == cur_tris
+                        && cached.verts.iter().all(|&w| !dirty_v[w as usize])
+                        && prev_tris.is_none_or(|pt| cur_tris.iter().all(|&t| self.tris[t as usize] == pt[t as usize] && self.tracked(t).all(|w| !dirty_v[w as usize])))
+                    {
+                        return (bkey, Arc::clone(cached), false);
+                    }
+                    (bkey, Arc::new(self.alone(&cur_tris, tol, field)), true)
+                })
+                .collect(),
+            _ => blocks.par_iter().with_min_len(1).map(|b| (b[0].0, Arc::new(self.alone(&b.iter().map(|x| x.1).collect::<Vec<_>>(), tol, field)), true)).collect(),
+        };
+        if let Some((map, _, dirty_v)) = cache.as_mut() {
+            for (bkey, b, recomputed) in &done {
+                if *recomputed {
+                    if let Some(old) = map.get(bkey) {
+                        for &w in &old.verts {
+                            dirty_v[w as usize] = true;
+                        }
+                    }
+                    for &w in &b.verts {
+                        dirty_v[w as usize] = true;
+                    }
+                    map.insert(*bkey, Arc::clone(b));
+                }
+            }
+        }
+        for (_, b, _) in done {
             for (k, &t) in b.tris.iter().enumerate() {
                 self.tris[t as usize] = match b.out[k] {
                     DEAD => DEAD,

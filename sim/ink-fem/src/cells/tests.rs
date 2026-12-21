@@ -141,6 +141,23 @@ fn cell(g: [i64; 3], side: i64, mask: u64) -> Classified {
     }
 }
 
+#[test]
+fn locating_refined_cells_keeps_plane_and_piece_tie_breaks() {
+    let grid = Grid::new([0.0; 3], 1.0);
+    let n = 1 << MAX_DEPTH;
+    let mut cells = vec![cell([0; 3], n / 2, ALL), cell([n / 2, 0, 0], 1, 1), cell([n / 2, 0, 0], 1, 1 << 63)];
+    cells.push(cell([n, 0, 0], n, ALL));
+    let at = |x| in_cell(&cells, [3, 1, 1], [x, 0, 0]);
+    assert_eq!(at(0), 0..3);
+    assert_eq!(at(1), 3..4);
+    assert!(at(2).is_empty());
+    let hit = |q| locate(&cells, at(0), &grid, q).map(|(i, _)| i);
+    assert_eq!(hit([0.5, 0.01, 0.01]), Some(0));
+    assert_eq!(hit([0.51, 0.01, 0.01]), Some(1));
+    assert_eq!(hit([0.61, 0.11, 0.11]), Some(2));
+    assert_eq!(hit([0.75; 3]), None);
+}
+
 fn numbered(mut cells: Vec<Classified>, dims: [i64; 3]) -> Numbering {
     cells.sort_by_key(|c| {
         let at = |a: usize| u32::from(c.sub[a]) << (MAX_DEPTH - c.level);

@@ -67,7 +67,7 @@ pub fn survey(shape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, cells: f64, names: b
 /// params) have one key, as for the cache, and one answer, kept in the part's own names.
 pub fn surveys(asks: &[(&Arc<Tape>, V3, V3, bool)], ctx: &Ctx, cells: f64) -> Vec<Survey> {
     let asks: Vec<Part> = asks.par_iter().map(|&(shape, lo, hi, names)| Part::of(shape, ctx, lo, hi, cells, names)).collect();
-    let parts = crate::cache::once_per_key(&asks.iter().map(|a| a.key).collect::<Vec<_>>(), |i| asks[i].part(cells));
+    let parts = crate::cache::once_per_key_weighted(&asks.iter().map(|a| a.key).collect::<Vec<_>>(), |i| asks[i].shape.len(), |i| asks[i].part(cells));
     asks.par_iter().zip(parts).map(|(a, p)| p.and_then(|p| p.renamed(|k| a.names.tags().get(k as usize).copied())).unwrap_or_else(|| a.compute(cells))).collect()
 }
 
@@ -75,7 +75,7 @@ pub fn surveys(asks: &[(&Arc<Tape>, V3, V3, bool)], ctx: &Ctx, cells: f64) -> Ve
 /// part with none spends the whole `work` finding so.
 pub fn zero_volumes(shapes: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, work: usize) -> Vec<Option<V3>> {
     let keys: Vec<_> = shapes.par_iter().map(|t| crate::cache::region_key(crate::code(), "zero-volume", &[t], ctx, (lo, hi), |fp| _ = fp.word(work as u64)).0).collect();
-    crate::cache::once_per_key(&keys, |i| crate::cache::answer(crate::cache::stored(keys[i]), || zero_volume(&shapes[i], ctx, lo, hi, work)))
+    crate::cache::once_per_key_weighted(&keys, |i| shapes[i].len(), |i| crate::cache::answer(crate::cache::stored(keys[i]), || zero_volume(&shapes[i], ctx, lo, hi, work)))
 }
 
 pub(super) struct Part<'a> {

@@ -1129,7 +1129,7 @@
       "type": "object"
     },
     "MotionVerdict": {
-      "description": "Motion report status from ink-verify/src/poses/pair.rs (Verdict::judge).\nThis is a verify result, separate from the checks and build status in /state.",
+      "description": "Motion verification verdict status.\nThis is a verify result, separate from the checks and build status in /state.",
       "enum": [
         "certified",
         "sampled",

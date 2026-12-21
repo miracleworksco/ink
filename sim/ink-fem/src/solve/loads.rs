@@ -1,6 +1,6 @@
 //! Load vector: body force, pressures and region loads, less what material a fix holds still carries.
 
-use crate::cells::{K, SimCell, cell_box, masked, place, touching};
+use crate::cells::{ALL, K, SimCell, cell_box, masked, place, touching};
 use crate::element::shape_n;
 use crate::eval::{eval_interval, eval_points};
 use crate::numerics::grow_expansion;
@@ -156,6 +156,23 @@ impl Model<'_> {
     /// int N_i over the cell's material in `region`, weighed by `weight`, and its measure.
     pub(super) fn sample_cell(&self, c: &SimCell, region: Option<&RegionSel>, weight: Option<&Tape>) -> ([f64; 8], f64) {
         let Study { s, ctx, ref grid, ref xis, ref full_xi, .. } = *self.st;
+        let const_weight: Option<f64> = match weight {
+            None => Some(1.0),
+            Some(g) if g.forms.is_empty() && g.opaque.is_empty() && g.ssa.len() == 1 => match g.ssa[0].op {
+                ink_core::tape::Op::Const(v) => Some(v),
+                _ => None,
+            },
+            Some(_) => None,
+        };
+        let (ctr, size) = place(grid, c);
+        if region.is_none()
+            && c.frac == 1.0
+            && c.mask == ALL
+            && let Some(w) = const_weight
+        {
+            let total = w * size * size * size;
+            return ([total * 0.125; 8], total);
+        }
         let (mut nodal, mut total) = ([0.0; 8], 0.0);
         let mut sample = |ctr, size, xs: &[V3], tape: Option<&Tape>, mask| {
             let pts: Vec<V3> = xs.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
@@ -184,17 +201,18 @@ impl Model<'_> {
                 }
                 None => None,
             };
+            let need_weight_eval = weight.is_some() && const_weight.is_none();
             let (wt, mut at, wpts): (Vec<f64>, Vec<V3>, Vec<V3>) = match tape {
                 Some(t) => {
                     let occ = occupied_spread(t, ctx, &pts, xs, size);
-                    let wpts = if weight.is_some() {
+                    let wpts = if need_weight_eval {
                         self.st.material_pts(t, size, &pts, xs, &occ, Some(mask)).into_iter().zip(&pts).map(|(q, &p)| q.unwrap_or(p)).collect()
                     } else {
                         Vec::new()
                     };
                     (occ.iter().map(|o| o.0).collect(), occ.iter().map(|o| o.1).collect(), wpts)
                 }
-                None => (vec![1.0; pts.len()], xs.to_vec(), pts.clone()),
+                None => (vec![1.0; pts.len()], xs.to_vec(), if need_weight_eval { pts.clone() } else { Vec::new() }),
             };
             let mut wt = masked(wt, mask);
             if let Some(ro) = reg_occ {
@@ -203,7 +221,11 @@ impl Model<'_> {
                     *a = std::array::from_fn(|k| a[k] + off[k]);
                 }
             }
-            if let Some(g) = weight {
+            if let Some(w) = const_weight {
+                if w != 1.0 {
+                    wt.iter_mut().for_each(|x| *x *= w);
+                }
+            } else if let Some(g) = weight {
                 let mut v = Vec::new();
                 eval_points(g, ctx, &wpts, &mut v);
                 wt.iter_mut().zip(v).for_each(|(w, g)| *w *= g);
@@ -217,7 +239,6 @@ impl Model<'_> {
             }
         };
         let xs = if c.frac < 1.0 || region.is_some() { xis } else { full_xi };
-        let (ctr, size) = place(grid, c);
         sample(ctr, size, xs, (c.frac < 1.0).then(|| c.tape.as_deref().unwrap_or(&s.shape)), c.mask);
         (nodal, total)
     }

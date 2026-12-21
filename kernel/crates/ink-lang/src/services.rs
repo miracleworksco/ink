@@ -2,6 +2,7 @@ use super::*;
 use ink_core::interval::{self, I};
 
 mod cache;
+mod route;
 mod z_slab;
 
 use cache::{Snap, cached_stl_mesh, record_slab_grid};
@@ -100,10 +101,21 @@ impl Doc {
     }
 
     fn grid_layout(&self, e: &Sexp, lo: V3, hi: V3, h: f64, shift: f64) -> R<(f64, V3, [usize; 3], usize)> {
+        if !(h > 0.0 && h.is_finite()) {
+            return Err(self.err(e, "grid spacing must be positive and finite"));
+        }
         let pad = 3.0 * h;
         let origin: V3 = std::array::from_fn(|a| lo[a] - pad - shift);
-        let dims: [usize; 3] = std::array::from_fn(|a| (((hi[a] + pad - origin[a]) / h).ceil() as usize + 1).max(2));
-        let total = dims[0] * dims[1] * dims[2];
+        let mut dims = [0usize; 3];
+        for a in 0..3 {
+            let span = ((hi[a] + pad - origin[a]) / h).ceil();
+            if !(0.0..64_000_000.0).contains(&span) {
+                return Err(self.err(e, "grid is too large. Increase (res ...)"));
+            }
+            dims[a] = (span as usize + 1).max(2);
+        }
+        let total =
+            dims[0].checked_mul(dims[1]).and_then(|n| n.checked_mul(dims[2])).ok_or_else(|| self.err(e, format!("grid of {dims:?} points is too large. Increase (res ...)")))?;
         if total > 64_000_000 {
             return Err(self.err(e, format!("grid of {dims:?} points is too large. Increase (res ...)")));
         }
@@ -214,7 +226,7 @@ impl Doc {
             let ext = crate::query::max_extent(lo, hi);
             let h = step(ext);
             let pts: f64 = (0..3).map(|a| (hi[a] - lo[a]) / h + 7.0).product();
-            if pts > 64e6 {
+            if !(pts <= 64e6) {
                 return Err(d.err(
                     e,
                     format!("{name}: a grid of {pts:.2e} points is too large. Increase (res ...){}", if name == "import-stl" { ", or sample a (region ...)" } else { "" }),

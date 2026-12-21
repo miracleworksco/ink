@@ -1820,7 +1820,6 @@
                   (max (- (- p rs) (len2 (- u (* rp (sin step))) (- v (* rp (cos step))))) (- rp v)))))
     (max (circle-2d (* 0.5 p (+ 0.6 (/ 1 (tan (* 0.5 step)))))) (neg gap))))
 
-
 ;; ---------------------------------------------------------------- a cable from wheel to wheel in space
 
 ; A cable, wire rope or tendon runs from wheel to wheel in space: each
@@ -1924,6 +1923,7 @@
 (fn cable-along (d P)
   (lipschitz 1 (reduce min (map (lambda (p) (cable-piece p (* 0.5 d))) (nth P 0)))))
 (fn cable-carried (d P length shift) (carried (- (len2 y z) (* 0.5 d)) P length shift))
+
 ; The station at which piece i of a cable's path starts, and the angle
 ; (radians) an arc there turns.
 (fn cable-station (P i) (nth (nth P 3) i))
@@ -1939,6 +1939,98 @@
 ; cable's angle on it now and where the model loads, radians.
 (fn cable-slip (r a a0) (* r (len2 (- (cos (- a a0)) 1) (sin (- a a0)))))
 
+;; ---------------------------------------------------------------- routed cables
+
+; A connector's centre, outward direction, minimum straight lead (mm)
+; and direction across the pins, from first to last (or across the FFC).
+; The port is at the wire centre. Leave mating housings out of obstacles.
+(fn cable-port (point exit lead row) (vec point (unit exit) lead (unit row)))
+; A placed connector frame has local +z out and +x along the pin row.
+(fn port-at (frame lead) (cable-port (get frame "origin") (get frame "z") lead (get frame "x")))
+
+; Load-time, like bounds. Change the pose and reload to reroute. A path is
+; tangent lines and arcs of radius at least bend. Try straight, then detours
+; towards bias (default +z) and around the span. Failure to find a clear
+; corridor is an error. Use inf for empty space, min to add earlier cables.
+(fn routed-paths (a b obstacles radius gap bend count pitch bias)
+  (map (lambda (ps) (cable-path ps (nth a 3) 0))
+       (route-pieces a b obstacles radius gap bend count pitch bias)))
+(fn routing-bias (opts)
+  (if (== (len opts) 0) (vec 0 0 1)
+    (if (== (len opts) 1) (nth opts 0) (error "expected one optional routing direction"))))
+(fn route-path (a b obstacles radius gap bend opts ...)
+  (nth (routed-paths a b obstacles radius gap bend 1 0 (routing-bias opts)) 0))
+
+; A shallow arc can have a kilometre-wide supporting circle. Bound its
+; tube by the chord box plus the sagitta and the section radius. This
+; keeps the viewer and interference search local even on long drapes.
+(fn routed-arc (p radius f)
+  (let ((a (path-piece-start p)) (b (+ a (path-piece-move p (nth p 1))))
+        (s (sin (* 0.25 (nth p 6)))) (pad (+ radius (* 2 (nth p 4) s s)))
+        (lo (- (map min a b) pad)) (hi (+ (map max a b) pad)))
+    (max f (reduce max (concat (- lo here) (- here hi))))))
+
+; Keep the section with the paths so exporters can replay the same sweep.
+; Clip only the free ends of each wire, square at the two pin centres.
+(fn routed-wire (p radius)
+  (let ((pieces (nth p 0)) (last (- (len pieces) 1)))
+    (lipschitz 1 (reduce min (map (lambda (s i)
+      (let ((f (cable-piece s radius)))
+        ; Two adjacent torus sectors share an internal zero disc. Include
+        ; its ball, already inside the sweep, to keep the field negative
+        ; across the joint. A neighbouring capsule already does this.
+        (if (== (nth s 0) 1)
+          (routed-arc s radius
+            (if (== (nth (nth pieces (- i 1)) 0) 1)
+              (min f (- (norm (- here (path-piece-start s))) radius)) f))
+          (let ((tangent (path-piece-tangent s 0)))
+            (max f (if (== i 0) (dot (- (nth s 2) here) tangent) (neg inf))
+                   (if (== i last) (dot (- here (nth s 3)) tangent) (neg inf)))))))
+      pieces (range (len pieces)))))))
+
+; Paths, solids and colours are in pin order.
+(fn cable-paths (cable) (nth cable 0))
+(fn cable-shapes (cable) (nth cable 1))
+(fn cable-colors (cable) (nth cable 2))
+(fn cable-shape (cable) (reduce min (cable-shapes cable)))
+(fn cut-lengths (cable) (map path-length (cable-paths cable)))
+; One colour per pin, pitch centre-to-centre. Gap also applies between wires.
+(fn wire-bundle (a b obstacles pitch radius gap bend colors opts ...)
+  (let ((paths (routed-paths a b obstacles radius gap bend (len colors) pitch (routing-bias opts))))
+    (vec paths (map (lambda (p) (tag routed-cable (routed-wire p radius))) paths) colors (vec radius))))
+
+; Carry the width direction through each bend by rotation about its axis.
+; Spread the residual roll needed at the far socket over straight runs by
+; length. Each bend is an exact annular sector in its own plane, with the
+; section at a constant angle to the axis. No faceting or sampled lengths.
+(fn ribbon-sweep (P end-row width thickness)
+  (let ((pieces (nth P 0))
+        (frames (fold (lambda (acc p)
+                        (let ((prev (nth acc -1)) (w (nth prev 0)) (s (nth prev 1)))
+                          (concat acc (vec (if (== (nth p 0) 0)
+                            (vec w (+ s (nth p 1)))
+                            (vec (rmf-step (path-piece-tangent p 0) w (path-piece-tangent p (nth p 1))) s))))))
+                      (vec (vec (nth P 1) 0)) pieces))
+        (back (nth (nth frames -1) 0)) (tn (path-piece-tangent (nth pieces -1) (nth (nth pieces -1) 1)))
+        (twist (atan2 (dot (cross back end-row) tn) (dot back end-row)))
+        (rate (/ twist (nth (nth frames -1) 1))))
+    (vec twist (reduce min (map (lambda (p i)
+      (let ((f (nth frames i)) (w (nth f 0)) (line (== (nth p 0) 0))
+            (u (if line w (nth p 3))) (t0 (path-piece-tangent p 0))
+            (c (path-piece-coords (vec pieces u 1 (nth P 3)) i))
+            (s (- (nth c 0) (nth (nth P 3) i)))
+            (roll (* rate (+ (nth f 1) (if line (clamp s 0 (nth p 1)) 0))))
+            (angle (+ roll (atan2 (dot (cross u w) t0) (dot u w))))
+            (across (- (* (cos angle) (nth c 2)) (* (sin angle) (nth c 1))))
+            (high (+ (* (sin angle) (nth c 2)) (* (cos angle) (nth c 1)))))
+        (max (- (abs across) (* 0.5 width)) (- (abs high) (* 0.5 thickness)) (nth c 3))))
+      pieces (range (len pieces)))))))
+; The half diagonal bounds all orientations, including during a twist.
+(fn ribbon-cable (a b obstacles width thickness gap bend color opts ...)
+  (if (<= (min width thickness) 0) (error "ribbon width and thickness must be positive")
+    (let ((p (route-path a b obstacles (* 0.5 (len2 width thickness)) gap bend (routing-bias opts)))
+          (sweep (ribbon-sweep p (nth b 3) width thickness)))
+      (vec (vec p) (vec (tag routed-cable (nth sweep 1))) (vec color) (vec width thickness (nth sweep 0))))))
 
 ;; ---------------------------------------------------------------- patterns
 

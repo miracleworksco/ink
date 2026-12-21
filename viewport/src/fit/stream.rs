@@ -7,7 +7,8 @@ use super::memo::AxisMemo;
 use super::store::{Item, Store, cell_slope};
 use super::tree::{self, Built};
 use super::{BodyIn, Memo, Options};
-use crate::scene::{self, Dump, Fast};
+use crate::scene::{self, Dump};
+use ink_core::hash::MixHash;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -76,7 +77,7 @@ fn fit_chunk(
     prog_axes: &[u8],
     memo: &AxisMemo,
     short_sc: &mut boxes::ShortScratch,
-    at: &mut HashMap<u64, u32, Fast>,
+    at: &mut HashMap<u64, u32, MixHash>,
     late: &Late,
 ) -> Option<OwnedRun> {
     let mut r = OwnedRun { items: Vec::new(), cells: Vec::with_capacity(c1 - c0), boxes: 0, refused: 0 };
@@ -102,22 +103,18 @@ fn fit_chunk(
                 }
                 _ => {
                     let key = Item::Tree(built);
-                    let h = cached_h.unwrap_or_else(|| Fast.hash_one(key));
-                    match at.get(&h) {
-                        Some(&id) if r.items[id as usize].as_item() == key => id,
-                        Some(_) => {
-                            if let Some(pos) = r.items.iter().position(|it| it.as_item() == key) {
-                                pos as u32
-                            } else {
-                                let id = r.items.len() as u32;
-                                r.items.push(OwnedItem::Tree(built.clone(), h));
-                                id
-                            }
-                        }
+                    let h = cached_h.unwrap_or_else(|| MixHash::default().hash_one(key));
+                    let found = match at.get(&h) {
+                        Some(&id) if r.items[id as usize].as_item() == key => Some(id),
+                        Some(_) => r.items.iter().position(|it| it.as_item() == key).map(|pos| pos as u32),
+                        None => None,
+                    };
+                    match found {
+                        Some(id) => id,
                         None => {
                             let id = r.items.len() as u32;
                             r.items.push(OwnedItem::Tree(built.clone(), h));
-                            at.insert(h, id);
+                            at.entry(h).or_insert(id);
                             id
                         }
                     }
@@ -170,10 +167,45 @@ pub(super) fn stream(
     memo: &Memo,
     on_body_done: Option<&(dyn Fn(usize) + Sync)>,
 ) -> Vec<Option<Stored>> {
+    // On multi-body assemblies (`n > 4` with full batch budget), run a bounded concurrent
+    // per-body pipeline (`cut -> fit_and_store_one -> drop`) instead of rigid batch-to-batch
+    // barriers: keeps all 16 cores saturated across serial `Store` / `let_go` tails while holding
+    // at most `max_inflight` `BodyIn` buffers in RAM simultaneously.
+    if n > 4 && batch_cells >= 1e4 {
+        let max_inflight = rayon::current_num_threads().clamp(2, 6).min(n);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let dropped_cells = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Stored>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        (0..max_inflight).into_par_iter().for_each(|_| {
+            while !late.is_late() {
+                let k = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let Some(body) = cut(k) else { continue };
+                if late.is_late() {
+                    drop(body);
+                    break;
+                }
+                let n_cells = body.cells.len();
+                let mut one = [Some(body)];
+                let stored = fit_and_store(&mut one, o, late, wave_cells, &memo.tables, k, on_body_done).pop().flatten();
+                drop(one);
+                if let Some(s) = stored {
+                    *slots[k].lock().unwrap() = Some(s);
+                }
+                let prev = dropped_cells.fetch_add(n_cells, std::sync::atomic::Ordering::Relaxed);
+                if prev + n_cells >= 524_288
+                    && dropped_cells.compare_exchange(prev + n_cells, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok()
+                {
+                    crate::load::release_freed();
+                }
+            }
+        });
+        crate::load::release_freed();
+        return slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    }
     let mut out: Vec<Option<Stored>> = (0..n).map(|_| None).collect();
-    // Group at least 3 bodies per batch on medium bodies so `cut_batch` and `Store::number`
-    // stay parallel across cores instead of hitting solitary 1-body barriers, while keeping peak
-    // live `BodyIn` memory bounded on huge bodies.
     let min_bodies = if batch_cells >= 1e4 && n > 4 { 3 } else { 1 };
     let batch = |at: usize| {
         let mut end = at;
@@ -282,7 +314,7 @@ fn fit_and_store(
         let wave = &runs[first..at];
         let done: Vec<Option<OwnedRun>> = wave_jobs(wave, target_runs)
             .map_init(
-                || (tables.lend(), boxes::ShortScratch::default(), HashMap::<u64, u32, Fast>::default()),
+                || (tables.lend(), boxes::ShortScratch::default(), HashMap::<u64, u32, MixHash>::default()),
                 |(t, short_sc, at), &(b, c0, c1)| {
                     if late.is_late() {
                         return None;

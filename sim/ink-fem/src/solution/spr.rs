@@ -49,7 +49,7 @@ pub(super) fn is_oblique_cut(m: &[f64; 27]) -> bool {
 }
 
 impl Solution {
-    pub(super) fn spr_adj(&self) -> &SprAdj {
+    pub(crate) fn spr_adj(&self) -> &SprAdj {
         ink_kernel::once::get_or_compute(&self.spr_adj, || {
             let nn = self.node_idx.len();
             let mut deg = vec![0u32; nn];

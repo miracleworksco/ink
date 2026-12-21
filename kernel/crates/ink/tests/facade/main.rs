@@ -1,13 +1,26 @@
-#[path = "../common/mod.rs"]
+//! Every integration test of the facade, built as one binary: each file is a module, so a test is named
+//! `file::test` (`cargo test -p ink --test facade cache::`). A test that sets what the whole process shares
+//! (`ink::stop`'s deadline, the cache's directory) runs in a process of its own (`common::ran_alone`).
+
 mod common;
 
 mod banded;
+mod between_moments;
+mod cache;
 mod conformance;
+mod fine_moments;
 mod geometry;
+mod hooks;
 mod kernel;
+mod moves_stopped;
 mod reruns;
+mod sheet_metal;
 mod sign;
+mod std_mechanical;
+mod stop;
+mod stopped_reading;
 mod threads;
+mod time_limit;
 
 use ink::lang::{Doc, Value};
 use ink::tape::Tape;

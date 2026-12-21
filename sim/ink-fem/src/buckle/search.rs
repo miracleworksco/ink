@@ -2,7 +2,7 @@
 
 use super::{BUCKLING_BLOCK, BUCKLING_ITER, BUCKLING_NU_FLOOR, BUCKLING_SEARCH, BUCKLING_TOL, LIFT_MOST, PROBE_DEVIATION, STABLE_ITER, STABLE_SHARE, STABLE_TO};
 use crate::eigen::{Precondition, Products, dense_sym_eigen, lobpcg_extra, uniform};
-use crate::numerics::{PAR_DOFS, dot, each_pair, sub_scaled_norm2};
+use crate::numerics::{DOTS, PAR_DOFS, dot, dots, each_pair, sub_scaled_norm2};
 use crate::{GRAIN, MAX_ITER};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,8 +167,10 @@ pub(super) fn deflated_in<'a>(
     let mut alpha = vec![0.0; va.len()];
     let mut beta = vec![0.0; va.len()];
     Ok(Box::new(move |r: &[f64], z: &mut [f64]| {
-        for (k, vk) in va.iter().enumerate() {
-            alpha[k] = dot(vk, r);
+        for (chunk_i, chunk) in va.chunks(DOTS).enumerate() {
+            let refs: Vec<&[f64]> = chunk.iter().map(|v| v.as_slice()).collect();
+            let ds = dots(&refs, r);
+            alpha[chunk_i * DOTS..chunk_i * DOTS + ds.len()].copy_from_slice(&ds);
         }
         if n >= PAR_DOFS {
             r_tilde.par_chunks_mut(GRAIN).enumerate().for_each(|(ci, rc)| {
@@ -193,8 +195,10 @@ pub(super) fn deflated_in<'a>(
             }
         }
         t(&r_tilde, z);
-        for (k, wk) in wa.iter().enumerate() {
-            beta[k] = dot(wk, z);
+        for (chunk_i, chunk) in wa.chunks(DOTS).enumerate() {
+            let refs: Vec<&[f64]> = chunk.iter().map(|w| w.as_slice()).collect();
+            let ds = dots(&refs, z);
+            beta[chunk_i * DOTS..chunk_i * DOTS + ds.len()].copy_from_slice(&ds);
         }
         if n >= PAR_DOFS {
             z.par_chunks_mut(GRAIN).enumerate().for_each(|(ci, zc)| {
@@ -276,6 +280,7 @@ pub(super) fn search_in(
     products: &mut Products<'_>,
     cycle: &mut Precondition<'_>,
     start_weights: Option<&[f64]>,
+    warm_start: &[Vec<f64>],
     under: &AtomicBool,
 ) -> (Vec<f64>, Vec<Vec<f64>>, Vec<(f64, Vec<f64>)>, usize, bool) {
     let steps = std::cell::Cell::new(0usize);
@@ -286,7 +291,7 @@ pub(super) fn search_in(
         steps.set(steps.get() + 1);
         unresolved(nu, distance(r, w), steps.get())
     };
-    lobpcg_extra(n, products, cycle, (BUCKLING_BLOCK, 1), &error, BUCKLING_ITER, &[], start_weights, true)
+    lobpcg_extra(n, products, cycle, (BUCKLING_BLOCK, 1), &error, BUCKLING_ITER, &[], start_weights, warm_start, true)
 }
 
 #[cfg(test)]
@@ -332,6 +337,6 @@ pub(super) fn search(
 ) -> (Vec<f64>, Vec<Vec<f64>>, usize, bool) {
     let under = AtomicBool::new(false);
     let (nu, vecs, _, it, ok) =
-        search_in(n, &mut |vs, _| (vs.iter().map(|v| kg(v)).collect(), vs.iter().map(|v| stiffness(v)).collect()), &mut |r, _| cycle(r), start_weights, &under);
+        search_in(n, &mut |vs, _| (vs.iter().map(|v| kg(v)).collect(), vs.iter().map(|v| stiffness(v)).collect()), &mut |r, _| cycle(r), start_weights, &[], &under);
     (nu, vecs, it, ok)
 }

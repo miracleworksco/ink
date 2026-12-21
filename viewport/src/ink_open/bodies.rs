@@ -606,8 +606,10 @@ pub(super) fn scene_bounds(instances: &[Instance], bodies: &[Source]) -> (V, V) 
             let q = corner(b.lo, b.hi, k);
             for j in 0..3 {
                 let x = (0..3).map(|k| i.xf[j * 4 + k] as f64 * q[k]).sum::<f64>() + i.xf[j * 4 + 3] as f64;
-                scene_lo[j] = scene_lo[j].min(x);
-                scene_hi[j] = scene_hi[j].max(x);
+                if x.is_finite() {
+                    scene_lo[j] = scene_lo[j].min(x);
+                    scene_hi[j] = scene_hi[j].max(x);
+                }
             }
         }
     }

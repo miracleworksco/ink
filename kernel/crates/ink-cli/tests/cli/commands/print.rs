@@ -18,6 +18,13 @@ fn print_check_passes_a_box_on_the_bed_and_finds_a_ceiling_and_a_floating_block(
     assert!(d["printable"] == false && (num(&t["bed_contact_area"]) - 36.0).abs() < 1.0, "{}", pretty(&d));
     assert!((num(&ceiling["area"]) - 864.0).abs() < 9.0 && (num(&ceiling["centroid"][2]) - 20.0).abs() < 0.1, "{}", pretty(t));
     assert!(t["issues"][0].as_str().unwrap().starts_with("overhang: "), "{}", pretty(t));
+    // Its blocker says the finding, not that evidence contradicts the check.
+    assert_eq!(
+        d["blockers"],
+        serde_json::json!([{"check": "printability", "reason": "failed", "count": 1, "subject": ["t"], "detail": format!("t: {}", t["issues"][0].as_str().unwrap())}]),
+        "{}",
+        pretty(&d)
+    );
 
     let floating = s.model("float.ink", "(import \"std\")\n(body f (shape (min (move (box 10 10 4) 0 0 2) (move (box 6 6 4) 30 0 12))))\n");
     let d = ink(["print-check", &floating]);

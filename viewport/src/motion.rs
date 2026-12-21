@@ -131,18 +131,6 @@ impl Table {
         out
     }
 
-    /// Instance `inst`'s transform at moment `frame`.
-    pub fn instance_xf(&self, frame: usize, inst: usize) -> [f32; 12] {
-        let ng = self.groups.len();
-        for (g, grp) in self.groups.iter().enumerate() {
-            if let Some(j) = grp.members.iter().position(|&m| m == inst) {
-                let lead = &self.group_xf[frame * ng + g];
-                return if grp.rel[j] == IDENTITY { *lead } else { mul34_f32(lead, &grp.rel[j]) };
-            }
-        }
-        self.base[inst]
-    }
-
     pub fn at(&self, t: f64) -> (usize, Vec<[f32; 12]>) {
         let m = self.times.len();
         let k = self.times.partition_point(|&x| x <= t).saturating_sub(1).min(m - 1);
@@ -208,7 +196,7 @@ pub fn inv34_f64(m: &[f32; 12]) -> Option<[f64; 12]> {
 }
 
 /// `a * b` for 3x4 row-major affine transforms, `a` in f64, rounded to f32.
-pub fn mul34_f64_f32(a: &[f64; 12], b: &[f32; 12]) -> [f32; 12] {
+fn mul34_f64_f32(a: &[f64; 12], b: &[f32; 12]) -> [f32; 12] {
     std::array::from_fn(|k| {
         let (r, c) = (k / 4, k % 4);
         let t = if c == 3 { a[r * 4 + 3] } else { 0.0 };
@@ -217,7 +205,7 @@ pub fn mul34_f64_f32(a: &[f64; 12], b: &[f32; 12]) -> [f32; 12] {
 }
 
 /// `a * b` for 3x4 row-major affine transforms.
-pub fn mul34_f32(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
+pub(crate) fn mul34_f32(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
     std::array::from_fn(|k| {
         let (r, c) = (k / 4, k % 4);
         let t = if c == 3 { a[r * 4 + 3] } else { 0.0 };

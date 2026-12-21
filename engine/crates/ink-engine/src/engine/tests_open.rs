@@ -334,7 +334,7 @@ fn build_progress_emits_during_build_and_clears_on_completion_and_failure() {
                     saw_compiling_complete = true;
                 }
             }
-            last_progress = state.build_progress;
+            last_progress = state.build_progress.clone();
         }
     }
     assert_eq!(phases, ["parsing", "compiling"], "expected parsing then compiling");
@@ -1017,4 +1017,550 @@ fn queued_warm_skips_superseded_preview_and_cancelled_load() {
     assert!(!preview.is_whole_warmed(Default::default()));
     assert!(!exact.is_whole_warmed(Default::default()));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rapid_broken_edits_delete_rename_and_touch_stay_resilient() {
+    use axum::extract::State;
+
+    let dir = std::env::temp_dir().join(format!("ink-engine-resilience-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("part.ink");
+    let valid =
+        |h: u32| format!("(import \"std\")\n(body a (shape (box 10 10 {h})))\n(body b (shape (sphere 4)))\n(assembly root (instance a a) (instance b b (at (move 20 0 0))))\n");
+    std::fs::write(&file, valid(10)).unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    engine.open_sync(file.clone(), None);
+    // Warm an alternate target in Recent too, then verify editing the file evicts ALL targets for it.
+    let _ = engine.target_bundle(&file, "a").unwrap();
+    assert_eq!(engine.inner.lock().unwrap().recent.len(), 2);
+
+    // 1. Atomic same-bytes rename (`touch` / no-op save) must promote verified stamp without reloading.
+    let gen_before = engine.inner.lock().unwrap().load_gen;
+    let tmp = dir.join("part.ink.tmp");
+    std::fs::write(&tmp, valid(10)).unwrap();
+    std::fs::rename(&tmp, &file).unwrap();
+    let new_stamp = watch::stamp(&file);
+    engine.poll_background();
+    assert_eq!(engine.inner.lock().unwrap().load_gen, gen_before, "same-bytes touch must not trigger reload");
+    {
+        let g = engine.inner.lock().unwrap();
+        let entry = g.watched.iter().find(|(p, ..)| p == &file).expect("watched entry for main file");
+        assert_eq!(entry.1, watch::Loaded::Verified(new_stamp), "touch must promote verified stamp so future ticks stay on metadata fast path");
+    }
+
+    // 2. Rapid sequence of broken and valid edits never wedges or leaves /bundle returning 503.
+    for step in 0..8u32 {
+        if step % 2 == 0 {
+            std::fs::write(&file, "(body broken (shape (unclosed").unwrap();
+        } else {
+            std::fs::write(&file, valid(10 + step)).unwrap();
+        }
+        let load_gen = engine.inner.lock().unwrap().load_gen;
+        engine.start_reload(file.clone(), None, load_gen);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Wait for the last (valid) edit to settle.
+    let final_rev = engine.wait_for_build().await.expect("final valid edit must settle");
+    assert!(final_rev > 1);
+    assert_eq!(engine.inner.lock().unwrap().recent.len(), 1, "stale alternate target for edited file must be evicted");
+    let bundle_resp = crate::http::handle_bundle(State(engine.clone()), "/bundle".parse().unwrap()).await;
+    assert_eq!(bundle_resp.status(), axum::http::StatusCode::OK, "bundle must remain servable after rapid edits");
+
+    // 3. Deleting the open file fails cleanly without an infinite reload loop; restoring recovers.
+    let backup = dir.join("moved.ink");
+    std::fs::rename(&file, &backup).unwrap();
+    engine.poll_background();
+    let err = engine.wait_for_build().await.expect_err("deleted file must fail build");
+    assert!(err.to_string().contains("failed to build"), "{err}");
+    let gen_after_del = engine.inner.lock().unwrap().load_gen;
+    engine.poll_background();
+    engine.poll_background();
+    assert_eq!(engine.inner.lock().unwrap().load_gen, gen_after_del, "missing file must not trigger an infinite reload loop");
+
+    // Rename back -> watcher recovers to BuildStatus::Ok.
+    std::fs::rename(&backup, &file).unwrap();
+    engine.poll_background();
+    let recovered_rev = engine.wait_for_build().await.expect("restoring deleted file must recover cleanly");
+    assert!(recovered_rev > final_rev);
+
+    // 4. Loader worker panic must never leave engine stuck in `Building` forever.
+    let panic_handle = engine.start_open_with_hook(file.clone(), None, Some(Box::new(|| panic!("simulated worker panic"))));
+    let _ = panic_handle.join();
+    let err = engine.wait_for_build().await.expect_err("panicked loader must transition to Failed, not wedge");
+    assert!(err.to_string().contains("internal error"), "{err}");
+    assert!(!engine.inner.lock().unwrap().loading);
+    assert!(engine.inner.lock().unwrap().build_progress.is_none());
+
+    // Subsequent valid open recovers normally after a worker panic.
+    engine.open_sync(file, None);
+    assert!(matches!(engine.inner.lock().unwrap().build, BuildStatus::Ok { .. }));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Benchmarks interactive API hot paths on real assemblies (`INK_ENGINE_API_PROFILE`,
+/// colon/newline-separated `LABEL|MODEL.ink` lines): `GET /state`, `POST /select` (with 2 SSE
+/// subscribers), `POST /inspect` (`part_colors` heatmap), `POST /overlay` + repeated `GET /overlay`
+/// (`.inkv`), and `poll_background` after a no-op `touch` on the watched file.
+#[tokio::test]
+#[ignore = "benchmark: set INK_ENGINE_API_PROFILE"]
+async fn profile_engine_api() {
+    use axum::extract::{Path, State};
+    use ink_viewport::{Colormap, ScalarFieldOverlay, ScalarVolume, SimOverlay, WitnessGeometry, WitnessOverlay, WitnessSeverity};
+
+    let Some(given) = profiled("INK_ENGINE_API_PROFILE", "lines of LABEL|MODEL.ink") else { return };
+    let cases: Vec<(&str, PathBuf)> = given
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.trim().splitn(2, '|').collect::<Vec<_>>()[..] {
+            [label, model] => (label, PathBuf::from(model).canonicalize().unwrap_or_else(|e| panic!("{model}: {e}"))),
+            _ => panic!("INK_ENGINE_API_PROFILE: {l:?} is not LABEL|MODEL.ink"),
+        })
+        .collect();
+
+    let dummy_dir = std::env::temp_dir().join(format!("ink-engine-api-prof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dummy_dir);
+    std::fs::create_dir_all(&dummy_dir).unwrap();
+
+    // Realistic 48^3 FEA/CFD scalar volume + witnesses overlay (~442 KiB raw float payload).
+    let n_vox = 48usize * 48 * 48;
+    let overlay = SimOverlay {
+        id: "bench:stress".into(),
+        title: "Von Mises Stress".into(),
+        visible: true,
+        scalar: Some(ScalarFieldOverlay {
+            units: "MPa".into(),
+            min: 0.0,
+            max: 500.0,
+            center: None,
+            colormap: Colormap::Turbo,
+            opacity: 0.9,
+            volume: Some(ScalarVolume {
+                origin_mm: [-50.0, -50.0, -50.0],
+                step_mm: [2.0, 2.0, 2.0],
+                dims: [48, 48, 48],
+                values: (0..n_vox).map(|i| ((i * 31) % 5000) as f32 * 0.1).collect(),
+            }),
+            part_values: Default::default(),
+            part_filter: Vec::new(),
+            fluid: false,
+        }),
+        vectors: Vec::new(),
+        polylines: Vec::new(),
+        witnesses: (0..32)
+            .map(|i| WitnessOverlay {
+                id: format!("w-{i}"),
+                label: format!("hotspot {i}"),
+                detail: "Peak stress".into(),
+                severity: WitnessSeverity::Warning,
+                geometry: WitnessGeometry::Point { at_mm: [i as f32, 0.0, 0.0] },
+                radius_mm: 2.0,
+                parts: vec![],
+                camera_focus: None,
+            })
+            .collect(),
+    };
+    let overlay_inkv = ink_viewport::overlay::encode_inkv(&overlay).unwrap();
+
+    for (label, orig) in cases {
+        let temp_copy = orig.parent().unwrap().join(format!("._apiprof_{label}_{}.ink", std::process::id()));
+        let src = std::fs::read_to_string(&orig).unwrap();
+        std::fs::write(&temp_copy, &src).unwrap();
+        struct Rm(PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _rm = Rm(temp_copy.clone());
+
+        let project = orig.parent().unwrap().parent().unwrap().to_path_buf();
+        let engine = Engine::with_cache(project, None, Arc::new(BodyCache::with_disk(dummy_dir.join(label))));
+        let mut sub1 = engine.events.subscribe();
+        let mut sub2 = engine.events.subscribe();
+
+        let e = engine.clone();
+        let p = temp_copy.clone();
+        tokio::task::spawn_blocking(move || e.open_sync(p, None)).await.unwrap();
+        while sub1.try_recv().is_ok() {}
+        while sub2.try_recv().is_ok() {}
+
+        let (parts_n, sample_parts, rev, inst_id) = {
+            let g = engine.inner.lock().unwrap();
+            let sample: Vec<String> = g.assembly.parts.iter().take(100).map(|p| p.id.clone()).collect();
+            (g.assembly.parts.len(), sample, g.bundle_revision, g.instance_id.clone())
+        };
+
+        // 1. GET /state x 20
+        let t_state = Instant::now();
+        let mut state_bytes = 0usize;
+        for _ in 0..20 {
+            let resp = crate::http::handle_state(State(engine.clone())).await;
+            state_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().len();
+        }
+        let state_ms = t_state.elapsed().as_secs_f64() * 1e3 / 20.0;
+
+        // 2. POST /select x 20 (picking different parts, with 2 SSE subscribers draining)
+        let t_sel = Instant::now();
+        for i in 0..20 {
+            let part = &sample_parts[i % sample_parts.len()];
+            let body = serde_json::json!({
+                "instanceId": inst_id,
+                "bundleRevision": rev,
+                "part": part,
+                "point": [1.0, 2.0, 3.0],
+                "normal": [0.0, 0.0, 1.0],
+            })
+            .to_string();
+            let resp = crate::http::handle_select(State(engine.clone()), body.into()).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let _ = sub1.try_recv();
+            let _ = sub2.try_recv();
+        }
+        let select_ms = t_sel.elapsed().as_secs_f64() * 1e3 / 20.0;
+
+        // 3. POST /inspect with part_colors (up to 100 parts) x 10
+        let mut colors = serde_json::Map::new();
+        for (i, part) in sample_parts.iter().enumerate() {
+            colors.insert(part.clone(), serde_json::json!([(i % 10) as f64 / 10.0, 0.5, 0.2]));
+        }
+        let inspect_body = serde_json::json!({ "part_colors": colors }).to_string();
+        let t_insp = Instant::now();
+        for _ in 0..10 {
+            let resp = crate::http::handle_inspect(State(engine.clone()), inspect_body.clone().into()).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let _ = sub1.try_recv();
+            let _ = sub2.try_recv();
+        }
+        let inspect_ms = t_insp.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        // 4. POST /overlay (.inkv) + GET /overlay x 20
+        let t_post_ov = Instant::now();
+        let post_resp = super::post_overlay(&engine, overlay_inkv.clone().into()).await;
+        assert_eq!(post_resp.status(), axum::http::StatusCode::OK);
+        let post_ov_ms = t_post_ov.elapsed().as_secs_f64() * 1e3;
+        while sub1.try_recv().is_ok() {}
+        while sub2.try_recv().is_ok() {}
+
+        let t_get_ov = Instant::now();
+        let mut ov_bytes = 0usize;
+        for _ in 0..20 {
+            let resp = crate::http::handle_get_overlay(State(engine.clone()), Path("bench:stress".into()), axum::http::HeaderMap::new()).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            ov_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().len();
+        }
+        let get_ov_ms = t_get_ov.elapsed().as_secs_f64() * 1e3 / 20.0;
+
+        // 5. poll_background x 10 after no-op save (same bytes, new mtime/inode via rename)
+        let tmp = orig.parent().unwrap().join(format!("._apiprof_tmp_{label}_{}.ink", std::process::id()));
+        std::fs::write(&tmp, &src).unwrap();
+        std::fs::rename(&tmp, &temp_copy).unwrap();
+        {
+            let mut g = engine.inner.lock().unwrap();
+            g.catalog_poll_tick = 1;
+        }
+        let t_touch = Instant::now();
+        for _ in 0..10 {
+            engine.poll_background();
+        }
+        let poll_after_touch_ms = t_touch.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        eprintln!(
+            "=== API PROFILE {label} (parts={parts_n}, state={:.1} KiB, ov={:.1} KiB) ===\n\
+             GET /state:          {state_ms:.3} ms\n\
+             POST /select:        {select_ms:.3} ms\n\
+             POST /inspect(100c): {inspect_ms:.3} ms\n\
+             POST /overlay:       {post_ov_ms:.3} ms\n\
+             GET /overlay(inkv):  {get_ov_ms:.3} ms\n\
+             poll_after_touch:    {poll_after_touch_ms:.3} ms/tick",
+            state_bytes as f64 / 1024.0,
+            ov_bytes as f64 / 1024.0,
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dummy_dir);
+}
+
+#[tokio::test]
+async fn watch_loop_coalesces_five_rapid_writes_and_recovers_from_syntax_errors() {
+    use axum::extract::State;
+
+    let dir = std::env::temp_dir().join(format!("ink-engine-burst-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("box.ink");
+    let model = |h: u32| format!("(import \"std\")\n(body block (shape (box 10 10 {h})) (attr material \"v{h}\"))\n(assembly root (instance b block))\n");
+    std::fs::write(&file, model(10)).unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let mut rx = engine.events.subscribe();
+    let e_init = engine.clone();
+    let f_init = file.clone();
+    tokio::task::spawn_blocking(move || e_init.open_sync(f_init, None)).await.unwrap();
+    let rev_initial = engine.inner.lock().unwrap().bundle_revision;
+    while rx.try_recv().is_ok() {}
+
+    let watcher_task = tokio::spawn(crate::engine::watcher::run_watch_loop(engine.clone()));
+    // Let watcher register its OS watch before the burst starts.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // 1. Burst of 5 rapid atomic writes within ~35 ms: must coalesce into 1 rebuild matching h = 30.
+    for (idx, h) in [14u32, 18, 22, 26, 30].into_iter().enumerate() {
+        let tmp = dir.join(format!(".tmp-burst-{idx}.ink"));
+        std::fs::write(&tmp, model(h)).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        if idx < 4 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+    }
+
+    let mut settled_revs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while settled_revs.is_empty() {
+        assert!(Instant::now() < deadline, "burst rebuild never settled");
+        if let Ok(Ok(EngineEvent::State { state })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && matches!(state.build, BuildStatus::Ok { .. })
+            && !state.refining
+            && state.bundle_revision > rev_initial
+        {
+            settled_revs.push(state.bundle_revision);
+        }
+    }
+    // Wait past another coalesce window to verify no redundant trailing rebuilds fire.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::State { state } = ev
+            && matches!(state.build, BuildStatus::Ok { .. })
+            && !state.refining
+            && state.bundle_revision > *settled_revs.last().unwrap()
+        {
+            settled_revs.push(state.bundle_revision);
+        }
+    }
+    assert_eq!(settled_revs.len(), 1, "5 writes in <50ms must coalesce into 1 rebuild, got revisions {settled_revs:?}");
+    let (mat, size) = {
+        let g = engine.inner.lock().unwrap();
+        (g.assembly.parts[0].material.clone(), g.assembly.parts[0].size_mm.expect("settled part size"))
+    };
+    assert_eq!(mat.as_deref(), Some("v30"), "final state must match write #5 (v30)");
+    assert!((30.0..=32.5).contains(&size[2]), "final geometry must match write #5 (h=30), got size={size:?}");
+    let rev_after_burst = settled_revs[0];
+
+    // 2. Broken-syntax edit -> Failed diagnostic without bumping bundle_revision, then restore
+    //    exact last-good bytes -> clean instant recovery.
+    let tmp_bad = dir.join(".tmp-bad.ink");
+    std::fs::write(&tmp_bad, "(import \"std\")\n(body broken (shape (unclosed").unwrap();
+    std::fs::rename(&tmp_bad, &file).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_failed = false;
+    while !saw_failed {
+        assert!(Instant::now() < deadline, "broken edit never surfaced BuildStatus::Failed");
+        if let Ok(Ok(EngineEvent::State { state })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && let BuildStatus::Failed { message } = &state.build
+        {
+            assert!(!message.is_empty());
+            assert_eq!(state.bundle_revision, rev_after_burst, "failed build must not bump bundle_revision");
+            assert!(state.build_progress.is_none());
+            saw_failed = true;
+        }
+    }
+
+    let tmp_good = dir.join(".tmp-good.ink");
+    std::fs::write(&tmp_good, model(30)).unwrap();
+    std::fs::rename(&tmp_good, &file).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut recovered = false;
+    while !recovered {
+        assert!(Instant::now() < deadline, "restoring last-good bytes never recovered");
+        if let Ok(Ok(EngineEvent::State { state })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && matches!(state.build, BuildStatus::Ok { .. })
+            && !state.refining
+            && state.bundle_revision > rev_after_burst
+        {
+            assert!(!state.ghosting);
+            assert!(state.build_progress.is_none());
+            recovered = true;
+        }
+    }
+    let resp = crate::http::handle_bundle(State(engine.clone()), "/bundle?plain=1".parse().unwrap()).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+    watcher_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn helper_import_edit_rebuilds_root_and_evicts_dependent_recent_models() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-helper-watch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("helper.ink");
+    let root_a = dir.join("root_a.ink");
+    let root_b = dir.join("root_b.ink");
+    let write_helper = |h: u32| {
+        let tmp = dir.join(".tmp-helper.ink");
+        std::fs::write(&tmp, format!("(import \"std\")\n(body peg (shape (box 4 4 {h})) (attr material \"h{h}\"))\n")).unwrap();
+        std::fs::rename(&tmp, &helper).unwrap();
+    };
+    write_helper(10);
+    let root_src = "(import \"std\")\n(import \"helper.ink\" as h)\n(assembly root (instance p h.peg))\n";
+    std::fs::write(&root_a, root_src).unwrap();
+    std::fs::write(&root_b, root_src).unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let mut rx = engine.events.subscribe();
+    let e1 = engine.clone();
+    let (ra, rb) = (root_a.clone(), root_b.clone());
+    tokio::task::spawn_blocking(move || {
+        e1.open_sync(ra, None);
+        e1.open_sync(rb, None);
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.inner.lock().unwrap().recent.len(), 2, "both root_a and root_b cached in Recent");
+    let rev_before = engine.inner.lock().unwrap().bundle_revision;
+    while rx.try_recv().is_ok() {}
+
+    let watcher_task = tokio::spawn(crate::engine::watcher::run_watch_loop(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Edit the imported helper: root_b must automatically rebuild and root_a must be evicted from Recent.
+    write_helper(24);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rebuilt = false;
+    while !rebuilt {
+        assert!(Instant::now() < deadline, "helper edit did not trigger root rebuild");
+        if let Ok(Ok(EngineEvent::State { state })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && matches!(state.build, BuildStatus::Ok { .. })
+            && !state.refining
+            && state.bundle_revision > rev_before
+        {
+            rebuilt = true;
+        }
+    }
+    let (recent_len, mat, size) = {
+        let g = engine.inner.lock().unwrap();
+        (g.recent.len(), g.assembly.parts[0].material.clone(), g.assembly.parts[0].size_mm.expect("updated part size"))
+    };
+    assert_eq!(recent_len, 1, "stale root_a depending on edited helper.ink must be evicted from Recent");
+    assert_eq!(mat.as_deref(), Some("h24"), "root_b must reflect updated helper h24");
+    assert!((24.0..=26.5).contains(&size[2]), "root_b must reflect updated helper height=24, got size={size:?}");
+
+    watcher_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mid_load_disk_edit_cancels_obsolete_in_flight_build() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-midload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let model = |h: u32| format!("(import \"std\")\n(body b (shape (box 8 8 {h})) (attr material \"v{h}\"))\n(assembly root (instance b b))\n");
+    std::fs::write(&file, model(10)).unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    let e1 = engine.clone();
+    let f1 = file.clone();
+    tokio::task::spawn_blocking(move || e1.open_sync(f1, None)).await.unwrap();
+
+    // Pause a reload of v2 inside `before_load` (so `loading == true && !refining`) with
+    // `in_flight_stamps` recorded for v2.
+    std::fs::write(&file, model(20)).unwrap();
+    let v2_stamp = watch::stamp(&file);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (b_enter, b_release) = (entered.clone(), release.clone());
+    let h_v2 = engine.start_open_with_hook(
+        file.clone(),
+        None,
+        Some(Box::new(move || {
+            b_enter.wait();
+            b_release.wait();
+        })),
+    );
+    entered.wait();
+    let v2_cancel = {
+        let mut g = engine.inner.lock().unwrap();
+        g.in_flight_stamps = Some(vec![(file.clone(), v2_stamp)]);
+        g.cancel_load.clone().expect("active cancel token")
+    };
+    assert!(!v2_cancel.load(Ordering::Relaxed));
+
+    // Write v3 while v2 is still blocked in flight: check_watched_disk must cancel v2 immediately.
+    let tmp = dir.join(".tmp-v3.ink");
+    std::fs::write(&tmp, model(36)).unwrap();
+    std::fs::rename(&tmp, &file).unwrap();
+    let triggered = engine.check_watched_disk(None);
+    assert!(triggered, "mid-load disk edit must trigger immediate superseding reload");
+    assert!(v2_cancel.load(Ordering::Relaxed), "obsolete in-flight load must be cancelled immediately");
+
+    release.wait();
+    tokio::task::spawn_blocking(move || h_v2.join().unwrap()).await.unwrap();
+    engine.wait_for_build().await.expect("v3 build must settle");
+    let (mat, size) = {
+        let g = engine.inner.lock().unwrap();
+        (g.assembly.parts[0].material.clone(), g.assembly.parts[0].size_mm.expect("v3 part size"))
+    };
+    assert_eq!(mat.as_deref(), Some("v36"), "settled model must match v3 (v36)");
+    assert!((36.0..=38.5).contains(&size[2]), "settled model must match v3 (h=36), got size={size:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn whole_bundle_fetch_preserves_keeps_motion_so_first_edit_hits_prewarmed_inkd_delta() {
+    use axum::extract::State;
+
+    let dir = std::env::temp_dir().join(format!("ink-engine-first-delta-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("moving.ink");
+    let model = |h: u32| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n\
+             (body slider (shape (box 4 4 4)))\n\
+             (body pin (shape (cylinder-z 2 {h})))\n\
+             (assembly root (instance slider slider (at (move (* 10 (/ t 1s)) 0 0))) (instance pin pin (at (move 0 10 0))))\n"
+        )
+    };
+    std::fs::write(&file, model(12)).unwrap();
+
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    // Mirror daemon defaults from `lib.rs::serve`.
+    engine.inner.lock().unwrap().reads = crate::load::Reads { plain: true, keeps_motion: true };
+    let _sub = engine.events.subscribe();
+
+    let e1 = engine.clone();
+    let f1 = file.clone();
+    tokio::task::spawn_blocking(move || e1.open_sync(f1, None)).await.unwrap();
+    let rev1 = engine.inner.lock().unwrap().bundle_revision;
+
+    // Initial cold fetch omits `keep_motion=1` (local browser viewers only send it alongside `base=`).
+    let whole_resp = crate::http::handle_bundle(State(engine.clone()), "/bundle?plain=1".parse().unwrap()).await;
+    assert_eq!(whole_resp.status(), axum::http::StatusCode::OK);
+    assert!(engine.inner.lock().unwrap().reads.keeps_motion, "whole /bundle?plain=1 must preserve keeps_motion=true for subsequent pre-warmed deltas");
+
+    // First live edit: atomic rename guarantees a fresh inode even within one coarse mtime jiffy.
+    let tmp = dir.join(".tmp-edit.ink");
+    std::fs::write(&tmp, model(14)).unwrap();
+    std::fs::rename(&tmp, &file).unwrap();
+    let e2 = engine.clone();
+    let f2 = file.clone();
+    tokio::task::spawn_blocking(move || e2.open_sync(f2, None)).await.unwrap();
+    let (shown, reads, reopened) = {
+        let g = engine.inner.lock().unwrap();
+        (g.shown.clone().unwrap(), g.reads, g.reopened)
+    };
+    assert_eq!(reopened, 0, "edited model must reload, not reopen from Recent");
+    shown.warm(reads);
+
+    let delta_resp = crate::http::handle_bundle(State(engine.clone()), format!("/bundle?base={rev1}&plain=1&keep_motion=1").parse().unwrap()).await;
+    assert_eq!(delta_resp.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(delta_resp.into_body(), usize::MAX).await.unwrap();
+    let (magic, _, manifest, _) = ink_viewport::bundle::decode(&body).unwrap();
+    assert_eq!(&magic, b"INKD", "first live edit after cold /bundle?plain=1 must serve INKD delta, not fall back to full INKB");
+    assert_eq!(manifest["motion_kept"].as_bool(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

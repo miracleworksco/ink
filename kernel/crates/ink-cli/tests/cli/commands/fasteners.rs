@@ -14,13 +14,19 @@ const NUT: &str =
 const NUT_RECORD: &str = r#"{"name": "test M4 hex nut", "family": "ISO4032", "kind": "nut",
  "frame-of-reference": "bottom bearing face z=0, body +z", "dimensions": {"d": 4, "p": 0.7, "m": 3.2}}"#;
 
-/// A model of `rest` with the test screw (as `m4`) and nut (as `nut`) importable, in a scratch folder of its own.
-fn model(s: &Scratch, rest: &str) -> String {
+/// The test screw and nut written into `s`, and the lines that import them (as `m4` and `nut`).
+pub fn parts(s: &Scratch) -> &'static str {
     s.model("parts/fastener/T4762-M4x12.ink", SCREW);
     s.model("parts/fastener/T4762-M4x12.json", SCREW_RECORD);
     s.model("parts/fastener/T4032-M4.ink", NUT);
     s.model("parts/fastener/T4032-M4.json", NUT_RECORD);
-    s.model("joint.ink", &format!("(import \"std\")\n(import \"parts/fastener/T4762-M4x12.ink\" as m4)\n(import \"parts/fastener/T4032-M4.ink\" as nut)\n{rest}"))
+    "(import \"std\")\n(import \"parts/fastener/T4762-M4x12.ink\" as m4)\n(import \"parts/fastener/T4032-M4.ink\" as nut)\n"
+}
+
+/// A model of `rest` with the test screw and nut importable, in a scratch folder of its own.
+fn model(s: &Scratch, rest: &str) -> String {
+    let head = parts(s);
+    s.model("joint.ink", &format!("{head}{rest}"))
 }
 
 fn pair<'a>(d: &'a Value, a: &str, b: &str) -> &'a Value {
@@ -32,7 +38,7 @@ fn pair<'a>(d: &'a Value, a: &str, b: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{a} ~ {b}: {}", pretty(d)))
 }
 
-const TAPPED: &str = "(body plate (shape (subtract (move (box 20 20 10) 0 0 -5) (extrude-z (circle-2d 1.65) -11 1))))\n";
+pub const TAPPED: &str = "(body plate (shape (subtract (move (box 20 20 10) 0 0 -5) (extrude-z (circle-2d 1.65) -11 1))))\n";
 
 #[test]
 fn a_catalog_screw_in_a_tapped_hole_holds_without_a_contact() {
@@ -201,4 +207,68 @@ fn require_places_a_fastened_joint_as_interfere_does() {
     assert!(stopped["stopped"] == true && stopped.get("placement").is_none() && stopped["all_yes"] == false, "{}", pretty(&stopped));
     let said = Ink::new(["require", &m, "--name", "rated", "--timeout", "0.000001", "--plain"]).run().stdout;
     assert!(said.starts_with("PLACEMENT NOT CHECKED") && !said.contains("unallowed") && !said.contains("no two parts overlap"), "{said}");
+}
+
+/// A block with a blind M4 hole under its top face: a 3.3 mm pilot 13 deep, and `thread` cut into it.
+fn blind(thread: &str) -> String {
+    format!("(body plate (shape (subtract (move (box 20 20 16) 0 0 -8) (min (drill-hole 3.3 13 118) {thread}))))\n")
+}
+
+/// A thread modelled to a depth says where it ends: a screw driven on into the plain pilot under it clashes
+/// there, as `ink verify check` and a bare `disjoint` both see it. A plain tap-drill bore still stands for a
+/// thread all the way down, and a thread that runs out through the far face is thread to that face.
+#[test]
+fn a_screw_past_the_end_of_a_modelled_blind_thread_clashes() {
+    let s = Scratch::new("fastener-blind");
+    let cut = |depth: f64| format!("(max (thread-iso 4 0.7) (slab-z {} 0.2))", -depth);
+    let ask = |plate: &str, lift: f64| {
+        let m = model(&s, &format!("{plate}(assembly root (instance plate plate) (instance screw m4.part (at (move 0 0 {lift}))))\n"));
+        ink(["interfere", &m])
+    };
+    let holds = |what: &str, d: &Value| {
+        let p = pair(d, "root/plate", "root/screw");
+        assert!(d["overlapping_pairs"] == 0 && p["status"] == "holds" && p["auto_fastener_contact"] == true && d["all_pairs_proven_clear"] == true, "{what}: {}", pretty(d));
+    };
+    // Threaded past the screw's tip (12 below the face), and not modelled at all.
+    holds("deep thread", &ask(&blind(&cut(12.5)), 0.0));
+    holds("plain pilot", &ask(&blind("(drill-hole 3.3 13 118)"), 0.0));
+    holds("with clearance", &ask(&blind(&format!("(- {} 0.05)", cut(12.5))), 0.0));
+    // Tapped through a 5 mm plate, the screw out the far side.
+    holds("through", &ask("(body plate (shape (subtract (move (box 20 20 5) 0 0 -2.5) (thread-iso 4 0.7))))\n", 0.0));
+    // The thread ends 6 down and the screw goes on 6 more through the pilot.
+    let d = ask(&blind(&cut(6.0)), 0.0);
+    let p = pair(&d, "root/plate", "root/screw");
+    assert!(d["overlapping_pairs"] == 1 && p["status"] == "fails" && p.get("auto_fastener_contact").is_none() && d["auto_fastener_contact_pairs"] == 0, "{}", pretty(&d));
+    let w = p["witness"].as_array().unwrap_or_else(|| panic!("{}", pretty(p)));
+    let (r, z) = (w[0].as_f64().unwrap().hypot(w[1].as_f64().unwrap()), w[2].as_f64().unwrap());
+    assert!((1.6..2.05).contains(&r) && (-12.05..-6.3).contains(&z), "the clash is the screw's thread in the pilot wall under the thread: {}", pretty(p));
+    // Lifted until its tip is 0.2 past the thread's end, inside the half pitch a thread runs out over; then 1 past.
+    holds("at the runout", &ask(&blind(&cut(6.0)), 5.8));
+    let d = ask(&blind(&cut(6.0)), 5.0);
+    assert!(d["overlapping_pairs"] == 1 && pair(&d, "root/plate", "root/screw")["status"] == "fails", "{}", pretty(&d));
+}
+
+/// A screw in a nut holds by the nut's zone however deep the two threads sit in each other: deep enough to
+/// call an overlap, too shallow to matter, or so near the accuracy asked that the bare solids are too close
+/// to call. That last pair is the same joint, and holds by the same allowance, with no overlap found to report.
+#[test]
+fn a_nut_too_close_to_call_holds_as_one_that_overlaps() {
+    let s = Scratch::new("fastener-undecided");
+    let head = parts(&s);
+    // The screw's stem is 2 in radius: a bore of 1.875 overlaps it 0.0625 deep, exactly the accuracy asked.
+    for (bore, allowed, overlap) in [(1.65, true, true), (1.8, true, true), (1.875, true, false), (1.88, true, false), (1.95, false, false)] {
+        s.model(
+            "parts/fastener/T4032-M4.ink",
+            &format!("(import \"std\")\n(def record (read-json \"T4032-M4.json\"))\n(body part (shape (subtract (extrude-z (circle-2d 3.5) 0 3.2) (extrude-z (circle-2d {bore}) -1 4.2))))\n"),
+        );
+        let m = s.model("joint.ink", &format!("{head}(assembly root (instance screw m4.part) (instance nut nut.part (at (rot-x 180) (move 0 0 -8))))\n"));
+        let run = s.ink(["interfere", &m, "--accuracy", "0.0625", "--require-proven"]).run();
+        let d = run.json();
+        let p = pair(&d, "root/screw", "root/nut");
+        assert!(run.code == Some(0) && d["verdict"] == "passed" && d["all_pairs_proven_clear"] == true && p["status"] == "holds", "bore {bore}: {}", pretty(&d));
+        assert!(p.get("undecided_cell").is_none() && d["undecided_pairs"] == 0, "bore {bore}: {}", pretty(&d));
+        assert_eq!(p["auto_fastener_contact"] == true, allowed, "bore {bore}: {}", pretty(&d));
+        assert_eq!(p["allowed_overlap"]["witness"].is_array(), overlap, "bore {bore}: {}", pretty(&d));
+        assert_eq!(p.get("allowed_overlap").is_some(), overlap, "bore {bore}: {}", pretty(&d));
+    }
 }

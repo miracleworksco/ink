@@ -135,7 +135,7 @@ assembly.
 Core, kernel, io, language, then packages (physics, shape: above the
 core, never needed by it) and clients (the CLI, viewers, agents). Each
 layer and each package is its own crate, so a lower layer cannot depend
-on a higher one (crates/ink-core/tests/layers.rs checks it); the `ink`
+on a higher one (crates/ink-core/tests/core/layers.rs checks it); the `ink`
 library gathers them for clients.
 
 A package plugs in only through the language's **registry**, the list of

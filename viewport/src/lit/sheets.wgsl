@@ -62,7 +62,7 @@ const EDGE: f32 = 0.36;
 // frame its paint is written in), as shade.wgsl's `body_point`.
 fn face_point(ii: u32, d: vec3f, t: f32) -> vec3f {
   let I = &insts[ii];
-  let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w);
+  let og = vec3f((*I).m0.w, (*I).m1.w, (*I).m2.w) + vec3f(dot((*I).m0.xyz, pixel_origin), dot((*I).m1.xyz, pixel_origin), dot((*I).m2.xyz, pixel_origin));
   let dg = vec3f(dot((*I).m0.xyz, d), dot((*I).m1.xyz, d), dot((*I).m2.xyz, d));
   return (*I).lo.xyz + (og + dg * t) * (*I).unit.xyz;
 }
@@ -353,6 +353,7 @@ fn sheet_box(ii: u32, word: u32, bmin: vec3i, o1: vec3f, t0: f32, came_in: f32, 
   var te = max(max(lo.x, lo.y), lo.z);
   let tf = min(min(hi.x, hi.y), hi.z);
   let clip = max(cut_at, s_along);
+  let origin = vec3f(I.m0.w, I.m1.w, I.m2.w) + vec3f(dot(I.m0.xyz, pixel_origin), dot(I.m1.xyz, pixel_origin), dot(I.m2.xyz, pixel_origin));
   if !(tf >= max(te, clip - t0)) || t0 + te >= s_far {
     return false;
   }
@@ -599,6 +600,7 @@ fn sheet_box(ii: u32, word: u32, bmin: vec3i, o1: vec3f, t0: f32, came_in: f32, 
 fn sheet_walk(ii: u32, d: vec3f, cut_at: f32, f: ptr<function, Faces>) {
   let I = &insts[ii];
   let clip = max(cut_at, s_along);
+  let origin = vec3f(I.m0.w, I.m1.w, I.m2.w) + vec3f(dot(I.m0.xyz, pixel_origin), dot(I.m1.xyz, pixel_origin), dot(I.m2.xyz, pixel_origin));
   // The ray in the body's grid units, direction and eye: as pairs at rest,
   // in singles alone in a moving picture's (`FAST_F32`).
   var dg: vec3f;
@@ -609,12 +611,12 @@ fn sheet_walk(ii: u32, d: vec3f, cut_at: f32, f: ptr<function, Faces>) {
   var og_lo: vec3f;
   if FAST_F32 {
     dg = vec3f(dot(I.m0.xyz, d), dot(I.m1.xyz, d), dot(I.m2.xyz, d));
-    og = vec3f(I.m0.w, I.m1.w, I.m2.w);
+    og = origin;
   } else {
     // First the bounds in singles, padded past anything their rounding
     // could move them: a ray they miss, the pairs below miss too.
     let dg_f = vec3f(dot(I.m0.xyz, d), dot(I.m1.xyz, d), dot(I.m2.xyz, d));
-    let og_f = vec3f(I.m0.w, I.m1.w, I.m2.w);
+    let og_f = origin;
     let m_l1 = vec3f(dot(abs(I.m0.xyz), vec3f(1.0)), dot(abs(I.m1.xyz), vec3f(1.0)), dot(abs(I.m2.xyz), vec3f(1.0)));
     let pad_base = vec3f(1e-4) * (abs(og_f) + I.n.xyz + vec3f(1.0));
     let np = abs(dg_f) > 1e-4 * m_l1;
@@ -640,8 +642,12 @@ fn sheet_walk(ii: u32, d: vec3f, cut_at: f32, f: ptr<function, Faces>) {
     dz = dir[2];
     dg = vec3f(dx.x, dy.x, dz.x);
     dg_lo = vec3f(dx.y, dy.y, dz.y);
-    og = vec3f(I.m0.w, I.m1.w, I.m2.w);
-    og_lo = vec3f(I.s0.w, I.s1.w, I.s2.w);
+    let delta = map_ray(ii, pixel_origin);
+    let ex = pair_add(vec2f(I.m0.w, I.s0.w), delta[0]);
+    let ey = pair_add(vec2f(I.m1.w, I.s1.w), delta[1]);
+    let ez = pair_add(vec2f(I.m2.w, I.s2.w), delta[2]);
+    og = vec3f(ex.x, ey.x, ez.x);
+    og_lo = vec3f(ex.y, ey.y, ez.y);
   }
   let inv = safe_inv(dg);
   let ta = -og * inv;
@@ -769,7 +775,7 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
     s_far = behind + 2e-3 + held(behind);
   }
   // (Cut: the faces in the half kept, none on the cut itself.)
-  let kept = slice_span(vec3f(0.0), d);
+  let kept = slice_span(pixel_origin, d);
   s_far = min(s_far, kept.y);
   var out = Veil(vec3f(0.0), 1e30, vec3f(1.0), -1);
   if kept.x >= s_far {
@@ -778,7 +784,7 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
   begin_work();
   var faces: Faces;
   seam_walls = true;
-  ray_from = vec3f(0.0);
+  ray_from = pixel_origin;
   // (Where a march of a part drawn from its formula was left unsure, or
   // passed a band, nearest along the ray of every body's: `//X:`.)
   unsure_from = 1e30;
@@ -796,7 +802,7 @@ fn sheets_trace(i: u32, d: vec3f, behind: f32) -> Veil {
     var ii = redo;
     redo = -1;
     if ii < 0 {
-      ii = next_leaf(&w, cam.eye.xyz, kept.x, s_far, 0.0);
+      ii = next_leaf(&w, cam.eye.xyz + pixel_origin, kept.x, s_far, 0.0);
       if ii == -2 {
         continue;
       }

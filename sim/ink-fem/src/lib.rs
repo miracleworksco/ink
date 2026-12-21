@@ -28,7 +28,7 @@ mod uncounted;
 use ink_core::{V3, eval, graph, interval, tape, v3};
 use ink_kernel::{cache, mesh, octree, query};
 
-pub use crate::cached::{set_up_cached, solve_cached_at, solve_cached_checked, solved_report};
+pub use crate::cached::{set_up_cached, solve_cached_at, solve_cached_checked, solve_cached_with_hints, solved_report};
 pub use crate::cells::{VOID_SHARE, variation_resolved};
 pub use crate::creases::{Corners, surface_radius};
 use crate::eval::{Ctx, eval_interval};
@@ -41,7 +41,7 @@ pub use crate::solution::{
     Extreme, GridFields, Landing, Mixed, MixedCell, NearestSupport, RESOLVED_RADIUS_CELLS, RHS_SOURCE_MULTI, SUPPORT_MARGIN_MM, Solution, buckle_of_sum, merge_rhs_source,
     von_mises, von_mises_bounds,
 };
-pub use crate::solve::{Assembly, SolveError, buckled_warning, crease_margin, set_up, solve, solve_checked, solve_redesigned};
+pub use crate::solve::{Assembly, SampledCells, SolveError, buckled_warning, crease_margin, set_up, solve, solve_checked, solve_redesigned};
 use crate::surface::{Facet, region_share};
 use crate::tape::Tape;
 use rayon::prelude::*;
@@ -178,7 +178,13 @@ impl RegionSel {
 
     fn holds_on_surface(&self, ctx: &Ctx, pts: &[V3], h: f64) -> Vec<bool> {
         match self {
-            RegionSel::Face { shape, tag, normal, depth } => Self::face_members(shape, *tag, *normal, ctx, pts, *depth, *depth),
+            RegionSel::Face { shape, tag, normal, depth } => {
+                if pts.len() >= 1024 {
+                    pts.par_chunks(1024).flat_map_iter(|c| Self::face_members(shape, *tag, *normal, ctx, c, *depth, *depth)).collect()
+                } else {
+                    Self::face_members(shape, *tag, *normal, ctx, pts, *depth, *depth)
+                }
+            }
             RegionSel::Field(t) => crate::eval::eval_points_par(t, ctx, pts).into_iter().map(|v| v <= 1e-9 * h).collect(),
         }
     }
@@ -405,6 +411,112 @@ impl SetupRef<'_> {
 
     pub fn key_both_ways(self, ctx: &Ctx) -> Option<(u128, Ctx)> {
         self.key_as(ctx, "", &[], true)
+    }
+
+    /// Content key for in-memory `SampledCells` reuse across studies on the same `Doc`
+    /// (hashes only what `sampled()` reads: shape, material fields, fix geometry, grid, refinements).
+    pub fn cells_mem_key(self, ctx: &Ctx) -> Option<u128> {
+        let Setup { physics, shape, coef, coef_const, nu, strength, body, fixes, lo, hi, h, modes, density, transient, split_as, .. } = self.setup;
+        let is_const = |t: &Tape| t.forms.is_empty() && t.opaque.is_empty() && t.ssa.len() == 1 && matches!(t.ssa[0].op, ink_core::tape::Op::Const(_));
+        let mass_read = *modes > 0 || transient.is_some();
+        let mut fp = graph::Fingerprint::default();
+        fp.str("cells_mem");
+        fp.str(&format!("{physics:?} {coef_const:?} {lo:?} {hi:?} {h:?} {split_as:?}"));
+        let mut slots: Vec<Option<&Tape>> = vec![
+            Some(shape),
+            coef_const.is_none().then_some(&**coef),
+            nu.as_deref(),
+            strength.as_deref(),
+            body.as_ref().map(|b| &*b.0).filter(|t| !is_const(t)),
+            density.as_deref().filter(|t| mass_read && !is_const(t)),
+        ];
+        fp.word(fixes.len() as u64);
+        let mut faces = Vec::new();
+        for Fix { region, boundary, dofs, film, normal, free, .. } in fixes {
+            fp.str(&format!("{boundary:?} {dofs:?} {} {normal} {}", film.is_some(), free.is_empty()));
+            slots.push(Some(match region {
+                RegionSel::Field(t) => {
+                    fp.word(0);
+                    t
+                }
+                RegionSel::Face { shape, tag, normal, depth } => {
+                    fp.word(1).str(&format!("{normal:?} {depth:?}"));
+                    faces.push(*tag);
+                    shape
+                }
+            }));
+        }
+        fp.word(self.refinements.len() as u64);
+        for Refinement { region, res } in self.refinements {
+            fp.f64(*res);
+            slots.push(Some(region));
+        }
+        fp.word(slots.len() as u64);
+        slots.iter().for_each(|s| _ = fp.word(s.is_some() as u64));
+        let tapes: Vec<&Tape> = slots.into_iter().flatten().collect();
+        let ctx = ctx.project(&tapes);
+        let names = cache::question(&mut fp, &tapes, &ctx)?;
+        faces.iter().for_each(|&t| _ = fp.word(names.tag(t) as u64));
+        Some(cache::key(crate::code(), fp.value()))
+    }
+
+    /// Content key for multi-grid warm-starting across grid resolutions `h` (excludes `h`,
+    /// `split_as`, `refinements`, `tol`, `both_ways`, and `pressure_grid`).
+    pub fn warm_key(self, ctx: &Ctx) -> Option<u128> {
+        self.warm_key_for(ctx, None)
+    }
+
+    /// Like `warm_key`, substituting `shape_override` (e.g. the unclipped study shape, without
+    /// the resolution-dependent `2*h` clip padding) for `setup.shape` and `RegionSel::Face::shape`.
+    pub fn warm_key_for(self, ctx: &Ctx, shape_override: Option<&Tape>) -> Option<u128> {
+        let Setup { physics, shape, coef, coef_const, nu, body, fixes, loads, lo, hi, modes, density, transient, .. } = self.setup;
+        if transient.is_some() {
+            return None;
+        }
+        let shape_key = shape_override.unwrap_or(shape);
+        let mut fp = graph::Fingerprint::default();
+        fp.str("warm_grid");
+        let gravity = body.as_ref().map(|b| b.1);
+        fp.str(&format!("{physics:?} {coef_const:?} {gravity:?} {lo:?} {hi:?} {modes}"));
+        let mut slots: Vec<Option<&Tape>> = vec![Some(shape_key), Some(coef), nu.as_deref(), (*modes > 0).then_some(density.as_deref()).flatten(), body.as_ref().map(|b| &*b.0)];
+        fp.word(fixes.len() as u64).word(loads.len() as u64);
+        for Fix { boundary, dofs, value, film, normal, free, rigid, .. } in fixes {
+            fp.str(&format!("{boundary:?} {dofs:?} {film:?} {normal} {free:?} {rigid}"));
+            for v in value {
+                match v {
+                    Held::Number(x) => _ = fp.word(0).f64(*x),
+                    Held::Field(t) => {
+                        fp.word(1);
+                        slots.push(Some(t));
+                    }
+                }
+            }
+        }
+        for Load { total, total_t, pressure, torque, .. } in loads {
+            fp.str(&format!("{total:?} {torque:?}"));
+            slots.extend((0..3).map(|k| total_t.as_ref().map(|t| &*t[k])).chain([pressure.as_deref()]));
+        }
+        let mut faces = Vec::new();
+        for r in fixes.iter().map(|f| &f.region).chain(loads.iter().map(|l| &l.region)) {
+            slots.push(Some(match r {
+                RegionSel::Field(t) => {
+                    fp.word(0);
+                    t
+                }
+                RegionSel::Face { shape, tag, normal, .. } => {
+                    fp.word(1).str(&format!("{normal:?}"));
+                    faces.push(*tag);
+                    shape_override.unwrap_or(shape)
+                }
+            }));
+        }
+        fp.word(slots.len() as u64);
+        slots.iter().for_each(|s| _ = fp.word(s.is_some() as u64));
+        let tapes: Vec<&Tape> = slots.into_iter().flatten().collect();
+        let ctx = ctx.project(&tapes);
+        let names = cache::question(&mut fp, &tapes, &ctx)?;
+        faces.iter().for_each(|&t| _ = fp.word(names.tag(t) as u64));
+        Some(cache::key(crate::code(), fp.value()))
     }
 
     fn key_as(&self, ctx: &Ctx, words: &str, tapes: &[&Tape], both_ways: bool) -> Option<(u128, Ctx)> {

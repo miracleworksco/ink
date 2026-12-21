@@ -357,9 +357,10 @@ impl Clear<'_> {
     }
 
     fn pair(&self, (sa, sb): (&Arc<Tape>, &Arc<Tape>), ctx: &Ctx, x: V3) -> Option<Near> {
+        let step_scale = self.scale.max(self.d * 1e5);
         let onto = |t: &Tape, p: V3| match Confirm::new(ctx).below(t, p, 0.0) {
             true => Some(p),
-            false => to_surface(t, ctx, p, 1e-12 * self.scale).and_then(|y| confirm_inside(t, ctx, y, self.scale)),
+            false => to_surface(t, ctx, p, 1e-12 * self.scale).and_then(|y| confirm_inside(t, ctx, y, self.scale).or_else(|| confirm_inside(t, ctx, y, step_scale))),
         };
         let q = onto(sb, x)?;
         let p = onto(sa, q)?;

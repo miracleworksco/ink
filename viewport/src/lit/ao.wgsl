@@ -68,7 +68,7 @@ fn ao_cast(d: vec3f, s: Seen, px: vec2u, lane: u32) -> u32 {
   if !(reach > lift) {
     return 0u;
   }
-  let p = d * s.t;
+  let p = pixel_origin + d * s.t;
 //G:   // (The floor's shade is its map's, shade.wgsl `ground_shade_at`: no short rays off it.)
 //G:   if s.ground {
 //G:     return 0u;

@@ -34,15 +34,55 @@ pub(super) fn check_skill(env: &DoctorEnv, exe_dir: Option<&Path>) -> CheckResul
         candidates.push(anc.join("ink").join("plugins").join("agent").join("skills").join("ink").join("SKILL.md"));
     }
 
-    let path = candidates.into_iter().find(|p| p.is_file()).map(|p| winpath::canonical_clean(&p).unwrap_or(p).display().to_string());
-    let (status, summary, fix) = match &path {
-        Some(path) => (CheckStatus::Pass, path.clone(), None),
-        None if env.bundled => {
+    let found = candidates.into_iter().find(|p| p.is_file());
+    let path = found.as_ref().map(|p| winpath::canonical_clean(p).unwrap_or_else(|_| p.clone()).display().to_string());
+    let mut details = json!({ "found": path.is_some(), "path": path });
+    let (status, summary, fix) = match (&found, &path) {
+        (Some(file), Some(path)) => match std::fs::read_to_string(file) {
+            Ok(text) => {
+                let bytes = text.len();
+                let has_frontmatter = text.starts_with("---\n") || text.starts_with("---\r\n");
+                details["bytes"] = json!(bytes);
+                details["has_frontmatter"] = json!(has_frontmatter);
+                let issue = validate_skill_text(&text);
+                details["valid"] = json!(issue.is_none());
+                match issue {
+                    None => (CheckStatus::Pass, path.clone(), None),
+                    Some((reason, fix)) => (CheckStatus::Warn, format!("{path} ({reason})"), Some(fix.into())),
+                }
+            }
+            Err(e) => {
+                details["valid"] = json!(false);
+                (CheckStatus::Fail, format!("{path} unreadable: {e}"), Some("Check permissions or reinstall SKILL.md".into()))
+            }
+        },
+        _ if env.bundled => {
             (CheckStatus::Warn, "SKILL.md not found in standard agent skill paths".into(), Some("Install the Ink skill into ~/.ink/SKILL.md or set INK_SKILL_PATH".into()))
         }
-        None => (CheckStatus::Pass, "none installed (optional: agents learn ink from `ink spec`)".into(), None),
+        _ => (CheckStatus::Pass, "none installed (optional: agents learn ink from `ink spec`)".into(), None),
     };
-    CheckResult { id: "skill", name: "agent skill", status, summary, fix, details: json!({ "found": path.is_some(), "path": path }) }
+    CheckResult { id: "skill", name: "agent skill", status, summary, fix, details }
+}
+
+const MAX_SKILL_BYTES: usize = 4096;
+
+fn validate_skill_text(text: &str) -> Option<(&'static str, &'static str)> {
+    if text.trim().is_empty() {
+        return Some(("empty file", "Restore a valid Ink SKILL.md into ~/.ink/SKILL.md or set INK_SKILL_PATH"));
+    }
+    if text.starts_with("---\n") || text.starts_with("---\r\n") {
+        let rest = text.trim_start_matches("---").trim_start_matches(['\r', '\n']);
+        let Some((frontmatter, _)) = rest.split_once("\n---").or_else(|| rest.split_once("\r\n---")) else {
+            return Some(("unclosed YAML frontmatter", "Close SKILL.md frontmatter with a --- line and declare name: ink"));
+        };
+        if !frontmatter.lines().any(|l| l.trim() == "name: ink") {
+            return Some(("frontmatter missing name: ink", "Ensure SKILL.md frontmatter includes `name: ink`"));
+        }
+    }
+    if text.len() > MAX_SKILL_BYTES {
+        return Some(("oversized (> 4096 bytes)", "Keep SKILL.md concise (< 700 tokens / <= 4096 bytes) to avoid agent context bloat"));
+    }
+    None
 }
 
 fn probe_writable_dir(dir: &Path) -> Result<(), String> {

@@ -27,7 +27,19 @@ impl Budget {
     }
 }
 
-pub const SEEN: MeshHow = MeshHow { div: 128.0, tol_per_res: 0.25, measure: false, budget: VIEW_WORK / TRIANGLE_WORK, by_area: true, finest: 0.0, seen: true, paint: true };
+pub const SEEN: MeshHow = MeshHow {
+    div: 128.0,
+    tol_per_res: 0.25,
+    measure: false,
+    budget: VIEW_WORK / TRIANGLE_WORK,
+    by_area: true,
+    finest: 0.0,
+    seen: true,
+    paint: true,
+    paint_color_only: false,
+    paint_transmission_only: false,
+    first_color_only: false,
+};
 
 /// Instructions: 30–70 CPU s of a Zen 5 core, which retires 0.7–1.5e10 a second meshing.
 const VIEW_WORK: f64 = 4.4e11;

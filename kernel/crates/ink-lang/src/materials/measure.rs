@@ -38,6 +38,17 @@ impl KnownBody {
         Self { shape_id: s, density_param, shape: Arc::new(Tape::new(g, s)), density: Arc::new(Tape::new(g, rho)), copies, radial }
     }
 
+    pub(super) fn can_remap(&self) -> bool {
+        self.density_param.is_none()
+            && self.shape.params_read().is_empty()
+            && self.density.params_read().is_empty()
+            && self.radial.as_ref().is_none_or(|(s, w)| s.params_read().is_empty() && w.params_read().is_empty())
+    }
+
+    pub(super) fn remap(&self, map_node: &impl Fn(NodeId) -> NodeId) -> Self {
+        Self { shape_id: map_node(self.shape_id), density_param: None, shape: self.shape.clone(), density: self.density.clone(), copies: self.copies, radial: self.radial.clone() }
+    }
+
     pub(super) fn box_mass(&self, ctx: &Ctx, (lo, hi): (V3, V3)) -> I {
         let b: [I; 3] = std::array::from_fn(|k| I::new(lo[k], hi[k]));
         let volume = b.iter().fold(I::point(self.copies), |v, side| mul_o(v, sub_o(I::point(side.hi), I::point(side.lo))));

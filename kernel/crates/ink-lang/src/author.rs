@@ -24,6 +24,10 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
     out
 }
 
+/// Bounds structural `(for ...)` / `(let ...)` expansion against accidental or adversarial blowup.
+const MAX_EXPAND_FORMS: usize = 100_000;
+const MAX_SUBST_NODES: usize = 2_000_000;
+
 /// What a loop puts into a form: `$var` in every word and string, and the loop's value where `var` stands as a value.
 /// A name bound inside the form hides the loop's in both.
 /// A word that names rather than computes keeps its spelling: a form's head or a clause's keyword ((z 0 1 0) in axes),
@@ -32,6 +36,33 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
 struct Loop<'a> {
     bindings: &'a [LoopBinding],
     hidden: Vec<String>,
+}
+
+struct SubstBudget<'a> {
+    nodes: &'a mut usize,
+}
+
+impl SubstBudget<'_> {
+    fn take(&mut self, depth: usize) -> Result<(), String> {
+        if depth > sexp::MAX_NESTING {
+            return Err(format!("for/let expansion nested more than {} deep", sexp::MAX_NESTING));
+        }
+        *self.nodes += 1;
+        if *self.nodes > MAX_SUBST_NODES {
+            return Err(format!("for/let expansion exceeded {MAX_SUBST_NODES} AST nodes"));
+        }
+        Ok(())
+    }
+
+    fn count_tree(&mut self, e: &Sexp, depth: usize) -> Result<(), String> {
+        self.take(depth)?;
+        if let SK::List(items) = &e.k {
+            for it in items.iter() {
+                self.count_tree(it, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The heads whose first argument is a name, or a keyword, when a bare word.
@@ -51,32 +82,46 @@ impl Loop<'_> {
     }
 
     /// A word that names: only its `$var` are replaced.
-    fn name(&self, e: &Sexp) -> Sexp {
+    fn name(&self, e: &Sexp, budget: &mut SubstBudget<'_>, depth: usize) -> Result<Sexp, String> {
         match &e.k {
-            SK::Sym(s) if s.contains('$') => Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden))),
-            SK::Sym(_) => e.clone(),
-            _ => self.sub(e),
+            SK::Sym(s) if s.contains('$') => {
+                budget.take(depth)?;
+                Ok(Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden))))
+            }
+            SK::Sym(_) => {
+                budget.take(depth)?;
+                Ok(e.clone())
+            }
+            _ => self.sub(e, budget, depth),
         }
     }
 
     /// A list of names, as (x y) of a lambda.
-    fn names(&self, e: &Sexp) -> (Sexp, Vec<String>) {
+    fn names(&self, e: &Sexp, budget: &mut SubstBudget<'_>, depth: usize) -> Result<(Sexp, Vec<String>), String> {
         match e.list() {
             Some(l) => {
-                let l: Vec<Sexp> = l.iter().map(|n| self.name(n)).collect();
-                let names = l.iter().filter_map(|n| n.sym().map(str::to_string)).collect();
-                (Self::at(e, SK::List(l.into())), names)
+                budget.take(depth)?;
+                let mut out = Vec::with_capacity(l.len());
+                for n in l {
+                    out.push(self.name(n, budget, depth + 1)?);
+                }
+                let names = out.iter().filter_map(|n| n.sym().map(str::to_string)).collect();
+                Ok((Self::at(e, SK::List(out.into())), names))
             }
-            None => (self.name(e), Vec::new()),
+            None => Ok((self.name(e, budget, depth)?, Vec::new())),
         }
     }
 
-    fn sub(&self, e: &Sexp) -> Sexp {
+    fn sub(&self, e: &Sexp, budget: &mut SubstBudget<'_>, depth: usize) -> Result<Sexp, String> {
+        budget.take(depth)?;
         let k = match &e.k {
             SK::Sym(s) => match self.value(s) {
-                Some(b) => b.value.k.clone(),
+                Some(b) => {
+                    budget.count_tree(&b.value, depth)?;
+                    b.value.k.clone()
+                }
                 None if s.contains('$') => SK::Sym(interpolate(s, self.bindings, &self.hidden)),
-                None => return e.clone(),
+                None => return Ok(e.clone()),
             },
             SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, self.bindings, &self.hidden)),
             SK::List(items) if for_parts(e).is_some() => {
@@ -88,99 +133,122 @@ impl Loop<'_> {
                 };
                 visible.extend(self.bindings.iter().filter(|b| !self.hidden.iter().any(|h| h == &b.name)).cloned());
                 items[0].k = SK::For(visible.into());
-                items[2] = self.sub(&items[2]);
+                items[2] = self.sub(&items[2], budget, depth + 1)?;
                 SK::List(items.into())
             }
-            SK::List(items) => SK::List(self.list(items).into()),
-            _ => return e.clone(),
+            SK::List(items) => SK::List(self.list(items, budget, depth + 1)?.into()),
+            _ => return Ok(e.clone()),
         };
-        Self::at(e, k)
+        Ok(Self::at(e, k))
     }
 
     /// A corner tuple, whose every word is a value.
-    fn tuple(&self, e: &Sexp) -> Sexp {
+    fn tuple(&self, e: &Sexp, budget: &mut SubstBudget<'_>, depth: usize) -> Result<Sexp, String> {
         match e.list() {
-            Some(l) if l.len() == 3 && l.first().is_some_and(|h| h.sym().is_some()) => Self::at(e, SK::List(l.iter().map(|x| self.sub(x)).collect())),
-            _ => self.sub(e),
+            Some(l) if l.len() == 3 && l.first().is_some_and(|h| h.sym().is_some()) => {
+                budget.take(depth)?;
+                let mut out = Vec::with_capacity(l.len());
+                for x in l {
+                    out.push(self.sub(x, budget, depth + 1)?);
+                }
+                Ok(Self::at(e, SK::List(out.into())))
+            }
+            _ => self.sub(e, budget, depth),
         }
     }
 
-    fn list(&self, items: &[Sexp]) -> Vec<Sexp> {
-        let Some((head, args)) = items.split_first() else { return Vec::new() };
-        let mut out = vec![self.name(head)];
-        let rest = |out: &mut Vec<Sexp>, scope: &Self, from: usize| out.extend(args[from..].iter().map(|a| scope.sub(a)));
+    fn list(&self, items: &[Sexp], budget: &mut SubstBudget<'_>, depth: usize) -> Result<Vec<Sexp>, String> {
+        let Some((head, args)) = items.split_first() else { return Ok(Vec::new()) };
+        let mut out = vec![self.name(head, budget, depth)?];
+        let rest = |out: &mut Vec<Sexp>, scope: &Self, from: usize, budget: &mut SubstBudget<'_>| -> Result<(), String> {
+            for a in &args[from..] {
+                out.push(scope.sub(a, budget, depth)?);
+            }
+            Ok(())
+        };
         match (head.sym(), args) {
             (Some("lambda"), [ps, ..]) => {
-                let (ps, names) = self.names(ps);
+                let (ps, names) = self.names(ps, budget, depth)?;
                 out.push(ps);
-                rest(&mut out, &self.with(names), 1);
+                rest(&mut out, &self.with(names), 1, budget)?;
             }
             (Some("fn"), [n, ps, ..]) => {
-                let (ps, names) = self.names(ps);
-                out.extend([self.name(n), ps]);
-                rest(&mut out, &self.with(names), 2);
+                let (ps, names) = self.names(ps, budget, depth)?;
+                out.extend([self.name(n, budget, depth)?, ps]);
+                rest(&mut out, &self.with(names), 2, budget)?;
             }
             (Some("let"), [binds, ..]) => {
                 let mut scope = self.with([]);
                 let binds = match binds.list() {
                     Some(bl) => {
-                        let bl = bl
-                            .iter()
-                            .map(|b| match b.list() {
+                        budget.take(depth)?;
+                        let mut made_bl = Vec::with_capacity(bl.len());
+                        for b in bl {
+                            made_bl.push(match b.list() {
                                 Some([n, v]) => {
-                                    let made = Self::at(b, SK::List([self.name(n), scope.sub(v)].into()));
+                                    budget.take(depth + 1)?;
+                                    let made = Self::at(b, SK::List([self.name(n, budget, depth + 2)?, scope.sub(v, budget, depth + 2)?].into()));
                                     scope.hidden.extend(n.sym().map(str::to_string));
                                     made
                                 }
-                                _ => scope.sub(b),
-                            })
-                            .collect::<Vec<_>>();
-                        Self::at(binds, SK::List(bl.into()))
+                                _ => scope.sub(b, budget, depth + 1)?,
+                            });
+                        }
+                        Self::at(binds, SK::List(made_bl.into()))
                     }
-                    None => self.sub(binds),
+                    None => self.sub(binds, budget, depth)?,
                 };
                 out.push(binds);
-                rest(&mut out, &scope, 1);
+                rest(&mut out, &scope, 1, budget)?;
             }
             (Some("body" | "assembly"), [made, ..]) if made.list().is_some() => {
                 // (body (name (p default) ...) clause ...): its arguments shadow the loop's in its clauses.
                 let l = made.list().unwrap();
+                budget.take(depth)?;
                 let mut names = Vec::new();
                 let mut sig = Vec::with_capacity(l.len());
                 for (i, p) in l.iter().enumerate() {
                     sig.push(match p.list() {
                         Some([n, d]) if i > 0 => {
+                            budget.take(depth + 1)?;
                             names.extend(n.sym().map(str::to_string));
-                            Self::at(p, SK::List([self.name(n), self.sub(d)].into()))
+                            Self::at(p, SK::List([self.name(n, budget, depth + 2)?, self.sub(d, budget, depth + 2)?].into()))
                         }
-                        _ if i == 0 => self.name(p),
-                        _ => self.sub(p),
+                        _ if i == 0 => self.name(p, budget, depth + 1)?,
+                        _ => self.sub(p, budget, depth + 1)?,
                     });
                 }
                 out.push(Self::at(made, SK::List(sig.into())));
-                rest(&mut out, &self.with(names), 1);
+                rest(&mut out, &self.with(names), 1, budget)?;
             }
             (Some(h), [n, ..]) if NAMED.contains(&h) => {
-                out.push(self.name(n));
-                rest(&mut out, self, 1);
+                out.push(self.name(n, budget, depth)?);
+                rest(&mut out, self, 1, budget)?;
             }
             (Some("diff"), [f, v, ..]) => {
-                out.extend([self.sub(f), self.name(v)]);
-                rest(&mut out, self, 2);
+                out.extend([self.sub(f, budget, depth)?, self.name(v, budget, depth)?]);
+                rest(&mut out, self, 2, budget)?;
             }
             (Some("within"), [f, corners @ ..]) => {
-                out.push(self.sub(f));
-                out.extend(corners.iter().map(|c| self.tuple(c)));
+                out.push(self.sub(f, budget, depth)?);
+                for c in corners {
+                    out.push(self.tuple(c, budget, depth)?);
+                }
             }
-            (Some("region"), corners) => out.extend(corners.iter().map(|c| self.tuple(c))),
-            _ => rest(&mut out, self, 0),
+            (Some("region"), corners) => {
+                for c in corners {
+                    out.push(self.tuple(c, budget, depth)?);
+                }
+            }
+            _ => rest(&mut out, self, 0, budget)?,
         }
-        out
+        Ok(out)
     }
 }
 
-fn substitute(e: &Sexp, bindings: &[LoopBinding]) -> Sexp {
-    Loop { bindings, hidden: Vec::new() }.sub(e)
+fn substitute(e: &Sexp, bindings: &[LoopBinding], nodes: &mut usize) -> Result<Sexp, String> {
+    let mut budget = SubstBudget { nodes };
+    Loop { bindings, hidden: Vec::new() }.sub(e, &mut budget, 0)
 }
 
 pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Sexp])> {
@@ -201,13 +269,29 @@ pub(super) fn is_let(it: &Sexp) -> bool {
     it.list().and_then(|l| l.first()).and_then(Sexp::sym) == Some("let")
 }
 
-pub(super) fn for_made(body: &[Sexp], outer: &[LoopBinding], var: &str, value: Sexp, text: String) -> Vec<Sexp> {
-    let mut bindings = outer.to_vec();
-    bindings.push(LoopBinding { name: var.to_string(), value, text });
-    body.iter().map(|b| substitute(b, &bindings)).collect()
-}
-
 impl Doc {
+    pub(super) fn for_made(&mut self, at: &Sexp, body: &[Sexp], outer: &[LoopBinding], var: &str, value: Sexp, text: String) -> R<Vec<Sexp>> {
+        self.charge_expand(at, body.len().max(1))?;
+        let mut bindings = outer.to_vec();
+        bindings.push(LoopBinding { name: var.to_string(), value, text });
+        let mut out = Vec::with_capacity(body.len());
+        for b in body {
+            let mut nodes = self.subst_nodes;
+            let made = substitute(b, &bindings, &mut nodes).map_err(|m| self.err(at, m))?;
+            self.subst_nodes = nodes;
+            out.push(made);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn charge_expand(&mut self, at: &Sexp, count: usize) -> R<()> {
+        self.expand_forms = self.expand_forms.saturating_add(count);
+        if self.expand_forms > MAX_EXPAND_FORMS {
+            return Err(self.err(at, format!("for/let expansion exceeded {MAX_EXPAND_FORMS} forms (nested loops or huge repeat count)")));
+        }
+        Ok(())
+    }
+
     pub(super) fn expand_for(&mut self, items: &[Sexp]) -> R<Vec<Sexp>> {
         self.expand_for_in(items, &mut self.arg_env())
     }
@@ -228,7 +312,7 @@ impl Doc {
             };
             let (var, values) = self.for_values_in(var, list, env)?;
             for (val, text) in values {
-                let made = for_made(body, outer, &var, val, text);
+                let made = self.for_made(it, body, outer, &var, val, text)?;
                 out.extend(self.expand_for_in(&made, env)?);
             }
         }
@@ -267,7 +351,9 @@ impl Doc {
             if is_reserved(n) {
                 return Err(self.err_hint(b, format!("'{n}' is a built-in name"), Some(reserved_hint())));
             }
-            let v = substitute(v, &bindings);
+            let mut nodes = self.subst_nodes;
+            let v = substitute(v, &bindings, &mut nodes).map_err(|m| self.err(b, m))?;
+            self.subst_nodes = nodes;
             // A value not known until its clause runs (a frame-of an instance these clauses place) stands as its
             // expression too, any error it makes raised where it is used.
             let val = self.eval(&v, env);
@@ -280,7 +366,15 @@ impl Doc {
             }
             bindings.push(LoopBinding { name: n.to_string(), value, text });
         }
-        Ok(body.iter().map(|c| substitute(c, &bindings)).collect())
+        self.charge_expand(it, body.len().max(1))?;
+        let mut out = Vec::with_capacity(body.len());
+        for c in body {
+            let mut nodes = self.subst_nodes;
+            let made = substitute(c, &bindings, &mut nodes).map_err(|m| self.err(it, m))?;
+            self.subst_nodes = nodes;
+            out.push(made);
+        }
+        Ok(out)
     }
 
     fn load_literal(&self, v: &Value) -> bool {
@@ -494,11 +588,11 @@ impl Doc {
                     Some(d) => {
                         let f_start = self.files_read.len();
                         let s_start = self.sources_read.len();
-                        self.read_again(&path);
+                        self.read_json_again(&path);
                         if self.files_read.len() > f_start
-                            && let Some(draw) = &mut self.drawing
+                            && let Some(par) = self.par.as_mut().filter(|p| p.track)
                         {
-                            draw.json_reads.push(drawing::JsonRead {
+                            par.json_reads.push(drawing::JsonRead {
                                 path: path.clone(),
                                 canon: key.clone(),
                                 files: f_start..self.files_read.len(),
@@ -512,8 +606,8 @@ impl Doc {
                         let f_start = self.files_read.len();
                         let s_start = self.sources_read.len();
                         if let Some(record) = self.member_record(&path).map_err(|m| self.err(p, m))? {
-                            if let Some(draw) = &mut self.drawing {
-                                draw.json_reads.push(drawing::JsonRead {
+                            if let Some(par) = self.par.as_mut().filter(|p| p.track) {
+                                par.json_reads.push(drawing::JsonRead {
                                     path: path.clone(),
                                     canon: key.clone(),
                                     files: f_start..self.files_read.len(),
@@ -525,7 +619,7 @@ impl Doc {
                             self.json.insert(key, d.clone());
                             d
                         } else {
-                            let (bytes, d) = read_json_cached(&path).map_err(|er| match er {
+                            let (bytes, d, content_key, source_fp) = read_json_cached(&path).map_err(|er| match er {
                                 JsonReadErr::Io(e) => {
                                     self.files_read.push((path.clone(), None));
                                     self.err(p, format!("cannot read {}: {e}", shown(&path)))
@@ -535,11 +629,13 @@ impl Doc {
                                     self.err(p, format!("invalid JSON in {}: {e}", shown(&path)))
                                 }
                             })?;
+                            let _ = bytes;
                             let f_idx = self.files_read.len();
                             let s_idx = self.sources_read.len();
-                            self.read(&shown(&path), Some(&path), &bytes);
-                            if let Some(draw) = &mut self.drawing {
-                                draw.json_reads.push(drawing::JsonRead {
+                            self.files_read.push((path.clone(), Some(content_key)));
+                            self.sources_read.push(source_fp);
+                            if let Some(par) = self.par.as_mut().filter(|p| p.track) {
+                                par.json_reads.push(drawing::JsonRead {
                                     path: path.clone(),
                                     canon: key.clone(),
                                     files: f_idx..self.files_read.len(),
@@ -587,7 +683,7 @@ impl Doc {
                     if let Some(x) = default {
                         return self.eval(x, env);
                     }
-                    let keys: Vec<&str> = obj.value().as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+                    let keys = obj.keys();
                     return Err(self.err_hint(k, format!("no key '{key}'"), Some(format!("its keys: {}", keys.join(", ")))));
                 };
                 let v = self.json_value(&v).map_err(|m| self.err(e, m))?;
@@ -654,7 +750,30 @@ enum JsonReadErr {
     Parse(Vec<u8>, serde_json::Error),
 }
 
-fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data), JsonReadErr> {
+impl Doc {
+    fn read_json_again(&mut self, path: &Path) {
+        if !self.files_read.iter().any(|(f, _)| f == path) {
+            match read_json_cached(path) {
+                Ok((_, _, content_key, source_fp)) => {
+                    self.files_read.push((path.to_path_buf(), Some(content_key)));
+                    self.sources_read.push(source_fp);
+                }
+                Err(_) => self.read_again(path),
+            }
+        }
+    }
+}
+
+fn json_hashes(path: &Path, bytes: &[u8]) -> (u128, u128) {
+    let label = crate::load::source_name(path);
+    let mut fp = graph::Fingerprint::default();
+    fp.str(&label).word(bytes.len() as u64);
+    let mut content = graph::Fingerprint::default();
+    fp.raw_with(content.word(bytes.len() as u64), bytes);
+    (content.value(), fp.value())
+}
+
+fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data, u128, u128), JsonReadErr> {
     use std::sync::Mutex;
     #[cfg(unix)]
     type Stamp = (u64, std::time::SystemTime, i64, i64);
@@ -664,15 +783,17 @@ fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data), JsonReadErr
     type Id = (u64, u64);
     #[cfg(not(unix))]
     type Id = PathBuf;
-    type Entry = (Stamp, Arc<[u8]>, crate::Data);
+    type Entry = (Stamp, Arc<[u8]>, crate::Data, u128, HashMap<String, u128>);
     const MAX_KEPT: usize = 4096;
     static KEPT: Mutex<Option<HashMap<Id, Entry>>> = Mutex::new(None);
 
     let meta = std::fs::metadata(path).map_err(JsonReadErr::Io)?;
     if !meta.is_file() {
         let bytes = std::fs::read(path).map_err(JsonReadErr::Io)?;
-        let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| JsonReadErr::Parse(bytes.clone(), e))?;
-        return Ok((Arc::from(bytes), crate::Data::new(json)));
+        let (ck, sf) = json_hashes(path, &bytes);
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let data = crate::Data::from_json_bytes(bytes.clone()).map_err(|e| JsonReadErr::Parse(bytes.to_vec(), e))?;
+        return Ok((bytes, data, ck, sf));
     }
     #[cfg(unix)]
     let (id, stamp): (Id, Stamp) = {
@@ -681,23 +802,37 @@ fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data), JsonReadErr
     };
     #[cfg(not(unix))]
     let (id, stamp): (Id, Stamp) = (canonical(path), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+    let label = crate::load::source_name(path);
     {
-        let guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((s, bytes, data)) = guard.as_ref().and_then(|m| m.get(&id))
+        let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, bytes, data, ck, fps)) = guard.as_mut().and_then(|m| m.get_mut(&id))
             && *s == stamp
         {
-            return Ok((bytes.clone(), data.clone()));
+            let sf = *fps.entry(label.clone()).or_insert_with(|| {
+                let mut fp = graph::Fingerprint::default();
+                fp.str(&label).word(bytes.len() as u64).raw(bytes);
+                fp.value()
+            });
+            return Ok((bytes.clone(), data.clone(), *ck, sf));
         }
     }
-    let bytes = std::fs::read(path).map_err(JsonReadErr::Io)?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| JsonReadErr::Parse(bytes.clone(), e))?;
-    let bytes: Arc<[u8]> = Arc::from(bytes);
-    let data = crate::Data::new(json);
+    let raw = std::fs::read(path).map_err(JsonReadErr::Io)?;
+    let bytes: Arc<[u8]> = Arc::from(raw);
+    let data = crate::Data::from_json_bytes(bytes.clone()).map_err(|e| JsonReadErr::Parse(bytes.to_vec(), e))?;
+    let (ck, sf) = json_hashes(path, &bytes);
     let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
+    if let Some((s, kept_bytes, kept_data, kept_ck, fps)) = map.get_mut(&id)
+        && *s == stamp
+    {
+        let sf = *fps.entry(label).or_insert(sf);
+        return Ok((kept_bytes.clone(), kept_data.clone(), *kept_ck, sf));
+    }
     if map.len() >= MAX_KEPT {
         map.clear();
     }
-    map.insert(id, (stamp, bytes.clone(), data.clone()));
-    Ok((bytes, data))
+    let mut fps = HashMap::new();
+    fps.insert(label, sf);
+    map.insert(id, (stamp, bytes.clone(), data.clone(), ck, fps));
+    Ok((bytes, data, ck, sf))
 }

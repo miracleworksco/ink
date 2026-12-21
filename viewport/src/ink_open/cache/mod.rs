@@ -10,11 +10,16 @@ pub(crate) use codec::{Blob, Reader, write_pod_vec};
 mod tests;
 
 use codec::{
-    FIT, Kind, MADE, MOTION, PAINT, decode_fitted_disk, decode_made, decode_motion, decode_paint, encode_fitted, encode_made, encode_motion, encode_paint, key_path, read_disk,
+    FIT, Kind, MADE, MOTION, PAINT, decode_fitted_disk, decode_made, decode_motion, decode_paint, encode_fitted, encode_made, encode_motion, encode_paint, key_path, read_disk_raw,
     save_disk,
 };
 
 pub type Key = [u8; 32];
+
+/// Whether `t` or a form of it promises a range or a slope (`Keyed::promises`).
+fn promising(t: &ink::tape::Tape) -> bool {
+    t.ssa.iter().any(|i| matches!(i.op, ink::tape::Op::Within(_) | ink::tape::Op::Lipschitz)) || t.forms.iter().any(|f| promising(f))
+}
 
 pub enum Fitted {
     Fitted { store: Box<crate::scene::Dump>, boxes: usize, refused: usize, formulas: Option<Refused> },
@@ -262,8 +267,8 @@ impl BodyCache {
         let own = self.disk.as_ref()?;
         let layers = self.layers(g);
         let read = |dir: &Path, owned: bool| {
-            let raw = read_disk(dir, k, kind, owned)?;
-            let v = decode(&raw);
+            let raw = read_disk_raw(dir, k, kind, owned)?;
+            let v = decode(kind.body(&raw));
             if v.is_none() && owned {
                 let _ = std::fs::remove_file(key_path(dir, k, kind));
             }
@@ -276,7 +281,7 @@ impl BodyCache {
             .or_else(|| {
                 let (v, raw) = read(own, true)?;
                 if let Some(p) = project {
-                    let _ = save_disk(p, k, kind, &raw);
+                    let _ = save_disk(p, k, kind, kind.body(&raw));
                 }
                 Some(v)
             })
@@ -461,38 +466,154 @@ impl Keyed {
 
     pub fn f64s(&mut self, v: &[f64]) -> &mut Keyed {
         self.u64(v.len() as u64);
+        let mut buf = [0u8; 512];
+        let mut n = 0usize;
         for &x in v {
-            self.f64(x);
+            buf[n..n + 8].copy_from_slice(&x.to_bits().to_le_bytes());
+            n += 8;
+            if n == buf.len() {
+                self.0.update(buf);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            self.0.update(&buf[..n]);
         }
         self
     }
 
-    fn step_fields(&mut self, op: u64, a: u64, b: u64, c: u64, v: f64) {
-        self.u64(op).u64(a).u64(b).u64(c).f64(v);
+    fn feed_steps<I>(&mut self, len: usize, iter: I) -> &mut Keyed
+    where
+        I: IntoIterator<Item = (u64, u64, u64, u64, f64)>,
+    {
+        self.u64(len as u64);
+        // 16 steps = 640 bytes (10 SHA-256 blocks) per update instead of 5x8-byte updates per step.
+        let mut buf = [0u8; 640];
+        let mut n = 0usize;
+        for (op, a, b, c, v) in iter {
+            buf[n..n + 8].copy_from_slice(&op.to_le_bytes());
+            buf[n + 8..n + 16].copy_from_slice(&a.to_le_bytes());
+            buf[n + 16..n + 24].copy_from_slice(&b.to_le_bytes());
+            buf[n + 24..n + 32].copy_from_slice(&c.to_le_bytes());
+            buf[n + 32..n + 40].copy_from_slice(&v.to_bits().to_le_bytes());
+            n += 40;
+            if n == buf.len() {
+                self.0.update(buf);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            self.0.update(&buf[..n]);
+        }
+        self
     }
 
     pub fn steps(&mut self, s: &[fit::Step]) -> &mut Keyed {
-        self.u64(s.len() as u64);
-        for x in s {
-            self.step_fields(x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v);
-        }
-        self
+        self.feed_steps(s.len(), s.iter().map(|x| (x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v)))
     }
 
     pub fn code(&mut self, s: &[crate::compiled::Step]) -> &mut Keyed {
+        self.feed_steps(s.len(), s.iter().map(|x| (x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v)))
+    }
+
+    pub fn folded_steps(&mut self, s: &[(u32, crate::compiled::Step)]) -> &mut Keyed {
         self.u64(s.len() as u64);
-        for x in s {
-            self.step_fields(x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v);
+        let mut buf = [0u8; 768];
+        let mut n = 0usize;
+        for &(idx, x) in s {
+            buf[n..n + 8].copy_from_slice(&(idx as u64).to_le_bytes());
+            buf[n + 8..n + 16].copy_from_slice(&(x.op as u64).to_le_bytes());
+            buf[n + 16..n + 24].copy_from_slice(&(x.a as u64).to_le_bytes());
+            buf[n + 24..n + 32].copy_from_slice(&(x.b as u64).to_le_bytes());
+            buf[n + 32..n + 40].copy_from_slice(&(x.c as u64).to_le_bytes());
+            buf[n + 40..n + 48].copy_from_slice(&x.v.to_bits().to_le_bytes());
+            n += 48;
+            if n == buf.len() {
+                self.0.update(buf);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            self.0.update(&buf[..n]);
         }
         self
     }
 
     pub fn program(&mut self, p: &super::program::Program) -> &mut Keyed {
-        self.u64(p.code.len() as u64);
-        for x in &p.code {
-            self.step_fields(x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v);
+        self.feed_steps(p.code.len(), p.code.iter().map(|x| (x.op as u64, x.a as u64, x.b as u64, x.c as u64, x.v)))
+    }
+
+    /// What lowering `t` (`Program::from_tape`, `fit::lowered`) drops but the kernel reads of it:
+    /// each `Within`'s range (its bound over a box is that range alone, `eval_interval`) and each
+    /// `Lipschitz`'s slope and frame (a box's slope bound, `cells`), its forms' too. Nothing where
+    /// `t` has neither, so such a key is what it was; else each such step and every step their
+    /// dropped operands read, so tapes lowered alike but promising otherwise share no key.
+    pub fn promises(&mut self, t: &ink::tape::Tape, ctx: &ink::eval::Ctx) -> &mut Keyed {
+        if promising(t) {
+            self.0.update(b"promises");
+            self.promised(t, ctx, false);
         }
         self
+    }
+
+    /// `t`'s steps `promises` keys, or (`all`, a form one of them reads) every one of them.
+    fn promised(&mut self, t: &ink::tape::Tape, ctx: &ink::eval::Ctx, all: bool) {
+        use ink::tape::Op;
+        let dropped = |i: &ink::tape::Ins| match i.op {
+            Op::Within(_) => Some([i.a, i.b]),
+            Op::Lipschitz => Some([i.b, i.c]),
+            _ => None,
+        };
+        let mut read = vec![all; t.ssa.len()];
+        for j in t.ssa.iter().filter_map(dropped).flatten() {
+            read[j as usize] = true;
+        }
+        for i in (0..t.ssa.len()).rev() {
+            if read[i] {
+                let (args, n) = t.ssa[i].args();
+                for &j in &args[..n] {
+                    read[j as usize] = true;
+                }
+            }
+        }
+        self.u64(t.ssa.len() as u64);
+        let mut forms = Vec::new();
+        for (i, s) in t.ssa.iter().enumerate().filter(|(i, s)| read[*i] || dropped(s).is_some()) {
+            let (kind, of) = match s.op {
+                Op::Const(v) => (0, v.to_bits()),
+                Op::Var(ink::graph::Var::Param(k)) => (1, ctx.params.get(k as usize).copied().unwrap_or(f64::NAN).to_bits()),
+                Op::Var(v) => (2, v.axis().map_or(3, |a| a as u64)),
+                Op::Un(o) => (3, o as u64),
+                Op::Bin(o) => (4, o as u64),
+                Op::Select => (5, 0),
+                Op::Tag(id) => (6, id.into()),
+                Op::Grid(g, m) => (7, u64::from(g) << 8 | u64::from(m)),
+                Op::Read => (8, 0),
+                Op::Lipschitz => (9, 0),
+                Op::Frame => (10, 0),
+                Op::Deriv(d) => (11, d.into()),
+                Op::Real => (12, 0),
+                Op::Within(id) => (13, id),
+                Op::CornerReach(a, b) => (14, u64::from(a) << 32 | u64::from(b)),
+            };
+            for w in [i as u64, kind, of, s.a.into(), s.b.into(), s.c.into()] {
+                self.u64(w);
+            }
+            match s.op {
+                Op::Read if read[i] => forms.push(s.c),
+                Op::CornerReach(a, b) if read[i] => forms.extend([a, b]),
+                _ => {}
+            }
+        }
+        // (A form a dropped operand reads is drawn by no lowered step: all of it. Any other form
+        // promising is lowered where the tape reads it, dropping its promises as the tape does.)
+        for (f, form) in t.forms.iter().enumerate() {
+            let whole = forms.contains(&(f as u32));
+            if whole || promising(form) {
+                self.u64(f as u64);
+                self.promised(form, ctx, whole);
+            }
+        }
     }
 
     pub fn grids(&mut self, g: &[Arc<ink::grid::GridData>]) -> &mut Keyed {

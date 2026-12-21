@@ -430,3 +430,56 @@ fn a_value_with_tangent_poles_reaches_an_undecided_piece() {
     let r = value_span(&tape, &v.ctx, [0.0; 3], Comparison::exact(Cmp::Lt, 1e-9), &v.proof_options(None, 0.0));
     assert!(r.status == Status::Unknown && r.ended == Some(ink::query::Ended::Finest) && r.pieces < 100_000, "{r:?}");
 }
+
+#[test]
+fn value_span_1d_proves_periodic_bound_and_catches_narrow_dip_for_t_and_param() {
+    use ink::lang::Cmp;
+    use ink::ranged::{Comparison, Status, value_span};
+
+    // Positive control on 1D `t_span` and 1D `p_span`: periodic identity stays within 1e-6.
+    let src_t = "(t-span 0 12s) (def th (* 1.5 (/ t 1s))) (def slip (* (/ 2 pi) (sin (* 10 (- (atan2 (sin th) (cos th)) th))))) (def margin (- 1e-6 (abs slip)))";
+    let mut vt = view(src_t);
+    vt.ctx.t_span = Some((0.0, 12.0));
+    let r_t = value_span(&Tape::new(&vt.doc.g, def_field(&vt, "margin")), &vt.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &vt.proof_options(None, 0.0));
+    assert_eq!(r_t.status, Status::Proven, "periodic 1D t_span identity must prove: {r_t:?}");
+
+    let vp =
+        ranged_view("(param p 0) (def th (* 1.5 p)) (def slip (* (/ 2 pi) (sin (* 10 (- (atan2 (sin th) (cos th)) th))))) (def margin (- 1e-6 (abs slip)))", &[("p", 0.0, 12.0)]);
+    let r_p = value_span(&Tape::new(&vp.doc.g, def_field(&vp, "margin")), &vp.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &vp.proof_options(None, 0.0));
+    assert_eq!(r_p.status, Status::Proven, "periodic 1D p_span identity must prove: {r_p:?}");
+
+    // Negative control: positive everywhere except a narrow 0.01-wide dip around 5.37
+    // (strictly between endpoints and midpoint). Both t_span and p_span MUST disprove it!
+    let mut vt_dip = view("(t-span 0 12s) (def u (/ t 1s)) (def f (- 0.001 (* 0.003 (exp (neg (square (/ (- u 5.37) 0.005)))))))");
+    vt_dip.ctx.t_span = Some((0.0, 12.0));
+    let r_td = value_span(&Tape::new(&vt_dip.doc.g, def_field(&vt_dip, "f")), &vt_dip.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &vt_dip.proof_options(None, 0.0));
+    assert_eq!(r_td.status, Status::Disproven, "narrow dip in 1D t_span must disprove: {r_td:?}");
+    let (at_t, val_t) = r_td.witness.as_ref().expect("witness");
+    assert!((at_t.t - 5.37).abs() < 0.02 && *val_t < 0.0, "witness must localize dip: {r_td:?}");
+
+    let vp_dip = ranged_view("(param p 0) (def f (- 0.001 (* 0.003 (exp (neg (square (/ (- p 5.37) 0.005)))))))", &[("p", 0.0, 12.0)]);
+    let r_pd = value_span(&Tape::new(&vp_dip.doc.g, def_field(&vp_dip, "f")), &vp_dip.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &vp_dip.proof_options(None, 0.0));
+    assert_eq!(r_pd.status, Status::Disproven, "narrow dip in 1D p_span must disprove: {r_pd:?}");
+    let (at_p, val_p) = r_pd.witness.as_ref().expect("witness");
+    assert!((at_p.params[0].1 - 5.37).abs() < 0.02 && *val_p < 0.0, "witness must localize dip: {r_pd:?}");
+}
+
+#[test]
+fn value_span_1d_reports_the_first_chunks_witness_however_threads_race() {
+    use ink::lang::Cmp;
+    use ink::ranged::{Comparison, Status, value_span};
+
+    // Broken past t = 0.8, where a chunk finds its witness at its first piece, and at a dip 2e-14 wide
+    // around t = 0.1, which takes its chunk some 80 pieces to reach. A chunk cut short by a later one's
+    // witness would report t > 0.8 on some runs and t = 0.1 on others; the first chunk's is reported.
+    let mut v = view("(t-span 0 1s) (def u (/ t 1s)) (def f (min (- 0.8 u) (- (* 1000 (abs (- u 0.1))) 1e-11)))");
+    v.ctx.t_span = Some((0.0, 1.0));
+    let tape = Tape::new(&v.doc.g, def_field(&v, "f"));
+    let first = value_span(&tape, &v.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &v.proof_options(None, 0.0));
+    let (at, value) = first.witness.clone().expect("a witness");
+    assert!(first.status == Status::Disproven && (at.t - 0.1).abs() < 1e-13 && value < 0.0, "{first:?}");
+    for _ in 0..16 {
+        let again = value_span(&tape, &v.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &v.proof_options(None, 0.0));
+        assert_eq!((&again.witness, again.pieces), (&first.witness, first.pieces), "{again:?}");
+    }
+}

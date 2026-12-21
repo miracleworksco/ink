@@ -287,11 +287,10 @@ impl GlassBlur {
             }
         };
 
-        if count > 0 && !scissors.is_empty() {
-            let only = Some(scissors.as_slice());
+        if !scissors.is_empty() {
             let dsts = [&t.blur_a, &t.blur_b, &t.blur_a, &t.blur_b];
             for (dst, bg) in dsts.into_iter().zip(&t.blur_groups) {
-                run_pass(&mut enc, &self.blur_pipe, dst, bg, only);
+                run_pass(&mut enc, &self.blur_pipe, dst, bg, Some(scissors.as_slice()));
             }
         }
 

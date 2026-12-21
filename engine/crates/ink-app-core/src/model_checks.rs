@@ -11,6 +11,9 @@ use crate::state::{CheckRun, CheckSource, CheckStatus};
 
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
+const CHANGED: &str = "the files changed during analysis";
+const NO_FINGERPRINT: &str = "the ink CLI did not report a source fingerprint";
+
 pub type ModelChecks = Runs<PathBuf, InkCheckRun>;
 
 impl ModelChecks {
@@ -66,11 +69,8 @@ impl Requirements {
         let done = self.poll()?;
         (done.asked.0 == a.file).then(|| match done.result {
             Ok((run, files)) => {
-                let result = if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) {
-                    Err("the files changed during analysis".into())
-                } else {
-                    verify_sources(run.sources, a.sources).map(|_| run)
-                };
+                let result =
+                    if files.iter().any(|(_, loaded, _)| *loaded == watch::Loaded::Stale) { Err(CHANGED.into()) } else { verify_sources(run.sources, a.sources).map(|_| run) };
                 (result, files)
             }
             // A failed second process has no answers to publish. Keep the
@@ -112,9 +112,18 @@ pub fn remaining(run: &InkCheckRun, started: bool) -> Vec<CheckRun> {
 pub fn verify_sources(actual: Option<u128>, expected: Option<u128>) -> Result<(), String> {
     match actual {
         Some(sources) if Some(sources) == expected => Ok(()),
-        Some(_) => Err("the files changed during analysis".into()),
-        None => Err("the ink CLI did not report a source fingerprint".into()),
+        Some(_) => Err(CHANGED.into()),
+        None => Err(NO_FINGERPRINT.into()),
     }
+}
+
+/// Every report with verdicts must match the open model. Ink's own error
+/// fingerprints nothing and passes nothing: show its reason, not "update Ink".
+pub fn verify(run: InkCheckRun, expected: Option<u128>) -> Result<InkCheckRun, String> {
+    if run.reported_error && matches!(run.results.as_slice(), [row] if row.status == CheckOutcome::Fail) {
+        return Ok(run);
+    }
+    verify_sources(run.sources, expected).map(|_| run)
 }
 
 pub fn results(result: &Result<InkCheckRun, String>, a: &Assembly) -> Vec<CheckRun> {
@@ -124,9 +133,9 @@ pub fn results(result: &Result<InkCheckRun, String>, a: &Assembly) -> Vec<CheckR
             eprintln!("[ink-check] {e}");
             let detail = if e.contains("timed out") {
                 "Ink ran out of time while checking the model. Try again."
-            } else if e == "the ink CLI did not report a source fingerprint" {
+            } else if e == NO_FINGERPRINT {
                 "Update Ink to verify that the checks match the open model."
-            } else if e == "the files changed during analysis" {
+            } else if e == CHANGED {
                 "The model changed during the check. Run it again on the latest version."
             } else {
                 "Ink could not check this model. Check the installation and try again."
@@ -176,7 +185,6 @@ fn subsystem_of(a: &Assembly, name: &str, target: &CheckTarget) -> Option<String
 mod tests {
     use super::*;
     use crate::assembly::test_robot;
-    use crate::runs::wait;
     use ink_agent::checks::{CheckResult, parse_ink_check_output};
 
     fn result(id: &str, status: CheckOutcome, part: Option<&str>) -> CheckResult {
@@ -185,6 +193,15 @@ mod tests {
 
     fn run(results: Vec<CheckResult>) -> InkCheckRun {
         InkCheckRun { results, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_diagnostic_can_skip_the_fingerprint_check() {
+        for status in [CheckOutcome::Pass, CheckOutcome::Warn] {
+            let mut mixed = parse_ink_check_output(r#"{"ok":false,"error":{"message":"syntax error"}}"#, "", false);
+            mixed.results.push(result("mass:arm", status, None));
+            assert!(verify(mixed, Some(1)).is_err());
+        }
     }
 
     #[test]
@@ -256,7 +273,7 @@ printf 'imports from %s' "$first" >&2
         assert!(sh.wait().unwrap().success());
         let mut c = ModelChecks::new(Some(ink));
         c.start(model.clone());
-        let done = wait(&mut c).expect("ran");
+        let done = crate::runs::wait(&mut c).expect("ran");
         let checks = results(&done.result, &test_robot());
         assert_eq!(checks.iter().map(|c| (c.status, c.part.as_deref(), c.subsystem.as_deref())).collect::<Vec<_>>(), [(CheckStatus::Warn, Some("arm"), Some("arm"))]);
         let root = dir.canonicalize().unwrap();

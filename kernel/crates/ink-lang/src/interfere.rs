@@ -35,7 +35,7 @@ pub struct Plan {
     zones: Vec<Option<u32>>,
     unsolved: Vec<Option<String>>,
     riding: Vec<bool>,
-    banded_still: Vec<usize>,
+    banded_still: Vec<BandedPair>,
     questions: Vec<Question>,
     asks: Vec<(usize, usize, Option<Framed>)>,
     tols: Vec<f64>,
@@ -106,6 +106,13 @@ impl Facts {
             one_moment: self.one_moment,
         }
     }
+}
+
+struct BandedPair {
+    k: usize,
+    /// Carrier-local fields `(a, b, zone)` when the pair rides one rigid moving carrier
+    /// whose carrier transform is an exact isometry with no error bands or allowances.
+    carried: Option<(u32, u32, Option<u32>)>,
 }
 
 struct Question {

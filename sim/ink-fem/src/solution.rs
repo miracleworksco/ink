@@ -116,6 +116,49 @@ impl Landing {
     }
 }
 
+impl Solution {
+    /// Trilinearly interpolates this solution's displacement/temperature field `u` onto `pos`
+    /// (for warm-starting a finer or coarser grid solve of the same study). Any point outside this
+    /// solution's cells stays `0.0`.
+    pub fn interpolate_into(&self, pos: &[V3], out: &mut [f64]) {
+        self.interpolate_field_into(&self.u, pos, out);
+    }
+
+    /// Trilinearly interpolates any nodal field of this solution (such as `u` or a `mode_shapes` entry)
+    /// onto `pos`. Points outside this solution's cells stay `0.0`.
+    pub fn interpolate_field_into(&self, field: &[f64], pos: &[V3], out: &mut [f64]) {
+        let ndof = self.physics.ndof();
+        if out.len() != pos.len() * ndof || self.cells.is_empty() || field.len() != self.u.len() || field.is_empty() {
+            out.fill(0.0);
+            return;
+        }
+        let g = Grid::new(self.origin, self.h);
+        let eval_node = |p: V3, dst: &mut [f64]| {
+            if let Some((ci, xi)) = cell_of(&g, self.dims, &self.cells, &self.cell_at, p) {
+                let c = &self.cells[ci];
+                let mut val = [0.0f64; 3];
+                for k in 0..8 {
+                    let w = crate::element::shape_n(k, xi);
+                    let base = c.nodes[k] as usize * ndof;
+                    for d in 0..ndof {
+                        val[d] += w * field[base + d];
+                    }
+                }
+                if val[..ndof].iter().all(|v| v.is_finite()) {
+                    dst.copy_from_slice(&val[..ndof]);
+                    return;
+                }
+            }
+            dst.fill(0.0);
+        };
+        if out.len() >= crate::numerics::PAR_DOFS {
+            out.par_chunks_mut(ndof).zip(pos.par_iter()).for_each(|(dst, &p)| eval_node(p, dst));
+        } else {
+            out.chunks_exact_mut(ndof).zip(pos.iter()).for_each(|(dst, &p)| eval_node(p, dst));
+        }
+    }
+}
+
 /// 1/factor is the largest eigenvalue of a matrix linear in the loads, so convex and
 /// homogeneous in them: at a weighted sum it is at most the sum of |w| / each term's low.
 pub fn buckle_of_sum(terms: &[(f64, &Solution)]) -> Result<f64, String> {
@@ -631,13 +674,18 @@ impl Solution {
                 .collect()
         };
         todo.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        let batch = (8 * rayon::current_num_threads()).max(BATCH);
-        for chunk in todo.chunks(batch) {
-            c.survey(self, &chunk.iter().map(|x| x.1).collect::<Vec<_>>());
+        let max_batch = (8 * rayon::current_num_threads()).max(BATCH);
+        let mut batch = rayon::current_num_threads().max(16).min(max_batch);
+        let mut pos = 0;
+        while pos < todo.len() {
+            let end = (pos + batch).min(todo.len());
+            c.survey(self, &todo[pos..end].iter().map(|x| x.1).collect::<Vec<_>>());
             self.take_in();
             if moved() {
                 return true;
             }
+            pos = end;
+            batch = (batch * 2).min(max_batch);
         }
         self.take_in();
         moved()
@@ -658,8 +706,12 @@ impl Solution {
             if top.is_empty() {
                 return Ok(None);
             }
-            for (e, a) in top {
-                if !self.settle_at(a, mask.count(a)) {
+            // Release our `Arc<Mask>` handle before `settle_at` mutates `self.left`'s mask via
+            // `Arc::make_mut`, avoiding deep-cloning the mask map on every discovered corner.
+            let counts: Vec<usize> = top.iter().map(|&(_, a)| mask.count(a)).collect();
+            drop(mask);
+            for ((e, a), before) in top.into_iter().zip(counts) {
+                if !self.settle_at(a, before) {
                     return Ok(Some(e));
                 }
                 if self.away(&self.left_mask(), a) {

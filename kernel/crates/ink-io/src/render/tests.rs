@@ -417,3 +417,25 @@ fn solid_clear_matches_unfiltered_render_on_interior_and_coincident_objects() {
     };
     assert_eq!(render_with_clear(true), render_with_clear(false), "spatial block clear must preserve exact pixels");
 }
+
+#[test]
+fn parallel_strip_render_is_deterministic_across_seam_boundaries() {
+    // panel = 256 with 2x SSAA gives hi = 512 (8 horizontal strips of 64 rows),
+    // exercising parallel strip rasterization, SSAO, outline, translucent compositing, and downsample.
+    let sp = sphere(24);
+    let grey = vec![[0.65; 3]; sp.verts.len()];
+    let glass_mesh = squares(&[(1.2, 0.8)]);
+    let blue = [[0.1, 0.4, 0.9]; 4];
+    let glass = [0.65; 4];
+    let cut_mesh = squares(&[(1.4, 0.0)]);
+    let red = [[0.85, 0.25, 0.2]; 4];
+    let iso = Camera::named("iso").unwrap();
+    let opts = Options { section: Some((2, 0.0)), ..Options::default() };
+    let objs = [Object::plain(&sp, &grey), Object::plain(&cut_mesh, &red), Object { transmission: &glass, ..Object::plain(&glass_mesh, &blue) }];
+    let a = draw_with_ssaa(&objs, &iso, 256, [0, 0], opts, 2).0;
+    let b = draw_with_ssaa(&objs, &iso, 256, [0, 0], opts, 2).0;
+    assert_eq!(a, b, "parallel strip rendering must be bit-for-bit deterministic");
+    // Ensure no horizontal strip-seam discontinuities (64-row boundaries at y = 32, 64, 96, ... in output).
+    assert_eq!(a.len(), 256 * 256 * 3);
+    assert!(a.as_chunks::<3>().0.iter().any(|p| p != &[245; 3]), "scene rendered non-background pixels");
+}

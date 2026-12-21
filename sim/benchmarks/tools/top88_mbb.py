@@ -2,7 +2,7 @@
 """The MBB half-beam of Andreassen et al. 2011 (their 88-line code's example:
 60 x 20 Q4 elements, volume fraction 0.5, penalty 3, filter radius 2.4, a unit
 load at the top of the symmetry line, rolled at the far bottom corner), the
-reference of ink-ext/tests/topology.rs's topology_matches_the_88_line_codes_mbb_beam.
+reference of ink-ext/tests/sim/topology.rs's topology_matches_the_88_line_codes_mbb_beam.
 
 Prints each run's compliance over the solid domain's:
 - the 88-line code ported to numpy (ft 1 sensitivity, ft 2 density, ft 3

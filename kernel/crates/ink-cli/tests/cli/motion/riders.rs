@@ -3,28 +3,15 @@
 //! is asked over the whole motion and allowed nothing by one pose.
 
 use super::*;
+use crate::commands::fasteners::{TAPPED, parts};
 
-const SCREW: &str = "(import \"std\")\n(def record (read-json \"T4762-M4x12.json\"))\n\
-(body part (shape (min (extrude-z (circle-2d 3.5) 0 4) (extrude-z (circle-2d 2) -12 0.5)))\n  (frame seat (at (rot-x 180))))\n";
-const SCREW_RECORD: &str = r#"{"name": "test M4x12 socket head cap screw", "family": "ISO4762", "kind": "screw",
- "frame-of-reference": "underhead bearing z=0, head +z, tip -z; axis +z",
- "geometry": {"size": "M4", "length": 12}, "dimensions": {"d": 4, "p": 0.7, "dk": 7, "b": 12, "r": 0.2}}"#;
-const NUT: &str =
-    "(import \"std\")\n(def record (read-json \"T4032-M4.json\"))\n(body part (shape (subtract (extrude-z (circle-2d 3.5) 0 3.2) (extrude-z (circle-2d 1.65) -1 4.2))))\n";
-const NUT_RECORD: &str = r#"{"name": "test M4 hex nut", "family": "ISO4032", "kind": "nut",
- "frame-of-reference": "bottom bearing face z=0, body +z", "dimensions": {"d": 4, "p": 0.7, "m": 3.2}}"#;
-const TAPPED: &str = "(body plate (shape (subtract (move (box 20 20 10) 0 0 -5) (extrude-z (circle-2d 1.65) -11 1))))\n";
 /// A tapped plate, its screw and the nut behind it: three overlapping pairs, two of them a fastener's contact.
 const JOINT: &str = "(assembly joint (instance plate plate) (instance screw m4.part) (instance nut nut.part (at (rot-x 180) (move 0 0 -10))))\n";
 
 /// A model of `rest` over one second, the test screw (`m4`) and nut (`nut`) importable.
 fn model(s: &Scratch, name: &str, rest: &str) -> String {
-    s.model("parts/fastener/T4762-M4x12.ink", SCREW);
-    s.model("parts/fastener/T4762-M4x12.json", SCREW_RECORD);
-    s.model("parts/fastener/T4032-M4.ink", NUT);
-    s.model("parts/fastener/T4032-M4.json", NUT_RECORD);
-    let head = "(import \"std\")\n(import \"parts/fastener/T4762-M4x12.ink\" as m4)\n(import \"parts/fastener/T4032-M4.ink\" as nut)\n(t-span 0 1s)\n(def u (/ t 1s))\n";
-    s.model(name, &format!("{head}{rest}"))
+    let head = parts(s);
+    s.model(name, &format!("{head}(t-span 0 1s)\n(def u (/ t 1s))\n{rest}"))
 }
 
 fn either<'a>(d: &'a Value, a: &str, b: &str) -> &'a Value {
@@ -127,6 +114,46 @@ fn strict_proof_and_interference_agree_for_frame_attachments() {
             );
         }
     }
+}
+
+/// A screw seated on a plate that is seated on a sliding block rides the block, though it rests on it only
+/// through the plate: its thread in the block's tap is allowed over the whole slide as it is at rest. One
+/// that only starts in the tap, or whose plate has a drive of its own, is still asked over the motion.
+#[test]
+fn a_screw_resting_on_the_carrier_through_other_parts_rides_it() {
+    let s = Scratch::new("riders-chain");
+    let parts = "(body block (shape (subtract (move (box 20 20 10) 0 0 -5) (extrude-z (circle-2d 1.65) -10 1))))\n\
+        (body thin (shape (subtract (move (box 20 20 5) 0 0 -2.5) (extrude-z (circle-2d 2.25) -6 1))))\n\
+        (body plate (shape (subtract (move (box 20 20 4) 0 0 2) (extrude-z (circle-2d 2.25) -1 5)))\n  (frame bottom (at (rot-x 180))) (frame top (at (move 0 0 4))))\n\
+        (body spacer (shape (subtract (extrude-z (circle-2d 4) 0 1) (extrude-z (circle-2d 2.25) -1 2)))\n  (frame bottom (at (rot-x 180))) (frame top (at (move 0 0 1))))\n";
+    let run = |name: &str, rest: &str| {
+        let m = model(&s, name, &format!("{parts}(assembly root {rest})\n"));
+        let run = s.ink(["interfere", &m, "--t-span", "0:1", "--require-proven"]).run();
+        (run.json(), run.code)
+    };
+    let rides = |name: &str, rest: &str, with: &str| {
+        let (d, code) = run(name, rest);
+        let p = either(&d, with, "root/screw");
+        assert!(d["verdict"] == "passed" && code == Some(0) && d["overlapping_pairs"] == 0 && d["auto_fastener_contact_pairs"] == 1, "{name}: {}", pretty(&d));
+        assert!(p["status"] == "holds" && p["auto_fastener_contact"] == true && has(p, "rigid_carrier_proof") && !has(p, "motion"), "{name}: {}", pretty(p));
+    };
+    let fails = |name: &str, rest: &str, clashes: u8| {
+        let (d, code) = run(name, rest);
+        let p = either(&d, "root/block", "root/screw");
+        assert!(d["verdict"] == "failed" && code == Some(3) && d["overlapping_pairs"] == clashes && d["auto_fastener_contact_pairs"] == 0, "{name}: {}", pretty(&d));
+        assert!(p["status"] == "fails" && !has(p, "auto_fastener_contact") && !has(p, "rigid_carrier_proof"), "{name}: {}", pretty(p));
+    };
+    let block = "(instance block block (at (move 0 3 0)) (slide x (* 40 u))) (instance plate plate (frame-of block) bottom)";
+    rides("two.ink", &format!("{block} (instance screw m4.part (frame-of plate top) seat)"), "root/block");
+    rides("three.ink", &format!("{block} (instance spacer spacer (frame-of plate top) bottom) (instance screw m4.part (frame-of spacer top) seat)"), "root/block");
+    // A screw through the plate and a nut under the block reach the block by different parts, and ride it together.
+    let thin = "(instance block thin (at (move 0 3 0)) (slide x (* 40 u))) (instance plate plate (frame-of block) bottom)";
+    rides("fork.ink", &format!("{thin} (instance screw m4.part (frame-of plate top) seat) (instance nut nut.part (frame-of block (rot-x 180) (move 0 0 -5)))"), "root/nut");
+    // Placed in the world where the tap starts: the block and its plate slide away through it.
+    fails("world.ink", &format!("{block} (instance screw m4.part (at (move 0 3 4)))"), 2);
+    // On a plate that creeps across the block: the screw rides the plate, and no longer keeps its place in the tap.
+    let creeps = "(instance block block (at (move 0 3 0)) (slide x (* 40 u))) (instance plate plate (frame-of block) bottom (slide y (* 0.2 u)))";
+    fails("creeps.ink", &format!("{creeps} (instance screw m4.part (frame-of plate top) seat)"), 1);
 }
 
 #[test]

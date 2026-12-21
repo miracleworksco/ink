@@ -4,6 +4,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/host.rs"]
+mod host;
 #[path = "support/kernel.rs"]
 mod kernel;
 #[path = "support/model.rs"]

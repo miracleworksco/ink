@@ -6,7 +6,7 @@ fn facets(pts: Vec<(V3, V3, f64)>) -> Surface {
     let largest = pts.iter().map(|p| p.2).fold(0.0, f64::max);
     let pairs = Blocks::new(2.0 * largest, pts.iter().map(|p| p.0));
     let cands = vec![(0..1, [0.0; 3], largest)];
-    Surface { pts, pairs, cands, largest, creases: Mutex::new(Vec::new()) }
+    Surface { pts, pairs, pairs_by_scale: Vec::new(), cands, largest, creases: Mutex::new(Vec::new()) }
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn a_candidate_s_points_paired_from_their_block_s_neighbours_pair_as_each_alone(
     }
     let pairs = Blocks::new(1.0, pts.iter().map(|p| p.0));
     let n = cands.len();
-    let surface = Surface { pts, pairs, cands, largest: 0.5, creases: Mutex::new(Vec::new()) };
+    let surface = Surface { pts, pairs, pairs_by_scale: Vec::new(), cands, largest: 0.5, creases: Mutex::new(Vec::new()) };
     let scalar_corner = |i: usize| -> Option<(f64, V3, Option<V3>)> {
         let (p, n, own) = surface.pts[i];
         let far = 4.0 * own * own * (1.0 + 1e-9);
@@ -142,7 +142,7 @@ fn a_candidate_s_points_paired_from_their_block_s_neighbours_pair_as_each_alone(
         ([tiny, 0.2, 0.0], [-1.0, 0.0, 0.0], own),
     ];
     let pairs = Blocks::new(1.0, edge_pts.iter().map(|p| p.0));
-    let edge_surface = Surface { pts: edge_pts, pairs, cands: vec![(0..1, [0.0; 3], own)], largest: own, creases: Mutex::new(Vec::new()) };
+    let edge_surface = Surface { pts: edge_pts, pairs, pairs_by_scale: Vec::new(), cands: vec![(0..1, [0.0; 3], own)], largest: own, creases: Mutex::new(Vec::new()) };
     let mut near = Near::default();
     near.fill(edge_surface.pairs.near(edge_surface.pts[0].0).map(|j| (edge_surface.pts[j].0, edge_surface.pts[j].1)));
     let mut facing = Vec::new();
@@ -192,6 +192,77 @@ fn a_candidate_s_points_paired_from_their_block_s_neighbours_pair_as_each_alone(
     };
     let bits3 = |t: Option<(f64, V3, Option<V3>)>| t.map(|(turn, x, along)| (turn.to_bits(), x.map(f64::to_bits), along.map(|a| a.map(f64::to_bits))));
     assert_eq!(bits3(got), bits3(want));
+}
+
+#[test]
+fn sharpest_bounded_matches_canonical_order_across_scales() {
+    let mut state = 0x517C_C1B7_2722_0A95u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / ((1u64 << 53) as f64)
+    };
+    let mut pts: Vec<(V3, V3, f64)> = (0..600)
+        .map(|k| {
+            let own = if k % 3 == 0 { 0.25 } else { 1.0 };
+            let p = [next() * 3.0, next() * 3.0, next() * 3.0];
+            let raw = [next() * 2.0 - 1.0, next() * 2.0 - 1.0, next() * 2.0 - 1.0];
+            let n = v3::direction(raw).unwrap_or([1.0, 0.0, 0.0]);
+            (p, n, own)
+        })
+        .collect();
+    pts.sort_by(|a, b| a.0.map(|v| (v / a.2).floor() as i64).cmp(&b.0.map(|v| (v / b.2).floor() as i64)).then(a.2.to_bits().cmp(&b.2.to_bits())));
+    let mut cands: Vec<(std::ops::Range<usize>, V3, f64)> = Vec::new();
+    for (i, &(p, _, own)) in pts.iter().enumerate() {
+        let cell = p.map(|v| (v / own).floor() as i64);
+        match cands.last_mut() {
+            Some(r) if pts[r.0.start].0.map(|v| (v / r.2).floor() as i64) == cell && r.2.to_bits() == own.to_bits() => r.0.end = i + 1,
+            _ => cands.push((i..i + 1, cell.map(|k| (k as f64 + 0.5) * own), own)),
+        }
+    }
+    let pairs = Blocks::new(2.0, pts.iter().map(|p| p.0));
+    let fine_bin = (4.0 * 0.25_f64 * 0.25 * (1.0 + 1e-9)).sqrt().next_up();
+    let pairs_by_scale = vec![(0.25_f64.to_bits(), Blocks::new(fine_bin, pts.iter().map(|p| p.0)))];
+    let n = cands.len();
+    let surface = Surface { pts, pairs, pairs_by_scale, cands, largest: 1.0, creases: Mutex::new(Vec::new()) };
+    let brute = |i: usize| -> Option<(f64, V3, Option<V3>)> {
+        let (p, n, own) = surface.pts[i];
+        let far = 4.0 * own * own * (1.0 + 1e-9);
+        (0..surface.pts.len())
+            .filter_map(|j| {
+                let (q, m, _) = surface.pts[j];
+                let d = v3::sub(q, p);
+                if v3::dot(d, d) > far {
+                    return None;
+                }
+                let (up, down) = (v3::dot(d, n), -v3::dot(d, m));
+                if !(up > 0.0 && down > 0.0) {
+                    return None;
+                }
+                let cos = v3::dot(n, m).clamp(-1.0, 1.0);
+                if cos <= -0.99 {
+                    return None;
+                }
+                let s = v3::norm(d);
+                let turn = cos.acos();
+                if !(up + down >= 0.5 * turn.min(std::f64::consts::FRAC_PI_2).sin() * s && turn > 2.0 * (0.5 * s / (crate::RESOLVED_RADIUS_CELLS * own)).min(1.0).asin()) {
+                    return None;
+                }
+                let mid = v3::scale(v3::add(p, q), 0.5);
+                let (rp, rq, det) = (-0.5 * v3::dot(n, d), 0.5 * v3::dot(m, d), 1.0 - cos * cos);
+                let x = v3::add(mid, v3::add(v3::scale(n, (rp - cos * rq) / det), v3::scale(m, (rq - cos * rp) / det)));
+                Some((turn, if v3::norm(v3::sub(x, mid)) <= s { x } else { mid }, v3::direction(v3::cross(n, m))))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let bits = |t: Option<(usize, f64, V3, Option<V3>)>| t.map(|(i, turn, x, along)| (i, turn.to_bits(), x.map(f64::to_bits), along.map(|a| a.map(f64::to_bits))));
+    let mut cornered = 0;
+    for c in 0..n {
+        let want = surface.cands[c].0.clone().filter_map(|i| brute(i).map(|(turn, x, along)| (i, turn, x, along))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let got = surface.sharpest(c);
+        cornered += usize::from(got.is_some());
+        assert_eq!(bits(got), bits(want), "candidate {c}");
+    }
+    assert!(cornered > 10, "expected corners across scales, got {cornered}");
 }
 
 #[test]

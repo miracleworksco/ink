@@ -23,11 +23,12 @@ fn ink_cli_candidates(env_override: Option<std::ffi::OsString>, path: Option<std
 }
 
 /// After the CLI's own: the checkout's builds, the simulation packages' `ink` first, then the
-/// one with the engine built in (engine/), then the kernel's (which cannot solve).
+/// one with the engine built in (app/, or engine/ in Ink's released source), then the kernel's
+/// (which cannot solve).
 fn ink_candidates(cli: Vec<PathBuf>, manifest_ink_dir: &Path) -> Vec<PathBuf> {
     let exe = format!("ink{}", std::env::consts::EXE_SUFFIX);
     let mut out = cli;
-    for area in ["sim", "engine", "kernel"] {
+    for area in ["sim", "app", "engine", "kernel"] {
         for profile in ["release", "fast", "debug"] {
             let candidate = manifest_ink_dir.join(format!("{area}/target/{profile}")).join(&exe);
             if !out.contains(&candidate) {
@@ -91,13 +92,16 @@ pub fn find_ink() -> Option<PathBuf> {
         let cand = exe.parent()?.join(format!("ink{}", std::env::consts::EXE_SUFFIX));
         cand.is_file().then_some(cand)
     });
-    let ink = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    find_ink_from(find_ink_cli().or(sibling), &ink)
+    find_ink_from(find_ink_cli().or(sibling), checkout_ink())
 }
 
 pub fn find_ink_for_solve() -> Option<PathBuf> {
-    let ink = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    find_ink_for_solve_from(std::env::var_os("INK_BIN"), std::env::var_os("PATH"), &ink)
+    find_ink_for_solve_from(std::env::var_os("INK_BIN"), std::env::var_os("PATH"), checkout_ink())
+}
+
+/// The folder holding the kernel, sim and this crate's workspace.
+fn checkout_ink() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("three folders under ink/")
 }
 
 fn plugin_manifests_in(dir: &Path) -> Vec<PathBuf> {
@@ -140,8 +144,7 @@ pub(super) fn find_ink_plugins_from(configured: Option<&std::ffi::OsStr>, exe_di
 }
 
 pub fn find_ink_plugins() -> Vec<PathBuf> {
-    let checkout_ink = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     let user_plugins = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".ink").join("plugins"));
-    find_ink_plugins_from(std::env::var_os("INK_PLUGINS").as_deref(), exe_dir.as_deref(), user_plugins.as_deref(), checkout_ink)
+    find_ink_plugins_from(std::env::var_os("INK_PLUGINS").as_deref(), exe_dir.as_deref(), user_plugins.as_deref(), checkout_ink())
 }

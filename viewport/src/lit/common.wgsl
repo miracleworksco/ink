@@ -338,9 +338,21 @@ fn end_work(i: u32) {
   }
 }
 
+// eye.w is zero for a pinhole, or the distance to the plane whose scale
+// stays fixed in parallel projection. Keep hit distances relative to each
+// pixel's origin, and instance transforms relative to the shared camera.
+var<private> pixel_origin: vec3f;
+
 fn pixel_dir(p: vec2u) -> vec3f {
   let px = (2.0 * (f32(p.x) + 0.5) / f32(cam.width) - 1.0) * cam.aspect * cam.scale;
   let py = (1.0 - 2.0 * (f32(p.y) + 0.5) / f32(cam.height)) * cam.scale;
+  if cam.eye.w > 0.0 {
+    // The jitter and tile centre in fwd move the origin, never the direction.
+    let x = px + dot(cam.fwd.xyz, cam.right.xyz);
+    let y = py + dot(cam.fwd.xyz, cam.up.xyz);
+    pixel_origin = (cam.right.xyz * x + cam.up.xyz * y) * cam.eye.w;
+    return normalize(cross(cam.up.xyz, cam.right.xyz));
+  }
   let dd = cam.fwd.xyz + cam.right.xyz * px + cam.up.xyz * py;
   return dd * (1.0 / sqrt(dot(dd, dd)));
 }
@@ -638,7 +650,7 @@ fn clear_bounds_with(w: ptr<function, Leaves>, kept: vec2f, stop_first: bool) ->
   if halt != 0u && !more_work() {
     return 1e30;
   }
-  let o = cam.eye.xyz;
+  let o = cam.eye.xyz + pixel_origin;
   let root = tlas_node(lit.clear);
   let rs = node_span(o, (*w).inv, root);
   if !span_meets(rs, kept.x, kept.y) {
@@ -676,7 +688,7 @@ fn look_of_hit() -> u32 {
 // How far along a pixel's ray the floor is, or 1e30.
 fn floor_t(d: vec3f) -> f32 {
   if (lit.flags & GROUND) != 0u && d.z < 0.0 {
-    let t = (lit.sky_e.w - cam.eye.z) / d.z;
+    let t = (lit.sky_e.w - cam.eye.z - pixel_origin.z) / d.z;
     if t > 0.0 {
       return t;
     }

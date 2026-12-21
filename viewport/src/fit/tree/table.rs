@@ -9,7 +9,6 @@ use std::cell::{Cell, RefCell};
 pub struct Table {
     pub(super) pp: Pp,
     pub(super) cur: Vec<Piece>,
-    pub(super) grown: Vec<usize>,
     pub(super) spare: Lists,
 }
 #[derive(Default)]
@@ -21,7 +20,7 @@ pub(super) struct Lists {
     pub(super) facs: Vec<Fac>,
     pub(super) x: Vec<Piece>,
     pub(super) nodes: Vec<Node>,
-    pub(super) node_map: std::collections::HashMap<(u8, i32, i32), i32, crate::scene::Fast>,
+    pub(super) node_map: std::collections::HashMap<(u8, i32, i32), i32, ink_core::hash::MixHash>,
     pub(super) out_atoms: Vec<Form>,
     /// Each of `out_atoms`' bits, as `neg` looks an atom up among them.
     pub(super) out_bits: Vec<[u64; 21]>,
@@ -29,12 +28,14 @@ pub(super) struct Lists {
     pub(super) seen: Vec<bool>,
     pub(super) forced: Vec<bool>,
     pub(super) outer: RefCell<Vec<[f64; 27]>>,
+    pub(super) outer_axes: RefCell<Vec<u8>>,
     pub(super) inner: RefCell<Vec<[f64; 64]>>,
+    pub(super) inner_axes: RefCell<Vec<u8>>,
     pub(super) sample_stack: RefCell<Vec<u32>>,
     pub(super) pt: RefCell<[[f64; 3]; 27]>,
     pub(super) pt_ready: Cell<bool>,
     pub(super) truth_vals: Vec<[f64; 27]>,
-    pub(super) truth_const: Vec<bool>,
+    pub(super) truth_axes: Vec<u8>,
     pub(super) need_jet: Vec<bool>,
     pub(super) vis: Vec<bool>,
     pub(super) btodo: Vec<i32>,
@@ -76,7 +77,9 @@ impl Lists {
         self.forced.clear();
         self.forced.resize(2 * n, false);
         self.outer.get_mut().clear();
+        self.outer_axes.get_mut().clear();
         self.inner.get_mut().clear();
+        self.inner_axes.get_mut().clear();
         self.pt_ready.set(false);
         self.todo.clear();
         self.need.clear();

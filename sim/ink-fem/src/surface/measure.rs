@@ -289,28 +289,78 @@ pub(crate) fn facet_samples(facets: &[Facet]) -> Vec<V3> {
     facets.iter().flat_map(|f| W.map(|w| std::array::from_fn(|k| w[0] * f.corners[0][k] + w[1] * f.corners[1][k] + w[2] * f.corners[2][k]))).collect()
 }
 
+/// Exact outward-rounded Mean Value Theorem enclosure of `t` over triangle `c` using `eval_interval_grad`
+/// on the triangle's enclosing box `bx`: `t(p) in t(m) + conv_k(G . (c[k] - m))` for every `p` in `c`.
+/// Returns `None` if `t` is non-Lipschitz/discontinuous or any bound is non-finite.
+fn tri_mvt_bounds(t: &Tape, ctx: &Ctx, c: &[V3; 3], bx: [interval::I; 3]) -> Option<interval::I> {
+    let m = centroid(c);
+    if !m.iter().all(|v| v.is_finite()) || (0..3).any(|a| !(m[a] >= bx[a].lo && m[a] <= bx[a].hi)) {
+        return None;
+    }
+    let g = eval::eval_interval_grad(t, ctx, bx);
+    if !g.l.is_finite() || g.d.iter().any(|d| !d.lo.is_finite() || !d.hi.is_finite()) {
+        return None;
+    }
+    let fm = eval_interval(t, ctx, m.map(interval::I::point), None);
+    if !fm.lo.is_finite() || !fm.hi.is_finite() {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for p in c {
+        let mut dot = interval::I::point(0.0);
+        for a in 0..3 {
+            let dx = interval::sub_o(interval::I::point(p[a]), interval::I::point(m[a]));
+            dot = interval::add_o(dot, interval::mul_o(g.d[a], dx));
+        }
+        lo = lo.min(dot.lo);
+        hi = hi.max(dot.hi);
+    }
+    let mv = interval::add_o(fm, interval::I::new(lo, hi));
+    (mv.lo.is_finite() && mv.hi.is_finite()).then_some(mv)
+}
+
 pub(crate) fn region_share(t: &Tape, ctx: &Ctx, tri: [V3; 3], _slack: f64, tie: f64) -> (f64, V3) {
     let area = |c: &[V3; 3]| 0.5 * v3::norm(v3::normal(*c));
-    let r0 = eval_interval(t, ctx, ulp_box(&tri), None);
-    if r0.lo > tie {
-        return (0.0, centroid(&tri));
+    let classify = |c: &[V3; 3], use_mvt: bool| -> Option<bool> {
+        let bx = ulp_box(c);
+        let r = eval_interval(t, ctx, bx, None);
+        if r.hi <= tie {
+            return Some(true);
+        }
+        if r.lo > tie {
+            return Some(false);
+        }
+        if !use_mvt {
+            return None;
+        }
+        let mv = tri_mvt_bounds(t, ctx, c, bx)?;
+        if mv.hi <= tie {
+            Some(true)
+        } else if mv.lo > tie {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    match classify(&tri, true) {
+        Some(false) => return (0.0, centroid(&tri)),
+        Some(true) => {
+            let whole = area(&tri);
+            return if whole > 0.0 { (1.0, centroid(&tri)) } else { (0.0, centroid(&tri)) };
+        }
+        None => {}
     }
     let whole = area(&tri);
     if !(whole > 0.0) {
         return (0.0, centroid(&tri));
     }
-    if r0.hi <= tie {
-        return (1.0, centroid(&tri));
-    }
     let (mut held, mut moment) = (0.0, [0.0; 3]);
     let mut todo = Vec::with_capacity(16);
     todo.extend(quarter(tri).map(|q| (q, 1u32)));
     while let Some((c, depth)) = todo.pop() {
-        let r = eval_interval(t, ctx, ulp_box(&c), None);
-        let inside = if r.hi <= tie {
-            Some(true)
-        } else if r.lo > tie {
-            Some(false)
+        let inside = if let Some(b) = classify(&c, depth < SHARE_DEPTH) {
+            Some(b)
         } else if depth >= SHARE_DEPTH {
             Some(eval::eval_point(t, ctx, centroid(&c)) <= tie)
         } else {
