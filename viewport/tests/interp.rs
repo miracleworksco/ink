@@ -73,18 +73,19 @@ fn parallel_bytecode_keeps_formula_and_moment_order() {
     let make = |threads| {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
             let mut notes = Vec::new();
-            let bytes = table(&moving, 1000, 100, 500, &mut notes).unwrap();
+            let bytes = table(&moving, 1000, &mut notes).unwrap();
             (bytes, notes)
         })
     };
     let (words, notes) = make(1);
     let (parallel_words, parallel_notes) = make(4);
     assert_eq!((&words, &notes), (&parallel_words, &parallel_notes));
-    assert_eq!(&words[..4], &[0, 500, 64, 8]);
-    assert_eq!(words.last(), Some(&1000));
+    // (The tail after the table: its moments, the fence, then its grids.)
+    let tail = moving.tail_at(1000 + words.len() as u32);
+    assert_eq!(&words[..4], &[0, tail.grids, 64, 8]);
     assert_eq!(notes, [0, 2, 4, 6].map(|k| format!("a paint left out, its part its own colour: body {k}: a grid past the 2^21 an instruction names")));
 
-    let (mut offset, mut moment) = (4 + 3 * 64 + 2 * 8, 100);
+    let (mut offset, mut moment) = (4 + 3 * 64 + 2 * 8, tail.moments);
     for (k, p) in moving.parts.iter().enumerate() {
         for (j, f) in std::iter::once(&p.formula).chain(&p.own).enumerate() {
             let slot = 4 + 3 * (p.first as usize + j);
@@ -109,8 +110,8 @@ fn parallel_bytecode_keeps_formula_and_moment_order() {
         }
         moment += paint.moment_paint(0.5, roots).len() as u32;
     }
-    assert_eq!(offset + 1, words.len());
-    assert_eq!(moment - 100, moving.moment_words() as u32);
+    assert_eq!(offset, words.len());
+    assert_eq!(moment - tail.moments, moving.moment_words() as u32);
 }
 
 const SIZE: (u32, u32) = (320, 200);

@@ -1,6 +1,6 @@
 //! Opening an Ink file on the CPU into an assembly, per-part bounds, and a scene bundle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use ink_app_core::assembly::{self, Assembly, PlacedPart};
 use ink_viewport::bundle::Frame;
 use ink_viewport::ink_open::cache::BodyKeys;
-use ink_viewport::ink_open::{self, BodyCache, OpenFailure, OpenProgress, Opened, Options as OpenOptions};
+use ink_viewport::ink_open::{self, BodyCache, Given, OpenFailure, OpenProgress, Opened, Options as OpenOptions, Sweep};
 use ink_viewport::lit::looks::Tables;
 use ink_viewport::motion::Table;
 use ink_viewport::scene::{GeoPatch, Scene};
@@ -223,41 +223,85 @@ pub(crate) fn all_unchanged(watched: &[watch::Entry]) -> bool {
 /// again as it was, not loaded. Each holds its scene and bundle (tens of MB for a large assembly).
 const RECENT: usize = 4;
 
-/// The models opened lately, by file and target, the last opened last.
+/// What the viewer gives an open beyond its file (`POST /params`, `POST /params/sweep`): values for
+/// its params, and one param swept as the timeline (`ink_open::Sweep`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OpenInputs {
+    /// Canonical, as `ink check` reports them. Empty: the file's own values.
+    pub(crate) params: BTreeMap<String, f64>,
+    /// The canonical unit a client named for a value: a param written in another unit, or of a
+    /// quantity besides length and angle, takes one (as `--param` does).
+    pub(crate) units: BTreeMap<String, String>,
+    pub(crate) sweep: Option<Sweep>,
+}
+
+impl OpenInputs {
+    /// The file's own values: nothing given, nothing swept.
+    pub(crate) fn is_file(&self) -> bool {
+        self.params.is_empty() && self.sweep.is_none()
+    }
+
+    pub(crate) fn given(&self) -> Result<Vec<(String, Given)>, String> {
+        self.params.iter().map(|(k, &v)| Ok((k.clone(), ink_open::given(v, self.units.get(k).map(String::as_str)).map_err(|e| format!("param {k}: {e}"))?))).collect()
+    }
+
+    fn options(&self, target: Option<&str>) -> Result<OpenOptions, OpenFailure> {
+        let params = self.given().map_err(|message| OpenFailure { message, files: Vec::new() })?;
+        Ok(OpenOptions { fit_seconds: 0.0, target: target.map(str::to_string), params, sweep: self.sweep.clone(), ..Default::default() })
+    }
+
+    /// Opens of one file and target with the same inputs, bit for bit, draw the same.
+    pub(crate) fn key(&self) -> InputsKey {
+        let params = self.params.iter().map(|(k, v)| (k.clone(), v.to_bits(), self.units.get(k).cloned())).collect();
+        InputsKey(params, self.sweep.as_ref().map(|s| (s.name.clone(), [s.lo, s.hi, s.t].map(f64::to_bits))))
+    }
+}
+
+/// `OpenInputs`, as `Recent` tells its opens apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InputsKey(Vec<(String, u64, Option<String>)>, Option<(String, [u64; 3])>);
+
+/// The models opened lately, by file, target and inputs, the last opened last: going back to the
+/// file's values, or arming a sweep again, shows one again at once.
 #[derive(Default)]
-pub(crate) struct Recent(Vec<(PathBuf, Option<String>, LoadedGeometry)>);
+pub(crate) struct Recent(Vec<(PathBuf, Option<String>, InputsKey, LoadedGeometry)>);
 
 impl Recent {
-    /// A copy of `loaded` kept, opened as `path` for `target`, when fitted whole.
-    pub(crate) fn keep(&mut self, path: &Path, target: Option<&str>, loaded: &LoadedGeometry) {
+    /// A copy of `loaded` kept, opened as `path` for `target` with `inputs`, when fitted whole.
+    /// The oldest goes to make room, never the file's own values while it is previewed at others:
+    /// however many values a drag tries, Reset shows the file again at once.
+    pub(crate) fn keep(&mut self, path: &Path, target: Option<&str>, inputs: &InputsKey, loaded: &LoadedGeometry) {
         if !loaded.exact() {
             return;
         }
-        self.forget(path, target);
+        self.forget(path, target, inputs);
         if self.0.len() >= RECENT {
-            self.0.remove(0);
+            let own = InputsKey::default();
+            let pinned = |(p, t, k, _): &(PathBuf, Option<String>, InputsKey, LoadedGeometry)| *inputs != own && p == path && t.as_deref() == target && *k == own;
+            let oldest = self.0.iter().position(|e| !pinned(e)).unwrap_or(0);
+            self.0.remove(oldest);
         }
-        self.0.push((path.to_path_buf(), target.map(str::to_string), loaded.again()));
+        self.0.push((path.to_path_buf(), target.map(str::to_string), inputs.clone(), loaded.again()));
     }
 
-    /// A copy of the one kept of `path` for `target`: whether the files it read still read the
-    /// same is the caller's to ask (`LoadedGeometry::unchanged`), with the engine unlocked.
-    pub(crate) fn get(&self, path: &Path, target: Option<&str>) -> Option<LoadedGeometry> {
-        self.0.iter().find(|(p, t, _)| p == path && t.as_deref() == target).map(|(_, _, l)| l.again())
+    /// A copy of the one kept of `path` for `target` with `inputs`: whether the files it read
+    /// still read the same is the caller's to ask (`LoadedGeometry::unchanged`), with the engine unlocked.
+    pub(crate) fn get(&self, path: &Path, target: Option<&str>, inputs: &InputsKey) -> Option<LoadedGeometry> {
+        self.0.iter().find(|(p, t, k, _)| p == path && t.as_deref() == target && k == inputs).map(|(.., l)| l.again())
     }
 
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub(crate) fn forget(&mut self, path: &Path, target: Option<&str>) {
-        self.0.retain(|(p, t, _)| !(p == path && t.as_deref() == target));
+    pub(crate) fn forget(&mut self, path: &Path, target: Option<&str>, inputs: &InputsKey) {
+        self.0.retain(|(p, t, k, _)| !(p == path && t.as_deref() == target && k == inputs));
     }
 
     /// Evicts every cached entry whose root path or watched dependency list touches `changed`
     /// (e.g. when an imported helper `.ink` file changes on disk), freeing stale scene buffers.
     pub(crate) fn forget_matching(&mut self, path: &Path, changed: &[PathBuf]) {
-        self.0.retain(|(p, _, loaded)| p != path && !changed.iter().any(|c| p == c || loaded.watched.iter().any(|(w, ..)| w == c)));
+        self.0.retain(|(p, _, _, loaded)| p != path && !changed.iter().any(|c| p == c || loaded.watched.iter().any(|(w, ..)| w == c)));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -319,6 +363,7 @@ impl PreviewMeta {
 pub(crate) fn load_progressive(
     path: &Path,
     target: Option<&str>,
+    inputs: &OpenInputs,
     cache: &BodyCache,
     cancel: &AtomicBool,
     prev: Option<&Arc<Shown>>,
@@ -329,7 +374,7 @@ pub(crate) fn load_progressive(
 ) -> Result<LoadedGeometry, OpenFailure> {
     let t0 = SystemTime::now();
     let entry_target = path.canonicalize().ok();
-    let opts = OpenOptions { fit_seconds: 0.0, target: target.map(str::to_string), ..Default::default() };
+    let opts = inputs.options(target)?;
     let mut preview: Option<(Arc<Shown>, PreviewMeta)> = None;
     let opened = ink_open::open_progressive_tracked(path, &opts, cache, seconds, cancel, on_progress, |frame| {
         let loaded = match frame {
@@ -490,17 +535,23 @@ fn finish_opened(
     let body_sizes: Vec<[f32; 3]> = opened.dump.bodies.iter().map(|b| [b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]]).collect();
     let body_looks = opened.looks.clone();
     let body_info = std::mem::take(&mut opened.body_info);
-    // The still preview is sampled at t0. A refinement keeps the playhead.
-    let time_span = opened.motion.as_ref().and_then(|m| Some((m.times[0], *m.times.last()?))).or_else(|| (pending_bodies > 0).then_some((opened.shapes.t0, opened.shapes.t0)));
+    // Only the time inputs of the body-local fields affect volume. Placement
+    // tracks and animated paint have their own programs.
+    let shape_reads_time = opened.shapes.parts.iter().any(|p| !p.formula.frontier.is_empty() || p.own.iter().any(|f| !f.frontier.is_empty()));
+    // The still preview is sampled at t0. A refinement keeps the playhead. Shapes that move with
+    // no part placed moving (a swept wall) play over their own span.
+    let time_span = opened
+        .motion
+        .as_ref()
+        .and_then(|m| Some((m.times[0], *m.times.last()?)))
+        .or_else(|| (pending_bodies > 0).then_some((opened.shapes.t0, opened.shapes.t0)))
+        .or_else(|| shape_reads_time.then_some((opened.shapes.t0, opened.shapes.t1)));
 
     // Validate motion instance count before potentially taking `prev`'s `Scene`.
     if let Some(m) = &opened.motion {
         m.check_count(opened.dump.instances.len()).map_err(failed)?;
     }
 
-    // Only the time inputs of the body-local fields affect volume. Placement
-    // tracks and animated paint have their own programs.
-    let shape_reads_time = opened.shapes.parts.iter().any(|p| !p.formula.frontier.is_empty() || p.own.iter().any(|f| !f.frontier.is_empty()));
     let keys = opened.keys.clone();
     let t_prev = Instant::now();
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {

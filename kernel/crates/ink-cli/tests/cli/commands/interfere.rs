@@ -537,3 +537,39 @@ fn no_reported_clashes_still_needs_proof_for_every_pair() {
         assert_eq!(d["all_pairs_proven_clear"], false, "{d}");
     }
 }
+
+/// Audit P1-4: an arm turned by its joint, clear of a post at every angle, so only a jump leaves the pair unsettled.
+/// A floor stepping several whole numbers within each of the search's finest pieces, a pulse out and back within
+/// one, and a jump at 0.9 s after more moments where the drive's sides meet than the search follows all used to
+/// pass. A wave that switches on t without jumping still does.
+#[test]
+fn a_joint_that_jumps_between_the_moments_searched_is_not_passed() {
+    let s = Scratch::new("interfere-jumps");
+    let pair = |drive: &str| {
+        let m = s.model(
+            "arm.ink",
+            &format!(
+                r#"(import "std")
+(t-span 0 1s)
+(body arm (shape (move (box 40 2 2) 25 0 0)))
+(body post (shape (cylinder-z 1.5 10)))
+(assembly root (instance post post (at (move 38 38 0))) (instance a arm (at) (turn z {drive})))"#
+            ),
+        );
+        let d = Ink::new(["interfere", &m]).any();
+        let p = &pairs(&d)[0];
+        (p["status"].as_str().unwrap().to_string(), p["note"].as_str().unwrap_or_default().to_string())
+    };
+    let wave = "(sin (* 200 pi (/ t 1s)))";
+    let meets = format!("(select (- 0 {wave}) (* 50 (sqrt (abs {wave}))) (* -50 (sqrt (abs {wave}))))");
+    for (drive, said) in [
+        ("(* 90 (floor (* 10000 (/ t 1s))))".to_string(), "joint 'root/a' jumps by 180 degrees at t = 0 (from 0 to 180)"),
+        ("(select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0)".into(), "joint 'root/a' is not shown not to jump between t = 0.2998 and 0.3"),
+        (format!("(+ 50 {meets} (select (- t 0.9s) 0 90))"), "may switch at more than 64 moments"),
+    ] {
+        let (status, note) = pair(&drive);
+        assert!(status == "unknown" && note.contains(said), "{drive}: {status}: {note}");
+    }
+    assert_eq!(pair(&format!("(+ 50 {meets})")).0, "holds");
+    assert_eq!(pair("(* 100 (abs (- (* 2 (- (* 300 (/ t 1s)) (floor (* 300 (/ t 1s))))) 1)))").0, "holds");
+}

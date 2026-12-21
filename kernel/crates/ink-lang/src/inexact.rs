@@ -17,16 +17,56 @@ pub struct Inexact {
     pub unsettled: Vec<(u32, String)>,
     pub notes: Vec<String>,
     pub typical: Vec<String>,
+    /// Each `(offset-shape f d)` read whose f is not shown to be a distance, so the shape built (f - d) is not
+    /// the one the spec says: why, as `ink check` warns it.
+    pub offsets: Vec<String>,
 }
 
 impl Inexact {
     pub fn any(&self) -> bool {
-        !self.samples.is_empty() || !self.solved.is_empty() || !self.typical.is_empty()
+        !self.samples.is_empty() || !self.solved.is_empty() || !self.typical.is_empty() || !self.offsets.is_empty()
     }
 }
 
 impl Doc {
-    pub fn inexact(&self, roots: &[NodeId], certified: &[u32]) -> Inexact {
+    /// What `roots` read that is not exact, each offset's shortfall judged in `ctx`, the context its answers are
+    /// proven in: the moment or span (--t, --t-span, the claim's motion), a case's values, the params' spans. An
+    /// offset that grows at the load's values may shrink there, where its field is no distance.
+    pub fn inexact(&self, roots: &[NodeId], certified: &[u32], ctx: &Ctx) -> Inexact {
+        Inexact { offsets: self.offsets_read(roots, ctx), ..self.inexact_inputs(roots, certified) }
+    }
+
+    /// The caveat of each offset the roots read whose shape is not the spec's (`Doc::offset_shortfall`) in `ctx`. Not
+    /// polarity-aware: a grown shape too small makes a disjoint claim unsafe and a subset one safe, and "not proven,
+    /// and why" is true of both.
+    fn offsets_read(&self, roots: &[NodeId], ctx: &Ctx) -> Vec<String> {
+        let tests: Vec<(&check::Check, NodeId, NodeId, NodeId)> = self
+            .checks
+            .iter()
+            .filter_map(|c| match c.test {
+                check::Test::Offset { f, d, out, exact: false } if self.g.as_const(d) != Some(0.0) => Some((c, f, d, out)),
+                _ => None,
+            })
+            .collect();
+        if tests.is_empty() {
+            return Vec::new();
+        }
+        let read = self.g.reachable(roots);
+        let mut out: Vec<String> = tests
+            .into_iter()
+            .filter(|t| read.binary_search(&t.3).is_ok())
+            .filter_map(|(c, f, d, _)| {
+                let why = self.offset_shortfall(f, self.offset_distance(d, ctx), ctx)?;
+                Some(format!("it reads an offset not shown to be the shape it says, {}: {}: {why}", c.site, c.text))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// What `inexact` reads other than offsets, which no context changes: sampled data, solved values, typical strengths.
+    pub fn inexact_inputs(&self, roots: &[NodeId], certified: &[u32]) -> Inexact {
         let typical = self.typical_read(roots);
         if self.solves.is_empty() && self.g.grids.is_empty() {
             return Inexact { typical, ..Inexact::default() };
@@ -72,7 +112,7 @@ impl Doc {
             }
         }
         let typical = if typical.is_empty() { self.typical_read(&all) } else { typical };
-        Inexact { samples, solved, unsettled, notes, typical }
+        Inexact { samples, solved, unsettled, notes, typical, offsets: Vec::new() }
     }
 
     fn typical_read(&self, roots: &[NodeId]) -> Vec<String> {
@@ -124,7 +164,8 @@ impl Doc {
         if self.g.constant_value(f).is_some() {
             return Ok(());
         }
-        let x = self.inexact(&[f], &[]);
+        // An offset's shape is exact as built, and may shape the model: only its spec is not shown.
+        let x = self.inexact_inputs(&[f], &[]);
         if !x.any() {
             return Ok(());
         }
@@ -223,4 +264,12 @@ impl Doc {
 
 pub(crate) fn undecided_from(from: &[Arc<crate::grid::Source>]) -> Option<String> {
     from.iter().find_map(|s| s.undecided.clone())
+}
+
+impl crate::view::ModelView {
+    /// `Doc::inexact` in the context this view's answers are proven in (`validity::scope`): its moment, or its motion's
+    /// span, and its params' values and spans.
+    pub fn inexact(&self, roots: &[NodeId], certified: &[u32]) -> Inexact {
+        self.doc.inexact(roots, certified, &crate::validity::scope(self))
+    }
 }

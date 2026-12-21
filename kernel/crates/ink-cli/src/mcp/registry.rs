@@ -44,6 +44,8 @@ impl Operation {
             .unwrap()
             .keys()
             .filter(|k| !matches!(k.as_str(), "file" | "query" | "paths" | "timeout_s" | "topic" | "details" | "filter" | "args"))
+            // A report's check is its first word, not a flag.
+            .filter(|k| !(self.id == "verify.report" && *k == "check"))
             // CLI consumers must only see switches their installed parser accepts.
             .map(|k| if k == "require_proven" { "require-proven" } else { k.as_str() })
             .filter(|&k| {
@@ -115,6 +117,9 @@ impl Operation {
             }
             _ if self.cmd == "shop" || plugin::command(self.cmd).is_some() => {
                 let mut words: Vec<_> = self.action.into_iter().map(String::from).collect();
+                if let Some(J::String(check)) = opts.remove("check").filter(|_| self.id == "verify.report") {
+                    words.push(check);
+                }
                 if opts.get("json").is_none() && self.input["properties"]["json"].is_object() {
                     opts.insert("json".into(), json!(true));
                 }
@@ -362,13 +367,28 @@ pub fn set_action_specs(specs: Vec<ActionSpec>) {
     let _ = SPECS.set(specs);
 }
 
-fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut summary: &'static str) -> Operation {
+fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, summary: &'static str) -> Operation {
+    specialist_from(SPECS.get().map_or(&[], Vec::as_slice), cmd, action, write, summary)
+}
+
+/// The checks `verify report` writes a report for, the first its default.
+const REPORTED: [&str; 4] = ["check", "poses", "wall", "verify"];
+
+fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'static str>, write: bool, mut summary: &'static str) -> Operation {
     let id = action.map_or_else(|| cmd.to_owned(), |a| format!("{cmd}.{a}"));
     let mut props = json!({"timeout_s":{"type":"number","exclusiveMinimum":0}});
     let mut example = json!({});
     let mut required = vec![];
     let a = action.unwrap_or("");
-    let spec = SPECS.get().into_iter().flatten().find(|s| s.command == cmd && s.action == a);
+    let spec = specs.iter().find(|s| s.command == cmd && s.action == a);
+    // `report` and `init-sequence` run a check that writes: the one named, or `sequence`. Each takes
+    // that check's flags, but not the `--init-manifest` init-sequence sets itself.
+    let through: &[&str] = match (cmd, a) {
+        ("verify", "report") => &REPORTED,
+        ("verify", "init-sequence") => &["sequence"],
+        _ => &[],
+    };
+    let checked: Vec<_> = specs.iter().filter(|s| s.command == cmd && through.contains(&s.action)).collect();
     let has_file = match cmd {
         "verify" => !matches!(a, "doctor" | "help"),
         "step" => !matches!(a, "guide" | "help"),
@@ -393,6 +413,12 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         // A read never writes: verify's `--report FILE` and `--init-manifest` are left to its write actions,
         // while an export keeps `--report md|html`, the packet it writes beside its other files.
         flags.extend(s.flags.iter().copied().filter(|(k, _)| write || !matches!(*k, "report" | "init-manifest")));
+    } else if !checked.is_empty() {
+        for f in checked.iter().flat_map(|s| s.flags.iter().copied()) {
+            if f.0 != "init-manifest" && (a == "report" || f.0 != "report") && !flags.iter().any(|&(k, _)| k == f.0) {
+                flags.push(f);
+            }
+        }
     } else if a != "help" {
         let (values, switches) = match (cmd, a) {
             ("shop" | "bench", "remember") => ("note section altitude add-capability remove-capability name profile", ""),
@@ -430,6 +456,8 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
             match key {
                 "param" | "part" | "ignore" | "setups" | "add-capability" | "remove-capability" | "sliding" | "ignore-pair" | "keepout-box" | "keepout-cyl" | "group"
                 | "prefer" | "thread" | "datum" | "gdt" => json!({"type":["string","array"],"items":{"type":"string"}}),
+                // A firmware command's words, and each command, init message or switch event a sim schedules.
+                "firmware" | "command" | "init" | "switch" if cmd == "hw" => json!({"type":["string","array"],"items":{"type":"string"}}),
                 "process" if cmd == "verify" => json!({"type":"string","enum":["3d-print","cnc","sheet-metal","molded-plastic"]}),
                 "schema" if cmd == "step" => json!({"type":"string","enum":["AP203","AP214IS","AP242DIS"]}),
                 "threads" if cmd == "step" => json!({"type":"string","enum":["refuse","tap-drill","nominal"]}),
@@ -447,6 +475,9 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
                 _ => json!({"type":"string"}),
             }
         };
+    }
+    if id == "verify.report" {
+        props["check"] = json!({"type":"string","enum":REPORTED,"default":REPORTED[0]});
     }
     if matches!(cmd, "shop" | "bench" | "bom" | "verify" | "buy" | "drawing" | "print") && a != "help" {
         props["json"] = json!({"type":"boolean","default":true});
@@ -480,11 +511,12 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         example[key] = json!(value);
     }
     // Inputs the CLI takes in place of one another: exactly one of a model or its BOM; out and/or vendor
-    // carts; an output folder, a package folder, or both files named. Each set alone is enough.
+    // carts; an output folder, a package folder, every part's package, or a named DXF (all a cut
+    // profile writes). Each set alone is enough.
     let alternatives: Option<(&str, &[&[&str]])> = match (cmd, a) {
         ("buy", "plan" | "export") if props.get("bom").is_some() => Some(("oneOf", &[&["file"], &["bom"]])),
         ("bom", "export") if props.get("vendor-csv").is_some() => Some(("anyOf", &[&["out"], &["vendor-csv"]])),
-        ("drawing", _) if props.get("package").is_some() => Some(("anyOf", &[&["out"], &["package"], &["svg", "dxf"]])),
+        ("drawing", _) if props.get("package").is_some() => Some(("anyOf", &[&["out"], &["package"], &["all-parts"], &["dxf"]])),
         _ => None,
     };
     if let Some((_, sets)) = alternatives {
@@ -509,4 +541,65 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, mut 
         input[keyword] = sets.iter().map(|s| json!({"required": s})).collect();
     }
     Operation { id, cmd, action, write, network, summary, input, example }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(command: &'static str, action: &'static str, flags: &[(&'static str, bool)]) -> ActionSpec {
+        ActionSpec { command, action, summary: "", flags: flags.to_vec() }
+    }
+
+    fn accepts(op: &Operation, input: J) -> Result<J, String> {
+        ops::normalize(op.cmd, input.as_object().unwrap(), &op.input)
+    }
+
+    #[test]
+    fn a_report_or_init_sequence_takes_its_checks_flags() {
+        let specs = [
+            spec("verify", "check", &[("min-clearance", true), ("report", true), ("target", true)]),
+            spec("verify", "poses", &[("steps", true), ("report", true)]),
+            spec("verify", "sequence", &[("init-manifest", false), ("dir", true), ("travel", true), ("min-clearance", true), ("report", true)]),
+            spec("verify", "pair", &[("pair-only", false)]),
+        ];
+        let report = specialist_from(&specs, "verify", Some("report"), true, "");
+        let given = accepts(&report, json!({"file":"arm.ink","check":"poses","steps":9,"min-clearance":0.2,"report":"out.html"})).unwrap();
+        assert_eq!(given["options"]["min-clearance"], json!(0.2));
+        assert!(accepts(&report, json!({"file":"arm.ink","report":"out.html","pair-only":true})).is_err(), "pair is no reported check");
+        assert!(accepts(&report, json!({"file":"arm.ink","report":"out.html","check":"pair"})).is_err());
+        assert!(accepts(&report, json!({"file":"arm.ink","check":"wall"})).is_err(), "a report needs --report");
+        let flags = report.describe()["flags"].clone();
+        assert!(flags.as_array().unwrap().contains(&json!("min-clearance")) && !flags.as_array().unwrap().contains(&json!("check")), "{flags}");
+
+        let init = specialist_from(&specs, "verify", Some("init-sequence"), true, "");
+        let props = init.input["properties"].as_object().unwrap();
+        assert!(props.contains_key("min-clearance") && props.contains_key("dir") && props.contains_key("args"), "{props:?}");
+        assert!(!props.contains_key("init-manifest") && !props.contains_key("report"), "init-sequence sets its own write");
+    }
+
+    #[test]
+    fn a_sim_schedules_each_of_several_commands_and_firmware_words() {
+        let specs = [spec("hw", "sim", &[("firmware", true), ("command", true), ("init", true), ("switch", true), ("dt", true)])];
+        let sim = specialist_from(&specs, "hw", Some("sim"), false, "");
+        let input = json!({"firmware":["python3","fw.py"],"command":["0:open","50:close"],"init":["a=1"],"switch":["home:10:on"]});
+        let given = accepts(&sim, input).unwrap();
+        assert_eq!(given["options"]["firmware"], json!(["python3", "fw.py"]));
+        assert!(accepts(&sim, json!({"firmware":"python3 fw.py","command":"open"})).is_ok());
+        assert!(accepts(&sim, json!({"dt":["1","2"]})).is_err(), "a single value stays single");
+    }
+
+    #[test]
+    fn a_drawing_names_any_one_of_its_outputs() {
+        let flags = [("out", true), ("package", true), ("all-parts", false), ("svg", true), ("dxf", true), ("profile-z", true)];
+        let drawing = specialist_from(&[spec("drawing", "", &flags)], "drawing", None, true, "");
+        for alone in
+            [json!({"out":"drawings"}), json!({"package":"pkg"}), json!({"all-parts":true}), json!({"dxf":"panel.dxf","profile-z":1}), json!({"svg":"a.svg","dxf":"a.dxf"})]
+        {
+            let mut input = alone.clone();
+            input["file"] = json!("panel.ink");
+            assert!(accepts(&drawing, input).is_ok(), "{alone}");
+        }
+        assert!(accepts(&drawing, json!({"file":"panel.ink","profile-z":1})).is_err(), "a drawing says where it goes");
+    }
 }

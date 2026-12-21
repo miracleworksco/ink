@@ -46,6 +46,7 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
         ));
     }
     fact.notes.extend(inexact.unsettled.iter().map(|(k, why)| format!("'{}' falls short of its accuracy: {why}", params[*k as usize])));
+    fact.notes.extend(inexact.offsets.iter().cloned());
     fact.notes.extend(check.motion.as_ref().and_then(|s| s.unsettled()));
     fact.held = Some(match check.status {
         Status::Holds => Verdict::Yes,

@@ -1,0 +1,109 @@
+* Shuttle-ready Tiny Tapeout 2x2 mixed-signal tile (tt_um_miracleworks_analog):
+*   1. Kuijk CMOS-BJT bandgap reference (ua[2]=BG_VREF, wired on-chip to LDO VREF)
+*   2. Bandgap-referenced unity-gain folded-cascode LDO (ua[0]=LDO_VOUT, ua[1]=LDO_VSENSE)
+*   3. Two-stage Miller op-amp (ua[3]=VINP, ua[4]=VINN, ua[5]=OPAMP_OUT, ua[6]=OPAMP_BIAS)
+*   4. Standalone StrongARM clocked comparator (ua[3]=INP, ua[4]=INN, ui_in[1]=CMP_CLK,
+*      uo_out[7]=CMP_OUTP, uio_out[0]=CMP_OUTN)
+*   5. 6-bit 1.25 MSPS SAR ADC (ua[7]=SAR_VIN, clk, rst_n, ui_in[0]=START,
+*      uo_out[5:0]=D[5:0], uo_out[6]=DONE)
+*   6. Bandgap-biased ping-pong RC relaxation oscillator (ui_in[2]=OSC_EN,
+*      uio_out[1]=OSC_OUT, biased on-chip by ua[2]=BG_VREF)
+*   7. Digital output ties (uio_oe[1:0]=1, uio_oe[7:2]=0, uio_out[7:2]=0)
+
+.include bandgap.spice
+.include opamp.spice
+.include sar_adc.spice
+.include osc.spice
+
+* Unity-gain bandgap-referenced folded-cascode LDO (VOUT = 1.000 * BG_VREF ~ 1.218 V).
+* Identical beta-multiplier, wide-swing cascode biases, NMOS-input folded-cascode
+* error amplifier, 40-finger PMOS pass bank, and dual 32x32 um MIM caps as ldo.spice,
+* with direct Kelvin VSENSE feedback, 3-series internal preload (85.8 kOhm, ~14 uA),
+* and single Rz0 nulling resistor (~28.6 kOhm) for >= 60 deg phase margin at beta=1.0.
+.subckt ldo_ug VREF VSENSE VOUT VDD VGND
+* 1. Self-biased beta-multiplier current reference (~2.5 uA)
+Xmpb1 VNBIAS VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmpb2 VPBIAS VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+
+Xmnb1   VNBIAS VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_0 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_1 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_2 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_3 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xrb0    VRS    VGND   VGND      sky130_fd_pr__res_xhigh_po_1p41 l=20
+
+* Startup circuit
+Xmsu1 VSU1   VGND   VDD  VDD  sky130_fd_pr__pfet_01v8 L=8 W=0.6
+Xmsu2 VSU    VGND   VSU1 VDD  sky130_fd_pr__pfet_01v8 L=8 W=0.6
+Xmsun VSU    VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xmsuk VPBIAS VSU    VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=1
+
+* Wide-swing cascode bias generators
+Xmp_ncas VNCAS VPBIAS VDD  VDD  sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmn_ncas VNCAS VNCAS  VGND VGND sky130_fd_pr__nfet_01v8 L=4 W=1
+
+Xmn_pcas VPCAS VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmp_pcas VPCAS VPCAS  VDD  VDD  sky130_fd_pr__pfet_01v8 L=4 W=1.5
+
+* 2. NMOS-input folded-cascode error amplifier (direct Kelvin VSENSE feedback)
+Xmtail VTAIL VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+
+Xmin1_0 VP1 VSENSE VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin1_1 VP1 VSENSE VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin2_0 VP2 VREF   VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin2_1 VP2 VREF   VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+
+Xmtop1a VP1 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmtop1b VP1 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=3
+Xmtop2a VP2 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmtop2b VP2 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=3
+
+Xmpc1 VN1   VPCAS VP1 VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xmpc2 VGATE VPCAS VP2 VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+
+Xmn1  VN1S  VN1   VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmn2  VN2S  VN1   VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnc1 VN1   VNCAS VN1S VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xmnc2 VGATE VNCAS VN2S VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+
+* 3. 40-finger interdigitated PMOS pass device (2x20 shared-diffusion, W_tot=400 um)
+Xmpass VOUT VGATE VDD VDD sky130_fd_pr__pfet_01v8 L=0.4 W=10 m=40
+
+* 4. 3-series internal preload (~85.8 kOhm, ~14 uA keeping pass gm strong at light load)
+Xrpre0 VOUT  NPRE1 VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrpre1 NPRE1 NPRE2 VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrpre2 NPRE2 VGND  VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+
+* 5. Miller + LHP-zero nulling compensation (Rz0 ~28.6 kOhm + dual 32x32 um MIM ~4.1 pF)
+Xrz0 VGATE NMZ  VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xcm0 NMZ   VOUT sky130_fd_pr__cap_mim_m3_1 W=32 L=32
+Xcm1 NMZ   VOUT sky130_fd_pr__cap_mim_m3_1 W=32 L=32
+.ends ldo_ug
+
+.subckt tt_um_miracleworks_analog ua[0] ua[1] ua[2] ua[3] ua[4] ua[5] ua[6] ua[7] clk rst_n ui_in[0] ui_in[1] ui_in[2] uo_out[0] uo_out[1] uo_out[2] uo_out[3] uo_out[4] uo_out[5] uo_out[6] uo_out[7] uio_out[0] uio_out[1] uio_out[2] uio_out[3] uio_out[4] uio_out[5] uio_out[6] uio_out[7] uio_oe[0] uio_oe[1] uio_oe[2] uio_oe[3] uio_oe[4] uio_oe[5] uio_oe[6] uio_oe[7] VDPWR VGND
+Xbandgap ua[2] VDPWR VGND bandgap
+Xldo     ua[2] ua[1] ua[0] VDPWR VGND ldo_ug
+Xopamp   ua[3] ua[4] ua[6] ua[5] VDPWR VGND opamp
+Xcmp     ui_in[1] ua[3] ua[4] uo_out[7] uio_out[0] VDPWR VGND comparator
+Xsar_adc clk rst_n ui_in[0] ua[7] uo_out[0] uo_out[1] uo_out[2] uo_out[3] uo_out[4] uo_out[5] uo_out[6] VDPWR VGND sar_adc
+Xosc     ui_in[2] ua[2] uio_out[1] VDPWR VGND osc
+* 7. Digital output ties: cross-coupled core (LOB=0, HIB=1) with one driver per pin, so
+*    no gate touches a rail or a pin. uio_oe[1:0]=1 enables the CMP_OUTN and OSC_OUT pads;
+*    uio_oe[7:2]=0 keeps the other bidirectional pads high-Z inputs; unused uio_out[7:2]=0.
+Xtie_n LOB HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xtie_p HIB LOB VDPWR VDPWR sky130_fd_pr__pfet_01v8 L=0.15 W=1
+Xoe0 uio_oe[0] LOB VDPWR VDPWR sky130_fd_pr__pfet_01v8 L=0.15 W=1
+Xoe1 uio_oe[1] LOB VDPWR VDPWR sky130_fd_pr__pfet_01v8 L=0.15 W=1
+Xoe2 uio_oe[2] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xoe3 uio_oe[3] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xoe4 uio_oe[4] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xoe5 uio_oe[5] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xoe6 uio_oe[6] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xoe7 uio_oe[7] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout2 uio_out[2] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout3 uio_out[3] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout4 uio_out[4] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout5 uio_out[5] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout6 uio_out[6] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xout7 uio_out[7] HIB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+.ends tt_um_miracleworks_analog

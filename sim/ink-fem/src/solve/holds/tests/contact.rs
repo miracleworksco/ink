@@ -18,7 +18,7 @@ fn mixed_axis_mask_traces_preserve_per_trace_traction_and_solve() {
     let pull = Load { name: "pull".into(), region: face(&shape, [0.0, 1.0, 0.0]), total: [0.0; 3], total_t: None, pressure: Some(pull_tape), torque: None };
     let setup = make_setup(Physics::Elastic { nu: 0.0 }, shape, 1000.0, [-0.5, -0.5, -0.5], [2.5, 1.5, 1.5], 1.0, vec![x_vol, xy_face], vec![pull]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
     let mut holds = hold_fixes(&st, &cells, &mut surf).unwrap();
@@ -107,7 +107,7 @@ fn contact_partial_corner_and_curved_subsumed_facets_keep_free_pieces() {
         let floor = normal_contact("floor", RegionSel::Field(floor_tape.clone()));
         let setup = make_setup(Physics::Elastic { nu: 0.0 }, box_shape.clone(), 1000.0, [-0.5, -0.5, -0.5], [2.5, 2.5, 2.5], 1.0, vec![top_part, floor], vec![]);
         let st = Study::new(&setup, &ctx).unwrap();
-        let (cur, _, _, _) = crate::solve::classify::classify(&st);
+        let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
         let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
         let mut surf = Surfaces::new(&st, &cells);
         let holds = hold_fixes(&st, &cells, &mut surf).unwrap();
@@ -186,7 +186,7 @@ fn contact_partial_corner_and_curved_subsumed_facets_keep_free_pieces() {
     let cyl_contact = normal_contact("cyl_contact", RegionSel::Field(side_contact_tape));
     let cyl_setup = make_setup(Physics::Elastic { nu: 0.0 }, cyl_shape.clone(), 1000.0, [-1.25, -1.25, -0.75], [1.75, 1.75, 0.75], 1.0, vec![x_vol, cyl_contact], vec![]);
     let cst = Study::new(&cyl_setup, &ctx).unwrap();
-    let (ccur, _, _, _) = crate::solve::classify::classify(&cst);
+    let (ccur, _, _, _) = crate::solve::classify::classify(&cst).unwrap();
     let ccells = crate::solve::settle::settle(&cst, ccur, false, false, &[], &[]).unwrap();
     let mut csurf = Surfaces::new(&cst, &ccells);
     // Centroid on y = 0 (normal exactly +x), 4 of 6 quadrature points off it.
@@ -356,7 +356,7 @@ fn contact_60_deg_wedge_keeps_selected_face_normal_across_quadrature_points() {
     let contact = normal_contact("face_a", face(&wedge_shape, n_a));
     let setup = make_setup(Physics::Elastic { nu: 0.0 }, wedge_shape.clone(), 1000.0, [-2.5, -2.5, -1.0], [2.5, 1.5, 1.0], 0.5, vec![contact], vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
     let holds = hold_fixes(&st, &cells, &mut surf).unwrap();

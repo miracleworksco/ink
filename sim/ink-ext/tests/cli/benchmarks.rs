@@ -91,6 +91,9 @@ fn b23_bonded_bar_stretches_in_series() {
     let f = bench("23-multi-material.ink");
     let pull = ink(["solve", &f, "--study", "pull", "--points", "[[100,0,0]]"]);
     near("bar tip", num(&probe(&pull, 0, "displacement_mm")[0]), 0.09757, 0.03);
+    let timed = Ink::new(["solve", &f, "--study", "pull", "--points", "[[100,0,0]]", "--timeout", "60"]).env("INK_NO_CACHE", "1").ok();
+    assert_eq!(timed["probes"], pull["probes"]);
+    assert_eq!(timed["reactions"], pull["reactions"]);
 }
 
 #[test]

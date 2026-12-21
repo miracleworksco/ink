@@ -59,7 +59,7 @@ fn a_cold_open_inside_the_budget_shows_exact_geometry_once_and_cancels_stale() {
     {
         let g = engine.inner.lock().unwrap();
         assert!(!g.loading);
-        assert!(g.recent.get(&file, None).is_some(), "the scene shown is fitted whole (kept as exact)");
+        assert!(g.recent.get(&file, None, &Default::default()).is_some(), "the scene shown is fitted whole (kept as exact)");
     }
     // Nothing after it bumps the bundle again.
     std::thread::sleep(Duration::from_millis(50));
@@ -795,7 +795,7 @@ fn preview_refines_to_the_direct_fit_and_only_exact_geometry_is_kept() {
     assert_eq!(g.t, 5.);
     assert_eq!(g.t, exact.assembly.time_span.0);
     assert!(g.shown.as_ref().unwrap().motion().is_some());
-    assert!(g.recent.get(&file, None).unwrap().shown.whole().unwrap() == exact.shown.whole().unwrap());
+    assert!(g.recent.get(&file, None, &Default::default()).unwrap().shown.whole().unwrap() == exact.shown.whole().unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -864,7 +864,7 @@ fn switching_or_editing_during_refinement_supersedes_the_preview() {
         assert_eq!(g.assembly.file, next);
         assert_eq!(g.bundle_revision, 2);
         assert_eq!(g.recent.len(), 1);
-        assert!(g.recent.get(&next, None).unwrap().unchanged());
+        assert!(g.recent.get(&next, None, &Default::default()).unwrap().unchanged());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -886,7 +886,7 @@ fn several_batches_refine_one_preview_before_the_final_fit() {
     std::fs::write(&file, format!("{model}{instances})")).unwrap();
     let mut rev = 0;
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let loaded = crate::load::load_progressive(&file, None, &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
+    let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
         assert!(!frame.exact());
         frame.shown.revision = rev + 1;
         if rev > 0 {
@@ -947,6 +947,53 @@ fn deferred_evidence_waits_for_viewer_first_frame_and_clears_on_switch() {
         let g = engine.inner.lock().unwrap();
         assert!(g.deferred_evidence.is_none(), "deferred evidence should have been released");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A cold viewer's first frame waits out shader compiles and a whole upload, so its evidence
+/// waits 900 ms after the bundle fetch. Reloading the scene it shows uploads a delta: 150 ms.
+#[tokio::test]
+async fn reloads_of_the_shown_scene_start_evidence_sooner_after_the_bundle_fetch() {
+    use super::loader::{EVIDENCE_AFTER_COLD_BUNDLE, EVIDENCE_AFTER_RELOAD_BUNDLE};
+    use axum::extract::State;
+
+    let dir = std::env::temp_dir().join(format!("ink-warm-evidence-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_a = dir.join("a.ink");
+    let file_b = dir.join("b.ink");
+    std::fs::write(&file_a, r#"(import "std") (body root (shape (box 10 10 10)))"#).unwrap();
+    std::fs::write(&file_b, r#"(import "std") (body root (shape (sphere 6)))"#).unwrap();
+
+    let engine = Engine::new(dir.clone(), None);
+    let _sse_viewer = engine.events.subscribe();
+    engine.inner.lock().unwrap().evidence_defer = Duration::from_secs(10);
+    let open = |path: &PathBuf| {
+        let (e, p) = (engine.clone(), path.clone());
+        tokio::task::spawn_blocking(move || e.open_sync(p, None))
+    };
+    // Fetches the bundle and returns how long evidence still waits afterwards.
+    let fetch = || async {
+        let response = crate::http::handle_bundle(State(engine.clone()), "/bundle".parse().unwrap()).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let g = engine.inner.lock().unwrap();
+        let (_, due, after_bundle) = g.deferred_evidence.as_ref().expect("evidence still deferred");
+        (due.saturating_duration_since(Instant::now()), *after_bundle)
+    };
+
+    open(&file_a).await.unwrap();
+    let (cold_wait, cold) = fetch().await;
+    assert_eq!(cold, EVIDENCE_AFTER_COLD_BUNDLE, "the first open is cold");
+    assert!(cold_wait > EVIDENCE_AFTER_RELOAD_BUNDLE && cold_wait <= EVIDENCE_AFTER_COLD_BUNDLE, "cold wait {cold_wait:?}");
+
+    std::fs::write(&file_a, r#"(import "std") (body root (shape (box 10 10 12)))"#).unwrap();
+    open(&file_a).await.unwrap();
+    let (warm_wait, warm) = fetch().await;
+    assert_eq!(warm, EVIDENCE_AFTER_RELOAD_BUNDLE, "an edit of the shown scene is warm");
+    assert!(warm_wait <= EVIDENCE_AFTER_RELOAD_BUNDLE, "warm wait {warm_wait:?}");
+
+    // Another model is a whole new upload: cold again.
+    open(&file_b).await.unwrap();
+    assert_eq!(fetch().await.1, EVIDENCE_AFTER_COLD_BUNDLE, "switching models is cold");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

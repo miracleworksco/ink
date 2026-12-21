@@ -466,12 +466,12 @@ fn paint_disk_reload_reuses_gpu_program_cache() {
     };
 
     let mut notes1 = Vec::new();
-    let t1 = crate::interp::table_cached(&moving_with(cells), 0, 0, 0, &mut notes1, Some(&dir)).unwrap();
+    let t1 = crate::interp::table_cached(&moving_with(cells), 0, &mut notes1, Some(&dir)).unwrap();
     let count_after_cold = gpu_count();
     assert_eq!(count_after_cold, 1, "cold run writes one gpu program blob");
 
     let mut notes2 = Vec::new();
-    let t2 = crate::interp::table_cached(&moving_with(reloaded_cells), 0, 0, 0, &mut notes2, Some(&dir)).unwrap();
+    let t2 = crate::interp::table_cached(&moving_with(reloaded_cells), 0, &mut notes2, Some(&dir)).unwrap();
     assert_eq!(t2, t1);
     assert_eq!(gpu_count(), count_after_cold, "warm reload with disk-cached paint must hit existing gpu blob");
     let _ = std::fs::remove_dir_all(&dir);

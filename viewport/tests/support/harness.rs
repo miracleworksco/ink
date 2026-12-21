@@ -130,17 +130,19 @@ pub fn march_many(
     for (k, f) in formulas.iter().enumerate() {
         prg.extend([512 | ink_viewport::shapes::steps_code(f.steps(u32::MAX)) << 16, 0x8000_0000 | k as u32, u32::MAX, lip.to_bits()]);
     }
-    let at = prg.len() as u32;
-    prg.extend(moving.moment(t));
-    let fence_at = prg.len() as u32;
-    prg.push(0);
-    prg.extend(ink_viewport::grids::words(grids, fence_at + 1));
+    // (The scene's words end with the formulas' tail: shapes.rs `Moving::tail`.)
+    let at = prg.len();
+    prg.extend(moving.tail(at as u32, None));
+    let moment = moving.moment(t);
+    prg[at..at + moment.len()].copy_from_slice(&moment);
     let text = format!(
         "@group(0) @binding(0) var<storage, read> prg: array<u32>;\n@group(0) @binding(1) var<storage, read> inp: array<vec4f>;\n@group(0) @binding(2) var<storage, read_write> out: array<vec4f>;\n\
+         struct Lay {{ prg_len: u32 }}\nconst lay = Lay({}u);\n\
          fn geo_word(i: u32) -> u32 {{ return prg[i]; }}\n\
          fn changing_pay(n: u32) -> bool {{ return true; }}\n{}\n{}\n\
          @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {{\n  let i = id.x;\n  if i >= arrayLength(&inp) / 2u {{ return; }}\n  let a = inp[2u * i];\n  let b = inp[2u * i + 1u];\n  cross_any = (u32(b.w) & 1u) == 1u;\n  let s = changing_cross(4u * (u32(b.w) >> 2u), a.xyz, b.xyz, a.w, (u32(b.w) & 2u) == 0u, 1e30);\n  out[i] = vec4f(s, select(0.0, 1.0, changing_unsure), select(0.0, 1.0, changing_defer), cross_band);\n}}\n",
-        moving.wgsl(at, fence_at + 1, fence_at),
+        prg.len(),
+        moving.wgsl(),
         cross_wgsl_for(march)
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(text.into()) });

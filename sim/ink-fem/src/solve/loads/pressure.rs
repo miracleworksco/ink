@@ -236,6 +236,7 @@ pub(super) fn pressure_load(
     let chunk_results: Vec<Result<ChunkOut, (usize, SolveError)>> = facet_chunks
         .par_iter()
         .map(|chunk| {
+            crate::solve::halt().map_err(|e| (0, e))?;
             let chunk_shape = (!exact_surface).then(|| {
                 let mut blo = [f64::INFINITY; 3];
                 let mut bhi = [f64::NEG_INFINITY; 3];
@@ -582,6 +583,7 @@ pub(super) fn pressure_load(
             })
         })
         .collect();
+    crate::solve::halt()?;
     let mut first_err: Option<(usize, SolveError)> = None;
     let mut chunks: Vec<ChunkOut> = Vec::with_capacity(chunk_results.len());
     for res in chunk_results {

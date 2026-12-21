@@ -314,3 +314,65 @@ fn a_parts_studies_are_its_load_cases_and_the_worst_answers() {
     assert_eq!(claims.answer(&about("yield", BAR)).held, Some(Verdict::NotSettled(Unsettled::Straddles)));
     assert_eq!((claims.answer(&about("sag", BAR)).held, studies.runs()), (Some(Verdict::Yes), 2));
 }
+
+/// A part's yield rating on `file` (tests/data, its ratings json beside it), with its allowable at `limit` MPa
+/// where given: the rating, and the stress it read.
+fn rated_part(file: &str, on: &str, limit: Option<f64>) -> (Fact, Fact) {
+    let file = match limit {
+        None => data(file),
+        Some(limit) => {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let json = std::fs::read_to_string(data(file).with_extension("json")).unwrap();
+            let name = format!("{}-{limit}", file.trim_end_matches(".ink"));
+            let to = json.replace(r#"{"number": 55, "unit": "MPa"}"#, &format!(r#"{{"number": {limit}, "unit": "MPa"}}"#));
+            let to = to.replace(r#"{"number": 100, "unit": "MPa"}"#, &format!(r#"{{"number": {limit}, "unit": "MPa"}}"#));
+            assert_ne!(json, to);
+            std::fs::write(dir.join(format!("{name}.json")), to).unwrap();
+            let ink = std::fs::read_to_string(data(file)).unwrap();
+            let written = dir.join(format!("{name}.ink"));
+            std::fs::write(&written, ink.replace(&format!("{}.json", file.trim_end_matches(".ink")), &format!("{name}.json"))).unwrap();
+            written
+        }
+    };
+    let mut view = view(&file);
+    let (design, tables) = ink_ratings::design(&mut view).unwrap();
+    let studied = plugged(view, None, "root").unwrap();
+    let tools: &[&dyn Tool] = &[&tables, &studied];
+    let mut claims = Claims::new(&design, tools);
+    (claims.answer(&about("yield", on)), claims.answer(&about("max-stress", on)))
+}
+
+/// tests/data/clamped-tab.ink: a tab clamped over x < 1, 60.9 MPa at the clamp's edge by beam theory, rated
+/// 55 MPa. The solver reads 41.4 MPa past its 2 mm support margin, and 71.1 with it: once a yes, on the read
+/// without it, now not settled, as the claim on the study itself is. Rated well past what the margin may
+/// hold, it is a yes; under the read without it, a no.
+#[test]
+fn the_stress_at_a_clamp_is_counted_against_a_rating() {
+    let (rating, stress) = rated_part("clamped-tab.ink", "root/tab", None);
+    assert_eq!(rating.held, Some(Verdict::NotSettled(Unsettled::Straddles)), "{rating:?}");
+    assert!(stress.value.is_some_and(|v| (v - 41.43).abs() < 0.01), "{stress:?}");
+    let (low, high) = stress.band.unwrap();
+    assert!(low < 41.43 && high > 71.14, "{stress:?}");
+    let counted = stress.notes.iter().find(|n| n.starts_with("its band counts what the value leaves out, and so reaches up to")).expect("a note on what it counts");
+    assert!(counted.contains("fix 'clamp'") && counted.contains("model the support's contact"), "{counted}");
+    assert!(stress.left_out.iter().any(|l| l.ends_with(": 71.14 MPa with it")), "{:?}", stress.left_out);
+    let (roomy, _) = rated_part("clamped-tab.ink", "root/tab", Some(((high + 1.0) / 10.0).ceil() * 10.0));
+    assert_eq!((roomy.held, roomy.strength), (Some(Verdict::Yes), Some(Strength::Estimated)), "{roomy:?}");
+    let (tight, _) = rated_part("clamped-tab.ink", "root/tab", Some(30.0));
+    assert_eq!(tight.held, Some(Verdict::No), "{tight:?}");
+}
+
+/// tests/data/sharp-tee.ink: a T whose arm, 89 MPa at its root by beam theory, meets its block in sharp
+/// inside corners the load passes, where the elastic stress is unbounded; rated 100 MPa. The solver reads
+/// 69.2 MPa away from them: once a yes, now not settled at any allowable, its band without a top. Under the
+/// read without them it is still a no.
+#[test]
+fn a_loaded_sharp_corner_leaves_a_rating_no_top() {
+    let (rating, stress) = rated_part("sharp-tee.ink", "root/t", None);
+    assert_eq!(rating.held, Some(Verdict::NotSettled(Unsettled::Straddles)), "{rating:?}");
+    assert!(stress.value.is_some_and(|v| (v - 69.17).abs() < 0.01) && stress.band.is_some_and(|b| b.0 < 69.17 && b.1 == f64::INFINITY), "{stress:?}");
+    let counted = stress.notes.iter().find(|n| n.starts_with("its band counts what the value leaves out, and so reaches past any bound")).expect("a note on what it counts");
+    assert!(counted.contains("sharp inside corner") && counted.contains("round the corner"), "{counted}");
+    let (tight, _) = rated_part("sharp-tee.ink", "root/t", Some(40.0));
+    assert_eq!(tight.held, Some(Verdict::No), "{tight:?}");
+}

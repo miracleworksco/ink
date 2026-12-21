@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Run a SKY130 experiment. Pull the pinned image once before use."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+IMAGE = "hpretl/iic-osic-tools@sha256:e0fc2b1efef48bd17e26dd449b71242325217ee3754967de7d8ca8b63a999b1c"
+SUPPORT = "a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd"
+ROOT = Path(__file__).resolve().parent
+CACHE = Path(os.getenv("SILICON_CACHE", Path.home() / ".cache/ink-silicon/stages")).resolve()
+# The Tiny Tapeout tt-support-tools checkout that shuttle layout and precheck read.
+TT = Path(os.getenv("SILICON_TT", Path.home() / ".cache/ink-silicon/tt")).expanduser()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["sim", "drc", "lvs", "check", "view", "gds", "precheck"])
+    parser.add_argument("config", type=Path, nargs="?", default=None)
+    parser.add_argument("--fault", choices=["none", "spacing", "open", "ratio"], default="none")
+    parser.add_argument("--fresh", action="store_true", help="recompute and replace cached stages")
+    parser.add_argument("--input", type=Path, help="view an existing GDS without mirror checks")
+    parser.add_argument("--out", type=Path, help="directory for view or gds exports")
+    parser.add_argument("--compact", action="store_true")
+    args = parser.parse_args()
+    if args.input and (args.action != "view" or args.fault != "none"):
+        parser.error("--input is for view without a fixture")
+    if args.out and args.action not in ("view", "gds"):
+        parser.error("--out requires view or gds")
+    config_path = args.config or (ROOT / ("shuttle.toml" if args.action == "precheck" else "mirror.toml"))
+    request = {
+        "action": args.action,
+        "config": tomllib.loads(config_path.read_text()),
+        "fault": args.fault,
+        "fresh": args.fresh,
+        "external": bool(args.input),
+    }
+    design = request["config"].get("design", "mirror")
+    if design not in ("mirror", "opamp", "bandgap", "comparator", "sar_adc", "ldo", "osc", "shuttle") or (
+        design != "mirror" and args.fault != "none"
+    ):
+        parser.error(
+            "choose mirror, opamp, bandgap, comparator, sar_adc, ldo, osc, or shuttle; --fault applies to the mirror only"
+        )
+    if args.action == "precheck" and design != "shuttle":
+        parser.error("precheck targets the shuttle tile (shuttle.toml)")
+    if args.action == "sim" and design == "shuttle":
+        parser.error("use check shuttle.toml for extracted simulation or sim with a standalone block")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    (CACHE / "tmp").mkdir(exist_ok=True)
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--pull=never",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--entrypoint",
+        "/bin/bash",
+        "-v",
+        f"{ROOT}:/src:ro",
+        "-v",
+        f"{CACHE}:/work",
+        "-w",
+        "/work",
+        "-e",
+        "HOME=/work",
+        "-e",
+        "TMPDIR=/work/tmp",
+        "-e",
+        "PDK=sky130A",
+        "-e",
+        "SILICON_IMAGE=" + IMAGE,
+    ]
+    if "SILICON_WORKERS" in os.environ:
+        command += ["-e", "SILICON_WORKERS=" + os.environ["SILICON_WORKERS"]]
+    if args.input:
+        command += ["-v", f"{args.input.resolve(strict=True)}:/input.gds:ro"]
+    with tempfile.NamedTemporaryFile(dir=CACHE / "tmp") as archive:
+        if args.action == "precheck" or design == "shuttle":
+            support(archive)
+            command += ["-v", f"{archive.name}:/support.tar:ro"]
+            request["support"] = SUPPORT
+        run = invoke(command, request)
+    if run.returncode:
+        if "No such image" in run.stderr or "Unable to find image" in run.stderr:
+            raise RuntimeError(f"pull the image first: docker pull {IMAGE}")
+        raise RuntimeError(run.stderr.strip() or "EDA container failed")
+    result = json.loads(run.stdout)
+    result["cache"] = str(CACHE)
+    for key, file in result["files"].items():
+        source = CACHE / file
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            source = Path(shutil.copyfile(source, args.out / source.name))
+        result["files"][key] = str(source.resolve())
+    print(json.dumps(result, indent=None if args.compact else 2))
+    return {"pass": 0, "fail": 1, "error": 2}[result["status"]]
+
+
+def support(archive):
+    """Write the pinned tt-support-tools precheck and DEF templates to archive."""
+    if not (TT / ".git").exists():
+        raise RuntimeError(
+            "shuttle and precheck need tt-support-tools: "
+            f"git clone https://github.com/TinyTapeout/tt-support-tools.git {TT} (or set SILICON_TT)"
+        )
+    run = subprocess.run(
+        ["git", "-C", TT, "archive", SUPPORT, "precheck", "tech/sky130A/def/analog"],
+        stdout=archive,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if run.returncode:
+        why = (run.stderr.strip().splitlines() or ["git archive failed"])[-1]
+        raise RuntimeError(f"tt-support-tools at {TT} cannot export {SUPPORT[:8]} ({why}): git -C {TT} fetch origin")
+
+
+def invoke(command, request):
+    command += [
+        IMAGE,
+        "-c",
+        "source /etc/profile.d/iic-osic-tools-setup.sh >/dev/null && exec python3 /src/loop.py",
+    ]
+    return subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, check=False)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError, TypeError, KeyError) as e:
+        print(json.dumps({"schema": "silicon.v1", "status": "error", "error": str(e)}))
+        sys.exit(2)

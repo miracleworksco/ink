@@ -99,6 +99,9 @@ impl<'a> Effort<'a> {
             Ok(ok) => ok,
             Err(open) => return Some(open),
         };
+        if let Some(why) = self.beside_gap(run, moment) {
+            return Some(open_fact(fact, undecided, why));
+        }
         fact.notes.push(format!("at t = {}", m.t));
         fact.left_out.extend(unsettled_masses(run));
         if run.span.is_some() {

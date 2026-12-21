@@ -17,7 +17,10 @@
 //! picks moments so an effort lies within that of the line through its
 //! neighbours, so a rating within 4% above the peak read is not settled
 //! where `ink require`, reading moments alone, says it holds. A moment's
-//! speed band reaches its neighbours' speeds.
+//! speed band reaches its neighbours' speeds, and what its drive's rate can
+//! be between them (`between`). Beside a step the run does not follow
+//! (unchecked, loose) an effort or load is open, and a peak's band has no
+//! top.
 //!
 //! A speed needs no mass and no gravity: before any effort is asked it is
 //! read off the drives at moments of the motion's own (`Kin`). An effort or
@@ -25,6 +28,7 @@
 //! opens only the facts it would change, naming the body. A ranged param the
 //! model reads opens every fact: one value says nothing of the range.
 
+mod between;
 mod books;
 mod load;
 mod moment;
@@ -51,6 +55,11 @@ pub struct Effort<'a> {
     ends: Vec<String>,
     /// Per joint: its drive's rate as a field of t, and whether it turns.
     moved: Vec<(Option<ink_dynamics::Rate>, bool)>,
+    /// Per joint: its drive (the node its rate is of), and its speed's interval bound, compiled when first asked.
+    drives: Vec<ink_dynamics::Rate>,
+    bounds: Vec<OnceCell<ink_dynamics::SpeedBound>>,
+    /// What a joint's speed can be over a step, by (joint, the step's ends' bits): `Effort::between`.
+    speeds: RefCell<HashMap<(usize, u64, u64), Option<(f64, f64)>>>,
     /// Reactions divided among supports, less `(by PATH)` self-divisions, which are the joint's own.
     divided: Vec<ink_dynamics::Divided>,
     reactions: RefCell<HashMap<(String, usize), Result<([f64; 3], [f64; 3]), String>>>,
@@ -95,6 +104,7 @@ impl<'a> Effort<'a> {
         let mut joints: Vec<(String, Vec<String>, usize)> = vec![];
         let mut placed = HashMap::new();
         let mut moved = vec![];
+        let mut drives = vec![];
         let ctx = view.borrow().ctx.clone();
         let doc = &mut view.borrow_mut().doc;
         let items = doc.items(target)?;
@@ -128,6 +138,7 @@ impl<'a> Effort<'a> {
             }
             joints.push((link.path.clone(), frames, joint.axis));
             moved.push((rate, joint.turn));
+            drives.push(joint.drive);
         }
         let divided = ink_dynamics::divided(doc).into_iter().filter(|d| d.supports != [d.path.clone()]).collect();
         let ends = ink_dynamics::coupling::related(doc, target).iter().filter(|r| r.couple.is_some()).flat_map(|r| [r.a.clone(), r.b.clone()]).collect();
@@ -137,7 +148,10 @@ impl<'a> Effort<'a> {
             actuators,
             joints,
             placed,
+            bounds: drives.iter().map(|_| OnceCell::new()).collect(),
             moved,
+            drives,
+            speeds: RefCell::default(),
             ends,
             divided,
             reactions: RefCell::default(),
@@ -157,12 +171,26 @@ impl<'a> Effort<'a> {
     }
 
     /// Each run moment's weight in a midpoint-rule mean over the motion (0 at the span's ends); empty with
-    /// no span or no run. Starts the run.
+    /// no span or no run. Starts the run. A step the run reads no moment of (unchecked) is weighed on the
+    /// moments either side, half each, whose facts reach over it (or are open beside it, `beside_gap`): the
+    /// weights fill the span.
     pub fn steps(&self) -> Vec<f64> {
-        match self.run() {
-            Ok(run) if run.span.is_some() => run.at.iter().map(|(step, _)| *step).collect(),
-            _ => vec![],
+        let Ok(run) = self.run() else { return vec![] };
+        let Some(steps) = run.steps.as_ref().filter(|_| run.span.is_some()) else { return vec![] };
+        let mut weights: Vec<f64> = run.at.iter().map(|(step, _)| *step).collect();
+        for &(a, b) in &steps.unchecked {
+            let before = run.at.iter().rposition(|(_, m)| m.t <= a);
+            let after = run.at.iter().position(|(_, m)| m.t >= b);
+            match (before, after) {
+                (Some(i), Some(k)) => {
+                    weights[i] += 0.5 * (b - a);
+                    weights[k] += 0.5 * (b - a);
+                }
+                (Some(i), None) | (None, Some(i)) => weights[i] += b - a,
+                (None, None) => {}
+            }
         }
+        weights
     }
 
     /// The parts the model puts a rateable demand on, each with why: actuators, coupling ends, and named
@@ -335,6 +363,17 @@ impl<'a> Effort<'a> {
         Ok((run, k, fact))
     }
 
+    /// Why run moment `moment` says nothing of what lies beside it: a step the run does not follow
+    /// (`unfollowed`) lies between it and a neighbour (the span's end, past the first or last), where its
+    /// band, of the moments the run reads, bounds nothing.
+    fn beside_gap(&self, run: &Read, moment: usize) -> Option<String> {
+        let (span, gaps) = (run.span?, unfollowed(run));
+        let t = |i: usize| run.at.get(i).map(|(_, m)| m.t);
+        let before = moment.checked_sub(1).and_then(t).unwrap_or(span.0);
+        let after = t(moment + 1).unwrap_or(span.1);
+        gaps.iter().any(|g| g.0 <= after && g.1 >= before).then(|| ink_lang::motion::not_followed(ink_lang::motion::MODEL_GAP, &gaps)).flatten()
+    }
+
     /// The run for a load or tension, or `fact` opened: no gravity, run failed, or a ranged param read.
     fn run_weighted(&self, fact: Fact) -> Result<(&Read, Fact), Fact> {
         let lacks = Verdict::NotSettled(Unsettled::Lacks);
@@ -406,6 +445,13 @@ impl Tool for Effort<'_> {
         }
         let m = &run.at.iter().max_by(|x, y| x.1.effort[k].abs().total_cmp(&y.1.effort[k].abs())).expect("a run reads a moment").1;
         let (peak, rate) = (m.effort[k], m.rate[k]);
+        // Where the run does not follow a step, the peak may lie there, at any size and speed: no less than
+        // the moments' peak, with no top.
+        let gaps = unfollowed(run);
+        let unfollowed = ink_lang::motion::not_followed(ink_lang::motion::MODEL_GAP, &gaps);
+        if let Some(why) = unfollowed.clone().filter(|_| speed) {
+            return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Undecided), format!("the peak may lie where the run does not read it: {why}")));
+        }
         fact.covers = vec![("t".into(), if run.span.is_some() { Covers::These(run.at.len()) } else { Covers::One })];
         fact.notes.push(format!("the peak is {peak} at t {}, moving at {rate}, in the solver's units", m.t));
         if speed {
@@ -416,6 +462,10 @@ impl Tool for Effort<'_> {
             let between = if run.span.is_some() { OFF_LINE * peak.abs() } else { 0.0 };
             fact.band = (off > 0.0 || between > 0.0).then(|| ((peak.abs() - off).max(0.0), peak.abs() + off + between));
             fact.notes.extend((between > 0.0).then(between_note));
+            if let Some(why) = unfollowed {
+                fact.band = Some(((peak.abs() - off).max(0.0), f64::INFINITY));
+                fact.notes.push(format!("its band has no top: the peak may lie where the run does not read it, at any size: {why}"));
+            }
         }
         Some(fact)
     }
@@ -438,13 +488,46 @@ fn open_fact(mut fact: Fact, why: Verdict, note: String) -> Fact {
     fact
 }
 
-fn speed_band(fact: &mut Fact, speed: f64, near: impl Iterator<Item = f64>) {
+/// A moment's speed band: to its speed at the moments before and after, and past them where what it can be
+/// between them (`Effort::between`, interval bounds over each step) reaches further than their rounding.
+fn speed_band(fact: &mut Fact, speed: f64, near: impl Iterator<Item = f64>, between: Option<(f64, f64)>) {
     fact.notes.push("Kinematic rate only. A speed within limits does not verify loaded motion.".into());
     let (low, high) = near.fold((speed, speed), |(low, high), r| (low.min(r), high.max(r)));
     if low < high {
         fact.band = Some((low, high));
         fact.notes.push("its band reaches to its speed at the moments before and after".into());
     }
+    // Rounding is of the largest speed either reads: a bound's outward rounding at the flick's peak is not past
+    // its neighbours' 0 at rest.
+    let (least, most) = between.map_or((low, high), |(a, b)| {
+        let off = between::eps((low.min(a), high.max(b)));
+        (if a < low - off { a } else { low }, if b > high + off { b } else { high })
+    });
+    if (least, most) != (low, high) {
+        fact.band = Some((least, most));
+        fact.notes.push(format!(
+            "and past them, from {} to {}: what the rate of its drive can be at any moment between them, bounded by intervals over each step",
+            num::floor3(least),
+            num::ceil3(most)
+        ));
+    }
+}
+
+/// Why a speed has no band between the moments read: its drive may jump in `step`.
+fn jump_note((a, b): (f64, f64)) -> String {
+    format!(
+        "its drive may jump between t {} and {}: a step in position is a speed without bound, which no rate read at moments shows. Write the move over a time of its own",
+        num::round3(a),
+        num::round3(b)
+    )
+}
+
+/// The steps the run does not follow, by time: unchecked (no moment read in them) and loose (still bent at
+/// their finest). A limit's own steps (`Read::gaps`) are its effort-limits claim's, not a rating's.
+fn unfollowed(run: &Read) -> Vec<(f64, f64)> {
+    let mut gaps: Vec<(f64, f64)> = run.steps.iter().flat_map(|s| s.unchecked.iter().chain(&s.loose)).copied().collect();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    gaps
 }
 
 fn unsettled_masses(run: &Read) -> impl Iterator<Item = String> + '_ {

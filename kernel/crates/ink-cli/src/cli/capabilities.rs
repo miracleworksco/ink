@@ -126,7 +126,7 @@ Size is a string ("25", "35", "40", "06B"). Use at least nine teeth. For equal e
             "WCP-0897 elevator block. Seat tube-seat at z=0 facing -z. WCP-0212 rollers at x=±34.925 mm straddle the moving tube's two-inch depth. WCP-0498 side bearings face inward across the 0.5in stage gap. Mirror one block per side."
         }
         "wiring" => {
-            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias]) or (ribbon-cable a b obstacles width thickness gap bend color [bias]). Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). STEP export of twisted ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
+            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]) or (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)]). Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). For a bought cable add (length 150): every wire is cut to it, pin centre to pin centre, its slack bows toward bias clear of obstacles, and a length too short is refused with the shortest that lays out. STEP export of twisted ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
         }
         "print" => {
             "Native SDF slicing and local print server (ink spec --section Slicer). Check fit with print.fit, slice verified G-code with print.slice, queue with print.submit, and inspect printers with print.discover, print.printers, print.queue and print.status."

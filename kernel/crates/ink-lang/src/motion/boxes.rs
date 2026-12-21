@@ -44,7 +44,7 @@ pub fn item_boxes(v: &mut ModelView, items: &[crate::Item]) -> Vec<ItemBox> {
 // equal, so identify the enclosed number by the expression and its input.
 fn sampled(v: &mut ModelView, n: u32) -> Option<u32> {
     *v.per_body("moment-scalar", n, &[], None, |v| {
-        if v.doc.inexact(&[n], &[]).any() {
+        if v.inexact(&[n], &[]).any() {
             return None;
         }
         let (x, b) = v.placement_entry(n);
@@ -155,7 +155,7 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
             FieldMotion::Moving => {
                 let over = over.as_ref().expect("a moving item spans time");
                 let f = v.doc.placed_field(it);
-                if v.doc.inexact(&[f], &[]).any() {
+                if v.inexact(&[f], &[]).any() {
                     Some((None, false, Vec::new()))
                 } else {
                     let sweep = v.doc.placed.get(&f).map(|p| (p.shape, p.at)).and_then(|(s, at)| Some((s, sweep(v, it, &at, over, &mut turns)?)));
@@ -275,7 +275,7 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
 fn swept_over_band(v: &mut ModelView, it: &crate::Item, f: u32, over: &Ctx) -> Option<Vec<((f64, f64), (V3, V3))>> {
     let span = over.t_span?;
     let (shape, at) = v.doc.placed.get(&f).map(|p| (p.shape, p.at))?;
-    if v.doc.inexact(&[f], &[]).any() {
+    if v.inexact(&[f], &[]).any() {
         return None;
     }
     // Turn bounds read the bands this item ranges: none is another item's.

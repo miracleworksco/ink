@@ -144,5 +144,5 @@ fn placed_intersection(v: &mut ModelView, items: &[Item], pair: (usize, usize)) 
 }
 
 fn reads_inexact(seen: &mut HashMap<u32, bool>, v: &ModelView, certified: &[u32], f: u32) -> bool {
-    *seen.entry(f).or_insert_with(|| v.doc.inexact(&[f], certified).any())
+    *seen.entry(f).or_insert_with(|| v.inexact(&[f], certified).any())
 }

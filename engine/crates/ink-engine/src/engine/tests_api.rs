@@ -544,7 +544,7 @@ async fn project_models_are_scoped_to_project_and_examples_stay_separate() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn state_json(engine: &Engine) -> serde_json::Value {
+pub(super) async fn state_json(engine: &Engine) -> serde_json::Value {
     let res = crate::http::handle_state(State(engine.clone())).await;
     serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
 }
@@ -2136,4 +2136,186 @@ async fn unicode_verbatim_paths_are_handled_without_splitting_characters() {
     let response = crate::http::handle_project(State(engine), project.to_string().into()).await;
     assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+pub(super) fn sliders() -> (Engine, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ink-engine-params-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("plate.ink");
+    std::fs::write(&file, sliders_model("lift", 2)).unwrap();
+    let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+    (engine, dir, file)
+}
+
+pub(super) fn sliders_model(lift: &str, peg: u32) -> String {
+    format!(
+        "(import \"std\")\n(param wall 4 (limits 2 8))\n(param {lift} 0 (limits 0 20))\n(param n 2)\n\
+         (body plate (shape (box 20 20 wall)))\n(body peg (shape (box {peg} {peg} {peg})))\n\
+         (assembly root (instance p plate) (instance q peg (at (move 0 0 (+ 12 {lift}))))\n  (for i (range n) (instance r-$i peg (at (move (* 5 i) 30 0)))))\n"
+    )
+}
+
+pub(super) async fn post(
+    handler: impl AsyncFnOnce(State<Engine>, axum::body::Bytes) -> axum::response::Response,
+    engine: &Engine,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let res = handler(State(engine.clone()), body.to_string().into()).await;
+    let status = res.status();
+    (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap())
+}
+
+#[tokio::test]
+async fn params_open_the_file_at_the_values_given_and_back_at_once() {
+    let (engine, dir, file) = sliders();
+    let params = async |body: serde_json::Value| post(crate::http::handle_params, &engine, body).await;
+    let (status, refused) = params(json!({"values": {"wall": 6}})).await;
+    assert_eq!((status, &refused["error"]), (axum::http::StatusCode::CONFLICT, &json!("no model is open: open one first")));
+    engine.open_sync(file.clone(), None);
+    let own = state_json(&engine).await;
+    assert!(own.get("params").is_none() && own.get("sweep").is_none() && own.get("droppedParams").is_none(), "{own}");
+    let own_bundle = engine.inner.lock().unwrap().shown.clone().unwrap().whole().unwrap();
+    let depth = |s: &serde_json::Value| s["bounds"]["lo"][2].as_f64().unwrap();
+
+    let (status, answer) = params(json!({"values": {"wall": 6}, "settle": true})).await;
+    assert_eq!((status, &answer["params"]), (axum::http::StatusCode::OK, &json!({"wall": 6.0})));
+    engine.wait_for_build().await.unwrap();
+    let thick = state_json(&engine).await;
+    assert_eq!(thick["params"], json!({"wall": 6.0}));
+    assert!(thick["bundleRevision"].as_u64() > own["bundleRevision"].as_u64());
+    assert!(depth(&thick) < depth(&own), "the plate deeper: {} {}", depth(&own), depth(&thick));
+    assert!(engine.inner.lock().unwrap().viewer_state().notes.iter().any(|n| n.contains("previews values the file does not say: wall = 6")));
+
+    // A value read at load (a count) is read as given; the last one asked wins.
+    assert_eq!(params(json!({"values": {"wall": 3}})).await.0, axum::http::StatusCode::OK);
+    assert_eq!(params(json!({"values": {"wall": 7, "n": 3}})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+    let three = state_json(&engine).await;
+    assert_eq!(three["params"], json!({"n": 3.0, "wall": 7.0}));
+    assert_eq!(three["parts"].as_array().unwrap().len(), own["parts"].as_array().unwrap().len() + 1);
+    let given = |params: &[(&str, f64)]| crate::load::OpenInputs { params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(), ..Default::default() }.key();
+    let shown = engine.inner.lock().unwrap().shown.clone().unwrap().whole().unwrap();
+    let kept = |params: &[(&str, f64)]| engine.inner.lock().unwrap().recent.get(&file, None, &given(params)).map(|l| l.shown.whole().unwrap());
+    assert!(kept(&[("wall", 7.0), ("n", 3.0)]).is_some_and(|b| b == shown), "the open shown is the last one asked");
+    assert!(kept(&[("wall", 6.0)]).is_some_and(|b| b != shown) && shown != own_bundle);
+
+    // Back to the file's values: shown again from Recent, not loaded.
+    let reopened = engine.inner.lock().unwrap().reopened;
+    let (status, back) = params(json!({"values": {}})).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(back.get("params").is_none(), "{back}");
+    {
+        let g = engine.inner.lock().unwrap();
+        assert_eq!((g.reopened, g.loading), (reopened + 1, false), "a Recent hit, at once");
+        assert!(g.shown.clone().unwrap().whole().unwrap() == own_bundle, "the file's own picture again");
+    }
+
+    for (body, want) in [
+        (json!({"values": {"wall": 5}, "units": {"wall": "in"}}), "param wall: 'in' is not the canonical unit of a length, mm: a value is given in it"),
+        (json!({"values": {}, "units": {"wall": "mm"}}), "units names wall, which values gives no value"),
+        (json!({"values": {"wall": "5"}}), "invalid JSON"),
+    ] {
+        let (status, e) = params(body.clone()).await;
+        assert!(status == axum::http::StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|e| e.contains(want)), "{body}: {status} {e}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn reset_after_more_previews_than_recent_holds_is_still_a_recent_hit() {
+    let (engine, dir, file) = sliders();
+    engine.open_sync(file.clone(), None);
+    let own_bundle = engine.inner.lock().unwrap().shown.clone().unwrap().whole().unwrap();
+    let params = async |body: serde_json::Value| post(crate::http::handle_params, &engine, body).await;
+    // A long session across two sliders and a sweep: far more distinct opens than Recent keeps.
+    for values in [json!({"wall": 3}), json!({"wall": 5}), json!({"wall": 6, "lift": 4}), json!({"lift": 9}), json!({"wall": 7}), json!({"wall": 7, "lift": 2})] {
+        assert_eq!(params(json!({"values": values, "settle": true})).await.0, axum::http::StatusCode::OK);
+        engine.wait_for_build().await.unwrap();
+    }
+    assert_eq!(post(crate::http::handle_arm_sweep, &engine, json!({"name": "lift", "lo": 0, "hi": 20})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+    assert_eq!(engine.inner.lock().unwrap().recent.len(), 4, "Recent stays bounded");
+
+    let reopened = engine.inner.lock().unwrap().reopened;
+    let (status, back) = params(json!({"values": {}, "settle": true})).await;
+    assert!(status == axum::http::StatusCode::OK && back.get("params").is_none() && back.get("sweep").is_none(), "{back}");
+    let g = engine.inner.lock().unwrap();
+    assert_eq!((g.reopened, g.loading), (reopened + 1, false), "Reset is a Recent hit, at once");
+    assert!(g.shown.clone().unwrap().whole().unwrap() == own_bundle, "the file's own picture again");
+    drop(g);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_param_swept_is_the_timeline_until_disarmed_or_edited() {
+    let (engine, dir, file) = sliders();
+    engine.open_sync(file.clone(), None);
+    let params = async |body: serde_json::Value| post(crate::http::handle_params, &engine, body).await;
+    let arm = async |body: serde_json::Value| post(crate::http::handle_arm_sweep, &engine, body).await;
+    assert_eq!(params(json!({"values": {"wall": 6}})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+
+    // A count read at load is no timeline: the engine says so, and draws the file as it was.
+    let (status, refused) = arm(json!({"name": "n", "lo": 1, "hi": 5})).await;
+    assert_eq!((status, &refused["fallback"]), (axum::http::StatusCode::CONFLICT, &json!("rebuild")), "{refused}");
+    assert!(refused["why"].as_str().is_some_and(|w| w.starts_with("sweep: 'n' is read at load (") && w.contains("plate.ink:7")), "{refused}");
+    engine.wait_for_build().await.unwrap();
+    let after = state_json(&engine).await;
+    assert!(after.get("sweep").is_none() && after["build"]["state"] == "ok", "{after}");
+    assert_eq!(after["params"], json!({"wall": 6.0}));
+
+    // The wall is: a shape alone changes over the timeline.
+    assert_eq!(arm(json!({"name": "wall", "lo": 2, "hi": 8})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+    let walled = state_json(&engine).await;
+    assert_eq!((&walled["sweep"]["name"], &walled["timeSpan"], &walled["t"]), (&json!("wall"), &json!([0.0, 1.0]), &json!(4.0 / 6.0)), "{walled}");
+    assert!(engine.inner.lock().unwrap().shown.clone().unwrap().shape_reads_time());
+
+    // The lift is: the timeline runs over it, the peg rising with the playhead.
+    let (status, armed) = arm(json!({"name": "lift", "lo": 0, "hi": 20, "value": 5})).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{armed}");
+    engine.wait_for_build().await.unwrap();
+    let swept = state_json(&engine).await;
+    assert_eq!(swept["sweep"], json!({"name": "lift", "lo": 0.0, "hi": 20.0, "t": 0.0}));
+    assert_eq!((&swept["timeSpan"], &swept["t"], &swept["params"]), (&json!([0.0, 1.0]), &json!(0.25), &json!({"wall": 6.0})));
+    let table = engine.inner.lock().unwrap().shown.clone().unwrap().motion().cloned().expect("the peg moves over the sweep");
+    let rise = |u: f64| table.at(u).1[1][11];
+    assert!((rise(0.0) - 12.0).abs() < 0.01 && (rise(1.0) - 32.0).abs() < 0.01 && (rise(0.25) - 17.0).abs() < 0.01, "{} {} {}", rise(0.0), rise(0.25), rise(1.0));
+
+    // Arming it again is a Recent hit; disarming draws the file's own timeline again.
+    let disarm = async || {
+        let res = crate::http::handle_disarm_sweep(State(engine.clone()), axum::body::Bytes::new()).await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+    };
+    disarm().await;
+    engine.wait_for_build().await.unwrap();
+    let plain = state_json(&engine).await;
+    assert!(plain.get("sweep").is_none() && plain["timeSpan"] == json!([0.0, 0.0]) && plain["t"] == json!(0.0), "{plain}");
+    let reopened = engine.inner.lock().unwrap().reopened;
+    assert_eq!(arm(json!({"name": "lift", "lo": 0, "hi": 20})).await.0, axum::http::StatusCode::OK);
+    assert_eq!(engine.inner.lock().unwrap().reopened, reopened + 1, "the armed open kept");
+
+    // An edit drops the sweep and keeps the values; one that renames a param drops its value.
+    std::fs::write(&file, sliders_model("lift", 3)).unwrap();
+    let load_gen = engine.inner.lock().unwrap().load_gen;
+    engine.start_reload(file.clone(), None, load_gen);
+    engine.wait_for_build().await.unwrap();
+    let edited = state_json(&engine).await;
+    assert!(edited.get("sweep").is_none() && edited["params"] == json!({"wall": 6.0}), "{edited}");
+    assert_eq!(params(json!({"values": {"wall": 6, "lift": 4}})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+    std::fs::write(&file, sliders_model("raise", 3)).unwrap();
+    let load_gen = engine.inner.lock().unwrap().load_gen;
+    engine.start_reload(file.clone(), None, load_gen);
+    engine.wait_for_build().await.unwrap();
+    let renamed = state_json(&engine).await;
+    assert_eq!((&renamed["build"]["state"], &renamed["params"]), (&json!("ok"), &json!({"wall": 6.0})), "{renamed}");
+    let dropped = renamed["droppedParams"].as_array().unwrap();
+    assert!(dropped.len() == 1 && dropped[0]["name"] == "lift" && dropped[0]["reason"].as_str().unwrap().contains("unknown param 'lift'"), "{dropped:?}");
+    // A value beyond its limits is dropped as well, and said why.
+    assert_eq!(params(json!({"values": {"wall": 9}})).await.0, axum::http::StatusCode::OK);
+    engine.wait_for_build().await.unwrap();
+    let beyond = state_json(&engine).await;
+    assert!(beyond.get("params").is_none() && beyond["droppedParams"][0]["reason"].as_str().unwrap().contains("'wall' is (limits 2 8)"), "{beyond}");
+    let _ = std::fs::remove_dir_all(dir);
 }

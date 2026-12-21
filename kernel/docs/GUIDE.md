@@ -7,9 +7,9 @@ beta: its language and answers may still change.
 
 ## Set it up
 
-Connect your agent to ink.build with one command from the kernel
+Connect your agent to inkbuild.com with one command from the kernel
 README's [Try it](../README.md#try-it); another MCP client must support
-remote servers with sign-in. ink.build is free up to a weekly limit, and each
+remote servers with sign-in. inkbuild.com is free up to a weekly limit, and each
 ink call reports what is left.
 
 To run ink on your own machine instead, start your agent in a new folder
@@ -22,7 +22,7 @@ and paste this:
 > answer. Then add `ink mcp` as an MCP server for yourself.
 
 The local build has no parts catalog, share links, STEP, shop drawings
-or parts lists (those come with ink.build: Make, below). It writes STL
+or parts lists (those come with inkbuild.com: Make, below). It writes STL
 and 3MF for you to print yourself; neither build orders a print for you.
 
 ## 1. Ask
@@ -39,7 +39,7 @@ each hole" can.
 Hand over:
 
 - **Drawings and datasheets**, not photos: a photo has no sizes.
-- **The parts it mates with**, by brand and model number. On ink.build
+- **The parts it mates with**, by brand and model number. On inkbuild.com
   the agent searches a catalog of over 36,000 real parts, which ink drew from
   what their makers publish. They are not the makers' CAD: check a
   critical size against the datasheet.
@@ -64,7 +64,7 @@ at any moment of its motion (`ink render`).
   `(attr status "concept")`. Run only fast envelope and motion checks —
   never waste minutes on bolt-level interference or DFM for stand-ins.
 - **Build-ready:** Once the layout is locked, swap stand-ins for real
-  parts and fasteners (on ink.build, from its catalog), ground every load path (zero floating
+  parts and fasteners (on inkbuild.com, from its catalog), ground every load path (zero floating
   brackets), run full clearance and DFM checks, remove
   `(attr status "concept")`, and review the agent's **Assumptions &
   Open Items** list before ordering.
@@ -130,8 +130,10 @@ Two commands, together, are the check for anything that moves:
 A slow claim against a detailed moving part, such as gear or pulley
 teeth, proves much faster against a plain envelope: claim clearance to a
 cylinder that holds the teeth, which is the stricter claim, and leave
-tooth-level overlap to `interfere`. On ink.build, `ink verify poses`
-checks sampled moments; its `"status": "sampled"` pass is not this proof.
+tooth-level overlap to `interfere`. On inkbuild.com, `ink verify poses`
+proves clearance over the motion too: by default every interval between
+its poses (`"status": "certified"`). Its `--sampled` pass
+(`"status": "sampled"`) reads only the poses and is not this proof.
 
 ### Push back
 
@@ -148,7 +150,8 @@ A design passes only what it checks. Ask:
    shown to hold too; where a step is not shown the answer is not
    settled, never a yes.
 5. **"Is the tight fit checked on its own?"** By default the check that
-   no two parts overlap passes a shaft 0.4 mm over its bore's diameter.
+   no two parts overlap can pass a shaft up to about 0.2 mm over its
+   bore's diameter: four times its 0.05 mm accuracy.
 6. **"Is every part where it belongs?"** A part floating beside its
    shaft, or sunk into it, still loads cleanly.
 7. **"Break it on purpose."** Change a size until a claim fails. A claim
@@ -168,7 +171,7 @@ fits. Then ask for the file:
 - **GLB** (`ink mesh`) for any glTF viewer, such as Blender. Moving parts
   move; a part whose shape changes over time is shown at one moment.
 
-On ink.build, plugins add three more (the open-source build has none of
+On inkbuild.com, plugins add four more (the open-source build has none of
 them; `ink help` lists what yours has):
 
 - **STEP** (`ink step export`): analytic solids for other CAD, each
@@ -179,29 +182,33 @@ them; `ink help` lists what yours has):
 - **Shop drawings** (`ink drawing`): an SVG sheet and a DXF with views,
   dimensions and hole callouts. ink never guesses a thread: name each
   tapped hole's (`--thread`), then check its callout on the sheet.
+- **Print files** (`ink print`): G-code or a Bambu package sliced
+  straight from the part, re-read and measured against it before it is
+  written, with a report of overhangs, floating islands and thin walls.
 - **Parts lists and buying** (`ink bom`, `ink buy`): what to buy, make
   and print, from the parts' [attributes](IR.md#bodies), as files and
   vendor carts. Prices are the catalog's as last seen unless `ink buy`
   asks the vendor; nothing is ordered or paid for you.
 
-Ordering a print through ink.build isn't available yet: export the file
+Ordering a print through inkbuild.com isn't available yet: export the file
 and print it yourself, or send it to a print service.
 
 ## What ink can't do yet
 
 - **The open-source build reads and writes no STEP and draws no shop
-  drawings**; ink.build does (Make, above, and `ink step import`). Without
+  drawings**; inkbuild.com does (Make, above, and `ink step import`). Without
   them, a part you already have comes in as STL.
 - **Simulation is a separate build.** Strength, stiffness, heat, flow,
   topology and dynamics are packages beside the kernel (../sim/): the
   kernel's own `ink` has none of them.
-- **No printer slicing or toolpaths.**
+- **No machining toolpaths.** Printing is sliced on inkbuild.com (`ink
+  print`, above); nothing writes a CNC or laser cutter's paths.
 - **Materials** state their grade, condition and evidence in
   `std/materials.ink`: specified strength minimums where available,
   otherwise labelled typical values or explicit sourcing gaps. Give the
   agent qualified data for your actual stock or printing process.
 
-On ink.build, ask your agent to send the ink team feedback on anything
+On inkbuild.com, ask your agent to send the ink team feedback on anything
 that gets in your way.
 
 ## For the agent
@@ -218,15 +225,16 @@ drives with no `(inch ...)` wrapper:
 (def width 10.5in) (def thick 0.5in) (def pitch-r 0.75in)
 (fn bracket (w th) (subtract (box-bounds 0 w (- th) th 0 2in) (rod-z 0.1in -1in 3in (* 0.5 w) 0)))
 (body arm (shape (bracket width thick)) (attr material "aluminum-6061") (frame tip (face-at +z width 0 2in)))
-(body drum (shape (schematic-pulley pitch-r 0.5in)) (attr material "steel"))
+(body drum (shape (schematic-pulley pitch-r 0.5in 0 pitch-r)) (attr material "steel"))
 (def spin (* 90deg/s t))
 (assembly root
   (instance d drum (at +x) (turn z spin))
-  (instance a arm (at (move 0 2in 0)) (slide z (* pitch-r (/ spin 1rad)))))
-(require reach (value (nth (get (frame-of root/a tip) "origin") 2) >= 2in))
+  (instance a arm (at (move 0 (+ pitch-r thick) -1in)) (slide z (* pitch-r (/ spin 1rad)))))
+(require reach (value (nth (get (frame-of root/a tip) "origin") 2) >= 0.9in))
 ```
 
-Divide an angle by `1rad` before multiplying by a radius (`(* pitch-r (/ spin 1rad))`)
+The drum's rim drives the arm's face, a radius of travel a radian. Divide an
+angle by `1rad` before multiplying by a radius (`(* pitch-r (/ spin 1rad))`)
 so the drive stays a clean length.
 
 ### FRC box tubing, opposing mates & declarative bolt patterns
@@ -292,6 +300,36 @@ fastener loops:
 
 - **2D vs 3D opening:** `(opening-2d profile r)` rounds off features thinner than `2r` on a
   planar profile; `(opening solid r)` is for bounded 3D solids.
+
+### Bought cables keep their length
+
+A cable from a catalog comes in one length. Give it to the router and every
+wire is cut to it, so the cut list matches the part you buy:
+
+```lisp
+(import "std")
+(fn socket (x y z exit) (cable-port (vec x y z) (vec exit 0 0) 4 (vec 0 1 0)))
+(def jumper (wire-bundle (socket 0 0 0 1) (socket 90 0 20 -1) inf
+              1.25 .43 .2 10 (vec "#C82D26" "#1E2024" "#F5F2EA") (length 150)))
+(def flex (ribbon-cable (socket 0 20 0 1) (socket 90 20 20 -1) (cable-shape jumper)
+            12 .2 .5 10 "#DFD6C7" (vec 0 0 -1) (length 150mm)))
+(def cuts (concat (cut-lengths jumper) (cut-lengths flex)))
+(body wires (shape (cable-shape jumper)))
+(body ribbon (shape (cable-shape flex)))
+```
+
+Each cable's slack bows toward its bias direction (default +z; the
+ribbon here hangs down) and around obstacles. If a cable can't reach, the
+error gives the shortest length that lays out; buy that or longer.
+
+A cable leaves an open box through its mouth, and a bundle runs between
+headers whose pin rows are turned or face each other: each wire then
+bridges the ones before it. Where no route is clear, the error names
+where the straight run meets material. A cable is routed once, where the
+model loads: an end on a moving part loads, but is claimed to stay on its
+port (`cable:FILE:LINE/to`), which fails once the part moves. To wire a
+moving part, set its pose by a param and check each pose:
+`ink interfere model.ink --require-proven --param pose=0.5`.
 
 The language reference is `ink spec` ([docs/IR.md](IR.md)): how to write
 claims, and what every field of an answer means.

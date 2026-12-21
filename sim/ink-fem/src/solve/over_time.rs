@@ -592,7 +592,7 @@ pub(super) fn transient(
                 (mg, sc)
             }
             None => {
-                let mg = Multigrid::build(sys, final_idx);
+                let mg = Multigrid::build(sys, final_idx)?;
                 let sc = mg.scratch::<1>(sys);
                 even_mg = Some((mg, sc));
                 let (mg, sc) = even_mg.as_mut().unwrap();
@@ -621,7 +621,7 @@ pub(super) fn transient(
                     mg.update_shift(sys);
                     *odt = step_dt;
                 } else {
-                    let m = Multigrid::build(sys, final_idx);
+                    let m = Multigrid::build(sys, final_idx)?;
                     let sc = m.scratch::<1>(sys);
                     other = Some((step_dt, m, sc));
                 }

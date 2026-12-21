@@ -9,7 +9,7 @@ const N: usize = 24;
 const TETHER: f64 = 0.006;
 type Spine = [V3; N + 1];
 
-fn station(path: &[Piece], mut s: f64) -> V3 {
+pub(super) fn station(path: &[Piece], mut s: f64) -> V3 {
     for p in path {
         if s <= p.length() {
             return match p.arc {
@@ -246,7 +246,7 @@ mod tests {
     fn cable_routing_drapes_and_gathers_between_the_leads() {
         let a = Port { point: [0.; 3], exit: [1., 0., 0.], row: [0., 1., 0.], lead: 6. };
         let b = Port { point: [150., 0., 0.], exit: [-1., 0., 0.], ..a };
-        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.8, gap: 0.35, bend: 12. };
+        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.8, gap: 0.35, bend: 12., by_solid: false };
         let corridor = router.route(a, b, 4, 2.5, [0., 0., 1.]).unwrap();
         let paths = router.elastic(a, b, &corridor, 2.5).unwrap();
         let mut middle = Vec::new();

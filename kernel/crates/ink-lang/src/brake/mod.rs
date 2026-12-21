@@ -130,6 +130,9 @@ struct Strip {
     length: f64,
     bends: Vec<Fold>,
     opening: f64,
+    /// The rules name the shop's tooling radius (`Rules::inside_radius`): what its punch forms is said, not read
+    /// from the punch drawing's nose.
+    named_radius: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +140,10 @@ struct Hit {
     flange: usize,
     obstacle: String,
     uncertain: bool,
+    /// About the flat stock and the bend as drawn (too little flat for any die, a nose larger than the radius),
+    /// not the collision envelope: a hole filled in the envelope or a polygon narrower than its strip cannot
+    /// make it wrong.
+    stock: bool,
 }
 
 /// Returns None for a body without native bend data, including unbent stock.
@@ -164,7 +171,7 @@ pub fn plan(g: &Graph, ctx: &Ctx, body: &Body, rules: &Rules) -> Option<Report> 
     } else if report.bends.len() > 63 {
         report.issues.push("Unverified: more than 63 bends".into());
     } else if let Some(strip) = section::strip(g, ctx, sheet, &report) {
-        Blank::Strip(strip).sequence(&mut report);
+        Blank::Strip(Strip { named_radius: rules.inside_radius.is_some(), ..strip }).sequence(&mut report);
     } else {
         // Axis-aligned profiles retain their exact half-plane fields.
         // Oblique native polygons retain their pre-lowering vertices.
@@ -178,7 +185,7 @@ pub fn plan(g: &Graph, ctx: &Ctx, body: &Body, rules: &Rules) -> Option<Report> 
         match tree {
             Ok(tree) => {
                 let filled = matches!(sheet.get(1),Some(Value::Vec(holes)) if !holes.is_empty());
-                Blank::Panels(tree, filled).sequence(&mut report)
+                Blank::Panels(tree, filled, rules.inside_radius.is_some()).sequence(&mut report)
             }
             Err(issue) => report.issues.push(issue),
         }
@@ -190,7 +197,8 @@ const TOOLS: [Tool; 4] = [Tool::StraightRight, Tool::StraightLeft, Tool::Goosene
 
 enum Blank {
     Strip(Strip),
-    Panels(tree::Tree, bool),
+    /// The faces, whether interior holes were filled in them, and `Strip::named_radius`.
+    Panels(tree::Tree, bool, bool),
 }
 
 impl Blank {
@@ -281,10 +289,10 @@ impl Search<'_> {
                     .entry((done, i, tool))
                     .or_insert_with(|| match self.blank {
                         Blank::Strip(strip) => sweep::sweep(strip, done, i, tool).map(|()| false),
-                        Blank::Panels(tree, filled) => sweep::spatial::sweep(tree, self.report, done, i, tool).map_err(|mut hit| {
+                        Blank::Panels(tree, filled, named) => sweep::spatial::sweep(tree, self.report, done, i, tool, *named).map_err(|mut hit| {
                             // Interior holes are filled in the collision envelope.
                             // A hit can therefore be inconclusive.
-                            hit.uncertain |= *filled;
+                            hit.uncertain |= *filled && !hit.stock;
                             hit
                         }),
                     })

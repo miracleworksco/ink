@@ -54,7 +54,7 @@ fn every_pass_of_every_program_translates() {
         first,
     };
     let parts = Moving { t0: 0.0, t1: 1.0, parts: vec![part(0, 0), part(1, 2)], grids, boxed: vec![] };
-    let text = parts.wgsl(1000, 2000, 999);
+    let text = parts.wgsl();
     assert!(text.contains("grid_value(0u") && text.contains("fn paint1(") && text.contains("case 3u"), "{text}");
     use ink_viewport::shapes::Cross;
     for march in [Cross::Quick, Cross::Proof, Cross::Sampling] {
@@ -67,7 +67,7 @@ fn every_pass_of_every_program_translates() {
             translates(&format!("lit {name}, with parts drawn from their formula, {march:?}"), &ink_viewport::frame::lit_changing_for(false, own, Some(&text), march));
         }
         let ids = parts.ids();
-        let clear = parts.wgsl_clear(1000, 2000, 999, &ink_viewport::shapes::Group { code: ids.clone(), mine: ids }, &[1]);
+        let clear = parts.wgsl_clear(&ink_viewport::shapes::Group { code: ids.clone(), mine: ids }, &[1]);
         assert!(clear.contains("fn paint1(") && !clear.contains("fn paint0("), "{clear}");
         translates(
             &format!("lit sheets, every formula and a clear part's paint, {march:?}"),
@@ -93,7 +93,7 @@ fn every_pass_of_every_program_translates() {
     let groups = parts.groups(40, 4096, ink_viewport::shapes::Held::Ranged).unwrap();
     assert!(groups.len() > 1, "{groups:?}");
     for (k, g) in groups.iter().enumerate() {
-        let t = parts.wgsl_group(1000, 2000, 999, g);
+        let t = parts.wgsl_group(g);
         for stage in [0, 1] {
             translates("formula pass of a group", &ink_viewport::frame::lit_formula_march(false, &t, Cross::Proof, stage));
         }
@@ -113,8 +113,8 @@ fn every_pass_of_every_program_translates() {
     assert!(ink_viewport::shapes::formula_group_wgsl(&[mines[0].clone(), mines[0].clone()]).is_none(), "a formula two groups mark");
     // (The browser bundle's groups: value and slope only, for the sampling march.)
     for g in parts.groups(ink_viewport::shapes::SAMPLED_GROUP_STEPS, 4096, ink_viewport::shapes::Held::Sampled).unwrap().iter().chain([&Default::default()]) {
-        let t = parts.wgsl_sampled(1000, 2000, 999, g);
-        assert!(!t.contains("fn changing_range") && !t.contains("_drange(") && !t.contains("_err(") && t.len() < parts.wgsl_group(1000, 2000, 999, g).len());
+        let t = parts.wgsl_sampled(g);
+        assert!(!t.contains("fn changing_range") && !t.contains("_drange(") && !t.contains("_err(") && t.len() < parts.wgsl_group(g).len());
         translates("sampling formula pass of a group", &ink_viewport::frame::lit_formula_march(false, &t, Cross::Sampling, 0));
         translates("lit sheets of a sampled group", &ink_viewport::frame::lit_changing_for(false, include_str!("../src/lit/sheets.wgsl"), Some(&t), Cross::Sampling));
     }
@@ -242,7 +242,7 @@ fn a_formula_whose_first_step_is_time_is_made_shader_code() {
     assert!((f.at(0.3, [2.0, 0.0, 0.0]) - 2.0 * 0.3f64.sin()).abs() < 1e-12);
     let part = MovingPart { body: 0, bodies: vec![0], formula: f, name: "time first".into(), paint: None, own: vec![], first: 0 };
     let parts = Moving { t0: 0.0, t1: 1.0, parts: vec![part], grids: Default::default(), boxed: vec![] };
-    let text = parts.wgsl(1000, 2000, 999);
+    let text = parts.wgsl();
     for (name, own) in [("eye", eye.as_str()), ("lamp", include_str!("../src/lit/lamp.wgsl"))] {
         translates(&format!("lit {name}, a formula whose first step is t"), &ink_viewport::frame::lit_changing(false, own, Some(&text)));
     }

@@ -106,7 +106,7 @@ fn perpendicular_clamp_and_load_edges_share_by_product() {
     let setup = box_study(0.5, past(2, -0.6), "q", past(0, -1.43));
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (classified, said, missed_at, missed) = classify(&st);
+    let (classified, said, missed_at, missed) = classify(&st).unwrap();
     let (split, short, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
     let cells = settle(&st, split, short, said, &missed.taken, &missed.apart).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
@@ -178,7 +178,7 @@ fn rigid_lift_and_free_support_inner_cancellation_stay_bounded_in_rhs_abs() {
         both_ways: false,
     };
     let st = Study::new(&rigid_setup, &ctx).unwrap();
-    let (classified, said, missed_at, missed) = classify(&st);
+    let (classified, said, missed_at, missed) = classify(&st).unwrap();
     let (split, short, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
     let cells = settle(&st, split, short, said, &missed.taken, &missed.apart).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
@@ -215,7 +215,7 @@ fn rigid_lift_and_free_support_inner_cancellation_stay_bounded_in_rhs_abs() {
     };
     let _ = c0;
     let st2 = Study::new(&free_setup, &ctx).unwrap();
-    let (classified2, said2, missed_at2, missed2) = classify(&st2);
+    let (classified2, said2, missed_at2, missed2) = classify(&st2).unwrap();
     let (split2, short2, _, _, _) = refine(&st2, classified2, &[], missed2.branches).unwrap();
     let cells2 = settle(&st2, split2, short2, said2, &missed2.taken, &missed2.apart).unwrap();
     let mut surf2 = Surfaces::new(&st2, &cells2);
@@ -533,7 +533,7 @@ fn a_patch_sweep_in_parallel_is_the_serial_one_to_the_bit_and_solves_each_block(
     let setup = lip_block();
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (classified, said, missed_at, missed) = classify(&st);
+    let (classified, said, missed_at, missed) = classify(&st).unwrap();
     let (split, short, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
     let cells = settle(&st, split, short, said, &missed.taken, &missed.apart).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
@@ -541,7 +541,7 @@ fn a_patch_sweep_in_parallel_is_the_serial_one_to_the_bit_and_solves_each_block(
     let mut held = held_cells(&st, &cells, &mut holds).unwrap();
     let joined = connect(&st, &cells, &holds, &held, missed_at);
     let (sys, _, _, mesh) = assemble(&st, &cells, &holds, &mut held, &joined.keep, true).unwrap();
-    let mg = Multigrid::build(&sys, &mesh.final_idx);
+    let mg = Multigrid::build(&sys, &mesh.final_idx).unwrap();
     let patches = mg.fine_patches().expect("the lip's sliver cells");
     let colours = patches.colours();
     // Colours of more than one patch, theirs sharing no node (their rows' couplings: `color`).
@@ -597,7 +597,7 @@ fn sparse_lowrank_keeps_untouched_sliver_patches_and_symmetric_vcycle() {
     let setup = lip_block();
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (classified, said, missed_at, missed) = classify(&st);
+    let (classified, said, missed_at, missed) = classify(&st).unwrap();
     let (split, short, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
     let cells = settle(&st, split, short, said, &missed.taken, &missed.apart).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
@@ -612,7 +612,7 @@ fn sparse_lowrank_keeps_untouched_sliver_patches_and_symmetric_vcycle() {
         g[i] = 1.0 + 0.1 * i as f64;
     }
     sys.lowrank.push(1e3, g);
-    let mg = Multigrid::build(&sys, &mesh.final_idx);
+    let mg = Multigrid::build(&sys, &mesh.final_idx).unwrap();
     let patches = mg.fine_patches().expect("untouched sliver cells still get patches");
     for c in patches.colours() {
         for nodes in c {

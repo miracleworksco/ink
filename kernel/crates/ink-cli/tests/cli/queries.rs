@@ -1303,3 +1303,127 @@ fn staged_proof_does_not_extend_clearance_to_other_assemblies_or_parameter_cases
     assert_eq!(pose["all_pairs_proven_clear"], false);
     assert!(any_has(&pose["remaining"], "full_motion_clearance"));
 }
+
+#[test]
+fn check_says_how_a_viewer_shows_each_param_changed() {
+    let sc = Scratch::new("live-params");
+    let file = sc.model(
+        "live.ink",
+        "(import \"std\")\n(param wall 2mm (limits 1.2mm 4mm))\n(param spin 30)\n(param n 2)\n(param gap 1)\n(param tag \"Ada\")\n\
+         (body plate (shape (box 20 20 wall)))\n(body peg (shape (box 2 2 2)))\n\
+         (assembly root (instance p plate) (instance s peg (at (move 0 0 3)) (turn z (* 2 spin)))\n  (for i (range n) (instance q-$i peg (at (move (* 5 i) 9 0)))))\n\
+         (require apart (value gap > 0))\n",
+    );
+    for load in [true, false] {
+        let c = if load { sc.ink(["check", &file, "--load"]).ok() } else { sc.ink(["check", &file]).ok() };
+        let p = |k: &str| c["params"].as_array().unwrap().iter().find(|p| p["name"] == k).unwrap_or_else(|| panic!("{k}: {}", pretty(&c["params"]))).clone();
+        let wall = p("wall");
+        assert_eq!((n(&wall["limits"][0]), n(&wall["limits"][1]), &wall["live"]), (1.2, 4.0, &json!("sweep")), "{}", pretty(&wall));
+        assert_eq!(wall["source"], json!({"file": std::fs::canonicalize(&file).unwrap().to_string_lossy(), "line": 2, "col": 13, "text": "2mm"}));
+        assert!(wall.get("live_why").is_none(), "{}", pretty(&wall));
+        assert_eq!((&p("spin")["live"], p("spin").get("limits")), (&json!("pose"), None));
+        assert_eq!(p("spin")["source"]["text"], "30");
+        let count = p("n");
+        assert_eq!(count["live"], "rebuild");
+        assert!(count["live_why"].as_str().is_some_and(|w| w.contains("live.ink:9")), "{}", pretty(&count));
+        assert_eq!(p("gap")["live"], "claims");
+        assert_eq!((&p("tag")["live"], &p("tag")["live_why"]), (&json!("rebuild"), &json!("a text param")));
+    }
+    let e = sc.ink(["check", &file, "--param", "wall=5"]).err();
+    assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("'wall' is (limits 1.2 4)") && m.ends_with("not 5")), "{}", pretty(&e));
+}
+
+/// A viewer shows one target at a time, and offers a control only for what someone may set: each
+/// param moved live names the targets whose drawing it moves, and what ink works out is no control.
+#[test]
+fn check_says_which_targets_a_param_moves_and_that_a_solved_one_is_no_control() {
+    let sc = Scratch::new("live-targets");
+    let file = sc.model(
+        "two.ink",
+        "(import \"std\")\n(param a-wall 2 (limits 1 4))\n(param b-wall 2 (limits 1 4))\n(param b-lift 0)\n(param b-tint 0.5)\n(param a-spin 0)\n\
+         (body plate (shape (box 20 20 a-wall)))\n(body block (shape (box 10 10 b-wall)) (attr color (vec b-tint 0.2 0.2)))\n(body peg (shape (box 2 2 2)))\n\
+         (assembly a (instance p plate) (instance s peg (at (move 0 0 3)) (turn z a-spin)))\n\
+         (assembly b (instance k block (at (move 0 0 b-lift))) (instance s peg (at (move 30 0 0))))\n",
+    );
+    let c = sc.ink(["check", &file, "--load"]).ok();
+    assert_eq!(c["default_target"], "a");
+    let moves: BTreeMap<String, (Value, Value)> =
+        c["params"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), (p["live"].clone(), p["targets"].clone()))).collect();
+    let want = |live: &str, targets: Value| (json!(live), targets);
+    assert_eq!(
+        moves,
+        BTreeMap::from([
+            ("a-wall".into(), want("sweep", json!(["plate", "a"]))),
+            ("a-spin".into(), want("pose", json!(["a"]))),
+            // Moved in b alone: a viewer showing a, the file's default, has nothing of them to move.
+            ("b-wall".into(), want("sweep", json!(["block", "b"]))),
+            ("b-lift".into(), want("sweep", json!(["b"]))),
+            ("b-tint".into(), want("sweep", json!(["block", "b"]))),
+        ]),
+        "{}",
+        pretty(&c["params"])
+    );
+    // A published mass's density is measured, so it has a number, but no one sets it: a viewer
+    // that offers sweeps and rebuilds offers it neither.
+    let published = sc.model(
+        "published.ink",
+        "(import \"std\")\n(param side 10 (limits 5 20))\n(body part (shape (box side side side)) (attr mass 1g))\n(assembly root (instance p part))\n\
+         (require low (mean root z (weight (attr density)) < 80))\n",
+    );
+    for load in [true, false] {
+        let c = if load { sc.ink(["check", &published, "--load"]).ok() } else { sc.ink(["check", &published]).ok() };
+        let density = c["params"].as_array().unwrap().iter().find(|p| p["name"] == "part.mass-density").cloned().unwrap_or_else(|| panic!("{}", pretty(&c["params"])));
+        assert!(density["value"].as_f64().is_some_and(f64::is_finite) && density.get("set_at").is_none(), "{}", pretty(&density));
+        assert_eq!((&density["live"], &density["live_why"]), (&json!("solved"), &json!("solved by 'part.mass-density'")), "{}", pretty(&density));
+        assert!(density.get("targets").is_none(), "{}", pretty(&density));
+    }
+    let e = sc.ink(["check", &published, "--param", "part.mass-density=0.002"]).err();
+    assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("is solved by 'part.mass-density'")), "{}", pretty(&e));
+}
+
+/// A range's two ends, as a value, lie within the param's limits: (limits 2 8) asked over 1:9 once
+/// proved its claims at 1 (a counterexample it can never take), and a count was laid out at a value
+/// the limits refuse before anything said so.
+#[test]
+fn every_value_and_range_end_given_lies_within_the_params_limits() {
+    let sc = Scratch::new("param-limits");
+    let part = "(import \"std\")\n(param wall 4 (limits 2 8))\n(body plate (shape (box 20 20 wall)))\n(require thick (value wall >= 2))\n";
+    let wall = sc.model("wall.ink", &format!("{part}(body peg (shape (box 2 2 2)))\n(assembly root (instance p plate) (instance q peg (at (move 30 0 0))))\n"));
+    sc.model("part.ink", part);
+    // Two namespaced imports load side by side: each name still resolves to its declaration.
+    let two = sc.model("two.ink", "(import \"part.ink\" as a)\n(import \"part.ink\" as b)\n(assembly root (instance p a.plate) (instance q b.plate (at (move 30 0 0))))\n(require both (value (+ a.wall b.wall) >= 4))\n");
+    let count = sc.model(
+        "count.ink",
+        "(import \"std\")\n(param n 3 (limits 1 5))\n(body peg (shape (box 2 2 2)))\n(assembly root (for i (range n) (instance q-$i peg (at (move (* 5 i) 0 0)))))\n",
+    );
+    let refused = |cmd: &str, file: &str, given: &str, name: &str, says: &str| {
+        let e = sc.ink([cmd, file, "--param", given]).err();
+        let m = e["error"]["message"].as_str().unwrap_or_default();
+        assert!(m.starts_with(&format!("'{name}' is (limits ")) && m.ends_with(says), "{cmd} --param {given}: {}", pretty(&e));
+        assert!(e["error"]["hint"].as_str().is_some_and(|h| h.contains("widen them where it is declared")), "{cmd} --param {given}: {}", pretty(&e));
+    };
+    for cmd in ["require", "interfere"] {
+        refused(cmd, &wall, "wall=1:9", "wall", "but 1:9 reaches 1 and 9");
+        refused(cmd, &wall, "wall=1:8", "wall", "but 1:8 reaches 1");
+        refused(cmd, &wall, "wall=2:9", "wall", "but 2:9 reaches 9");
+        // Canonical ends: 0.05in is 1.27mm, and 0.9cm is 9mm.
+        refused(cmd, &wall, "wall=0.05in:0.3in", "wall", "reaches 1.27");
+        refused(cmd, &wall, "wall=0.2cm:0.9cm", "wall", "but 2:9 reaches 9");
+        refused(cmd, &two, "a.wall=1:9", "a.wall", "but 1:9 reaches 1 and 9");
+        refused(cmd, &two, "b.wall=3:9", "b.wall", "but 3:9 reaches 9");
+        // The stops themselves, and ranges in other units within them, are the param's to take.
+        for (file, given) in [(&wall, "wall=2:8"), (&wall, "wall=0.1in:0.3in"), (&wall, "wall=8:8"), (&two, "a.wall=2:8")] {
+            let d = sc.ink([cmd, file.as_str(), "--param", given]).ok();
+            assert_eq!(d["verdict"], "passed", "{cmd} --param {given}: {}", pretty(&d));
+        }
+    }
+    let d = sc.ink(["require", wall.as_str(), "--param", "wall=2:8"]).ok();
+    assert_eq!(d["param_spans"]["wall"], json!([2.0, 8.0]), "{}", pretty(&d));
+    // A value is refused where the param is declared, whatever unit it is written in, an import's too.
+    refused("check", &wall, "wall=0.5in", "wall", "not 12.7");
+    refused("check", &two, "a.wall=9", "a.wall", "not 9");
+    // A count read at load is refused before it is laid out, not after 50 million instances.
+    refused("check", &count, "n=50000000", "n", "not 50000000");
+    refused("bounds", &count, "n=6", "n", "not 6");
+    assert!(sc.ink(["check", count.as_str(), "--param", "n=5"]).ok()["params"].as_array().unwrap().iter().any(|p| p["name"] == "n" && p["value"] == 5.0));
+}

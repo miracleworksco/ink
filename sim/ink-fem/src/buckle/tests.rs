@@ -668,7 +668,7 @@ fn geometric_op_axis_csr_and_coarsest_kg_match_exact_reference() {
     }
 
     // CoarsestKg + shifted_coarsest must yield an SPD V-cycle preconditioner for `K + x K_G`.
-    let mg = Multigrid::build(&sys, &node_idx);
+    let mg = Multigrid::build(&sys, &node_idx).unwrap();
     let ckg = CoarsestKg::build(&mg, &g_op, &[]);
     let shifted = ckg.shifted_coarsest(&sys, &mg, 1.0, 0.5).expect("mildly shifted coarsest is SPD");
     let mut scratch = mg.scratch::<1>(&sys);

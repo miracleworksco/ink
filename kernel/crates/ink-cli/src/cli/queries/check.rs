@@ -281,7 +281,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 let (bounds, region) = ink::lang::arc_polygon_level(&vertices, level).map_err(InkError::msg)?;
                 out["polygon_level"] = json!({"level": level, "bounds": bounds, "region": region});
             }
-            inexact_fields(&mut out, &s.doc.inexact(&roots, &s.certified()), &param_names(s));
+            inexact_fields(&mut out, &s.inexact(&roots, &s.certified()), &param_names(s));
             values.push(out);
         }
         return Ok(match values.len() {
@@ -289,6 +289,9 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
             _ => json!({"values": values}),
         });
     }
+    // What reads each param at load, before the checks below read more of them.
+    let drawings = s.doc.drawing_reads();
+    let live = s.doc.live_drawn(&drawings);
     let shapes: Vec<(String, u32)> = if load { Vec::new() } else { s.doc.bodies.iter().map(|b| (b.name.clone(), b.shape)).collect() };
     let mut warnings = s.doc.load_warnings.clone();
     s.bounds_all(&shapes.iter().map(|b| b.1).collect::<Vec<_>>());
@@ -456,6 +459,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
     };
     let failed = s.unsolved_params();
+    let mut sources = Sources::default();
     let params: Vec<J> = d
         .params
         .iter()
@@ -487,13 +491,31 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
             if let Some((_, c)) = d.cases.iter().find(|c| c.0 == p.name) {
                 j["cases"] = json!(c.iter().map(|g| n(g.value)).collect::<Vec<_>>());
             }
+            if let Some(&(lo, hi)) = d.param_limits.get(&k) {
+                j["limits"] = bounds(lo, hi);
+            }
+            if let Some((class, why)) = live.get(k) {
+                j["live"] = json!(class.name());
+                if let Some(why) = why {
+                    j["live_why"] = json!(why);
+                }
+                // Moved live by some drawing: the bodies and assemblies whose drawing it moves. A viewer
+                // showing another moves nothing with it.
+                if matches!(class, ink::lang::Live::Sweep | ink::lang::Live::Pose) {
+                    let draws = |name: &str| drawings.get(name).is_some_and(|(drawn, drives)| drawn.contains(&k) || drives.contains(&k));
+                    j["targets"] = json!(d.bodies.iter().map(|b| &b.name).chain(d.assemblies.iter().map(|a| &a.name)).filter(|n| draws(n)).collect::<Vec<_>>());
+                }
+            }
+            if let Some(at) = d.param_source.get(&k) {
+                j["source"] = sources.json(at);
+            }
             j
         })
         .collect();
     let params: Vec<J> = params
         .into_iter()
         .chain(d.texts.iter().filter(|p| own(d.written_in(&p.name), "params", None)).map(|p| {
-            let mut j = json!({"name": p.name, "default": p.default, "value": p.value});
+            let mut j = json!({"name": p.name, "default": p.default, "value": p.value, "live": ink::lang::Live::Rebuild.name(), "live_why": "a text param"});
             if let Some(c) = &p.chars {
                 j["chars"] = json!(c);
             }
@@ -555,7 +577,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .map(|b| {
             let attrs: serde_json::Map<String, J> = b.attrs.iter().map(|(k, v)| (k.clone(), brief(s.describe(v)))).collect();
             let mut j = json!({"name": b.name, "attrs": attrs});
-            let read = d.inexact(&[b.shape], &[]).samples;
+            let read = d.inexact_inputs(&[b.shape], &[]).samples;
             if !read.is_empty() {
                 j["samples"] = json!(read.iter().map(|r| &r.what).collect::<Vec<_>>());
             }
@@ -648,7 +670,7 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
                             Some((_, impossible, e)) => (o["met"], o["why"]) = (if *impossible { json!(false) } else { J::Null }, json!(e.message)),
                             None => {
                                 (o["met"], o["density"]) = (json!(true), json!(d.params[k].name));
-                                let unsettled = if d.unmeasured(&[f]).is_empty() { d.inexact(&[f], &[]).unsettled } else { Default::default() };
+                                let unsettled = if d.unmeasured(&[f]).is_empty() { d.inexact_inputs(&[f], &[]).unsettled } else { Default::default() };
                                 if !unsettled.is_empty() {
                                     o["unsettled"] = J::Object(unsettled.into_iter().map(|(k, why)| (d.params[k as usize].name.clone(), json!(why))).collect());
                                 }
@@ -844,4 +866,64 @@ fn brief_of(v: J, bytes: usize) -> J {
         J::Array(l) => json!({"items": l.len(), "bytes": bytes}),
         v => json!({"bytes": bytes, "starts": v.to_string().chars().take(80).collect::<String>()}),
     }
+}
+
+/// Each file a param's default is written in, read once: `source`'s `text` is what is written there,
+/// byte for byte, so an edit can check the file still says it before it rewrites it.
+#[derive(Default)]
+struct Sources(HashMap<std::path::PathBuf, Option<String>>);
+
+impl Sources {
+    fn json(&mut self, at: &ink::lang::ParamSource) -> J {
+        let src = self.0.entry(at.file.clone()).or_insert_with(|| std::fs::read_to_string(&at.file).ok());
+        let text = src.as_deref().and_then(|src| written_at(src, at.line, at.col));
+        json!({"file": at.file.to_string_lossy(), "line": at.line, "col": at.col, "text": text})
+    }
+}
+
+/// The form written at `line`:`col` (1-based, `col` in characters, as `Sexp`): an atom, a string or a list.
+fn written_at(src: &str, line: u32, col: u32) -> Option<String> {
+    let row = src.split('\n').nth(line.checked_sub(1)? as usize)?;
+    let start = row.char_indices().nth(col.checked_sub(1)? as usize)?.0;
+    let from = &src[row.as_ptr() as usize - src.as_ptr() as usize + start..];
+    let mut depth = 0usize;
+    let mut chars = from.char_indices().peekable();
+    let (mut in_str, mut escaped) = (false, false);
+    while let Some((i, c)) = chars.next() {
+        if in_str {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' if depth == 0 => return Some(from[..i + 1].to_string()),
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            ';' if depth > 0 => while chars.next_if(|&(_, c)| c != '\n').is_some() {},
+            '(' => depth += 1,
+            ')' if depth == 0 => return (i > 0).then(|| from[..i].to_string()),
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(from[..i + 1].to_string());
+                }
+            }
+            c if depth == 0 && (c.is_whitespace() || c == ';') => return (i > 0).then(|| from[..i].to_string()),
+            _ => {}
+        }
+    }
+    (depth == 0 && !in_str && !from.is_empty()).then(|| from.to_string())
+}
+
+#[test]
+fn a_params_written_form_is_read_back_whole() {
+    let src = "(param a 2mm (limits 1mm 4mm))\n  (param b (* 2 (+ 1 \")\" 3)) ; b\n(param \u{e9}t\u{e9} 7)\n(param s \"a\\\"b\")";
+    assert_eq!(written_at(src, 1, 10).as_deref(), Some("2mm"));
+    assert_eq!(written_at(src, 2, 12).as_deref(), Some("(* 2 (+ 1 \")\" 3))"));
+    assert_eq!(written_at(src, 3, 12).as_deref(), Some("7"));
+    assert_eq!(written_at(src, 4, 10).as_deref(), Some("\"a\\\"b\""));
+    assert_eq!(written_at(src, 9, 1), None);
 }

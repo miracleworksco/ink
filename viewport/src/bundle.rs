@@ -151,12 +151,12 @@ fn fixed_manifest(s: &Scene) -> serde_json::Map<String, serde_json::Value> {
                         if s.interp.is_ok() && gs.len() > 32 {
                             return None;
                         }
-                        Some(gs.par_iter().map(|g| m.wgsl_sampled(s.moment_at, s.grids_at, s.fence_at, g)).collect())
+                        Some(gs.par_iter().map(|g| m.wgsl_sampled(g)).collect())
                     })
                 })
                 .unwrap_or_default()
         },
-        || s.moving.as_ref().and_then(|m| m.wgsl_paint_bounded(s.moment_at, s.grids_at, s.fence_at, s.interp.is_ok().then_some(128_000))),
+        || s.moving.as_ref().and_then(|m| m.wgsl_paint_bounded(s.interp.is_ok().then_some(128_000))),
     );
     let (hybrid_json, compiled_empty) = rayon::join(
         || {
@@ -169,13 +169,13 @@ fn fixed_manifest(s: &Scene) -> serde_json::Map<String, serde_json::Value> {
                 // rounding at a grazing edge can differ by a pixel between the two evaluators.
                 let moving = (steps <= crate::shapes::SAMPLED_GROUP_STEPS).then(|| {
                     let group = crate::shapes::Group { code: ids.clone(), mine: ids.clone() };
-                    m.wgsl_sampled(s.moment_at, s.grids_at, s.fence_at, &group)
+                    m.wgsl_sampled(&group)
                 });
                 let t = crate::interp::Text::of_ids(&s.meta, &ids);
                 Some(json!({ "ids": ids, "wide": t.wide, "slots": t.slots, "slope_slots": t.slope_slots, "moving": moving }))
             })
         },
-        || s.moving.as_ref().filter(|_| !compiled_groups.is_empty()).map(|m| m.wgsl_sampled(s.moment_at, s.grids_at, s.fence_at, &crate::shapes::Group::default())),
+        || s.moving.as_ref().filter(|_| !compiled_groups.is_empty()).map(|m| m.wgsl_sampled(&crate::shapes::Group::default())),
     );
     let interp_json = if s.moving.is_some() && s.interp.is_ok() {
         json!({
@@ -742,6 +742,63 @@ mod tests {
             let values = compact.values(t, [0.0; 3]);
             let words: Vec<_> = outputs.iter().map(|j| moment_word(values[j.as_u64().unwrap() as usize]).to_bits()).collect();
             assert_eq!(words, native.moment(t), "{}: t = {t}", file.display());
+        }
+    }
+
+    /// Every formula shader text a scene makes: the bundle's (`fixed_manifest`) and a native
+    /// viewer's (lit/compile.rs: each held set's groups, the clear walls', the paints').
+    fn formula_texts(s: &Scene) -> Vec<String> {
+        use crate::shapes::{Group, Held};
+        let m = s.moving.as_ref().expect("formulas");
+        let mut out = vec![s.changing_wgsl(), m.wgsl_paint()];
+        let manifest = fixed_manifest(s);
+        let strings = |v: &serde_json::Value| -> Vec<String> {
+            match v {
+                serde_json::Value::String(t) => vec![t.clone()],
+                serde_json::Value::Array(a) => a.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
+                _ => Vec::new(),
+            }
+        };
+        for key in ["compiled_groups", "compiled_paint", "compiled_empty"] {
+            out.extend(strings(&manifest[key]));
+        }
+        out.extend(strings(&manifest["hybrid"]["moving"]));
+        for held in [Held::Ranged, Held::Sampled, Held::Native] {
+            for g in m.groups(crate::shapes::GROUP_STEPS, usize::MAX, held).unwrap() {
+                out.push(m.wgsl_group(&g));
+                out.push(m.wgsl_sampled(&g));
+            }
+        }
+        let ids = m.ids();
+        let painted: Vec<usize> = (0..m.parts.len()).collect();
+        out.push(m.wgsl_clear(&Group { code: ids.clone(), mine: ids }, &painted));
+        out
+    }
+
+    /// A whole build's formula shader text is its formulas' alone: two builds of
+    /// tests/ink/mixed.ink (a formula, a paint, a grid) whose still twin differs, so that more
+    /// of the scene's words come before its formulas', make the same text byte for byte. A
+    /// browser's pipelines (keyed by their text: web/src/pipelines.ts) and a native viewer's are
+    /// then kept across the rebuild, so a fitted body that changes never recompiles them.
+    #[test]
+    fn a_whole_build_keeps_its_formulas_text_when_a_fitted_body_changes() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/mixed.ink");
+        let plain = std::fs::read_to_string(&file).unwrap();
+        let cut = plain.replace("(body twin (shape (box 10 10 10))", "(body twin (shape (subtract (box 10 10 10) (cylinder-z 3 20) (move (box 4 4 4) 5 5 5)))");
+        assert_ne!(plain, cut);
+        let options = Options { grid: 60.0, fit_grid: 60.0, fit_in_background: false, ..Options::default() };
+        let build = |source: &str| {
+            let doc = ink::load_str(source, "mixed", file.parent().unwrap()).unwrap();
+            ink_open::open_doc(doc, &file, &options).unwrap().scene().unwrap().0
+        };
+        let (a, b) = (build(&plain), build(&cut));
+        let m = a.moving.as_ref().unwrap();
+        assert!(!m.grids.is_empty() && m.parts.iter().any(|p| p.paint.is_some()) && a.interp.is_ok() && a.marched > 0, "a formula, a paint and a grid");
+        assert_ne!(a.moment_at, b.moment_at, "the twin's words come before the formulas'");
+        let (ta, tb) = (formula_texts(&a), formula_texts(&b));
+        assert_eq!(ta.len(), tb.len());
+        for (k, (x, y)) in ta.iter().zip(&tb).enumerate() {
+            assert!(x == y, "text {k} differs ({} and {} bytes)", x.len(), y.len());
         }
     }
 

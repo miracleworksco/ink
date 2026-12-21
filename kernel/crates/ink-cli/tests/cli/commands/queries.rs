@@ -1116,6 +1116,39 @@ fn check_press_brake_is_no_pass_without_a_verified_plan() {
     assert!(detail.starts_with("bracket: ") && issues.as_array().unwrap().iter().any(|i| detail == format!("bracket: {}", i.as_str().unwrap())), "{detail}: {}", pretty(&d));
 }
 
+/// The m07 shroud: a 0.063 in 5052 U, 8 mm between its 56 mm flanges, under OSH Cut's tooling. Between its bends'
+/// zones it has 7.30 mm of flat, and any 12.80 mm V-die needs 7.74 beside the second bend: a finding, not a gap.
+/// Its web 0.5 mm wider, 7.80 mm, is under only what the assumed die needs, and the plan stays open.
+#[test]
+fn check_press_brake_fails_a_channel_too_narrow_for_any_die() {
+    let s = Scratch::new("check-brake-channel");
+    let shroud = |inner: f64| {
+        let m = s.model(
+            "shroud.ink",
+            &format!(
+                r#"(import "std")
+(def sth 1.6002) (def srad 0.9906) (def sk 0.4)
+(def sba (* 0.5 pi (+ srad (* sk sth))))
+(def flange (+ (- 56 sth srad) (* 0.5 sba)))
+(def v2 (+ flange (- (+ {inner} sba) (* 2 srad))))
+(def S (sheet (rect-2d 94 (+ v2 flange)) (vec) sth sk
+              (vec (sheet-bend (vec 47 (- flange (* 0.5 (+ v2 flange)))) (vec -47 (- flange (* 0.5 (+ v2 flange)))) 90 srad)
+                   (sheet-bend (vec -47 (- v2 (* 0.5 (+ v2 flange)))) (vec 47 (- v2 (* 0.5 (+ v2 flange)))) 90 srad))))
+(body shroud (shape (sheet-folded S)) (attr material "aluminum-5052"))"#
+            ),
+        );
+        ink(["check", &m, "--brake-profile", "oshcut-5052"])
+    };
+    let brake = |d: &Value| d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "press_brake").map(|b| b["reason"].clone());
+    let d = shroud(8.0);
+    assert!(d["verdict"] == "failed" && brake(&d) == Some(json!("failed")), "{}", pretty(&d));
+    let issues = d["press_brake"]["parts"]["shroud"]["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|i| i.as_str().is_some_and(|i| i.contains("has 7.30 mm of flat on the die, under the 7.74 mm the 12.80 mm V-die needs"))), "{}", pretty(&d));
+    assert!(brake_detail(&d).contains("7.74 mm"), "{}", brake_detail(&d));
+    let d = shroud(8.5);
+    assert!(d["verdict"] == "incomplete" && brake(&d) == Some(json!("unknown")), "{}", pretty(&d));
+}
+
 fn brake_detail(d: &Value) -> String {
     d["blockers"].as_array().unwrap().iter().find(|b| b["check"] == "press_brake").and_then(|b| b["detail"].as_str()).unwrap_or_default().to_string()
 }

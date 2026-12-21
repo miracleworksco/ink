@@ -328,6 +328,68 @@ fn a_pinion_on_std_s_rack_meshes_and_fails_lifted_past_the_end_or_beside() {
     assert!(msg(&e).contains("'gear' is not how this end declares"), "{}", pretty(&e));
 }
 
+/// A gripper's jaw (dogfood round 3D): a plate, a riser and a finger, with a module 1 rack cut along its edge over
+/// x0..20. The jaw slides 14 mm over the motion under a 20 tooth pinion: its pitch point runs from 14 to 0 along the
+/// rack. The finger lies in the band where the pinion's teeth work, so the jaw's material spans x -24..20 whatever
+/// teeth it has.
+const JAW: &str = "(import \"std\")\n(param x0 8)\n(t-span 0 1s)\n\
+    (body pinion (shape (subtract (extrude-z (involute-gear-2d 20 1 20 0.05) 0 8) (cylinder-z 2 20))))\n\
+    (body jaw (shape (min (box-bounds -18 18 -26 -2 0 5) (max (involute-rack-2d 1 20 0.05) (slab-y -5 2) (slab-x x0 20) (slab-z 0 11))\n\
+    \x20 (box-bounds -24 -18 -10 -2 0 47) (box-bounds -24 -18 -2 22 14 47))))\n\
+    (assembly root (instance p pinion (at (rot-z 9) (move 0 10 0))) (instance j jaw (at (move -14 0 0)) (slide x (* 14 (/ t 1s))))\n\
+    \x20 (relate p j (rack-mesh 20 1 20 0.1)))\n";
+
+#[test]
+fn a_rack_cut_into_a_larger_part_is_measured_by_its_teeth() {
+    let s = sc("rack-jaw");
+    let m = s.model("jaw.ink", JAW);
+    // Teeth over 8..20: the pinion leaves them after about 5 of the 14 mm, though the jaw's material runs on to -24.
+    let d = run(&s, &["require", &m]);
+    let fm = d["requirements"].as_array().unwrap().iter().find(|x| x["name"].as_str().unwrap().ends_with("faces-meet")).unwrap();
+    assert!(fm["status"] == "fails" && f(&fm["t"]) > 0.3 && f(&fm["t"]) < 1.0, "{}", pretty(fm));
+    assert_eq!(failed(&s, &[&m]), ["faces-meet"]);
+    // Teeth over -20..20: the pitch point stays on them all the way.
+    assert_eq!(failed(&s, &[&m, "--param", "x0=-20"]), Vec::<String>::new());
+}
+
+#[test]
+fn a_toothless_block_is_no_rack() {
+    let s = sc("rack-block");
+    let block = JAW.replace("(min (box-bounds -18 18 -26 -2 0 5) (max (involute-rack-2d 1 20 0.05)", "(min (box-bounds -18 18 -26 -2 0 5) (max (- y 1)");
+    let e = refused(&s, &["require", &s.model("block.ink", &block)]);
+    assert!(msg(&e).contains("has no teeth of this module"), "{}", pretty(&e));
+}
+
+/// A 20 mm carriage on a 50 mm rail along x, placed at its middle and slid s along it.
+const RAIL: &str = "(import \"std\")\n(param s 0)\n(param turn 0)\n(t-span 0 1s)\n\
+    (body rail (shape (box-bounds 0 50 -5 5 0 8)))\n(body car (shape (box-bounds -10 10 -8 8 0 6)))\n\
+    (assembly root (instance r rail) (instance c car (at (rot-z turn) (move 25 0 8)) (slide x s))\n  (relate c r (rail-guide)))\n";
+
+#[test]
+fn a_carriage_stays_on_its_rail_or_fails_on_rail() {
+    let s = sc("rail-guide");
+    let m = s.model("rail.ink", RAIL);
+    assert_eq!(short(&s, &[&m]), map([("along-rail", "holds"), ("on-rail", "holds")]));
+    let d = run(&s, &["require", &m]);
+    let on = d["requirements"].as_array().unwrap().iter().find(|x| x["name"] == "relate:root/c~r/on-rail").unwrap();
+    // 15 mm of rail beyond each of its ends, read off bounds: each part's box up to a 256th of its size too big.
+    let slack = 50.0 / 256.0;
+    assert!((f(&on["terms"]["on-rail"]) - 15.0).abs() < slack, "{}", pretty(on));
+    // Run 40 mm along, its far end is 25 mm past the rail's.
+    assert_eq!(failed(&s, &[&m, "--param", "s=40"]), ["on-rail"]);
+    assert_eq!(failed(&s, &[&m, "--param", "s=-40"]), ["on-rail"]);
+    // Turned 5 degrees about z it is not along the rail.
+    assert_eq!(failed(&s, &[&m, "--param", "turn=5"]), ["along-rail"]);
+    let a = &run(&s, &["check", &m])["assemblies"][0]["relations"][0];
+    let (rail, car) = (f(&a["data"]["rail-length"]), f(&a["data"]["carriage-length"]));
+    assert!(a["kind"] == "rail-guide" && (50.0..50.0 + 2.0 * slack).contains(&rail) && (20.0..20.0 + 2.0 * slack).contains(&car), "{}", pretty(a));
+    // Run 60 mm over the motion it leaves the rail's end a quarter of the way through.
+    let moving = s.model("rail-moving.ink", &RAIL.replace("(slide x s)", "(slide x (* 60 (/ t 1s)))"));
+    let d = run(&s, &["require", &moving]);
+    let on = d["requirements"].as_array().unwrap().iter().find(|x| x["name"] == "relate:root/c~r/on-rail").unwrap();
+    assert!(on["status"] == "fails" && f(&on["t"]) > 0.25 && f(&on["t"]) <= 1.0, "{}", pretty(on));
+}
+
 #[test]
 fn a_mesh_whose_pinion_is_built_with_its_assemblys_argument_loads_and_holds() {
     let s = sc("mesh-swapped");

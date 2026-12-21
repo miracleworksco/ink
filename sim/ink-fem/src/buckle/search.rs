@@ -21,7 +21,7 @@ pub(super) fn stable_at_in(
     own: &dyn Fn(&mut Vec<f64>),
     given_up: &dyn Fn() -> bool,
 ) -> Option<Result<(), ()>> {
-    if given_up() {
+    if given_up() || ink_kernel::stop::reached() {
         return None;
     }
     let mut b = probe(n);
@@ -38,7 +38,7 @@ pub(super) fn stable_at_in(
     }
     let (mut since, mut then) = (0usize, f64::INFINITY);
     for _ in 0..MAX_ITER {
-        if given_up() {
+        if given_up() || ink_kernel::stop::reached() {
             return None;
         }
         if since >= STABLE_ITER {

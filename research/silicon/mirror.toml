@@ -1,0 +1,14 @@
+# SKY130A, tt_analog_1x2. Pins ua[0] = REF and ua[1] = OUT.
+[layout]
+pitch_nm = 4300
+
+[dc]
+corners = ["tt", "ff", "ss"]
+temperatures_c = [0, 27, 85]
+reference_ua = 10
+start_mv = 600
+stop_mv = 1500
+step_mv = 100
+# 2:1 within 5% at EVERY point. Measured first, then frozen.
+target_ratio = 2
+tolerance_pct = 5

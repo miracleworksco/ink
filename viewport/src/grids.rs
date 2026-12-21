@@ -86,6 +86,11 @@ pub fn words(grids: &[Grid], at: u32) -> Vec<u32> {
     w
 }
 
+/// The length of `words(grids, _)`.
+pub fn words_len(grids: &[Grid]) -> usize {
+    grids.iter().map(|g| DESC + g.values().len()).sum()
+}
+
 pub fn wgsl(at: u32) -> String {
     format!("fn grids_at() -> u32 {{\n  return {at}u;\n}}\n{}", reading())
 }
@@ -119,8 +124,9 @@ mod tests {
         assert!((g.component(p, 4) - 0.5).abs() < 1e-6);
         assert!(g.component(p, 3).abs() < 1e-6);
         assert!((g.component([9.0, 0.9, 3.1], 0) - f([0.5, 0.9, 3.1])).abs() < 1e-6);
-        let w = words(&[g.clone(), g], 100);
+        let w = words(&[g.clone(), g.clone()], 100);
         assert_eq!(w.len(), 2 * DESC + 2 * 60);
+        assert_eq!(words_len(&[g.clone(), g]), w.len());
         assert_eq!(f32::from_bits(w[0]), -1.0);
         assert_eq!(f32::from_bits(w[8]), -1.0);
         assert_eq!(f32::from_bits(w[3]), 0.5);

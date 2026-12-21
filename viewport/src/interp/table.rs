@@ -177,29 +177,38 @@ fn programs(jobs: &[Job<'_>], dir: Option<&std::path::Path>) -> Vec<Result<Vec<u
         });
     for (result, &(_, base, _, _)) in results.iter_mut().zip(jobs) {
         if let Ok(code) = result {
-            let n = code[0] as usize;
-            for ins in code[4..4 + 2 * n].as_chunks_mut::<2>().0 {
-                if ins[0] & 31 == super::MOMENT || ins[0] & super::B_MOMENT != 0 {
-                    ins[1] += base;
-                }
-            }
+            moved(code, base);
         }
     }
     results
 }
 
-pub fn table(m: &Moving, at: u32, moment_at: u32, grids_at: u32, notes: &mut Vec<String>) -> Result<Vec<u32>, String> {
-    table_cached(m, at, moment_at, grids_at, notes, None)
+/// A program (`program`) whose moments are read `by` words further on.
+fn moved(code: &mut [u32], by: u32) {
+    let n = code[0] as usize;
+    for ins in code[4..4 + 2 * n].as_chunks_mut::<2>().0 {
+        if ins[0] & 31 == super::MOMENT || ins[0] & super::B_MOMENT != 0 {
+            ins[1] += by;
+        }
+    }
 }
 
-pub(crate) fn table_cached(m: &Moving, at: u32, moment_at: u32, grids_at: u32, notes: &mut Vec<String>, dir: Option<&std::path::Path>) -> Result<Vec<u32>, String> {
+pub fn table(m: &Moving, at: u32, notes: &mut Vec<String>) -> Result<Vec<u32>, String> {
+    table_cached(m, at, notes, None)
+}
+
+/// The interpreter's table of `m`'s programs from word `at`, `m`'s tail (`Moving::tail`) after
+/// it: its moments and grids where that tail has them. (Its last word, where the scene's words
+/// end, is the tail's: interp.wgsl `f_head`.)
+pub(crate) fn table_cached(m: &Moving, at: u32, notes: &mut Vec<String>, dir: Option<&std::path::Path>) -> Result<Vec<u32>, String> {
     let word_at = |base: u32, words: usize| u32::try_from(words).ok().and_then(|words| base.checked_add(words));
     let too_large = || "the interpreter's program table exceeds its 32-bit word offsets".to_string();
     let ids = m.parts.iter().map(|p| 1 + p.own.len()).sum::<usize>();
     let head = ids.checked_mul(3).and_then(|n| n.checked_add(m.parts.len().checked_mul(2)?)).and_then(|n| n.checked_add(4)).ok_or_else(too_large)?;
-    let least = head.checked_add(1).ok_or_else(too_large)?;
-    word_at(at, least).ok_or_else(too_large)?;
-    let mut base = moment_at;
+    word_at(at, head).ok_or_else(too_large)?;
+    // (Each program's moments from the first moment's word: where that is, the table's length
+    // says, once it is written.)
+    let mut base = 0u32;
     let mut jobs = Vec::with_capacity(ids + m.parts.len());
     let mut batches = Vec::with_capacity(m.parts.len());
     let whole = [Node::Leaf(0)];
@@ -234,14 +243,15 @@ pub(crate) fn table_cached(m: &Moving, at: u32, moment_at: u32, grids_at: u32, n
     }
     let mut programs = batches.into_par_iter().flat_map_iter(|range| programs(&jobs[range], dir)).collect::<Vec<_>>();
     let nodes = trees.iter().map(|t| 2 * t.0.len()).sum::<usize>();
-    let words = programs.iter().filter_map(|p| p.as_ref().ok()).try_fold(least + nodes, |n, code| n.checked_add(code.len())).ok_or_else(too_large)?;
+    let words = programs.iter().filter_map(|p| p.as_ref().ok()).try_fold(head + nodes, |n, code| n.checked_add(code.len())).ok_or_else(too_large)?;
     word_at(at, words).ok_or_else(too_large)?;
     let mut w = Vec::new();
     w.try_reserve_exact(words).map_err(|e| format!("allocating the interpreter's program table: {e}"))?;
     w.resize(head, 0);
-    w[1] = grids_at;
     w[2] = ids as u32;
     w[3] = m.parts.len() as u32;
+    // (Where each program written starts: its moments placed once the table's length is known.)
+    let mut starts = Vec::with_capacity(programs.len());
     let mut written: Vec<Option<(u32, u32)>> = vec![None; trees.len()];
     let mut next = 0;
     for (k, p) in m.parts.iter().enumerate() {
@@ -252,6 +262,7 @@ pub(crate) fn table_cached(m: &Moving, at: u32, moment_at: u32, grids_at: u32, n
             next += 1;
             let place = at + w.len() as u32;
             w[4 + 3 * id..4 + 3 * id + 3].copy_from_slice(&[place, p.first, all]);
+            starts.push(w.len());
             w.extend(code);
         }
         let slot = 4 + 3 * ids + 2 * k;
@@ -280,6 +291,7 @@ pub(crate) fn table_cached(m: &Moving, at: u32, moment_at: u32, grids_at: u32, n
                     for code in leaf.iter().flatten() {
                         found.push(at + w.len() as u32);
                         most = most.max(runs(code, u32::MAX));
+                        starts.push(w.len());
                         w.extend(code);
                     }
                     for (i, n) in tree.iter().enumerate() {
@@ -295,7 +307,13 @@ pub(crate) fn table_cached(m: &Moving, at: u32, moment_at: u32, grids_at: u32, n
             (w[slot], w[slot + 1]) = (place, most);
         }
     }
-    w.push(at);
+    let end = word_at(at, w.len()).ok_or_else(too_large)?;
+    word_at(end, m.tail_words()).ok_or_else(too_large)?;
+    let tail = m.tail_at(end);
+    for p in starts {
+        moved(&mut w[p..], tail.moments);
+    }
+    w[1] = tail.grids;
     Ok(w)
 }
 

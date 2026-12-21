@@ -20,15 +20,16 @@ use ink_core::{V3, eval, interval, v3};
 use ink_kernel::mesh::find;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::mem::size_of_val;
 use std::sync::Arc;
 
-use super::SolveError;
 use super::study::Study;
+use super::{SolveError, halt};
 pub(super) use refine::{child_tape, refine};
 
 /// The cells, sorted; whether the memory warning was said; missed material that changes how
 /// the part connects (`slivers`); else where the walk took missed material as the part's own.
-pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String)>, CellMisses) {
+pub(super) fn classify(st: &Study) -> Result<(Vec<Classified>, bool, Option<(V3, String)>, CellMisses), SolveError> {
     let Study { s, ctx, h, ref grid, root, .. } = *st;
     enum LeafKind {
         Empty,
@@ -46,39 +47,47 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String
             apart: Vec<V3>,
         },
     }
-    let out: Vec<Out> = descend(
-        &s.shape,
-        ctx,
-        grid,
-        root,
-        1,
-        &|t: &Arc<Tape>, c| {
-            // Past the call's time limit every cell left is skipped; `solve_with` stops on return.
-            if !st.in_grid(c.i) || ink_kernel::stop::reached() {
-                return None;
-            }
-            let ctr = center(grid, c.i);
-            let (pts, occ, material, raw_grads, cell_mono) = st.sampled_with_grads(t, ctr, h);
-            let told = st.uncounted(t, h, &pts, &occ);
-            let absent = unread(&told);
-            let apart = told.apart;
-            let walk = (material != u64::MAX || occ.iter().any(|o| o.0 < 1.0)).then(|| (ctr, grid.cell_box(c), t.clone(), cell_mono));
-            let kind = if material == 0 {
-                LeafKind::Empty
-            } else if occ.iter().all(|&(o, _, _)| o == 1.0) {
-                // Every sample whole is a full cell: intervals cannot prove one whose side lies on the
-                // face (the field reaches 0 there), and cut-cell moments would only approximate it.
-                LeafKind::Full(c)
-            } else {
-                LeafKind::Cut(with_property(st, st.pieces_of_with_grads(t, c.i, 0, [0; 3], h, &pts, &occ, material, raw_grads.as_deref()), ctr, h, 0))
-            };
-            if matches!(kind, LeafKind::Empty) && walk.is_none() && absent.is_none() && apart.is_empty() {
-                return None;
-            }
-            Some(Out::Leaf { idx: c.i, kind, material, walk, absent, apart })
-        },
-        &|_: &Arc<Tape>, c| Some(Out::Block(c)),
-    );
+    let leaf = |t: &Arc<Tape>, c: Cell| {
+        if !st.in_grid(c.i) || ink_kernel::stop::reached() {
+            return None;
+        }
+        let ctr = center(grid, c.i);
+        let (pts, occ, material, raw_grads, cell_mono) = st.sampled_with_grads(t, ctr, h);
+        let told = st.uncounted(t, h, &pts, &occ);
+        let absent = unread(&told);
+        let apart = told.apart;
+        let walk = (material != u64::MAX || occ.iter().any(|o| o.0 < 1.0)).then(|| (ctr, grid.cell_box(c), t.clone(), cell_mono));
+        let kind = if material == 0 {
+            LeafKind::Empty
+        } else if occ.iter().all(|&(o, _, _)| o == 1.0) {
+            // Every sample whole is a full cell: intervals cannot prove one whose side lies on the
+            // face (the field reaches 0 there), and cut-cell moments would only approximate it.
+            LeafKind::Full(c)
+        } else {
+            LeafKind::Cut(with_property(st, st.pieces_of_with_grads(t, c.i, 0, [0; 3], h, &pts, &occ, material, raw_grads.as_deref()), ctr, h, 0))
+        };
+        if matches!(kind, LeafKind::Empty) && walk.is_none() && absent.is_none() && apart.is_empty() {
+            return None;
+        }
+        Some(Out::Leaf { idx: c.i, kind, material, walk, absent, apart })
+    };
+
+    // Pause the same octree descent at 8³ blocks. Count the solid interior before
+    // allocating the mesh, then sample boundary blocks in bounded batches. Resume
+    // at the children with the parent's narrowed tape, exactly as descend does.
+    let frontier = descend(&s.shape, ctx, grid, root, 8, &|t, c| Some((c, Some(t.clone()))), &|_, c| Some((c, None)));
+    halt()?;
+    let interior: f64 = frontier.iter().filter(|(_, t)| t.is_none()).map(|(c, _)| c.size.pow(3) as f64).sum();
+    st.budget.check(s, memory::Cells { full: interior, cut: 0.0, surface: 0.0 })?;
+    let mut counts = memory::Cells { full: 0.0, cut: 0.0, surface: 0.0 };
+    let block = |_: &Arc<Tape>, c| Some(Out::Block(c));
+    let resume = |(c, t): &(Cell, Option<Arc<Tape>>)| {
+        let Some(t) = t else { return vec![Out::Block(*c)] };
+        if c.size == 1 {
+            return leaf(t, *c).into_iter().collect();
+        }
+        c.children().into_par_iter().flat_map_iter(|child| descend(t, ctx, grid, child, 1, &leaf, &block)).collect()
+    };
 
     let use_flat = st.total_cells <= 8_000_000;
     let mut flat_masks: Vec<u64> = if use_flat { vec![0u64; st.total_cells as usize] } else { Vec::new() };
@@ -88,58 +97,70 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String
     let mut apart_list: Vec<V3> = Vec::new();
     let mut classified: Vec<Classified> = Vec::new();
     let mut blocks: Vec<Cell> = Vec::new();
-    for o in out {
-        match o {
-            Out::Block(b) => {
-                if use_flat {
-                    let x0 = b.i[0].max(0);
-                    let x1 = (b.i[0] + b.size).min(st.dims[0]);
-                    let y0 = b.i[1].max(0);
-                    let y1 = (b.i[1] + b.size).min(st.dims[1]);
-                    let z0 = b.i[2].max(0);
-                    let z1 = (b.i[2] + b.size).min(st.dims[2]);
-                    for z in z0..z1 {
-                        for y in y0..y1 {
-                            let row = st.lin([x0, y, z]);
-                            flat_masks[row..row + (x1 - x0) as usize].fill(u64::MAX);
-                        }
-                    }
-                }
-                blocks.push(b);
-            }
-            Out::Leaf { idx, kind, material, walk, absent, apart } => {
-                if let Some(p) = absent {
-                    absent_list.push(((idx, 0, [0; 3]), p));
-                }
-                if !apart.is_empty() {
-                    apart_list.extend(apart);
-                }
-                if let Some((ctr, bx, t, mono)) = walk {
-                    to_walk.push((idx, ctr, bx, t, mono));
-                }
-                if material != 0 {
+    for batch in frontier.chunks(128) {
+        let out: Vec<Out> = batch.par_iter().flat_map_iter(resume).collect();
+        halt()?;
+        for o in out {
+            match o {
+                Out::Block(b) => {
+                    counts.full += b.size.pow(3) as f64;
                     if use_flat {
-                        if st.in_grid(idx) {
-                            flat_masks[st.lin(idx)] = material;
+                        let x0 = b.i[0].max(0);
+                        let x1 = (b.i[0] + b.size).min(st.dims[0]);
+                        let y0 = b.i[1].max(0);
+                        let y1 = (b.i[1] + b.size).min(st.dims[1]);
+                        let z0 = b.i[2].max(0);
+                        let z1 = (b.i[2] + b.size).min(st.dims[2]);
+                        for z in z0..z1 {
+                            for y in y0..y1 {
+                                let row = st.lin([x0, y, z]);
+                                flat_masks[row..row + (x1 - x0) as usize].fill(u64::MAX);
+                            }
                         }
-                    } else {
-                        masks.insert(idx, material);
                     }
+                    blocks.push(b);
                 }
-                match kind {
-                    LeafKind::Empty => {}
-                    LeafKind::Full(c) => {
-                        if use_flat && st.in_grid(c.i) {
-                            flat_masks[st.lin(c.i)] = u64::MAX;
-                        }
-                        blocks.push(c);
+                Out::Leaf { idx, kind, material, walk, absent, apart } => {
+                    if let Some(p) = absent {
+                        absent_list.push(((idx, 0, [0; 3]), p));
                     }
-                    LeafKind::Cut(c) => classified.extend(c),
+                    if !apart.is_empty() {
+                        apart_list.extend(apart);
+                    }
+                    if let Some((ctr, bx, t, mono)) = walk {
+                        to_walk.push((idx, ctr, bx, t, mono));
+                    }
+                    if material != 0 {
+                        if use_flat {
+                            if st.in_grid(idx) {
+                                flat_masks[st.lin(idx)] = material;
+                            }
+                        } else {
+                            masks.insert(idx, material);
+                        }
+                    }
+                    match kind {
+                        LeafKind::Empty => {}
+                        LeafKind::Full(c) => {
+                            counts.full += 1.0;
+                            if use_flat && st.in_grid(c.i) {
+                                flat_masks[st.lin(c.i)] = u64::MAX;
+                            }
+                            blocks.push(c);
+                        }
+                        LeafKind::Cut(c) => {
+                            counts.cut += c.iter().filter(|c| c.frac >= MIN_FRACTION).count() as f64;
+                            classified.extend(c);
+                        }
+                    }
                 }
             }
         }
+        counts.surface = counts.cut;
+        let scratch = size_of_val(to_walk.as_slice()) + size_of_val(classified.as_slice()) + size_of_val(apart_list.as_slice()) + size_of_val(absent_list.as_slice());
+        st.budget.meshing(s, counts, scratch)?;
     }
-
+    drop(frontier);
     let full: std::collections::HashMap<[i64; 3], i64> = if !use_flat { blocks.iter().map(|b| (b.i, b.size)).collect() } else { std::collections::HashMap::new() };
     let sizes: Vec<i64> = if !use_flat { full.values().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect() } else { Vec::new() };
     let in_full = |i: [i64; 3]| sizes.iter().any(|&z| full.get(&i.map(|v| v - v.rem_euclid(z))).is_some_and(|&b| b == z));
@@ -156,7 +177,7 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String
     let walk = |(i, ctr, cell, t, mono): &([i64; 3], V3, [interval::I; 3], Arc<Tape>, Option<(bool, [interval::I; 3], [i8; 3])>), on: bool| {
         slivers::missed_in_cell_with_monotone(t, ctx, *i, *ctr, *cell, h, &lat, on, *mono)
     };
-    let walked: Vec<slivers::Missed> = to_walk.par_iter().map(|w| walk(w, false)).collect();
+    let walked = to_walk.par_iter().map(|w| halt().map(|()| walk(w, false))).collect::<Result<Vec<_>, _>>()?;
     let missed: Vec<([i64; 3], V3)> = to_walk.iter().zip(&walked).filter_map(|(w, m)| m.found.first().map(|&at| (w.0, at))).collect();
     let missed_at = slivers::changes_connection(missed, &seen).map(|(_, at, what)| (at, what));
     // A find sorted as a tip ended its cell's walk, so that cell is walked again past all it finds.
@@ -164,12 +185,19 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String
         Vec::new()
     } else {
         let all = |m: slivers::Missed| m.found.into_iter().chain(m.joined);
-        to_walk.par_iter().zip(walked).flat_map_iter(|(w, m)| if m.found.is_empty() { all(m) } else { all(walk(w, true)) }).collect()
+        to_walk
+            .par_iter()
+            .zip(walked)
+            .take_any_while(|_| !ink_kernel::stop::reached())
+            .flat_map_iter(|(w, m)| if m.found.is_empty() { all(m) } else { all(walk(w, true)) })
+            .collect()
     };
-    let cut = classified.iter().filter(|c| c.frac >= MIN_FRACTION).count() as f64;
-    let said = memory::warn(s, h, memory::Cells { full: blocks.iter().map(|b| b.size.pow(3) as f64).sum(), cut, surface: cut }, false);
+    halt()?;
+    drop(to_walk);
+    let said = memory::warn(s, h, counts, false);
     let full: Vec<Classified> = blocks
         .par_iter()
+        .take_any_while(|_| !ink_kernel::stop::reached())
         .flat_map_iter(|b| {
             let mut v = Vec::new();
             for z in 0..b.size {
@@ -185,9 +213,10 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String
             whole_cells(st, &v, h, 0)
         })
         .collect();
+    halt()?;
     classified.extend(full);
     classified.par_sort_unstable_by_key(|c| st.order(c));
-    (classified, said, missed_at, CellMisses { taken, branches: absent_list.into_iter().collect(), apart: sorted(apart_list) })
+    Ok((classified, said, missed_at, CellMisses { taken, branches: absent_list.into_iter().collect(), apart: sorted(apart_list) }))
 }
 
 /// The fields `classify`'s descent hands the grid cells `wanted`, each narrowed to its cell: what

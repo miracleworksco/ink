@@ -50,10 +50,10 @@ fn a_typical_strength_tagged_after_a_first_ask_is_found() {
     let mut d = Doc::load_str_in(&CORE, "(def a 1)", "test", Path::new("."), &[]).unwrap();
     let one = d.g.constant(1.0);
     let other = d.g.tag("a construction", one);
-    assert!(d.inexact(&[other], &[]).typical.is_empty());
+    assert!(d.inexact_inputs(&[other], &[]).typical.is_empty());
     let typical = d.g.tag("typical strength: steel yield (typical)", one);
-    assert_eq!(d.inexact(&[typical], &[]).typical, vec!["steel yield (typical)".to_string()]);
-    assert!(d.inexact(&[other], &[]).typical.is_empty());
+    assert_eq!(d.inexact_inputs(&[typical], &[]).typical, vec!["steel yield (typical)".to_string()]);
+    assert!(d.inexact_inputs(&[other], &[]).typical.is_empty());
 }
 
 #[test]
@@ -531,7 +531,79 @@ fn cable_routing_turns_the_ribbon_to_match_the_second_socket() {
     assert!(inside([25., 2., 2.]) && !inside([25., 2., -2.]));
     assert!(inside([49.9, 0., 3.]) && !inside([49.9, 3., 0.]));
     assert!(!inside([50.01, 0., 0.]));
+    // Each 4 mm lead sits flat in its connector: a corner 0.05 mm in from
+    // the edge stays inside through the lead and leaves once the twist
+    // starts. Twisting along the whole 50 mm run turns it 7 degrees here.
+    let corners = |x: f64, flip: bool| [[3.95, 0.15], [3.95, -0.15], [-3.95, 0.15], [-3.95, -0.15]].map(|[w, h]| if flip { [x, h, w] } else { [x, w, h] });
+    for (x, flip) in [(0.1, false), (3.9, false), (46.1, true), (49.9, true)] {
+        assert!(corners(x, flip).into_iter().all(inside), "lead twisted at x = {x}");
+    }
+    for (x, flip) in [(8., false), (42., true)] {
+        assert!(!corners(x, flip).into_iter().all(inside), "the ribbon does not twist between the leads at x = {x}");
+    }
+    // With no straight between its leads a turned ribbon has nowhere to twist.
+    let short = source.replace("(vec 50 0 0) (vec -1 0 0)", "(vec 8 0 0) (vec -1 0 0)").replace("(move (box 1 20 20) 25 0 0)", "inf");
+    let Err(e) = Doc::load_str_in(&CORE, &short, "test", Path::new("."), &[]) else { panic!("a ribbon all lead turned anyway") };
+    assert!(e.message.contains("needs a straight between its leads"), "{}", e.message);
     for bad in [source.replace("inf", "(sphere 5)"), source.replace("8 .4", "12 .4"), source.replace("(vec 0 1 0)", "(vec 1 0 0)")] {
         assert!(Doc::load_str_in(&CORE, &bad, "test", Path::new("."), &[]).is_err());
+    }
+}
+
+#[test]
+fn a_bought_cable_is_cut_to_its_length_between_turned_ports() {
+    // The far socket is turned about all three axes and its row rolled.
+    let ports = r##"(import "std")
+      (def a (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+      (def b (port-at (at (rot-z 25) (rot-y -105) (rot-x 30) (move 90 25 30)) 4))
+      (def colors (vec "#C82D26" "#1E2024" "#1E2024" "#1E2024" "#F5F2EA"))"##;
+    let jumper = |options: &str| {
+        let src = format!("{ports}\n(def loom (wire-bundle a b inf 1.25 .43 .2 10 colors {options}))\n(def cuts (cut-lengths loom))");
+        Doc::load_str_in(&CORE, &src, "test", Path::new("."), &[])
+    };
+    let load = |options: &str| {
+        let src = format!(
+            r##"{ports}
+      (def loom (wire-bundle a b inf 1.25 .43 .2 10 colors {options}))
+      (def flex (ribbon-cable a b inf 12 .2 .5 10 "#DFD6C7" {options}))
+      (def cuts (concat (cut-lengths flex) (cut-lengths loom)))
+      (def rise (nth (path-point (nth (cable-paths flex) 0) 75) 2))
+      (body ribbon (shape (cable-shape flex)))
+      (body wires (shape (cable-shape loom)))"##
+        );
+        Doc::load_str_in(&CORE, &src, "test", Path::new("."), &[])
+    };
+    let number = |d: &Doc, v: &Value| match v {
+        Value::Field(n, _) => d.g.as_const(*n).unwrap(),
+        _ => panic!("not a number"),
+    };
+    for (options, up) in [("(length 150)", true), ("(vec 0 0 -1) (length 150mm)", false)] {
+        let d = load(options).unwrap_or_else(|e| panic!("{e:?}"));
+        let Some(Value::Vec(cuts)) = d.def("cuts") else { panic!("no cuts") };
+        assert_eq!(cuts.len(), 6);
+        for c in cuts.iter() {
+            assert!((number(&d, c) - 150.).abs() < 1e-6, "cut {}", number(&d, c));
+        }
+        // The slack bows toward the bias: up by default, down when asked.
+        let rise = number(&d, d.def("rise").unwrap());
+        assert!(if up { rise > 15. } else { rise < -15. }, "{options}: middle at z {rise}");
+        let tape = Tape::new(&d.g, d.body("ribbon").unwrap().shape);
+        assert!(eval_point(&tape, &Ctx::new(0., vec![]), [0.1, 0., 0.]) < 0.);
+    }
+    // Too short: the error names a length that lays out, past the 98.1 mm
+    // between the pins. Found bowing toward the bias, it is the shortest
+    // that does: a little less may still bow another way, never needs more.
+    let needs = |e: &InkError| -> f64 { e.message.rsplit("needs ").next().unwrap().trim_end_matches(" mm").parse().unwrap_or_else(|_| panic!("{}", e.message)) };
+    let Err(e) = jumper("(length 90)") else { panic!("90 mm is too short to reach") };
+    assert!(e.message.starts_with("cable length 90.0 mm is too short: the shortest clear route found needs "), "{}", e.message);
+    let n = needs(&e);
+    assert!((98.1..150.).contains(&n), "{n}");
+    let d = jumper(&format!("(length {n})")).unwrap_or_else(|e| panic!("{n} mm should lay out: {e:?}"));
+    assert!(d.def("cuts").is_some());
+    if let Err(e) = jumper(&format!("(length {})", n - 0.2)) {
+        assert!(e.message.contains("is too short") && needs(&e) <= n, "{}", e.message);
+    }
+    for bad in ["(length 150) (length 160)", "(length 0)", "(vec 0 0 1) (vec 0 1 0)"] {
+        assert!(load(bad).is_err(), "{bad}");
     }
 }

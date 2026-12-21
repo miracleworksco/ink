@@ -179,6 +179,186 @@ impl Doc {
         Ok(())
     }
 
+    /// The member drawn round a wheel where the drive's numbers put it (`ring`), held to the wheel's shape, both in
+    /// the wheel's own coordinates: touching it (no overlap and no gap) or, for a chain, whose rollers seat with
+    /// clearance, clear of it. Static: inside its wrap the member and the wheel move as one.
+    fn drive_seats(&mut self, c: &Sexp, name: String, member: &str, wheel: NodeId, ring: NodeId, touches: bool) -> R<()> {
+        let text = match touches {
+            true => format!("the {member}, drawn all the way round the wheel where the drive's numbers put it, sits on the wheel's shape: no overlap and no gap"),
+            false => format!("the {member}, drawn all the way round the wheel where the drive's numbers put it, is clear of the wheel's shape"),
+        };
+        let claim = if touches { Claim::Touches(wheel, ring) } else { Claim::Disjoint(wheel, ring) };
+        self.drive_shape_claim(c, name, claim, text)
+    }
+
+    fn drive_shape_claim(&mut self, c: &Sexp, name: String, claim: Claim, text: String) -> R<()> {
+        if self.asserts.iter().any(|x| x.name == name) {
+            return Err(self.err(c, format!("a drive already claims '{name}'")));
+        }
+        let (file, line, scope) = self.claim_site(c);
+        self.asserts.push(AssertDef { name, claim, text, bound: None, res: None, accuracy: None, quantity: None, file, scope, line, terms: Vec::new(), fixed: Vec::new() });
+        Ok(())
+    }
+
+    /// The least and most `f` (a number of t) takes over the file's motion: an interval bound on each of 256
+    /// equal pieces of its span, which it then holds over as a box found at load does (a moment asked beyond it is
+    /// refused). None where one is not finite, `f` reads t and the file states no motion, or it reads a param
+    /// ranged or toleranced, whose every value it does not bound.
+    fn over_motion(&mut self, f: NodeId) -> Option<(f64, f64)> {
+        if self.params_read(&[f]).iter().any(|&k| self.ranged.iter().any(|r| r.0 == k) || self.params[k].tol.is_some()) {
+            return None;
+        }
+        let at = self.load_eval(f);
+        if !self.g.depends_on_t(f) {
+            return at.is_finite().then_some((at, at));
+        }
+        let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
+        let (a, b) = self.span_of(file)?;
+        let (t0, t1) = (a.min(0.0), b.max(0.0));
+        self.load_t.push(((t0, t1), self.form_at.clone()));
+        let tape = Tape::new(&self.g, f);
+        let base = self.load_ctx_for(&[f]);
+        const PIECES: usize = 256;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in 0..PIECES {
+            let mut ctx = base.clone();
+            ctx.t_span = Some((t0 + (t1 - t0) * k as f64 / PIECES as f64, t0 + (t1 - t0) * (k + 1) as f64 / PIECES as f64));
+            let i = eval::eval_interval(&tape, &ctx, [ink_core::interval::I::point(0.0); 3], None);
+            if !(i.lo.is_finite() && i.hi.is_finite()) {
+                return None;
+            }
+            (lo, hi) = (lo.min(i.lo), hi.max(i.hi));
+        }
+        Some((lo, hi))
+    }
+
+    /// Where round a wheel its member lies at some moment of the motion: the arc (lo, hi), radians about the z of
+    /// `xf` (the wheel's frame, or its groove's, as it moves) from its +x, hi - lo under 2 pi, that holds every arc
+    /// the member wraps from where it meets the wheel (`entry`) to where it leaves (`exit`), `wrap` radians as the
+    /// model loads, travelling counter-clockwise about that z where `ccw`. Each end's turn from where it is as the
+    /// model loads is bounded over the motion; None where either may turn half a turn or more, or the arc may be
+    /// all the way round. A wheel the drive turns carries its arc round with it: in its own frame the arc moves
+    /// back as far as the member passes.
+    fn loaded_arc(&mut self, xf: &Xf, before: [NodeId; 3], entry: [NodeId; 3], exit: [NodeId; 3], ccw: bool, wrap: f64) -> Option<(f64, f64)> {
+        use std::f64::consts::{PI, TAU};
+        if !(wrap > 0.0 && wrap < TAU) {
+            return None;
+        }
+        let zero = self.g.constant(0.0);
+        let own = |me: &mut Self, p: [NodeId; 3]| -> [NodeId; 2] {
+            let v: [NodeId; 3] = std::array::from_fn(|i| me.g.sub(p[i], xf.t[i]));
+            [0, 1].map(|j| crate::transform::frame_dot(&mut me.g, zero, [xf.r[0][j], xf.r[1][j], xf.r[2][j]], v))
+        };
+        let (b, e, x) = (own(self, before), own(self, entry), own(self, exit));
+        let at = |me: &Self, p: [NodeId; 2]| [me.load_eval(p[0]), me.load_eval(p[1])];
+        let (b, e0, x0) = (at(self, b), at(self, e), at(self, x));
+        // The way it travels onto the wheel, where its run in has a length, is the way it wraps.
+        let (d, cross) = ([e0[0] - b[0], e0[1] - b[1]], |p: [f64; 2], q: [f64; 2]| p[0] * q[1] - p[1] * q[0]);
+        if d[0].hypot(d[1]) > 1e-9 * (1.0 + e0[0].hypot(e0[1])) && (cross(e0, d) > 0.0) != ccw {
+            return None;
+        }
+        let (a_e, a_x) = (e0[1].atan2(e0[0]), x0[1].atan2(x0[0]));
+        // The member's own arc as the model loads, as it travels: its angle checks the way round.
+        let sweep = if ccw { (a_x - a_e).rem_euclid(TAU) } else { (a_e - a_x).rem_euclid(TAU) };
+        if !((sweep - wrap).abs() <= 1e-6 * TAU) {
+            return None;
+        }
+        // How far each end turns from where it is as the model loads.
+        let turned = |me: &mut Self, p: [NodeId; 2], a0: f64| -> Option<(f64, f64)> {
+            let (c0, s0) = (me.g.constant(a0.cos()), me.g.constant(a0.sin()));
+            let (cx, sy, sx, cy) = (me.g.mul(c0, p[0]), me.g.mul(s0, p[1]), me.g.mul(s0, p[0]), me.g.mul(c0, p[1]));
+            let (along, across) = (me.g.add(cx, sy), me.g.sub(cy, sx));
+            let rel = me.g.bin(BinOp::Atan2, across, along);
+            let (lo, hi) = me.over_motion(rel)?;
+            (lo > -PI + 1e-6 && hi < PI - 1e-6).then_some((lo, hi))
+        };
+        let (de, dx) = (turned(self, e, a_e)?, turned(self, x, a_x)?);
+        // Counter-clockwise from its first end to its last.
+        let (lo, hi) = if ccw { (a_e + de.0, a_e + sweep + dx.1) } else { (a_x + dx.0, a_x + sweep + de.1) };
+        (hi - lo < TAU - 1e-9).then_some((lo, hi))
+    }
+
+    /// The points whose angle about z, from +x, is between a and b (radians, b - a under 2 pi): two half-planes
+    /// through the axis, distances to them.
+    fn sector_z(&mut self, a: f64, b: f64) -> NodeId {
+        let (x, y) = (self.g.var(Var::X), self.g.var(Var::Y));
+        let side = |me: &mut Self, kx: f64, ky: f64| {
+            let (kx, ky) = (me.g.constant(kx), me.g.constant(ky));
+            let (px, py) = (me.g.mul(kx, x), me.g.mul(ky, y));
+            me.g.add(px, py)
+        };
+        let from = side(self, a.sin(), -a.cos());
+        let to = side(self, -b.sin(), b.cos());
+        if b - a <= std::f64::consts::PI { self.g.max(from, to) } else { self.g.min(from, to) }
+    }
+
+    /// `f` turned by `-angle` about z: its value at p is f's at p turned by `angle`.
+    fn turned_z(&mut self, f: NodeId, angle: f64) -> NodeId {
+        let (x, y) = (self.g.var(Var::X), self.g.var(Var::Y));
+        let (s, c) = angle.sin_cos();
+        let (s, c) = (self.g.constant(s), self.g.constant(c));
+        let (cx, sy, sx, cy) = (self.g.mul(c, x), self.g.mul(s, y), self.g.mul(s, x), self.g.mul(c, y));
+        let (xr, yr) = (self.g.sub(cx, sy), self.g.add(sx, cy));
+        self.g.subst(f, &[(Var::X, xr), (Var::Y, yr)])
+    }
+
+    /// What holds a drive's member on one of its wheels, both in the wheel's own coordinates (its groove's, for a
+    /// cable at one): `seats`, the member drawn round it (`ring`), over the arc it wraps in the motion (`arc`; all
+    /// the way round where None), touching its shape; and `support`, that the wheel's rim in `band` there is the
+    /// same every `step` radians, both ways round. A wheel touching its member at one land, its rim too small
+    /// everywhere else, or with teeth missing, is the same at no step: the member touches it at every step of its
+    /// wrap only where both hold.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_support(
+        &mut self,
+        c: &Sexp,
+        prefix: &str,
+        path: &str,
+        member: &str,
+        what: &str,
+        wheel: NodeId,
+        ring: NodeId,
+        band: NodeId,
+        arc: Option<(f64, f64)>,
+        step: f64,
+    ) -> R<()> {
+        let deg = |r: f64| format!("{:.1}", r.to_degrees());
+        let over = match arc {
+            Some((a, b)) => format!("from {} to {} degrees about its axis, from its +x, the most it wraps over the motion", deg(a), deg(b)),
+            None => "all the way round".to_string(),
+        };
+        let ring = match arc {
+            Some((a, b)) => {
+                let s = self.sector_z(a, b);
+                self.g.max(ring, s)
+            }
+            None => ring,
+        };
+        let text = format!("the {member}, drawn round the wheel where the drive's numbers put it, {over}, sits on the wheel's shape: no overlap and no gap");
+        self.drive_shape_claim(c, format!("{prefix}/seats-{path}"), Claim::Touches(wheel, ring), text)?;
+        // Every point of the band, over the arc less a step, and the point a step on: the wheel holds both or neither.
+        let region = match arc {
+            Some((a, b)) if b - a > step => {
+                let s = self.sector_z(a, b - step);
+                self.g.max(band, s)
+            }
+            Some(_) => return Ok(()),
+            None => band,
+        };
+        let on = self.turned_z(wheel, step);
+        let (not_on, not_here) = (self.g.neg(on), self.g.neg(wheel));
+        let (here_only, on_only) = (self.g.max(wheel, not_on), self.g.max(not_here, on));
+        let differs = self.g.min(here_only, on_only);
+        let f = self.g.max(region, differs);
+        let text = format!(
+            "the wheel's rim where the {member} runs{}, {over}, is the same every {what} ({} degrees): no {} is missing or out of place there, so seats-{path} holds it all along",
+            if member == "belt" { " along its two edges" } else { "" },
+            deg(step),
+            if what == "tooth" { "tooth" } else { "land" }
+        );
+        self.drive_shape_claim(c, format!("{prefix}/support-{path}"), Claim::Empty(f), text)
+    }
+
     /// `lo <= v <= hi`, as relate's claims are.
     fn drive_within(&mut self, c: &Sexp, name: String, what: &str, v: NodeId, lo: NodeId, hi: NodeId) -> R<()> {
         self.drive_within_said(c, name, what, "", v, lo, hi, Vec::new())
@@ -1042,18 +1222,25 @@ impl Doc {
                     self.drive_within(c, format!("drive:{asm}/{name}/in-plane-{path}"), "offset", off, lo, hi)?;
                 }
             }
-            // Declare the intended mesh band between this wheel and the drive's member,
-            // in the wheel's own coordinates, centred on the drive plane. A wrong ratio or
-            // phase still fails `mesh-PATH`, and a flange or hub outside this band still
-            // fails `ink interfere`.
+            // The member's plane in the wheel's own coordinates.
             let o_n = self.along(stations[i].o, plane.n);
             let dz = self.g.sub(d, o_n);
             let dz = if sign < 0.0 { self.g.neg(dz) } else { dz };
             let z_off = self.still(dz);
+            // How far round each wheel the member runs, and on a toothed one its teeth in mesh.
+            let k_at = num(self, w as f64);
+            let deg = match open {
+                true => self.std_field("belt-route-wrap", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), k_at], &at)?,
+                false => self.std_field("belt-loop-wrap", vec![circles.clone(), k_at], &at)?,
+            };
+            // The band where the member meets this wheel, in the wheel's own coordinates, centred on the drive
+            // plane: what the member's mesh relation lets the two overlap in, and where a belt's wheel is held to
+            // be the same at every tooth (a pulley's) or step (an idler's) of its wrap.
             let band_w = match &width {
                 Value::Field(f, _) if !self.g.depends_on_t(*f) => Some(*f),
                 _ => None,
             };
+            let mut zone = None;
             if !self.g.depends_on_t(z_off)
                 && let Some(w_node) = band_w
                 && let Some(sz) = self.g.as_const(size)
@@ -1096,16 +1283,99 @@ impl Doc {
                     let ring = self.std_field("ring-2d", vec![ri, ro], &at)?;
                     let z0 = self.g.sub(z_off, hz);
                     let z1 = self.g.add(z_off, hz);
-                    let zone = self.std_field("extrude-z", vec![fld(ring), fld(z0), fld(z1)], &at)?;
-                    self.building.as_mut().unwrap().asm.relations.push(Relation { a: path.clone(), b: name.clone(), zone: Some(Zone { a: zone, b: None }), kind: None });
+                    zone = Some(self.std_field("extrude-z", vec![fld(ring), fld(z0), fld(z1)], &at)?);
                 }
             }
-            // How far round each wheel the member runs, and on a toothed one its teeth in mesh.
-            let k_at = num(self, w as f64);
-            let deg = match open {
-                true => self.std_field("belt-route-wrap", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), k_at], &at)?,
-                false => self.std_field("belt-loop-wrap", vec![circles.clone(), k_at], &at)?,
-            };
+            // The member drawn round the wheel where the drive's numbers put it, held to the wheel's shape: a
+            // belt's lands on a pulley's tips and its teeth in the grooves, its back on an idler's drum (touching:
+            // no overlap, no gap); a chain's links clear of a sprocket's teeth and an idler's rim. Its radius is the
+            // route's for this wheel, so the ring and the real member agree by construction; its lands (a chain's
+            // pins) at the rim's datum, as the drive phases them. A belt's ring is cut to the arc it wraps over the
+            // motion, and its wheel's rim there held the same at every tooth or step: one land touching it, or a
+            // tooth, proves no other there.
+            let seats = format!("drive:{asm}/{name}/seats-{path}");
+            {
+                let wheel = self.end_shape(&path).map_err(|m| self.err(&at, m))?;
+                let n_or_r = self.g.as_const(size).unwrap();
+                let shift = num(self, datum[i] / 360.0 * n_or_r * pitch);
+                let ring = match (chain, toothed) {
+                    (false, true) => {
+                        let r = self.std_field("sync-pitch-r", vec![fld(p), fld(size)], &at)?;
+                        let side = num(self, 1.0);
+                        self.std_field("belt-ring", vec![b.clone(), fld(r), width.clone(), side, shift, fld(z_off)], &at)?
+                    }
+                    (false, false) => {
+                        let r = self.std_field("belt-back-pitch-r", vec![b.clone(), fld(size)], &at)?;
+                        let (side, none) = (num(self, -1.0), num(self, 0.0));
+                        self.std_field("belt-ring", vec![b.clone(), fld(r), width.clone(), side, none, fld(z_off)], &at)?
+                    }
+                    (true, true) => {
+                        let r = self.std_field("roller-chain-r", vec![fld(p), fld(size)], &at)?;
+                        let rho = self.std_field("sync-pitch-r", vec![fld(p), fld(size)], &at)?;
+                        self.std_field("roller-chain-ring", vec![b.clone(), fld(r), fld(rho), shift, fld(z_off)], &at)?
+                    }
+                    (true, false) => {
+                        let edge = self.g.constant(0.5 * self.record_number(&b, "plate-height").unwrap());
+                        let r = self.g.add(size, edge);
+                        let none = num(self, 0.0);
+                        self.std_field("roller-chain-ring", vec![b.clone(), fld(r), fld(r), none, fld(z_off)], &at)?
+                    }
+                };
+                match (chain, zone) {
+                    (false, Some(band)) => {
+                        // Where it meets and leaves this wheel, and the run it comes in on, lifted off the plane.
+                        let lift = |me: &mut Self, q: [NodeId; 2]| -> [NodeId; 3] { std::array::from_fn(|k| me.along([q[0], q[1], d], [plane.x[k], plane.y[k], plane.n[k]])) };
+                        let (into, out) = (runs.iter().find(|r| r.1 == i).map(|r| r.2), runs.iter().find(|r| r.0 == i).map(|r| r.2));
+                        let placed = self.frame_of(&path, None).ok().map(|f| f.0);
+                        let arc = match (into, out, placed) {
+                            (Some([p0, q0]), Some([p1, _]), Some(xf)) => {
+                                let (before, entry, exit) = (lift(self, p0), lift(self, q0), lift(self, p1));
+                                let along = if toothed && !stations[i].back { sense } else { -sense };
+                                let wrap = self.load_eval(deg).to_radians();
+                                self.loaded_arc(&xf, before, entry, exit, along * sign > 0.0, wrap)
+                            }
+                            _ => None,
+                        };
+                        // Read along the belt's two edges, the outer quarter of each half of its width: a missing tooth or
+                        // land spans the width, and a set screw tapped through the middle of a pulley's teeth is not read.
+                        let edge = self.g.constant(half_width - (0.25 * half_width).min(1.0));
+                        let z = self.g.var(Var::Z);
+                        let off = self.g.sub(z, z_off);
+                        let off = self.g.un(UnOp::Abs, off);
+                        let edges = self.g.sub(edge, off);
+                        let band = self.g.max(band, edges);
+                        let whole = std::f64::consts::TAU;
+                        let (step, what) = match (toothed, arc) {
+                            (true, _) => (whole / self.g.as_const(size).unwrap(), "tooth"),
+                            (false, Some((a, b))) => ((whole / 13.0).min(0.5 * (b - a)), "step"),
+                            (false, None) => (whole / 13.0, "step"),
+                        };
+                        self.drive_support(c, &format!("drive:{asm}/{name}"), &path, "belt", what, wheel, ring, band, arc, step)?;
+                    }
+                    _ => self.drive_seats(c, seats.clone(), if chain { "chain" } else { "belt" }, wheel, ring, !chain)?,
+                }
+            }
+            // Declare the intended mesh band between this wheel and the drive's member. A wrong ratio or phase
+            // still fails `mesh-PATH`, a groove the member's teeth do not seat in fails `seats-PATH`, and a flange
+            // or hub outside this band still fails `ink interfere`. What the band leaves unchecked is the member's
+            // teeth entering and leaving the wheel.
+            if let Some(zone) = zone {
+                let member = if chain { "chain" } else { "belt" };
+                let kind = crate::model::Kind {
+                    name: "drive-mesh".into(),
+                    skipped: Some(format!("the {member}'s teeth entering and leaving the wheel (how they seat in it is {seats})")),
+                    claims: vec![seats.clone()],
+                    data: Vec::new(),
+                    clauses: Vec::new(),
+                    site: format!("{}:{}", self.file, c.line),
+                };
+                self.building.as_mut().unwrap().asm.relations.push(Relation {
+                    a: path.clone(),
+                    b: name.clone(),
+                    zone: Some(Zone { a: zone, b: None }),
+                    kind: Some(Arc::new(kind)),
+                });
+            }
             if chain && toothed && !stations[i].idle {
                 // A sprocket that passes power holds enough of the chain: a third of its teeth.
                 let (lo, hi) = (self.g.constant(LEAST_WRAP), self.g.constant(360.0));

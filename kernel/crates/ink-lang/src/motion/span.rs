@@ -684,10 +684,17 @@ pub(super) fn jumps_with_stop(
     stopped: impl Fn() -> bool + Copy,
     between_drives_stopped: impl Fn() -> bool,
 ) -> Option<(Check, Option<(f64, f64)>)> {
+    let span = v.motion.unwrap_or((v.ctx.t, v.ctx.t));
+    // A scalar bound (including joint position limits) applies to the values the drive takes.
+    // Only spatial claims need the move between them. Speed reads still need a bounded rate below.
+    if !matches!(claim, Claim::Value(..))
+        && let Some(jump) = switched_jump(v, roots, span, stopped)
+    {
+        return Some(jump);
+    }
     if !v.doc.g.has_speed_reads() {
         return None;
     }
-    let span = v.motion.unwrap_or((v.ctx.t, v.ctx.t));
     let origin = [interval::I::point(0.0); 3];
     let space = [interval::I::ENTIRE; 3];
     let mut todo = Vec::new();
@@ -735,6 +742,241 @@ pub(super) fn jumps_with_stop(
     None
 }
 
+/// A joint whose drive provably jumps inside the span is not a motion: what it carries is in one place and then
+/// another, and a claim about each moment says nothing of the move between. The drive need read no speed for this
+/// (a placement reads its sine and cosine), so it is looked for here, among the joints' drives that switch on t
+/// (a select whose condition reads it, or a floor of it); most models have none. A dwell that ramps on from where it
+/// stood is no jump; a switch between values apart that the search cannot follow (it may flip and back between the
+/// moments it reads, or the search ran out) is not shown to be none, and a claim over it is not settled either.
+/// Each drive is worked out once per span and scope.
+fn switched_jump(v: &mut ModelView, roots: &[u32], span: (f64, f64), stopped: impl Fn() -> bool + Copy) -> Option<(Check, Option<(f64, f64)>)> {
+    if !(span.0 < span.1) || !roots.iter().any(|&r| v.doc.g.depends_on_t(r)) {
+        return None;
+    }
+    let mut joints: Vec<(String, bool, u32)> = Vec::new();
+    for a in &v.doc.assemblies {
+        for i in &a.instances {
+            let Some(j) = &i.joint else { continue };
+            if !joints.iter().any(|d| d.1 == j.turn && d.2 == j.drive) && v.doc.g.depends_on_t(j.drive) && v.doc.solves_read(&[j.drive]).is_empty() {
+                joints.push((format!("{}/{}", a.name, i.name), j.turn, j.drive));
+            }
+        }
+    }
+    if joints.is_empty() {
+        return None;
+    }
+    // Asked over the span, whatever moment the view stands at.
+    let at = (v.ctx.t, v.ctx.t_span);
+    (v.ctx.t, v.ctx.t_span) = (span.0, Some(span));
+    let jumped: Vec<_> = joints
+        .into_iter()
+        .filter_map(|(joint, turn, drive)| {
+            let key = if turn { "switched turn" } else { "switched slide" };
+            v.per_body(key, drive, &[], None, |v| drive_jumps(v, drive, turn, span, stopped)).as_ref().clone().map(|j| (joint, turn, drive, j))
+        })
+        .collect();
+    (v.ctx.t, v.ctx.t_span) = at;
+    if jumped.is_empty() {
+        return None;
+    }
+    let read = v.doc.g.reachable(roots);
+    let (joint, turn, _, found) = jumped.into_iter().find(|j| read.binary_search(&j.2).is_ok())?;
+    let unit = if turn { "degrees" } else { "mm" };
+    // Where a claim's failure is not taken as found: the piece a jump is shown in. Where one is only not shown to be
+    // none, a failure at a moment is one, as asking checks (`bounded_at`).
+    let (s, narrowed) = match &found {
+        Drive::Jumps(_, _, s) => (*s, Some(*s)),
+        Drive::Unsettled(s, _) => (*s, None),
+    };
+    // The shortest decimal inside the piece the jump was found in.
+    let m = ink_core::eval::span_mid(s);
+    let (t, digits) = (0..=9).map(|k| ((m * 10f64.powi(k)).round() / 10f64.powi(k), k as usize)).find(|&(t, _)| s.0 <= t && t <= s.1).unwrap_or((m, 9));
+    let why = match found {
+        Drive::Jumps(from, to, _) => format!(
+            "joint '{joint}' jumps by {} {unit} at t = {t:.digits$} (from {} to {}): a part cannot be in one place and then another, and a claim at \
+             each moment says nothing of the move between. Write the move as a ramp, or ask each side of it (--t-span)",
+            claims::sig(if turn { turn_distance(from, to) } else { (to - from).abs() }),
+            claims::sig(from),
+            claims::sig(to)
+        ),
+        Drive::Unsettled(_, why) => format!(
+            "joint '{joint}' is not shown not to jump between t = {} and {}: {why}. A part cannot be in one place and then another, and a claim at \
+             each moment says nothing of a move between. Write the move as a ramp, or ask a span that leaves the switch out (--t-span)",
+            claims::sig(s.0),
+            claims::sig(s.1)
+        ),
+    };
+    let mut c = checked(Status::Unknown, Evidence::NotCovered(why));
+    if let Some(claim_span) = v.motion {
+        let m = Motion { undecided: vec![s], t: Some(m), ..Motion::none(ink_kernel::ranged::Status::Unknown, claim_span) };
+        c.motion = Some(Stepped { ranged: true, ..Stepped::of(m, true, None) });
+    }
+    Some((c, narrowed))
+}
+
+fn turn_distance(from: f64, to: f64) -> f64 {
+    let d = (to % 360.0 - from % 360.0).abs() % 360.0;
+    d.min(360.0 - d)
+}
+
+/// What `drive_jumps` found of a drive in a span.
+#[derive(Clone, Debug, PartialEq)]
+enum Drive {
+    /// Shown to jump in the piece of time: its value just before and just after.
+    Jumps(f64, f64, (f64, f64)),
+    /// Not shown not to jump in the piece of time, and why.
+    Unsettled((f64, f64), String),
+}
+
+/// What one switch of a drive does in a piece of time (`jumps_across`).
+#[derive(Clone, Debug, PartialEq)]
+enum Piece {
+    /// It cannot flip there.
+    Still,
+    /// It may flip there, shown neither to jump nor not: between states whose values meet (a ramp may go on from where
+    /// it stood), or where the ranged params the drive reads leave its ends open.
+    Open,
+    /// Shown to jump: the drive's value at the piece's start and at its end.
+    Jumps(f64, f64),
+    /// It may flip there between states whose values are apart, and back, unseen; or through more than the search follows.
+    Unsettled(String),
+}
+
+/// The pieces a switch is left open in (`Piece::Open`) that the search follows.
+const FOLLOWED: usize = 64;
+
+/// The most whole numbers a floor may step through in a piece of time for the search to follow it.
+const STEPS_FOLLOWED: f64 = 64.0;
+
+/// Where `drive` is shown to jump in `span`, or not shown not to: bisected while its rate is not bounded, to
+/// `MAX_STEPS` pieces of the span, each such piece then tried (`jumps_across`). A search that stops or runs out
+/// before the span's end leaves the rest of it unsettled; a jump shown anywhere is told before a piece unsettled.
+fn drive_jumps(v: &mut ModelView, drive: u32, turn: bool, span: (f64, f64), stopped: impl Fn() -> bool) -> Option<Drive> {
+    let switches = switches(&v.doc.g, drive);
+    if switches.is_empty() {
+        return None;
+    }
+    // Like turn_rate, check both components on the circle. The rate bound cancels exact
+    // whole turns at the switch, even when the arm also moves across the time interval.
+    let components = if turn { crate::turn_sin_cos(&mut v.doc.g, drive).to_vec() } else { vec![drive] };
+    let tapes: Vec<_> = components.into_iter().map(|n| Tape::new(&v.doc.g, n)).collect();
+    let least = (span.1 - span.0) / MAX_STEPS as f64;
+    // Reading params ranged here, it switches at a moment for each of their values: what pieces leave open past what
+    // this search follows is the claim's own search's to follow over them.
+    let ranged = v.doc.params_read(&[drive]).into_iter().any(|k| v.ctx.p_spans.get(k as u32).is_some());
+    // Where it is unsettled so far (the pieces' hull), and why, first.
+    let (mut todo, mut open, mut unsettled) = (vec![span], 0, None::<((f64, f64), String)>);
+    let hull = |u: &Option<((f64, f64), String)>, s: (f64, f64)| u.as_ref().map_or(s, |(w, _)| (w.0.min(s.0), w.1.max(s.1)));
+    while let Some(s) = todo.pop() {
+        // The pieces still to try lie from this one's start to the span's end.
+        let rest = |why: String| Some(Drive::Unsettled(hull(&unsettled, (s.0, span.1)), why));
+        if stopped() {
+            return rest("the search for where its drive switches reached its deadline there".into());
+        }
+        if open > FOLLOWED {
+            return match ranged {
+                true => unsettled.map(|(s, why)| Drive::Unsettled(s, why)),
+                false => rest(format!("its drive may switch at more than {FOLLOWED} moments before there that the search shows neither to jump nor not, more than it follows")),
+            };
+        }
+        let wide = (s.0.next_down(), s.1.next_up());
+        let ctx = Ctx { t: ink_core::eval::span_mid(wide), t_span: Some(wide), ..v.ctx.clone() };
+        if tapes.iter().all(|tape| ink_kernel::motion::rate(tape, &ctx, [interval::I::point(0.0); 3], wide).is_some()) {
+            continue;
+        }
+        let m = ink_core::eval::span_mid(s);
+        if s.1 - s.0 > least && s.0 < m && m < s.1 {
+            todo.extend([(m, s.1), (s.0, m)]);
+            continue;
+        }
+        for piece in switches.iter().map(|&sw| jumps_across(v, drive, sw, s)) {
+            match piece {
+                Piece::Jumps(from, to) => return Some(Drive::Jumps(from, to, s)),
+                Piece::Unsettled(why) => unsettled = Some((hull(&unsettled, s), unsettled.map_or(why, |u| u.1))),
+                Piece::Open => open += 1,
+                Piece::Still => {}
+            }
+        }
+    }
+    unsettled.map(|(s, why)| Drive::Unsettled(s, why))
+}
+
+/// The nodes of `drive` that switch on t: a select whose condition reads it, a floor of something that does.
+fn switches(g: &ink_core::graph::Graph, drive: u32) -> Vec<u32> {
+    g.reachable(&[drive])
+        .into_iter()
+        .filter(|&n| match g.nodes[n as usize] {
+            Node::Select(c, ..) | Node::Un(UnOp::Floor, c) => g.depends_on_t(c),
+            _ => false,
+        })
+        .collect()
+}
+
+/// What switch `sw` of `drive` does inside `s`. Held in each state it can take there (a select's two branches where
+/// its condition may change sign; each whole number a floor's argument may cross), the drive is bounded over all of
+/// `s`, so it is always in one of those bounds. Where they fall apart into pieces, the drive at the start of `s` in
+/// one and at its end in another takes values of each and none between, which no continuous move does: a jump. In
+/// the same one, it may still have left it and come back unseen.
+fn jumps_across(v: &mut ModelView, drive: u32, sw: u32, s: (f64, f64)) -> Piece {
+    let at = |v: &ModelView, n: u32, t: f64| ink_core::eval::eval_interval(&Tape::new(&v.doc.g, n), &Ctx { t, t_span: None, ..v.ctx.clone() }, [interval::I::point(0.0); 3], None);
+    let over = |v: &ModelView, n: u32| {
+        let ctx = Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..v.ctx.clone() };
+        ink_core::eval::eval_interval_scope(&Tape::new(&v.doc.g, n), &ctx, [interval::I::point(0.0); 3], None)
+    };
+    let states = match v.doc.g.nodes[sw as usize] {
+        Node::Select(c, x, y) => {
+            let c = over(v, c);
+            if !(c.lo < 0.0 && c.hi >= 0.0) {
+                return Piece::Still;
+            }
+            vec![x, y]
+        }
+        Node::Un(UnOp::Floor, u) => {
+            let all = over(v, u);
+            let (k, last) = (all.lo.floor(), all.hi.floor());
+            if !(k < last) {
+                return Piece::Still;
+            }
+            if !(last - k < STEPS_FOLLOWED) {
+                return Piece::Unsettled(format!("its drive steps through more than {STEPS_FOLLOWED} whole numbers there, more than the search follows"));
+            }
+            (0..=(last - k) as usize).map(|i| v.doc.g.constant(k + i as f64)).collect()
+        }
+        _ => return Piece::Still,
+    };
+    let mut held: Vec<interval::I> = states
+        .into_iter()
+        .map(|state| {
+            let map = std::collections::HashMap::from([(sw, state)]);
+            let n = v.doc.g.replace(drive, &map);
+            over(v, n)
+        })
+        .collect();
+    // Bounds that meet join: what is left are the drive's pieces of value there, each apart from the others.
+    held.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    let mut apart: Vec<interval::I> = Vec::new();
+    for h in held {
+        match apart.last_mut() {
+            Some(l) if h.lo <= l.hi => l.hi = l.hi.max(h.hi),
+            _ => apart.push(h),
+        }
+    }
+    if apart.len() < 2 {
+        return Piece::Open;
+    }
+    let (first, last) = (at(v, drive, s.0), at(v, drive, s.1));
+    let within = |a: interval::I| apart.iter().position(|b| b.lo <= a.lo && a.hi <= b.hi);
+    match (within(first), within(last)) {
+        (Some(i), Some(j)) if i != j => Piece::Jumps(first.mid(), last.mid()),
+        (Some(_), Some(_)) => Piece::Unsettled(format!(
+            "its drive switches there between values apart, and may leave them and come back within {} s, between the moments the search reads",
+            claims::sig(s.1 - s.0)
+        )),
+        // Its ends not each in one piece of value: params ranged, each of their values switching at its own moment.
+        _ => Piece::Open,
+    }
+}
+
 /// How much of the claim's span may be undecided given the drive-jump outcome.
 /// Past the deadline before every required drive has been checked, the whole claim
 /// span is undecided — an unchecked drive may jump in the prefix a drive 1 cleared.
@@ -761,6 +1003,94 @@ mod tests {
             include_hold(&mut total, &exact);
             assert_eq!(total.settle(0.02).accuracy, None);
         }
+    }
+
+    /// What the search finds of `drive` over t 0 to 1 s, stopped where `stopped` says.
+    fn drive(d: &str, stopped: impl Fn() -> bool) -> Option<Drive> {
+        let mut v = crate::motion::tests::view(&format!("(import \"std\")\n(t-span 0 1s)\n(def drive {d})\n"), (0.0, 1.0));
+        let f = crate::motion::tests::field(&v, "drive");
+        drive_jumps(&mut v, f, false, (0.0, 1.0), stopped)
+    }
+
+    /// Audit P1-4: jumps the search used to pass. A floor stepping 2.4 whole numbers within each of its finest pieces
+    /// (it tried only one); a pulse out to 90 degrees and back within one, both its ends at 0; and a jump at 0.9 s
+    /// after more than `FOLLOWED` moments where the drive's sides meet, or after the deadline. Each is a jump shown,
+    /// or a piece not shown to be none; a ramp, a dwell and a wave that switch on t without jumping stay passed.
+    #[test]
+    fn a_drive_that_jumps_between_the_moments_searched_is_not_passed() {
+        let never = || false;
+        let Some(Drive::Jumps(from, to, s)) = drive("(* 90 (floor (* 10000 (/ t 1s))))", never) else { panic!("a stepping floor jumps") };
+        assert!((from, to) == (0.0, 180.0) && s.0 == 0.0 && s.1 <= 1.0 / MAX_STEPS as f64, "{from} {to} {s:?}");
+        let pulse = drive("(select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0)", never);
+        let Some(Drive::Unsettled(s, why)) = pulse else { panic!("{pulse:?}") };
+        assert!(s.0 < 0.3 && 0.3 < s.1 && s.1 - s.0 <= 1.0 / MAX_STEPS as f64 && why.contains("come back"), "{s:?} {why}");
+        let wave = "(sin (* 200 pi (/ t 1s)))";
+        let meets = format!("(select (- 0 {wave}) (* 50 (sqrt (abs {wave}))) (* -50 (sqrt (abs {wave}))))");
+        let late = drive(&format!("(+ {meets} (select (- t 0.9s) 0 90))"), never);
+        let Some(Drive::Unsettled(s, why)) = late else { panic!("{late:?}") };
+        assert!(s.0 < 0.9 && s.1 == 1.0 && why.contains("more than 64 moments"), "{s:?} {why}");
+        let step = "(select (- t 0.9s) 0 90)";
+        assert!(matches!(drive(step, never), Some(Drive::Jumps(0.0, 90.0, s)) if s.0 < 0.9 && 0.9 <= s.1));
+        let stopped = drive(step, || true);
+        assert!(matches!(&stopped, Some(Drive::Unsettled((0.0, 1.0), why)) if why.contains("deadline")), "{stopped:?}");
+        for still in [
+            "(* 90 (clamp (/ t 1s) 0 1))",
+            "(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))",
+            "(* 100 (abs (- (* 2 (- (* 300 (/ t 1s)) (floor (* 300 (/ t 1s))))) 1)))",
+            "(+ (* 10 (sqrt (abs (sin (* 100 pi (/ t 1s)))))) (select (- t 0.9s) 0 (* 90 (/ (- t 0.9s) 1s))))",
+        ] {
+            assert_eq!(drive(still, never), None, "{still}");
+        }
+    }
+
+    #[test]
+    fn a_whole_turn_wrap_moves_neither_component_but_a_slide_still_jumps() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/motion/turn-wraps.ink")).unwrap();
+        let span = (0.0, 1.5);
+        let mut v = crate::motion::tests::view(&src, span);
+        for name in ["chosen", "wrapped", "flipped"] {
+            let drive = v.doc.assemblies.iter().flat_map(|a| &a.instances).find(|i| i.name == name).unwrap().joint.as_ref().unwrap().drive;
+            let turn = drive_jumps(&mut v, drive, true, span, || false);
+            if name == "flipped" {
+                assert!(matches!(turn, Some(Drive::Jumps(..))), "{turn:?}");
+            } else {
+                assert_eq!(turn, None, "{name}");
+            }
+            assert!(matches!(drive_jumps(&mut v, drive, false, span, || false), Some(Drive::Jumps(..))));
+        }
+    }
+
+    #[test]
+    fn a_position_limit_checks_both_sides_of_a_jump_while_speed_and_clearance_stay_unknown() {
+        let src = r#"(import "std")
+            (t-span 0 1s)
+            (body arm (shape (move (box 40 2 2) 25 0 0)))
+            (assembly root (instance a arm (at) (turn z (select (- t 0.5s) 0 30)) (limits -90 90) (speed-limits -300deg/s 300deg/s)))
+            (require clear (disjoint (shape-of root/a) (move (cylinder-z 1.5 10) 30 8 0)))"#;
+        let rows = crate::motion::tests::asserted(src);
+        let status = |name| rows.iter().find(|r| r.name == name).unwrap().check.status;
+        assert_eq!(status("limits:root/a"), Status::Holds);
+        assert_eq!(status("speed-limits:root/a"), Status::Unknown);
+        assert_eq!(status("clear"), Status::Unknown);
+        let outside = crate::motion::tests::asserted(&src.replace("limits -90 90", "limits -90 20"));
+        assert_eq!(outside.iter().find(|r| r.name == "limits:root/a").unwrap().check.status, Status::Fails);
+    }
+
+    /// A joint whose drive may flip out to 90 degrees and back between the moments searched leaves a claim over its
+    /// span unsettled, saying where and why.
+    #[test]
+    fn a_joint_not_shown_not_to_jump_says_where_and_why() {
+        let src = "(import \"std\")\n(t-span 0 1s)\n(body arm (shape (box 4 2 2)))\n\
+                   (assembly root (instance a arm (at) (turn z (select (- (* (- (/ t 1s) 0.3) (- (/ t 1s) 0.3)) 1e-10) 90 0))))\n";
+        let mut v = crate::motion::tests::view(src, (0.0, 1.0));
+        v.set_motion(Some((0.0, 1.0))).unwrap();
+        let drive = v.doc.assemblies.iter().flat_map(|a| &a.instances).find_map(|i| i.joint.as_ref()).unwrap().drive;
+        let (c, s) = switched_jump(&mut v, &[drive], (0.0, 1.0), || false).expect("not passed");
+        let Evidence::NotCovered(why) = &c.evidence else { panic!("{c:?}") };
+        assert_eq!(c.status, Status::Unknown);
+        assert!(why.starts_with("joint 'root/a' is not shown not to jump between t = 0.2998 and 0.3: its drive switches there between values apart"), "{why}");
+        let undecided = c.motion.unwrap().motion.undecided;
+        assert!(s.is_none() && undecided.len() == 1 && undecided[0].0 < 0.3 && 0.3 < undecided[0].1, "{undecided:?}");
     }
 
     /// When a later required drive stays unchecked because the deadline passed, the

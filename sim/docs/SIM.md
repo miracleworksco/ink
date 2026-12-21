@@ -90,7 +90,8 @@ Two things a first machined part meets that this bar does not:
   instead, at r / 2 and r / 4: up to 64 times the cells, and the time and
   memory with them (a 32 mm deck at `(res 0.4)`: cells of 0.1 mm, 165 s
   and 29 GB on 16 cores). `ink solve FILE --setup` gives one grid's
-  `grid.memory_estimate_mb` before anything is solved. Give a call a
+  `grid.memory_estimate_mb` before anything is solved. Each grid must fit
+  the memory budget below, including any finer grids. Give a call a
   limit, `ink require FILE --timeout 60s`: past it the solve under way
   stops, the claims still open answer `stopped` (or not settled, saying
   the limit passed), and the grids already solved stay cached, so a
@@ -747,11 +748,18 @@ n)`, `min-buckling-factor` a static study (no `(modes n)`); heat studies give
 `max-temperature`. A solve that broke down or did
 not reach its tolerance has no results: its claims are `unknown` with the
 reason, `ink solve` reports `solver.failure`, and it is not cached.
-Before a solve allocates, it estimates its memory from its cells
-(`grid.memory_estimate_mb`; rough: 0.3 to 1.5 times what solves take),
-and where that is more than the memory and swap available (or
-`INK_MEMORY`, `8G` or bytes) it says so on stderr and goes on: it may
-run out of memory.
+Each grid gets a memory budget before meshing. Ink counts solid blocks
+first, checks boundary cells as it samples them, and checks again before
+splitting cells and assembling matrices. The estimate
+(`grid.memory_estimate_mb`) has ranged from 0.3 to 1.5 times measured
+peak memory. To leave room for that variation, the estimate plus the grid
+index must fit in 30% of available RAM, including Linux cgroup limits
+and excluding swap. Where RAM cannot be read, Ink uses 16 GiB for this
+calculation. This is an estimate, not a guarantee against running out of
+memory. Over budget, the claim stays not settled and names the grid.
+Use a smaller study or larger cells. `INK_MEMORY` (`8G` or bytes) still
+sets the threshold for the separate memory warning and limits parallel
+solves. It cannot override the safety check.
 
 A study solves one design. Where its shape (or anything it reads) reads
 a param with a tolerance, a plain `ink require` has no solve covering the

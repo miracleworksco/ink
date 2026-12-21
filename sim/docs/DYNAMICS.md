@@ -1233,6 +1233,16 @@ them (after anything the design states):
 
 Each is read at every moment of the motion (`ink effort`'s: the efforts'
 steps), as it is there, and the rating's answer is the worst moment's. A
+`speed` whose drive is a formula of t is bounded between its moment and
+its neighbours too: its rate's formula by intervals over each step,
+halved until the bound is what the moments read or shows more, so a move
+quicker than the steps (a 90 degree flick in 10 ms between two of them)
+is in the band, and a drive that may jump (a select stepping its
+position) leaves the speeds beside it not settled. Where the efforts'
+run does not follow a step (Steps: `unchecked` or `loose`), a torque, a
+force or a load at a moment beside it is not settled, and a peak's band
+has no top: a rating on it is no, where a moment measured fails it, or
+not settled. A
 load is an estimate within what the masses it rests on can move it, each
 body's mass, centre and inertia, and each carried body's mass per mm,
 anywhere in its proven bounds, and within its rounding (Reactions: its
@@ -1267,7 +1277,8 @@ A bearing's life is of its duty, not of a moment: over a motion it is
 worked from ISO 281's equivalent load of a varying duty (`duty-load`:
 the mean of the equivalent load to the life exponent, weighed by the
 turns made at each moment) and the mean speed (`mean-speed`), each read
-at every moment and weighed by its step's time. Where load and speed are
+at every moment and weighed by its step's time (a step the run reads no
+moment of on the moments either side of it). Where load and speed are
 both stated they are the duty. At a still pose there is no duty, and a
 life is not available, saying so: ask over a motion that turns, or state
 the speed the bearing will run at.

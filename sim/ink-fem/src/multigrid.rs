@@ -146,7 +146,7 @@ impl RedesignMg {
 }
 
 impl Multigrid {
-    pub(crate) fn build(fine: &System, node_idx: &[[i64; 3]]) -> Multigrid {
+    pub(crate) fn build(fine: &System, node_idx: &[[i64; 3]]) -> Result<Multigrid, crate::SolveError> {
         let fine_inv = inverse_diagonal(fine);
         let fine_lam = max_eigen(fine, &fine_inv);
         let (mut levels, mut transfers) = (Vec::new(), Vec::new());
@@ -154,6 +154,7 @@ impl Multigrid {
         let mut prev_dofs = fine.ndofs;
         let mut skyline_coarsest: Option<SkylineFactor> = None;
         loop {
+            crate::solve::halt()?;
             let last = levels.last().map(|l: &Level| &l.sys).unwrap_or(fine);
             if last.ndofs <= COARSEST_DOFS {
                 break;
@@ -166,6 +167,7 @@ impl Multigrid {
                 break;
             }
             let (sys, cidx, t, map) = coarsen_with_map(last, &idx);
+            crate::solve::halt()?;
             let shrunk = sys.ndofs as f64 / prev_dofs as f64;
             prev_dofs = sys.ndofs;
             let inv = inverse_diagonal(&sys);
@@ -179,6 +181,7 @@ impl Multigrid {
         }
         // With no coarser level the fine one is the bottom's, solved without smoothing.
         let fine_patches = if levels.is_empty() { None } else { Patches::build(fine, &fine_inv, fine_lam / CHEB_SPAN) };
+        crate::solve::halt()?;
         let bottom = levels.last().map(|l| &l.sys).unwrap_or(fine);
         let coarsest = if let Some(sky) = skyline_coarsest {
             Coarsest::Skyline(Box::new(sky))
@@ -187,7 +190,7 @@ impl Multigrid {
         } else {
             Coarsest::Smooth
         };
-        Multigrid { fine_inv, fine_lam, fine_patches, levels, transfers, coarsest }
+        Ok(Multigrid { fine_inv, fine_lam, fine_patches, levels, transfers, coarsest })
     }
 
     /// Incrementally updates coarse Galerkin cut-cell matrices, `ExteriorBsr3`, restricted
@@ -541,7 +544,7 @@ fn pcg_inner(
         b2
     };
     let mut res = r2.sqrt() / bnorm;
-    if res <= tol {
+    if res <= tol || ink_kernel::stop::reached() {
         return (0, res);
     }
     precond(r, z);
@@ -573,7 +576,7 @@ fn pcg_inner(
         r2 = pcg_step_norm2(x, p, r, ap, alpha);
         iters += 1;
         res = r2.sqrt() / bnorm;
-        if res <= tol || iters >= max_iter {
+        if res <= tol || iters >= max_iter || ink_kernel::stop::reached() {
             break;
         }
         precond(r, z);
@@ -660,14 +663,14 @@ mod tests {
     #[test]
     fn update_shift_matches_fresh_multigrid_vcycle() {
         let (mut sys, node_idx) = grid_system(1, 12, 12, 12, false);
-        let mut mg = Multigrid::build(&sys, &node_idx);
+        let mut mg = Multigrid::build(&sys, &node_idx).unwrap();
         assert!(!mg.levels.is_empty());
         // Simulate changing transient time-step diagonal shift `C / dt`.
         for (i, s) in sys.shift.iter_mut().enumerate() {
             *s += 25.0 + (i % 5) as f64;
         }
         mg.update_shift(&sys);
-        let fresh = Multigrid::build(&sys, &node_idx);
+        let fresh = Multigrid::build(&sys, &node_idx).unwrap();
         let b: Vec<f64> = (0..sys.ndofs).map(|i| (i as f64 * 0.31).sin()).collect();
         let (mut z_inc, mut z_fresh) = (vec![0.0; sys.ndofs], vec![0.0; sys.ndofs]);
         let mut sc1 = mg.scratch::<1>(&sys);
@@ -682,7 +685,7 @@ mod tests {
     #[test]
     fn update_cut_deltas_matches_fresh_multigrid_vcycle() {
         let (mut sys, node_idx) = grid_system(3, 12, 12, 12, true);
-        let mut mg = Multigrid::build(&sys, &node_idx);
+        let mut mg = Multigrid::build(&sys, &node_idx).unwrap();
         assert!(!mg.levels.is_empty());
         let mut deltas = Vec::new();
         for (ci, c) in sys.cells.iter().enumerate() {
@@ -700,7 +703,7 @@ mod tests {
             assert!(sys.add_cut_cell_delta(*ci, dk));
         }
         assert!(mg.update_cut_deltas(&sys, &deltas));
-        let fresh = Multigrid::build(&sys, &node_idx);
+        let fresh = Multigrid::build(&sys, &node_idx).unwrap();
         let b: Vec<f64> = (0..sys.ndofs).map(|i| (i as f64 * 0.23).cos()).collect();
         let (mut z_inc, mut z_fresh) = (vec![0.0; sys.ndofs], vec![0.0; sys.ndofs]);
         let mut sc1 = mg.scratch::<1>(&sys);

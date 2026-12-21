@@ -179,7 +179,7 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         .map(|k| {
             let (i, j) = candidates[k];
             let inexact = match measured[i] || measured[j] || zone_inexact[k] {
-                true => v.doc.inexact(&pair_inputs[k], &certified),
+                true => v.inexact(&pair_inputs[k], &certified),
                 false => Inexact::default(),
             };
             Facts {

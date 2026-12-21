@@ -205,6 +205,10 @@ define_doc! {
     drawing: Option<drawing::Drawing>,
     std_imported: bool,
     pub set_at: HashMap<usize, (f64, String)>,
+    /// Each number param's `(limits lo hi)`, canonical: the values a slider or an override may give it.
+    pub param_limits: HashMap<usize, (f64, f64)>,
+    /// Where each number param's default is written (`ink check`'s `source`).
+    pub param_source: HashMap<usize, ParamSource>,
     /// Each source parsed this load, by its content key (`content_key`).
     parsed: FxMap<u128, Arc<[Sexp]>>,
     load_boxes: FxMap<u128, (Reach, Option<query::Bounds>)>,

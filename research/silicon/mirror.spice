@@ -1,0 +1,6 @@
+* Three equal units. D G S B. Dimensions in microns for SKY130 subcircuits.
+.subckt mirror REF OUT VGND
+Xref REF REF VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xleft OUT REF VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xright OUT REF VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+.ends mirror

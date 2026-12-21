@@ -46,6 +46,47 @@ fn a_study_past_the_time_limit_is_stopped() {
 }
 
 #[test]
+fn a_deadline_during_sheet_meshing_stops_the_claim() {
+    let sc = Scratch::new("sheet-timeout");
+    // Eight cells through the sheet leave no strictly interior 8³ blocks
+    // to trip the memory check first. The long bend keeps sampling busy.
+    let model = sc.model(
+        "sheet.ink",
+        r#"(import "std")
+(def S (sheet (polygon (vec (vec 0 0) (vec 60 0) (vec 60 120) (vec 0 120))) (vec) 1.6 0.4
+              (vec (sheet-bend (vec 30 120) (vec 30 0) 90 0.9906))))
+(study pull (shape (sheet-folded S)) (elastic (material aluminum-5052))
+  (fix base (- x 5)) (load tip (force 0 0 5N) (region (- 20 z))) (res 0.2))
+(require stiff (max-displacement pull < 5))"#,
+    );
+    let d = fresh(&sc, ["require", &model, "--timeout", "0.3"]).env("RAYON_NUM_THREADS", "1").ok();
+    assert_eq!(d["execution_status"], "stopped", "{}", pretty(&d));
+    assert_eq!(first(&d)["verdict"], "stopped");
+    assert_eq!(first(&d)["status"], "unknown");
+    message_has(&first(&d)["unavailable"], &["solve of study 'pull'", "time limit"]);
+    assert!(n(&d["ms"]) < 1500.0, "{}", pretty(&d));
+}
+
+#[test]
+fn a_dense_grid_inside_the_grid_size_limit_is_refused_before_expansion() {
+    let sc = Scratch::new("study-refinement-budget");
+    // 600³ cells fit the bounding-grid limit. Their elastic solve would need over a TB.
+    let model = sc.model(
+        "dense.ink",
+        r#"(import "std")
+(study pull (shape (box 60 60 60)) (elastic (material aluminum-5052))
+  (fix base (+ x 25)) (load tip (force 0 0 5N) (region (- 25 x))) (res 0.1))
+(require stiff (max-displacement pull < 5))"#,
+    );
+    let d = fresh(&sc, ["require", &model, "--timeout", "10"]).ok();
+    let claim = first(&d);
+    assert_eq!(claim["verdict"], "not settled", "{}", pretty(&d));
+    assert_eq!(claim["status"], "unknown");
+    message_has(&claim["unavailable"], &["refinement memory budget exceeded", "0.1 mm", "DOFs"]);
+    assert!(!claim["cached"].as_bool().unwrap());
+}
+
+#[test]
 fn a_solve_states_its_material_and_assumes_no_poissons_ratio() {
     let sc = Scratch::new("material-line");
     let study = "(import \"std\")\n(study s (shape (box 10 10 10)) (elastic (E 70000MPa) NU (yield 200MPa)) (fix f (+ x 4)) (load l (force 0 0 -100N) (region (- x 4))) (res 1))";

@@ -80,7 +80,12 @@ pub(super) fn assemble(
     mats.dedup();
     let fm = full_moments();
     let half = |level: u8| 0.5 * h / (1u64 << level) as f64;
-    let k_ref: Vec<Vec<f64>> = if build_stiffness { mats.iter().map(|&(nu, level)| basis.matrix(with_nu(nu), &fm, half(level))).collect() } else { Vec::new() };
+    let k_ref: Vec<Vec<f64>> = if build_stiffness {
+        st.budget.assembly(s, node_idx.len(), mats.len())?;
+        mats.iter().map(|&(nu, level)| super::halt().map(|()| basis.matrix(with_nu(nu), &fm, half(level)))).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let mat_of = |nu: f64, level: u8| mats.binary_search_by(|m| by(m, &(nu, level))).ok();
     let mut clamp_of: Vec<Vec<usize>> = vec![Vec::new(); classified.len()];
     for (k, cl) in clamps.iter().enumerate() {
@@ -97,6 +102,9 @@ pub(super) fn assemble(
     let (mut n_full, mut n_cut, mut volume) = (0, 0, 0.0);
     let mut final_of = vec![u32::MAX; classified.len()];
     for (ci, c) in classified.iter().enumerate() {
+        if ci % 1024 == 0 {
+            super::halt()?;
+        }
         if !keep[ci] {
             continue;
         }
@@ -169,8 +177,10 @@ pub(super) fn assemble(
     super::halt()?;
     let stride = ne * ne;
     let k_cut: Vec<f64> = if build_stiffness {
+        st.budget.assembly(s, final_idx.len(), mats.len() + cut_jobs.len())?;
         let mut flat = vec![0.0; cut_jobs.len() * stride];
-        flat.par_chunks_mut(stride).zip(cut_jobs.into_par_iter()).for_each(|(dst, (ci, free_mat))| {
+        flat.par_chunks_mut(stride).zip(cut_jobs.into_par_iter()).try_for_each(|(dst, (ci, free_mat))| {
+            super::halt()?;
             let c = &classified[ci];
             let mut ke = if let Some(kf) = free_mat {
                 kf
@@ -214,7 +224,8 @@ pub(super) fn assemble(
                 ke.iter_mut().zip(&cl.t.kh).for_each(|(k, v)| *k += v);
             }
             dst.copy_from_slice(&ke);
-        });
+            Ok::<_, SolveError>(())
+        })?;
         flat
     } else {
         Vec::new()

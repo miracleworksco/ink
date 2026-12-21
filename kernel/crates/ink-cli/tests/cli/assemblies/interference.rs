@@ -465,3 +465,51 @@ fn cable_clearance_reports_a_world_witness_for_a_routed_wire() {
     assert!((p[0] - 13.).abs() < 0.001 && (p[1] - 20.).abs() < 0.05 && (27.0..=33.0).contains(&p[2]), "{result}");
     assert_eq!(s.ink(["check", &file, "--cable-clearance", "1.9"]).any()["verdict"], "passed");
 }
+
+#[test]
+fn bought_cables_keep_their_length_and_clear_as_the_far_board_moves() {
+    // The far board slides 45 mm closer (near), and rises, shifts and turns
+    // about all three axes (turn). A 150 mm jumper and a 150 mm ribbon must
+    // keep their lengths and be proved clear of the base and each other.
+    let s = sc("bought-cable");
+    let m = s.model(
+        "bought.ink",
+        r##"(import "std")
+(param near 0)
+(param turn 0)
+(def far (at (rot-z 90) (rot-y -90) (rot-x (* 40 turn)) (rot-y (* 15 turn)) (rot-z (* 25 turn))
+             (move (- 110 (* 45 near)) (* 18 turn) (* 12 turn))))
+(def plate (move (box 170 90 4) 50 0 -12))
+(def jumper (wire-bundle (cable-port (vec 0 -10 0) (vec 1 0 0) 4 (vec 0 1 0)) (port-at (offset-frame far -10 0 0) 4)
+              plate 1.25 .43 .2 10 (vec "#C82D26" "#1E2024" "#1E2024" "#F5F2EA") (length 150)))
+(def flex (ribbon-cable (cable-port (vec 0 12 0) (vec 1 0 0) 4 (vec 0 1 0)) (port-at (offset-frame far 12 0 0) 4)
+            (min plate (cable-shape jumper)) 12 .2 .5 10 "#DFD6C7" (length 150mm)))
+(def cuts (concat (cut-lengths jumper) (cut-lengths flex)))
+(def rise (nth (path-point (nth (cable-paths flex) 0) 75) 2))
+(body base (shape plate))
+(body ribbon (shape (cable-shape flex)))
+(for i (range 4) (body wire-$i (shape (nth (cable-shapes jumper) i))))
+(assembly root (instance base base) (instance ribbon ribbon) (for i (range 4) (instance wire-$i wire-$i)))
+(require cut (value (reduce max (map (lambda (c) (abs (- c 150))) cuts)) < 0.05))
+(require above-base (disjoint (shape-of root/ribbon) (shape-of root/base)))
+"##,
+    );
+    for pose in ["0", "0.25", "0.5", "0.75", "1"] {
+        let (near, turn) = (format!("near={pose}"), format!("turn={pose}"));
+        let at = |command: &'static str| [command, m.as_str(), "--param", near.as_str(), "--param", turn.as_str()];
+        let cuts = nums(&run(&s, &[&at("check")[..], &["--name", "cuts"]].concat())["value"]);
+        assert_eq!(cuts.len(), 5);
+        assert!(cuts.iter().all(|c| (c - 150.).abs() < 1e-6), "pose {pose}: {cuts:?}");
+        let proof = s.ink([&at("interfere")[..], &["--require-proven"]].concat()).run();
+        let d = proof.json();
+        assert!(proof.code == Some(0) && d["all_pairs_proven_clear"] == true && d["undecided_pairs"] == 0, "pose {pose}: {}", pretty(&d));
+        let claims = s.ink([&at("require")[..], &["--require-proven"]].concat()).run();
+        assert_eq!(claims.code, Some(0), "pose {pose}: {}", pretty(&claims.json()));
+    }
+    // Slid closer, the same length has more slack to bow out.
+    let rises: Vec<f64> = ["0", "0.5", "1"].iter().map(|n| f(&run(&s, &["check", &m, "--name", "rise", "--param", &format!("near={n}")])["value"])).collect();
+    assert!(rises.windows(2).all(|w| w[1] > w[0]), "{rises:?}");
+    let short = s.model("short.ink", &std::fs::read_to_string(&m).unwrap().replace("(length 150mm)", "(length 60)"));
+    let d = refused(&s, &["check", &short, "--name", "cuts"]);
+    assert!(msg(&d).starts_with("cable length 60.0 mm is too short: the shortest clear route found needs "), "{}", pretty(&d));
+}

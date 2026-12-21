@@ -130,27 +130,60 @@ impl Moving {
         self.moment_formulas().map(|(f, roots)| f.moment_frontier(roots).count()).sum()
     }
 
-    pub fn wgsl(&self, at: u32, grids_at: u32, fence_at: u32) -> String {
-        self.text(at, grids_at, fence_at, None, &|_| true, false)
+    /// The words a scene's words end with (scene/patch.rs `add_shapes`), from word `at`: room for
+    /// the moments (`moment_words`, at least one), the fence (a word 0 that no compiler can know
+    /// is: prelude.wgsl `fz`), the grids' words (grids.rs `words`), and last the place of the
+    /// interpreter's table (interp.wgsl `f_head`; `u32::MAX`, none). The formulas' text reads
+    /// them back from the end of the words (`lay.prg_len`, `back`), so it is the same wherever
+    /// they are: a whole build whose formulas are the same makes no pipeline again.
+    pub fn tail(&self, at: u32, table: Option<u32>) -> Vec<u32> {
+        let t = self.tail_at(at);
+        let mut w = vec![0u32; (t.grids - at) as usize];
+        w.extend(crate::grids::words(&self.grids, t.grids));
+        w.push(table.unwrap_or(u32::MAX));
+        debug_assert_eq!(w.len(), self.tail_words());
+        w
     }
 
-    pub fn wgsl_group(&self, at: u32, grids_at: u32, fence_at: u32, g: &Group) -> String {
-        self.text(at, grids_at, fence_at, Some(g), &|_| false, false)
+    /// The length of `tail`.
+    pub fn tail_words(&self) -> usize {
+        self.back().moments as usize
+    }
+
+    /// Where a tail (`tail`) from word `at` holds its moments, its fence and its grids.
+    pub fn tail_at(&self, at: u32) -> Tail {
+        let moments = self.moment_words().max(1) as u32;
+        Tail { moments: at, fence: at + moments, grids: at + moments + 1 }
+    }
+
+    /// How many words before the end of the scene's words its tail's moments, fence and grids
+    /// start (`tail`).
+    fn back(&self) -> Tail {
+        let grids = crate::grids::words_len(&self.grids) as u32 + 1;
+        Tail { moments: self.moment_words().max(1) as u32 + 1 + grids, fence: grids + 1, grids }
+    }
+
+    pub fn wgsl(&self) -> String {
+        self.text(None, &|_| true, false)
+    }
+
+    pub fn wgsl_group(&self, g: &Group) -> String {
+        self.text(Some(g), &|_| false, false)
     }
 
     /// A group for sampling marches only: each formula's
     /// value and slope, without the ranges the proving marches read.
-    pub fn wgsl_sampled(&self, at: u32, grids_at: u32, fence_at: u32, g: &Group) -> String {
-        self.text(at, grids_at, fence_at, Some(g), &|_| false, true)
+    pub fn wgsl_sampled(&self, g: &Group) -> String {
+        self.text(Some(g), &|_| false, true)
     }
 
-    pub fn wgsl_paint(&self, at: u32, grids_at: u32, fence_at: u32) -> String {
-        self.text(at, grids_at, fence_at, Some(&Group::default()), &|_| true, false)
+    pub fn wgsl_paint(&self) -> String {
+        self.text(Some(&Group::default()), &|_| true, false)
     }
 
     /// Like `wgsl_paint`, returning `None` without building megabytes of discarded WGSL when
     /// `max_bytes` is exceeded.
-    pub fn wgsl_paint_bounded(&self, at: u32, grids_at: u32, fence_at: u32, max_bytes: Option<usize>) -> Option<String> {
+    pub fn wgsl_paint_bounded(&self, max_bytes: Option<usize>) -> Option<String> {
         if let Some(limit) = max_bytes {
             // Conservative lower bound: every spatial step emits at least `  let v0 = p.x;\n` (16 B).
             let min_paint_bytes: usize = self.parts.iter().filter_map(|p| p.paint.as_ref()).map(|q| q.f.paint_steps().saturating_mul(14)).sum();
@@ -158,11 +191,11 @@ impl Moving {
                 return None;
             }
         }
-        self.text_bounded(at, grids_at, fence_at, Some(&Group::default()), &|_| true, false, max_bytes)
+        self.text_bounded(Some(&Group::default()), &|_| true, false, max_bytes)
     }
 
-    pub fn wgsl_clear(&self, at: u32, grids_at: u32, fence_at: u32, g: &Group, painted: &[usize]) -> String {
-        self.text(at, grids_at, fence_at, Some(g), &|k| painted.contains(&k), false)
+    pub fn wgsl_clear(&self, g: &Group, painted: &[usize]) -> String {
+        self.text(Some(g), &|k| painted.contains(&k), false)
     }
 
     pub fn ids(&self) -> Vec<u32> {
@@ -273,29 +306,25 @@ impl Moving {
         Ok(out)
     }
 
-    fn text(&self, at: u32, grids_at: u32, fence_at: u32, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool) -> String {
-        self.text_bounded(at, grids_at, fence_at, group, paints, sampled, None).expect("unbounded WGSL")
+    fn text(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool) -> String {
+        self.text_bounded(group, paints, sampled, None).expect("unbounded WGSL")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn text_bounded(
-        &self,
-        at: u32,
-        grids_at: u32,
-        fence_at: u32,
-        group: Option<&Group>,
-        paints: &dyn Fn(usize) -> bool,
-        sampled: bool,
-        max_bytes: Option<usize>,
-    ) -> Option<String> {
-        let mut out = format!("fn fence_word() -> u32 {{\n  return geo_word({fence_at}u);\n}}\n{PRELUDE}");
+    /// (No word's place in the scene: its tail's from the end of its words, `back`, and each
+    /// moment's from the first, so the text is its formulas' alone.)
+    fn text_bounded(&self, group: Option<&Group>, paints: &dyn Fn(usize) -> bool, sampled: bool, max_bytes: Option<usize>) -> Option<String> {
+        let back = self.back();
+        let mut out = format!(
+            "fn fence_word() -> u32 {{\n  return geo_word(lay.prg_len - {}u);\n}}\nfn changing_moment(i: u32) -> f32 {{\n  return bitcast<f32>(geo_word(lay.prg_len - {}u + i));\n}}\n{PRELUDE}",
+            back.fence, back.moments
+        );
         if !self.grids.is_empty() {
-            out += &crate::grids::wgsl(grids_at);
+            out += &format!("fn grids_at() -> u32 {{\n  return lay.prg_len - {}u;\n}}\n{}", back.grids, crate::grids::reading());
         }
         if max_bytes.is_some_and(|limit| out.len() > limit) {
             return None;
         }
-        let mut base = at;
+        let mut base = 0u32;
         let mut ids = Vec::new();
         let code = group.map(|g| g.code.iter().copied().collect::<std::collections::HashSet<_>>());
         let wanted = |id: u32| code.as_ref().is_none_or(|ids| ids.contains(&id));
@@ -304,7 +333,7 @@ impl Moving {
                 let b = base;
                 let id = p.first + j as u32;
                 if wanted(id) {
-                    let moment = |i: usize| format!("bitcast<f32>(geo_word({}u))", b + i as u32);
+                    let moment = |i: usize| format!("changing_moment({}u)", b + i as u32);
                     out += &if sampled { f.wgsl_sampled(&format!("changing{id}"), &moment) } else { f.wgsl(&format!("changing{id}"), &moment) };
                     ids.push(id);
                 }
@@ -313,7 +342,7 @@ impl Moving {
             if let Some(q) = &p.paint {
                 let b = base;
                 if paints(k) {
-                    out += &q.f.wgsl_paint(&format!("paint{k}"), &q.roots, &|j| format!("bitcast<f32>(geo_word({}u))", b + j as u32));
+                    out += &q.f.wgsl_paint(&format!("paint{k}"), &q.roots, &|j| format!("changing_moment({}u)", b + j as u32));
                     if max_bytes.is_some_and(|limit| out.len() > limit) {
                         return None;
                     }
@@ -403,6 +432,15 @@ impl Moving {
         out += &paint_switch(&painted);
         if max_bytes.is_some_and(|limit| out.len() > limit) { None } else { Some(out) }
     }
+}
+
+/// Where a scene's tail (`Moving::tail`) holds its moments, its fence and its grids: words, or
+/// (`Moving::back`) words before the end of the scene's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tail {
+    pub moments: u32,
+    pub fence: u32,
+    pub grids: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

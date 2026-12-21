@@ -29,7 +29,11 @@ pub(super) fn region_load(
     let Mesh { ref final_pos, nn, .. } = *mesh;
     let Study { s, ndof, h, ref grid, .. } = *st;
     let Loads { ref mut applied, ref mut applied_moments, ref mut held_load, ref mut held_moment, ref mut timed, ref mut landed, ref mut footprints, .. } = *out;
-    let parts: Vec<Option<([f64; 8], f64)>> = sys.cells.par_iter().map(|c| st.region_overlaps(&l.region, c.idx).then(|| model.sample_cell(c, Some(&l.region), None))).collect();
+    let parts: Vec<Option<([f64; 8], f64)>> = sys
+        .cells
+        .par_iter()
+        .map(|c| crate::solve::halt().map(|()| st.region_overlaps(&l.region, c.idx).then(|| model.sample_cell(c, Some(&l.region), None))))
+        .collect::<Result<_, _>>()?;
     let vol: f64 = parts.iter().flatten().map(|p| p.1).sum();
     if vol <= 0.0 {
         if dropped_cells > 0 {

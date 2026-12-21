@@ -5,20 +5,23 @@ use crate::compiled::{
 };
 use crate::shapes::Moving;
 
+/// A table and the tail after it (`Moving::tail`, whose words it names) within 32-bit offsets.
 #[test]
 fn table_rejects_word_offset_overflow() {
     let mut m = Moving { t0: 0.0, t1: 1.0, parts: vec![], grids: Default::default(), boxed: vec![] };
     let mut notes = Vec::new();
-    let at = u32::MAX - 5;
-    assert_eq!(table(&m, at, 0, 0, &mut notes).unwrap(), [0, 0, 0, 0, at]);
-    assert!(table(&m, at + 1, 0, 0, &mut notes).unwrap_err().contains("32-bit"));
+    // (Four words, then a word of moments, the fence and the table's place: the grids' after it.)
+    assert_eq!(m.tail_words(), 3);
+    let at = u32::MAX - 7;
+    assert_eq!(table(&m, at, &mut notes).unwrap(), [0, at + 6, 0, 0]);
+    assert!(table(&m, at + 1, &mut notes).unwrap_err().contains("32-bit"));
 
     let formula = Changing::new(vec![Step { op: 1, a: 0, b: 0, c: 0, v: 0.0 }]);
     m.parts.push(crate::shapes::MovingPart { body: 0, name: "body".into(), bodies: vec![0], formula, paint: None, own: vec![], first: 0 });
-    let words = table(&m, 0, 0, 0, &mut notes).unwrap().len() as u32;
+    let words = (table(&m, 0, &mut notes).unwrap().len() + m.tail_words()) as u32;
     let at = u32::MAX - words;
-    assert!(table(&m, at, 0, 0, &mut notes).is_ok());
-    assert!(table(&m, at + 1, 0, 0, &mut notes).unwrap_err().contains("32-bit"));
+    assert!(table(&m, at, &mut notes).is_ok());
+    assert!(table(&m, at + 1, &mut notes).unwrap_err().contains("32-bit"));
 }
 
 fn run(code: &[u32], prg: &[u32], p: [f32; 3], pieces: u32) -> (f32, Vec<f32>) {

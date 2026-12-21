@@ -495,7 +495,7 @@ fn a_small_body_far_from_the_origin_opens() {
     }
 }
 
-struct Cliff;
+pub(super) struct Cliff;
 
 #[derive(Clone)]
 struct CliffReading([usize; 1]);
@@ -1040,6 +1040,7 @@ fn keys_tell_apart_tapes_lowered_alike_but_promising_otherwise() {
     let ctx = ink::eval::Ctx::new(0.0, vec![]);
     let cx = OpenCtx {
         o: &o,
+        sweep: None,
         ctx0: ctx.clone(),
         all: ctx.clone(),
         t0: 0.0,

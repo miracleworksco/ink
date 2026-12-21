@@ -51,7 +51,7 @@ fn partial_refit_keeps_both_sampling_shaders_bounded() {
         let part = MovingPart { body: 0, bodies: vec![0], formula: f.clone(), name: "body".into(), paint: None, own: vec![f; NATIVE_VARIANTS + extra], first: 0 };
         let moving = Moving { t0: 0.0, t1: 1.0, parts: vec![part], grids: Default::default(), boxed: vec![] };
         let hybrid = Some((moving.interpreted(), Default::default()));
-        let texts = Texts { moving: moving.into(), at: (0, 0, 0), interp: true, text: Default::default(), hybrid, ranged: Default::default(), quick: Default::default() };
+        let texts = Texts { moving: moving.into(), interp: true, text: Default::default(), hybrid, ranged: Default::default(), quick: Default::default() };
         texts.quick().unwrap().clone()
     };
     let small = shaders(SPEED_UP_FORMULAS + 1);
@@ -415,7 +415,7 @@ fn every_shader_pass_stays_within_8_storage_buffers_per_stage() {
         first: 0,
     };
     let moving = Moving { t0: 0.0, t1: 1.0, parts: vec![part], grids: Default::default(), boxed: vec![] };
-    let compiled_wgsl = moving.wgsl(100, 200, 99);
+    let compiled_wgsl = moving.wgsl();
     for geo_hi in [false, true] {
         let scalar = crate::interp::wgsl_for(Text::default(), crate::frame::PIXEL_LANES);
         for text in crate::frame::ao_passes(Build::new(false, geo_hi), true, Some(scalar), true) {

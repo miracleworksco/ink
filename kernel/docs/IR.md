@@ -967,7 +967,7 @@ published mass of the bodies it places (Assemblies). A body with none of
 these has no mass: `ink mass` says so, and a claim reading its `(attr
 density)` is an error naming it.
 
-**Making and buying.** Tools that list what to make and buy (ink.build's
+**Making and buying.** Tools that list what to make and buy (inkbuild.com's
 `ink bom` and `ink buy`) read the attributes below, beside `material` and
 `mass`; ink's own checks ignore them. A part to make names its material
 and process (`process`: `"cnc"`, `"turn"`, `"laser"`, `"sheet-metal"` or
@@ -1148,7 +1148,12 @@ From it come:
   itself (a motor's pulley on its shaft: its teeth stay in the belt's
   over the whole motion, so a carriage written to travel wrongly fails),
   `in-plane-PATH` (a pulley's origin within half the belt's width of its
-  plane) and `clamp-PATH` (a loop's clamp stays on its run);
+  plane), `seats-PATH` (the belt drawn all the way round each wheel where
+  the drive puts it touches the wheel's shape: its lands on a pulley's
+  tips and its teeth in the grooves, its back on an idler's drum, no
+  overlap and no gap, so a groove too shallow or too narrow, or a wheel
+  larger or smaller than its numbers, fails) and `clamp-PATH` (a loop's
+  clamp stays on its run);
 - `(attr drive ...)` on the belt's body: the solved drive as data (its
   stations, each with its wrap and a pulley's teeth in mesh, runs, length
   and plane).
@@ -1188,8 +1193,12 @@ What stays the design's to write:
   a sprocket's tooth ring) from the belt profile or chain standard, so
   `ink interfere` proves valid meshing clear over the motion while still
   catching flange or hub collisions outside the band and wrong ratios or
-  phases via `mesh-PATH`. A custom `(contact WHEEL MEMBER ZONE)` written
-  by hand still unions with the drive's band.
+  phases via `mesh-PATH`. Inside its wrap the member and the wheel move
+  as one, so whether its teeth seat is `seats-PATH`, a static claim: the
+  band leaves only the teeth entering and leaving the wheel unchecked,
+  and its pair in `ink interfere` says so (`relations[0].skipped`, kind
+  `drive-mesh`). A custom `(contact WHEEL MEMBER ZONE)` written by hand
+  still unions with the drive's band.
 - **What rides a wheel.** A wheel the drive turns stands where the
   belt's teeth put it, so a part placed on `(frame-of WHEEL)` takes that
   angle too: read it (`ink inspect FILE --targets root/WHEEL --frames
@@ -1231,8 +1240,11 @@ STANDARD is a chain standard's record: std's `ANSI-25`, `ANSI-35`,
   that much shorter, a chain hung slack on fixed centres), `mesh-PATH`
   (a sprocket the design turns keeps its gaps under the chain's pins),
   `wrap-PATH` (a sprocket that passes power holds 120 degrees of chain or
-  more, Tsubaki's and Martin's minimum) and `in-plane-PATH` (its teeth
-  between the chain's inner plates). A wheel with a moving axis also
+  more, Tsubaki's and Martin's minimum), `in-plane-PATH` (its teeth
+  between the chain's inner plates) and `seats-PATH` (the chain drawn all
+  the way round each wheel where the drive puts it is clear of the
+  wheel's shape: a roller seats with clearance by standard, so a fat or
+  misplaced tooth, or a rim in the links' way, fails). A wheel with a moving axis also
   claims `axis-PATH` (it stays square to the drive plane);
 - **what is bought**, on the body: `links` (one short of the loop, which
   a connecting link closes), `process "buy"` and a `description` saying
@@ -1299,8 +1311,13 @@ max-fleet-angle 4)`. From the drive come:
   rope's `min-sheave-ratio` or more; a fairlead's its
   `min-surface-ratio` where it has one), `fleet-PATH` (it meets and
   leaves each wheel within the fleet angle of the wheel's plane, the
-  rope's `max-fleet-angle` or `(fleet DEG)`) and `grip-PATH` (a capstan
-  the design holds or turns does not slip);
+  rope's `max-fleet-angle` or `(fleet DEG)`), `grip-PATH` (a capstan
+  the design holds or turns does not slip) and `seats-PATH` (the rope
+  drawn all the way round a wheel's groove where the drive puts it, at
+  RADIUS plus half the rope and at FRAME where given, touches the wheel's
+  shape: a 4 mm pin written as a 12 mm sheave, or a 20 mm wheel, fails;
+  `bend-PATH` is true given the radius, `seats-PATH` proves it). A
+  fairlead's radius is taken as written;
 - **what is bought**, on the body: `cut-length-mm`, its routed length,
   `process "buy"` and a `description` of the rope, its diameter and that
   length, unless given.
@@ -3538,7 +3555,11 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
     (`(gear-mesh 12 -36 1)`, mesh-distance and mesh-turn alike; two
     rings, or a ring of no more teeth than its pinion, refused); the
     efficiency is its coupling's, read by a dynamics package;
-  - `(bevel-mesh za zb module face ...)`, `(rack-mesh z module ...)`.
+  - `(bevel-mesh za zb module face ...)`, `(rack-mesh z module ...)`. A
+    rack's `faces-meet` reads its teeth from its shape (`rack-teeth`: its
+    tooth spaces, with metal half a pitch either side, and the teeth
+    beside them), so a rack cut along part of a larger body is as long
+    as its teeth, and a body with no tooth spaces is refused.
   - pa is the pressure angle (degrees, default 20). Under 10 is an error
     (likely a backlash written in its place).
   - Its claims say the gears sit as a mesh, pitch surfaces parted by no
@@ -3552,6 +3573,16 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   - It has no contact zone: interfere checks the teeth over the pinion's
     angle, so a wrong ratio or phase is a clash. It reads no tooth's
     shape: a body that declares no numbers meets the mesh's only there.
+- **A carriage on a rail**: `(relate CARRIAGE RAIL (rail-guide))`, the
+  rail along its x. `on-rail`: how far inside the rail's ends the
+  carriage's own ends lie, along it, so a carriage run past an end fails
+  over the motion that runs it there; `along-rail`: the sine of the
+  angle between their x axes. Both lengths are read from the shapes'
+  bounds, a box up to about a 256th of each part's size too big:
+  holding, the carriage is on the rail but for the rail's share of that
+  slack. The carriage's ends are its whole shape's (end seals, a grease
+  nipple); relate at a frame of its block where only the block must stay
+  on the rail. Nothing relates a carriage to its rail unless written.
 - **Belt and screw relations**: `belt-drive`, `chain-drive`,
   `belt-span`, `cord`, `lead-screw`, `shaft-coupling`, `held`, `tensile-stiffness`,
   `share`: couplings read by a dynamics package; an ink without one refuses
@@ -3580,13 +3611,14 @@ The frame's +z points out and +x runs from first pin to last. Or specify
 (def cuts (cut-lengths power))
 ```
 
-- `(wire-bundle a b obstacles pitch radius gap bend colors [bias])` routes
-  one wire per colour in pin order. Pitch must exceed diameter plus gap.
-- `(ribbon-cable a b obstacles width thickness gap bend color [bias])`
+- `(wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)])`
+  routes one wire per colour in pin order. Pitch must exceed diameter plus gap.
+- `(ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)])`
   carries a flat section, twisting along the straights to meet the far row.
-- `(route-path a b obstacles radius gap bend [bias])` returns a single path.
-  Bend is the minimum centreline radius, greater than the wire radius or the
-  ribbon's half diagonal. Gap is surface clearance. Dimensions are in mm.
+- `(route-path a b obstacles radius gap bend [bias] [(length MM)])` returns a
+  single path. Bend is the minimum centreline radius, greater than the wire
+  radius or the ribbon's half diagonal. Gap is surface clearance. Dimensions
+  are in mm. The options may come in either order.
 
 Use `inf` for open space. Omit mating housings. Route the next cable
 around `(min keep-out (cable-shape power))`. The search tries direct runs
@@ -3605,6 +3637,50 @@ slack. It does not predict material stiffness or flex life.
 give one entry per wire or one for the ribbon. Read centreline lengths
 with `ink check model.ink --name cuts`. Add trim and service slack separately.
 Changing a pose reroutes on load, as in [the controller](../demos/controller.ink).
+
+#### Bought cables
+
+A bought cable comes in one length. Give it, and every wire is cut to it:
+
+```lisp fragment
+(def flex (ribbon-cable camera board keep-out 12 .2 .5 10 "#DFD6C7" (length 150)))
+(def jumper (wire-bundle gps uart keep-out 1.25 .43 .2 10 colors (vec 0 -1 0) (length 200mm)))
+```
+
+The length runs from pin centre to pin centre, as `cut-lengths` reads it,
+so place the ports where the cable's contacts sit. Without the option the
+route is the short one above.
+
+Between its straight leads the cable is a chain of equal circular arcs,
+each tangent to the next and the end ones to the leads. Only their
+curvatures are solved, so the length is exact by construction: the cut
+list and the solid use the same arcs. The chain settles to least bending
+and twist under a strong pull toward bias, within the bend radius, and is
+pushed clear of the obstacles. The pieces are then checked like any route's. If
+the slack meets an obstacle, the next directions round the span are
+tried, as for detours. It is a layout, not a model of the cable's
+stiffness or weight.
+
+A bundle's wires keep their pin order and pitch side by side. The row
+turns from one socket's to the other's where the bends across it cancel,
+so each wire can be the same length. A wire may bulge in depth to take
+up what twisting leaves over. A lone wire or ribbon runs straight for a
+quarter of each piece after its arc, so a ribbon twists along its whole
+run rather than at its ends.
+
+A cable too short to reach is refused with the shortest length that laid
+out, to 0.1 mm: `cable length 90.0 mm is too short: the shortest clear
+route found needs 112.4 mm`. The search can miss a shorter route. So
+much slack that it cannot bow clear within the bend radius is refused
+too.
+
+The layout is made on load, like any route. Moving a port with a param
+keeps the length and reroutes. Nearby poses give nearby shapes, except
+where the slack snaps to another resting shape, as a real cable can.
+Twisting costs it, so it keeps away from a half turn of the row, where
+which way to twist is a toss-up.
+Run `ink interfere --require-proven` and `ink require` at each pose. A
+port cannot move with `t`.
 
 #### Moving parts near wiring
 

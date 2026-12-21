@@ -1,0 +1,6 @@
+# SKY130A Bandgap-Biased Ping-Pong RC Relaxation Oscillator (osc)
+design = "osc"
+
+[layout]
+cap_side_um = 22
+res_length_um = 20

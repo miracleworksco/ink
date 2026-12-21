@@ -1,7 +1,7 @@
 //! The engine's locked state and its projections to viewer state and the wire DTO.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -21,10 +21,10 @@ use ink_viewport::viewer::watch;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::dto::{
-    BoundsDto, BuildProgressDto, CatalogEntryDto, CheckDto, CheckStatusDto, ChecksMetaDto, DeclaredRequirementDto, ENGINE_PROTOCOL_VERSION, EngineEvent, EngineStateDto,
-    EvidenceState, PartDto, StudyDto, SubsystemDto,
+    BoundsDto, BuildProgressDto, CatalogEntryDto, CheckDto, CheckStatusDto, ChecksMetaDto, DeclaredRequirementDto, DroppedParamDto, ENGINE_PROTOCOL_VERSION, EngineEvent,
+    EngineStateDto, EvidenceState, PartDto, StudyDto, SubsystemDto, SweepDto,
 };
-use crate::load::{PartBounds, Reads, Recent, Shown};
+use crate::load::{OpenInputs, PartBounds, Reads, Recent, Shown};
 
 fn transform_point(m: &[f64; 12], [x, y, z]: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| {
@@ -184,7 +184,12 @@ pub(crate) struct EngineInner {
     /// and `ink mass` subprocesses until after `/bundle` is delivered (or this fallback elapses),
     /// keeping CPU cores free for bundle encoding and browser WebGPU shader compilation.
     pub(crate) evidence_defer: Duration,
-    pub(crate) deferred_evidence: Option<(PathBuf, Instant)>,
+    /// The model to check, when to start without a bundle fetch, and how long to wait once the
+    /// viewer has fetched the bundle (`EVIDENCE_AFTER_*_BUNDLE`).
+    pub(crate) deferred_evidence: Option<(PathBuf, Instant, Duration)>,
+    /// The current target has already shown an exact scene, so the viewer is warm and a reload
+    /// only uploads a delta: its evidence need not wait out a cold first frame.
+    pub(crate) warm_target: bool,
     pub(crate) checks_retried: bool,
     pub(crate) mass_retried: bool,
     pub(crate) pending_snapshots: HashMap<String, oneshot::Sender<anyhow::Result<Snapshot>>>,
@@ -194,7 +199,75 @@ pub(crate) struct EngineInner {
     pub(crate) binary_path: Option<PathBuf>,
     pub(crate) ink_cli_path: Option<PathBuf>,
     pub(crate) last_build_error: Option<String>,
+    /// What the viewer gives the open file beyond its own values (`POST /params`, `/params/sweep`):
+    /// kept across its reloads (an edit drops the sweep), cleared with another file.
+    pub(crate) inputs: OpenInputs,
+    /// Values given that a load refused (the param renamed by an edit, a value beyond its limits), dropped from `inputs`.
+    pub(crate) dropped_params: Vec<DroppedParamDto>,
+    /// The sweep an arming open refused (`sweep: ...`), by the request that asked it: `POST /params/sweep` answers with it.
+    pub(crate) sweep_refused: Option<(u64, String)>,
+    /// Bumps with every open asked (another file or target, other inputs, a reload, a retry without
+    /// a refused value). Each open carries its own, fixed when asked with its file, target and
+    /// inputs: only the latest request's open may install a scene, retry, or start evidence.
+    pub(crate) request: u64,
+    /// The request the current load, or the scene shown, serves.
+    pub(crate) load_request: u64,
+    /// The document the latest request opens; `file` and `target` follow once its open begins.
+    pub(crate) asked: Option<(PathBuf, Option<String>)>,
+    /// The inputs the scene shown was opened with. Checks and mass are of the file's own values,
+    /// so they describe a scene only when both these and `inputs` are the file's.
+    pub(crate) shown_inputs: OpenInputs,
+    /// The viewer tab that armed `inputs.sweep`: only it may disarm the sweep.
+    pub(crate) sweep_owner: Option<String>,
+    /// Each viewer tab's last write (`Writer::seq`), oldest first: a write older than its tab's last
+    /// is refused, so a late key step never ends a newer sweep and a late cancel never orphans one.
+    pub(crate) writers: VecDeque<(String, u64)>,
+    /// Pauses a warm reopen after its unchanged-file check, before it may install.
+    #[cfg(test)]
+    pub(crate) before_reopen_install: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs after a refusal retry was asked, before its open starts.
+    #[cfg(test)]
+    pub(crate) before_retry: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs in each loader thread before it reads the model (while it is still parsing).
+    #[cfg(test)]
+    pub(crate) before_load: Option<Arc<dyn Fn() + Send + Sync>>,
 }
+
+/// Who writes the viewer's inputs: a tab's own id and its write's place in that tab's order.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Writer {
+    pub(crate) tab: String,
+    pub(crate) seq: u64,
+}
+
+/// The engine, document and target a write was made against: once another is open, it is late.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Expect {
+    #[serde(default)]
+    pub(crate) instance_id: Option<String>,
+    /// The open file's absolute path, as `/state`'s `fileAbs` says it.
+    #[serde(default)]
+    pub(crate) file: Option<String>,
+    /// The target as `/state` says it: absent, not checked; `null`, the file's default.
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) target: Option<Option<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+/// A write's writer and what it was made against, both optional (an agent, a script).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Write {
+    pub(crate) writer: Option<Writer>,
+    pub(crate) expect: Option<Expect>,
+}
+
+/// Writer tabs remembered; a tab silent past this many others starts afresh.
+const WRITERS_KEPT: usize = 64;
 
 impl EngineInner {
     pub(crate) fn new(project: PathBuf, ink_cli: Option<PathBuf>) -> Self {
@@ -271,6 +344,7 @@ impl EngineInner {
             model_mass: ModelMass::new(ink_cli.clone()),
             evidence_defer: Duration::ZERO,
             deferred_evidence: None,
+            warm_target: false,
             checks_retried: false,
             mass_retried: false,
             pending_camera: None,
@@ -283,7 +357,92 @@ impl EngineInner {
             binary_path,
             ink_cli_path: ink_cli,
             last_build_error: None,
+            inputs: OpenInputs::default(),
+            dropped_params: Vec::new(),
+            sweep_refused: None,
+            request: 0,
+            load_request: 0,
+            asked: None,
+            shown_inputs: OpenInputs::default(),
+            sweep_owner: None,
+            writers: VecDeque::new(),
+            #[cfg(test)]
+            before_reopen_install: None,
+            #[cfg(test)]
+            before_retry: None,
+            #[cfg(test)]
+            before_load: None,
         }
+    }
+
+    /// Asks for `path`'s `target` at `inputs` as they are now: the next request, which supersedes
+    /// every earlier one. Its open is `Engine::run`'s.
+    pub(crate) fn ask(&mut self, path: PathBuf, target: Option<String>) -> crate::engine::OpenRequest {
+        self.request = self.request.wrapping_add(1);
+        self.asked = Some((path.clone(), target.clone()));
+        crate::engine::OpenRequest { seq: self.request, path, target, inputs: self.inputs.clone() }
+    }
+
+    /// Admits a write to the viewer's inputs, or says why it is late: another engine, document or
+    /// target is open now, or its tab has written since.
+    pub(crate) fn admit(&mut self, write: &Write) -> Result<(), String> {
+        if let Some(expect) = &write.expect {
+            if expect.instance_id.as_ref().is_some_and(|id| *id != self.instance_id) {
+                return Err("stale: the engine restarted since this was asked".into());
+            }
+            let asked = self.asked.as_ref();
+            if let Some(file) = &expect.file
+                && asked.is_none_or(|(path, _)| path.to_string_lossy() != file.as_str())
+            {
+                return Err("stale: another model is open now".into());
+            }
+            if let Some(target) = &expect.target {
+                let same_doc = asked.is_some_and(|(path, t)| self.file.as_ref() == Some(path) && self.target == *t);
+                let asked_target = asked.and_then(|(_, t)| t.clone());
+                if asked_target != *target && !(same_doc && self.resolved_target() == *target) {
+                    return Err("stale: another target is open now".into());
+                }
+            }
+        }
+        if let Some(Writer { tab, seq }) = &write.writer {
+            if let Some(i) = self.writers.iter().position(|(t, _)| t == tab) {
+                if self.writers[i].1 >= *seq {
+                    return Err("stale: superseded by a later change from this tab".into());
+                }
+                self.writers.remove(i);
+            } else if self.writers.len() >= WRITERS_KEPT {
+                self.writers.pop_front();
+            }
+            self.writers.push_back((tab.clone(), *seq));
+        }
+        Ok(())
+    }
+
+    /// Whether checks and mass may describe the scene: the file's own values asked and shown, by
+    /// the latest request's open. Every evidence job starts, and every answer lands, only then.
+    pub(crate) fn evidence_eligible(&self) -> bool {
+        self.inputs.is_file() && self.shown_inputs.is_file() && self.load_request == self.request
+    }
+
+    /// Stops evidence jobs and drops their answers while the scene is not the file's own.
+    pub(crate) fn withhold_evidence(&mut self) {
+        self.deferred_evidence = None;
+        self.model_checks.stop();
+        self.requirements.stop();
+        self.model_mass.stop();
+        self.checks.clear();
+        self.set_check_metadata(None);
+        self.part_masses.clear();
+        self.parts_weighed_dto = None;
+        self.unbounded_parts.clear();
+        self.checks_state = EvidenceState::Unavailable;
+        self.mass_status = MassStatus::Nothing;
+        self.invalidate_state_cache();
+    }
+
+    /// Starts `ink check` on `path` when evidence may describe the scene.
+    pub(crate) fn start_checks(&mut self, path: PathBuf) {
+        self.checks_state = if self.evidence_eligible() && self.model_checks.start(path) { EvidenceState::Pending } else { EvidenceState::Unavailable };
     }
 
     pub(crate) fn relative_file(&self) -> Option<String> {
@@ -388,6 +547,7 @@ impl EngineInner {
         let (mass, mass_note) = self.mass(false);
         let mut notes = answers::model_notes(&self.assembly, self.part_colors.len());
         notes.extend(mass_note);
+        notes.extend(self.previewing());
         ViewerState {
             file: self.relative_file(),
             target: self.resolved_target(),
@@ -409,6 +569,29 @@ impl EngineInner {
             overlays: self.visible_overlays().iter().filter_map(|o| serde_json::to_value(o.overlay.summary()).ok()).collect(),
             notes,
         }
+    }
+
+    /// What the view shows that the file does not say: the values the viewer gives its params.
+    fn previewing(&self) -> Option<String> {
+        let i = &self.inputs;
+        if self.shows_file() {
+            return None;
+        }
+        let values: Vec<String> = i.params.iter().map(|(k, v)| format!("{k} = {v}{}", i.units.get(k).map_or("", String::as_str))).collect();
+        let mut note = String::from("The view previews values the file does not say");
+        if !values.is_empty() {
+            note += &format!(": {}", values.join(", "));
+        }
+        if let Some(s) = &i.sweep {
+            note += &format!("; the timeline sweeps {} from {} to {} (t is the sweep, the file's own t held at {})", s.name, s.lo, s.hi, s.t);
+        }
+        note += ". Checks and mass are of the file's values, so they wait until the preview is reset or applied.";
+        Some(note)
+    }
+
+    /// Whether the view shows the file's own values, asked and drawn: checks and mass are of those alone.
+    pub(crate) fn shows_file(&self) -> bool {
+        self.inputs.is_file() && self.shown_inputs.is_file()
     }
 
     pub(crate) fn build_catalog_dto(models: &[CatalogModel]) -> Vec<CatalogEntryDto> {
@@ -602,6 +785,11 @@ impl EngineInner {
             refining: self.refining,
             build_progress,
             mcp_url: self.mcp_url.clone(),
+            params: self.inputs.params.clone(),
+            sweep: self.inputs.sweep.as_ref().map(|s| SweepDto { name: s.name.clone(), lo: s.lo, hi: s.hi, t: s.t, owner: self.sweep_owner.clone() }),
+            shown_sweep: self.shown.as_ref().and(self.shown_inputs.sweep.as_ref()).map(|s| SweepDto { name: s.name.clone(), lo: s.lo, hi: s.hi, t: s.t, owner: None }),
+            shows_file: self.shows_file(),
+            dropped_params: self.dropped_params.clone(),
             sse_json: OnceLock::new(),
         }
     }
@@ -722,5 +910,14 @@ impl EngineInner {
         self.keep_parts.clear();
         self.load_ms = None;
         self.boxes = 0;
+        self.inputs = OpenInputs::default();
+        self.shown_inputs = OpenInputs::default();
+        self.dropped_params.clear();
+        self.sweep_refused = None;
+        self.sweep_owner = None;
+        self.asked = None;
+        // Any open still running or asked was of the model now closed.
+        self.request = self.request.wrapping_add(1);
+        self.load_request = self.request;
     }
 }

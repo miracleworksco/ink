@@ -43,7 +43,7 @@ pub fn loose(v: &mut ModelView, items: &[Item], relations: &[(String, String)], 
         .iter()
         .map(|it| {
             let reads = v.doc.placed_reads(std::slice::from_ref(it));
-            v.refusal(&reads).is_some() || reads.iter().any(|&f| *reads_inexact.entry(f).or_insert_with(|| v.doc.inexact(&[f], &certified).any()))
+            v.refusal(&reads).is_some() || reads.iter().any(|&f| *reads_inexact.entry(f).or_insert_with(|| v.inexact(&[f], &certified).any()))
         })
         .collect();
     let fields: Vec<u32> = items.iter().map(|it| v.doc.placed_field(it)).collect();

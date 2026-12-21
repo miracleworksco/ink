@@ -411,6 +411,35 @@ fn rigid_pairs_are_proved_in_their_carrier_over_axes_and_ranged_joints() {
     }
 }
 
+/// An arm stepped past a post by its joint's drive: at every moment it is clear, and in between it jumps. The
+/// pair is not settled, and says why; the same turn as a ramp strikes the post; a dwell that ramps on short of it
+/// is clear.
+#[test]
+fn a_joint_that_jumps_past_a_post_is_not_settled() {
+    let arm = |drive: &str| {
+        let src = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (body arm (shape (move (box 40 2 2) 25 0 0)))
+            (body post (shape (move (cylinder-z 1.5 10) 30 0 0)))
+            (assembly root (instance post post (at (rot-z 45))) (instance a arm (at) (turn z {drive})))"#
+        );
+        let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
+        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        // No pair asked: their boxes over the motion are apart.
+        pairs.first().map(|p| match &p.answer {
+            Answer::Moving { check } | Answer::Still { check, .. } => check.clone(),
+            _ => panic!("{drive}: no check"),
+        })
+    };
+    let jumped = arm("(select (- t 0.5s) 0 90)").unwrap();
+    assert_eq!(jumped.status, Status::Unknown, "{jumped:?}");
+    let claims::Evidence::NotCovered(why) = &jumped.evidence else { panic!("{jumped:?}") };
+    assert!(why.starts_with("joint 'root/a' jumps by 90 degrees at t = 0.5 (from 0 to 90)"), "{why}");
+    assert_eq!(arm("(* 90 (clamp (/ t 1s) 0 1))").unwrap().status, Status::Fails);
+    assert!(arm("(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))").is_none_or(|c| c.status == Status::Holds));
+}
+
 #[test]
 fn reflected_carrier_returns_a_world_witness_outside_both_contact_zones() {
     // The first zone covers the overlap at both endpoints, but withdraws
@@ -1071,6 +1100,35 @@ fn cable_routing_lifts_a_ribbon_over_all_three_wires() {
         let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         assert!(pairs.iter().all(|p| p.status() != Status::Unknown));
         assert_eq!(pairs.iter().filter(|p| p.overlaps()).count(), collisions);
+    }
+}
+
+#[test]
+fn a_bought_cable_bows_its_slack_away_from_a_roof_over_it() {
+    // A roof spans the default bow, straight above the run. The slack must
+    // go round it, and the proof must clear every wire of it.
+    let source = r##"(import "std")
+        (def roof (move (box 50 60 30) 50 0 25))
+        (def a (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+        (def b (cable-port (vec 100 0 0) (vec -1 0 0) 4 (vec 0 1 0)))
+        (def loom (wire-bundle a b roof 1.25 .43 .2 10 (vec "#C82D26" "#1E2024" "#F5F2EA") (length 150)))
+        (def flex (ribbon-cable a b roof 12 .2 .5 10 "#DFD6C7" (length 150)))
+        (body cover (shape roof))
+        (body ffc (shape (cable-shape flex)))
+        (for i (range 3) (body wire-$i (shape (nth (cable-shapes loom) i))))
+        (assembly root (instance cover cover) (instance ribbon ffc) (for i (range 3) (instance wire-$i wire-$i)))"##;
+    // Routed as if in open space, the slack bows up through the roof.
+    for (model, collisions) in [
+        (source.replace("loom (wire-bundle a b roof", "loom (wire-bundle a b inf").replace("flex (ribbon-cable a b roof", "flex (ribbon-cable a b inf"), 4),
+        (source.to_string(), 0),
+    ] {
+        let (mut v, plan) = planned(&model, None);
+        let plan = plan.unwrap();
+        assert!(plan.unbounded_items.is_empty() && plan.unsolved_items.is_empty() && !plan.planning_incomplete);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        let cover: Vec<_> = pairs.iter().filter(|p| p.items.iter().any(|i| i == "root/cover")).collect();
+        assert!(cover.iter().all(|p| p.status() != Status::Unknown), "every pair with the roof is decided");
+        assert_eq!(cover.iter().filter(|p| p.overlaps()).count(), collisions);
     }
 }
 

@@ -349,7 +349,7 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let finest = res.unwrap_or(f64::INFINITY).min(s.accuracy());
     ink::validity::refuse(&s.doc, &s.ctx, &[fa, fb], [(ra.lo, ra.hi), (rb.lo, rb.hi)], finest)?;
     let both = s.doc.g.max(fa, fb);
-    let inexact = s.doc.inexact(&[fa, fb], &s.certified());
+    let inexact = s.inexact(&[fa, fb], &s.certified());
     let (meet, all) = s.prove_with(both, &s.proof_options(res, 0.0));
     if meet.disproven() && !inexact.any() {
         return Ok(json!({"a": la, "b": lb, "overlapping": true, "distance": 0, "overlap": proof_json(&meet, &Names { all: &param_names(s), read: &[] }, None)}));

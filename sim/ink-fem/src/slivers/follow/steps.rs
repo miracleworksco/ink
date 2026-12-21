@@ -49,7 +49,7 @@ impl<'a> Follow<'a> {
             return;
         }
         let met: Vec<u32> = self.near(start, stride).into_iter().filter(|&q| self.joined(&tape, start, self.out.at[q as usize], stride)).collect();
-        if self.left == 0 {
+        if self.left == 0 || ink_kernel::stop::reached() {
             self.out.short.get_or_insert(start);
             return;
         }
@@ -62,7 +62,7 @@ impl<'a> Follow<'a> {
         while let Some(i) = queue.pop_front() {
             tried.push(i);
             let p = self.out.at[i as usize];
-            if self.left == 0 {
+            if self.left == 0 || ink_kernel::stop::reached() {
                 self.out.short.get_or_insert(p);
                 return;
             }

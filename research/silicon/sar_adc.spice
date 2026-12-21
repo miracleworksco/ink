@@ -1,0 +1,206 @@
+* SKY130A 6-Bit Charge-Redistribution SAR ADC
+* Architecture:
+*   - 64-unit binary-weighted MIM capacitor DAC (32C, 16C, 8C, 4C, 2C, 1C, 1C_dummy;
+*     2.4 x 2.4 um sky130_fd_pr__cap_mim_m3_1 unit cells, C_u ~ 12.6 fF, C_tot ~ 806 fF).
+*   - Bottom-plate sampling: VTOP precharged to self-referenced on-chip VCM (~VDD/2)
+*     during SAMPLE (ST opens before SB), eliminating parasitic gain error and keeping
+*     VTOP strictly within [0, VDD] across all inputs VIN in [0, VDD].
+*   - Gated VCM divider (zero static current when RST_N=0 so shared shuttle VDPWR is untouched)
+*     with 16 x 16 um MIM decoupling capacitor (C_vcm ~ 520 fF).
+*   - Verified SKY130A StrongARM clocked comparator (comparator.spice) + 2-NOR SR latch.
+*   - Static CMOS 8-state one-hot SAR FSM + 6-bit SAR register (8 clock cycles / conversion).
+
+.include comparator.spice
+
+.subckt sar_inv A Y VDD VGND
+Xn Y A VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xp Y A VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+.ends sar_inv
+
+.subckt sar_inv_big A Y VDD VGND
+Xn Y A VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1.2
+Xp Y A VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2.4
+.ends sar_inv_big
+
+.subckt sar_nand2 A B Y VDD VGND
+Xn1 Y  A N1   VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1.0
+Xn2 N1 B VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1.0
+Xp1 Y  A VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xp2 Y  B VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+.ends sar_nand2
+
+.subckt sar_nor2 A B Y VDD VGND
+Xn1 Y  A VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xn2 Y  B VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xp1 P1 A VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2.0
+Xp2 Y  B P1   VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2.0
+.ends sar_nor2
+
+.subckt sar_mux2 S SB D0 D1 Y VDD VGND
+Xn0 D0 SB Y VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xp0 D0 S  Y VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xn1 D1 S  Y VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xp1 D1 SB Y VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+.ends sar_mux2
+
+.subckt sar_dff_r CLK CLKB RN D Q QB VDD VGND
+* Static CMOS TG master-slave rising-edge DFF with active-low async reset (RN=0 -> Q=0, QB=1).
+Xm_in_n  D  CLKB M1 VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xm_in_p  D  CLK  M1 VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xm_nd    M1 RN M2 VDD VGND sar_nand2
+Xm_iv    M2 M3 VDD VGND sar_inv
+Xm_fb_n  M3 CLK  M1 VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xm_fb_p  M3 CLKB M1 VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xs_ps_n  M2 CLK  S1 VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xs_ps_p  M2 CLKB S1 VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xs_iv    S1 Q VDD VGND sar_inv
+Xs_nd    Q RN QB VDD VGND sar_nand2
+Xs_fb_n  QB CLKB S1 VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xs_fb_p  QB CLK  S1 VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+.ends sar_dff_r
+
+.subckt sar_bp_sw VIN BP SB SBB B_B VDD VGND
+* Bottom-plate switch: TG to VIN when SB=1, clocked tri-state driver to VDD/VGND when SB=0.
+Xtgn VIN SB  BP   VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+Xtgp VIN SBB BP   VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xpen MP  SB  VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xpd  BP  B_B MP   VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xnd  BP  B_B MN   VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+Xnen MN  SBB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+.ends sar_bp_sw
+
+.subckt sar_adc CLK RST_N START VIN D0 D1 D2 D3 D4 D5 DONE VDD VGND
+* --- Clock, Reset, Start, and Non-Overlapping Sample Buffers ---
+Xclk_b1  CLK   CLKB  VDD VGND sar_inv_big
+Xclk_b2  CLKB  CLK2  VDD VGND sar_inv_big
+Xrst_inv RST_N RST   VDD VGND sar_inv
+Xst_inv  START STARTB VDD VGND sar_inv
+
+* Top-plate sample switch control (opens FIRST) and delayed bottom-plate sample control
+Xst_b1   S_SMP STB   VDD VGND sar_inv_big
+Xst_b2   STB   ST    VDD VGND sar_inv_big
+Xsb_d1   ST    SB_D1 VDD VGND sar_inv
+Xsb_d2   SB_D1 SB_D2 VDD VGND sar_inv
+Xsb_b1   SB_D2 SBB   VDD VGND sar_inv_big
+Xsb_b2   SBB   SB    VDD VGND sar_inv_big
+
+* Gated comparator clock: CMP_CLK = ~(CLK2 | S_SMP | S_DONE)
+Xidle_nr S_SMP S_DONE IDLE_B VDD VGND sar_nor2
+Xidle_iv IDLE_B IDLE  VDD VGND sar_inv
+Xcmp_nr  CLK2  IDLE   CMP_CLK0 VDD VGND sar_nor2
+Xcmp_iv1 CMP_CLK0 CMP_CLK_I VDD VGND sar_inv
+Xcmp_iv2 CMP_CLK_I CMP_CLK VDD VGND sar_inv
+
+* --- Gated Self-Referenced VCM Divider (~VDD/2, zero DC current when RST_N=0) ---
+Xvcm_hp0 VCM_HI RST   VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xvcm_hp1 VCM_HI RST   VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xvcm_fn  VCM_LO RST_N VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+Xrvcm_hi VCM_HI VCM   VGND sky130_fd_pr__res_xhigh_po_1p41 L=3
+Xrvcm_lo VCM    VCM_LO VGND sky130_fd_pr__res_xhigh_po_1p41 L=3
+Xcvcm    VCM    VGND  sky130_fd_pr__cap_mim_m3_1 W=20 L=20
+
+* --- Top-Plate Sample Switch (VTOP <-> VCM when ST=1, minimal charge injection) ---
+Xtop_n   VTOP ST  VCM VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+Xtop_p   VTOP STB VCM VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+
+* --- 64-Unit Matched Binary-Weighted MIM Capacitor DAC (2.4 x 2.4 um units) ---
+* Netgen merges parallel identical MIM devices cleanly.
+Xc5_0  VTOP BP5 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=32
+Xc4_0  VTOP BP4 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=16
+Xc3_0  VTOP BP3 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=8
+Xc2_0  VTOP BP2 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=4
+Xc1_0  VTOP BP1 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=2
+Xc0_0  VTOP BP0 sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=1
+Xcd_0  VTOP BPD sky130_fd_pr__cap_mim_m3_1 W=2.4 L=2.4 M=1
+
+* --- Bottom-Plate Analog Switches / Reference Drivers (sized to binary cap weight) ---
+Xsw5_0 VIN BP5 SB SBB B5_B VDD VGND sar_bp_sw
+Xsw5_1 VIN BP5 SB SBB B5_B VDD VGND sar_bp_sw
+Xsw5_2 VIN BP5 SB SBB B5_B VDD VGND sar_bp_sw
+Xsw5_3 VIN BP5 SB SBB B5_B VDD VGND sar_bp_sw
+Xsw4_0 VIN BP4 SB SBB B4_B VDD VGND sar_bp_sw
+Xsw4_1 VIN BP4 SB SBB B4_B VDD VGND sar_bp_sw
+Xsw3   VIN BP3 SB SBB B3_B VDD VGND sar_bp_sw
+Xsw2   VIN BP2 SB SBB B2_B VDD VGND sar_bp_sw
+Xsw1   VIN BP1 SB SBB B1_B VDD VGND sar_bp_sw
+Xsw0   VIN BP0 SB SBB B0_B VDD VGND sar_bp_sw
+* Dummy cap switch: VIN when SB=1, VGND when SB=0 (SBB=1)
+Xswd_tgn VIN SB  BPD VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+Xswd_tgp VIN SBB BPD VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4.0
+Xswd_pd  BPD SBB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2.0
+
+* --- StrongARM Clocked Comparator + 2-NOR SR Decision Latch (with deterministic RST pulldown) ---
+* INP=VCM, INN=VTOP -> VIN > DAC implies VTOP < VCM -> OUTP=1, OUTN=0 -> QCMP=1
+Xcomp   CMP_CLK VCM VTOP CMP_P CMP_N VDD VGND comparator
+Xsr_q   CMP_N QBCMP QCMP  VDD VGND sar_nor2
+Xsr_qb  CMP_P QCMP  QBCMP VDD VGND sar_nor2
+Xsr_rst QCMP  RST   VGND  VGND sky130_fd_pr__nfet_01v8 L=0.15 W=0.6
+
+* --- 8-State One-Hot SAR Control FSM (S_SMP, S5..S0, S_DONE) ---
+* S_SMP (async SET on RST_N=0 via inverted D/Q): D_SMP = (S_SMP & STARTB) | (S_DONE & START)
+Xsmp_n1 S_SMP  STARTB SMP_NA VDD VGND sar_nand2
+Xsmp_n2 S_DONE START  SMP_NB VDD VGND sar_nand2
+Xsmp_n3 SMP_NA SMP_NB D_SMP  VDD VGND sar_nand2
+Xsmp_iv D_SMP  D_SMP_B VDD VGND sar_inv
+Xff_smp CLK2 CLKB RST_N D_SMP_B S_SMP_B S_SMP VDD VGND sar_dff_r
+
+* S5: D_S5 = S_SMP & START
+Xs5_nd  S_SMP START S5_NB VDD VGND sar_nand2
+Xs5_iv  S5_NB D_S5  VDD VGND sar_inv
+Xff_s5  CLK2 CLKB RST_N D_S5 S5 S5_B VDD VGND sar_dff_r
+
+* S4..S0 shift chain
+Xff_s4  CLK2 CLKB RST_N S5 S4 S4_B VDD VGND sar_dff_r
+Xff_s3  CLK2 CLKB RST_N S4 S3 S3_B VDD VGND sar_dff_r
+Xff_s2  CLK2 CLKB RST_N S3 S2 S2_B VDD VGND sar_dff_r
+Xff_s1  CLK2 CLKB RST_N S2 S1 S1_B VDD VGND sar_dff_r
+Xff_s0  CLK2 CLKB RST_N S1 S0 S0_B VDD VGND sar_dff_r
+
+* S_DONE: D_DONE = S0 | (S_DONE & STARTB)
+Xdn_nd  S_DONE STARTB DN_HB VDD VGND sar_nand2
+Xdn_iv1 DN_HB  DN_H   VDD VGND sar_inv
+Xdn_nr  S0     DN_H   DN_NB VDD VGND sar_nor2
+Xdn_iv2 DN_NB  D_DONE VDD VGND sar_inv
+Xff_dn  CLK2 CLKB RST_N D_DONE S_DONE S_DONE_B VDD VGND sar_dff_r
+
+* --- 6-Bit SAR Data Register (B5..B0) ---
+* B5 (async SET on RST_N=0 via inverted D/Q): D_B5_B = ~(S_SMP | (S5 ? QCMP : B5))
+Xb5_mx  S5 S5_B B5 QCMP M5 VDD VGND sar_mux2
+Xb5_nr  S_SMP M5 D_B5_B VDD VGND sar_nor2
+Xff_b5  CLK2 CLKB RST_N D_B5_B B5_B B5 VDD VGND sar_dff_r
+
+* B4..B0 (async RESET on RST_N=0): D_Bk = ~(S_SMP | ~(S_{k+1} | (S_k ? QCMP : B_k)))
+Xb4_mx  S4 S4_B B4 QCMP M4 VDD VGND sar_mux2
+Xb4_nr1 S5 M4 P4 VDD VGND sar_nor2
+Xb4_nr2 S_SMP P4 D_B4 VDD VGND sar_nor2
+Xff_b4  CLK2 CLKB RST_N D_B4 B4 B4_B VDD VGND sar_dff_r
+
+Xb3_mx  S3 S3_B B3 QCMP M3 VDD VGND sar_mux2
+Xb3_nr1 S4 M3 P3 VDD VGND sar_nor2
+Xb3_nr2 S_SMP P3 D_B3 VDD VGND sar_nor2
+Xff_b3  CLK2 CLKB RST_N D_B3 B3 B3_B VDD VGND sar_dff_r
+
+Xb2_mx  S2 S2_B B2 QCMP M2 VDD VGND sar_mux2
+Xb2_nr1 S3 M2 P2 VDD VGND sar_nor2
+Xb2_nr2 S_SMP P2 D_B2 VDD VGND sar_nor2
+Xff_b2  CLK2 CLKB RST_N D_B2 B2 B2_B VDD VGND sar_dff_r
+
+Xb1_mx  S1 S1_B B1 QCMP M1 VDD VGND sar_mux2
+Xb1_nr1 S2 M1 P1 VDD VGND sar_nor2
+Xb1_nr2 S_SMP P1 D_B1 VDD VGND sar_nor2
+Xff_b1  CLK2 CLKB RST_N D_B1 B1 B1_B VDD VGND sar_dff_r
+
+Xb0_mx  S0 S0_B B0 QCMP M0 VDD VGND sar_mux2
+Xb0_nr1 S1 M0 P0 VDD VGND sar_nor2
+Xb0_nr2 S_SMP P0 D_B0 VDD VGND sar_nor2
+Xff_b0  CLK2 CLKB RST_N D_B0 B0 B0_B VDD VGND sar_dff_r
+
+* --- Rail-to-Rail Output Buffers (from inverted Q_B -> non-inverted pin) ---
+Xout_d0 B0_B     D0   VDD VGND sar_inv_big
+Xout_d1 B1_B     D1   VDD VGND sar_inv_big
+Xout_d2 B2_B     D2   VDD VGND sar_inv_big
+Xout_d3 B3_B     D3   VDD VGND sar_inv_big
+Xout_d4 B4_B     D4   VDD VGND sar_inv_big
+Xout_d5 B5_B     D5   VDD VGND sar_inv_big
+Xout_dn S_DONE_B DONE VDD VGND sar_inv_big
+.ends sar_adc

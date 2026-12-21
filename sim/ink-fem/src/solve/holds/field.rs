@@ -66,6 +66,9 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
         .par_iter()
         .enumerate()
         .filter_map(|(ci, c)| {
+            if let Err(e) = crate::solve::halt() {
+                return Some(Err(e));
+            }
             let (ctr, size) = place(grid, c);
             let cell_box = cell_box(ctr, size);
             let bk = block_key(c.idx);

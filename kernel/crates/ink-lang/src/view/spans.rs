@@ -127,7 +127,7 @@ impl ModelView {
             let own: Vec<u32> = out.iter().copied().chain(s.owns.iter().map(|&u| u as u32)).collect();
             if s.owns.iter().all(|&u| spans.is_derived(u as u32))
                 && crate::estimate::Estimate::of(&self.doc.ext[s.ext]).is_none()
-                && self.doc.inexact(&self.doc.form_inputs(&self.doc.ext[s.ext]), &own).solved.is_empty()
+                && self.inexact(&self.doc.form_inputs(&self.doc.ext[s.ext]), &own).solved.is_empty()
             {
                 out.extend(s.owns.iter().map(|&u| u as u32));
             }

@@ -17,6 +17,66 @@ fn a_proven_dimension_does_not_certify_the_mechanism() {
     assert_eq!(s.ink(["interfere", &m]).ok()["overlapping_pairs"], 1);
 }
 
+/// A box whose field is twice its distance, grown 1 mm: `(offset-shape f d)` says everything within 1 of it, and
+/// builds f - d, which reaches half as far. A probe 0.75 mm off the face is within 1 mm of the box and outside
+/// what was built, so neither answer about it is proven, and each says why. Grown from the box itself, it is.
+#[test]
+fn an_offset_of_a_field_not_shown_to_be_a_distance_is_never_proven() {
+    let s = Scratch::new("require-offset");
+    let grown = |shape: &str| {
+        let m = s.model(
+            "offset.ink",
+            &format!(
+                r#"(import "std")
+(def grown (offset-shape {shape} 1))
+(body grown (shape grown))
+(require probe-inside-grown (subset (probe 5.75 0 0) grown))
+(require probe-not-in-grown (disjoint grown (probe 5.75 0 0)))
+(require apart (clearance (box 10 10 10) (move (box 1 1 1) 6.6 0 0) 1))"#
+            ),
+        );
+        s.ink(["require", &m]).any()
+    };
+    let row = |d: &serde_json::Value, name: &str| d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+    let d = grown("(* 2 (box 10 10 10))");
+    assert_eq!(d["all_proven"], false, "{d}");
+    let out = row(&d, "probe-not-in-grown");
+    assert!(out["verdict"] == "yes" && out["strength"] == "estimated", "{out}");
+    let said = out["notes"].as_array().unwrap().iter().filter_map(|n| n.as_str()).find(|n| n.contains("offset")).unwrap_or_else(|| panic!("{out}")).to_string();
+    assert!(said.contains("(offset-shape (* 2 (box 10 10 10)) 1)") && said.contains("within 0.4999"), "{said}");
+    assert_eq!(row(&d, "probe-inside-grown")["strength"], "estimated", "{d}");
+    // A claim that does not read the offset is untouched.
+    assert_eq!(row(&d, "apart")["strength"], "proven to its accuracy", "{d}");
+
+    let d = grown("(box 10 10 10)");
+    let inside = row(&d, "probe-inside-grown");
+    assert!(inside["verdict"] == "yes" && inside["strength"] == "proven", "{inside}");
+    assert!(!inside["notes"].to_string().contains("offset not shown"), "{inside}");
+}
+
+/// Audit P1-3: an offset of a union grows exactly and shrinks only to within its slope, and this one's amount runs
+/// from 1 at t = 0 to -1 at t = 1 s. Asked where it grows, the claim is proven; at --t 1s, or over a span past
+/// 0.5 s, it shrinks, and the claim is not, though it used to be, judged at the load's moment.
+#[test]
+fn an_offset_is_judged_at_the_moment_or_span_asked() {
+    let s = Scratch::new("require-offset-moment");
+    let m = s.model(
+        "moment.ink",
+        r#"(import "std")
+(def grown (offset-shape (min (box 10 10 10) (move (box 10 10 10) 5 0 0)) (- 1 (* 2 (/ t 1s)))))
+(body a (shape grown))
+(body b (shape (move (box 2 2 2) 12 0 0)))
+(require clear (disjoint (shape-of a) (shape-of b)))"#,
+    );
+    let asked = |cmd: &str, at: &[&str]| Ink::new([cmd, m.as_str()].iter().chain(at)).any();
+    for (at, proven) in [(&["--t", "0.25s"][..], true), (&["--t-span", "0s,0.4s"], true), (&["--t", "1s"], false), (&["--t-span", "0s,1s"], false)] {
+        let row = &asked("require", at)["requirements"][0];
+        let noted = row["notes"].to_string().contains("(offset-shape (min (box 10 10 10)");
+        assert!(row["verdict"] == "yes" && row["strength"].as_str().unwrap().starts_with("proven") == proven && noted != proven, "{at:?}: {row}");
+        assert_eq!(asked("interfere", at)["verdict"], if proven { "passed" } else { "incomplete" }, "{at:?}");
+    }
+}
+
 const MODEL: &str = r#"(import "std")
 (def w (ranged 4 6))
 (body ball (shape (sphere 4)))

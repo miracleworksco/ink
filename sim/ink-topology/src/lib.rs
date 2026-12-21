@@ -236,12 +236,31 @@ fn part(doc: &mut lang::Doc, ctx: &Ctx, study: &str, mut setup: sim::RefinedSetu
     let drawn = doc.g.untagged(drawn);
     setup.shape = Arc::new(Tape::new(&doc.g, drawn));
     match sim::solve_cached_checked(&setup, ctx) {
-        Ok(sol) => match (sol.report.failure, sol.report.buckle) {
-            (Some(why), _) => failed(why),
-            (None, Some(b)) => Part { failure: b.failure.clone(), failure_named: None, buckle: Some(b), h: sol.h },
-            (None, None) => failed("its solve gave no buckling analysis".into()),
-        },
+        Ok(sol) => parted(&sol),
         Err(why) => Part { buckle: None, failure: Some(why.to_string()), failure_named: why.into_named(), h: setup.h },
+    }
+}
+
+/// The part's buckling as its solve gives it. A factor is the part's only where the solve kept all of it,
+/// as a study's own buckling claim asks (ink_sim's solved forms): material no fix holds is dropped (an
+/// island, or a load's region), and a hold or load it could not resolve leaves it incomplete; either way
+/// the factor would be of what remains.
+fn parted(sol: &sim::Solution) -> Part {
+    let (r, h) = (&sol.report, sol.h);
+    let failed = |why: String| Part { buckle: None, failure: Some(why), failure_named: None, h };
+    if let Some(why) = &r.failure {
+        return failed(why.clone());
+    }
+    let dropped = (r.dropped_cells > 0).then(|| {
+        let at = r.dropped_at.map_or(String::new(), |p| format!(", including a cell near {p:?} mm"));
+        format!("{} mm^3 of its material is not connected to any fix and was dropped{at}; hold it or join it to the supported part", lang::command::measured(r.dropped_volume))
+    });
+    if let Some(why) = dropped.or_else(|| r.incomplete.first().map(|e| e.reason(r))).or_else(|| sol.valid().err()) {
+        return failed(format!("its buckling is of what its solve kept, not of the part: {why}"));
+    }
+    match &r.buckle {
+        Some(b) => Part { failure: b.failure.clone(), failure_named: None, buckle: Some(b.clone()), h },
+        None => failed("its solve gave no buckling analysis".into()),
     }
 }
 
@@ -466,6 +485,43 @@ mod tests {
         .unwrap();
         assert!(!kept.is_empty());
         assert!(kept.iter().all(|&d| d == 1.0), "{kept:?}");
+    }
+
+    /// The pinned beam with a block beside it no fix holds: its solve drops the block, and its buckling
+    /// factor, of the beam alone, is no part's: once reported as the layout's part's.
+    #[test]
+    fn a_part_whose_solve_dropped_material_has_no_buckling_factor() {
+        use crate::graph::{Graph, NodeId, UnOp, Var};
+        let (mut s, ctx) = pinned_beam();
+        let whole = parted(&sim::solve_checked(&s, &ctx).unwrap());
+        assert!(whole.failure.is_none() && whole.buckle.as_ref().is_some_and(|b| b.answer().is_some()), "{:?}", whole.failure);
+        let mut g = Graph::new();
+        let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+        // A box of half-sizes `k` about `c`.
+        let block = |g: &mut Graph, c: [f64; 3], k: [f64; 3]| -> NodeId {
+            let d: Vec<NodeId> = [x, y, z]
+                .into_iter()
+                .zip(c.into_iter().zip(k))
+                .map(|(v, (c, k))| {
+                    let (c, k) = (g.constant(c), g.constant(k));
+                    let off = g.sub(v, c);
+                    let a = g.un(UnOp::Abs, off);
+                    g.sub(a, k)
+                })
+                .collect();
+            let m = g.max(d[0], d[1]);
+            g.max(m, d[2])
+        };
+        // The beam as pinned_beam draws it, and a 1 mm cube 3 mm above it, clear of its fixes and its load.
+        let beam = block(&mut g, [0.0; 3], [6.0, 1.0, 1.0]);
+        let island = block(&mut g, [2.5, 0.0, 4.0], [0.5; 3]);
+        let both = g.min(beam, island);
+        s.shape = Arc::new(Tape::new(&g, both));
+        s.hi[2] = 5.0;
+        let sol = sim::solve_checked(&s, &ctx).unwrap();
+        assert!(sol.report.dropped_cells > 0 && sol.report.failure.is_none(), "{:?}", sol.report.dropped_cells);
+        let part = parted(&sol);
+        assert!(part.buckle.is_none() && part.failure.as_deref().is_some_and(|f| f.contains("not connected to any fix and was dropped")), "{:?}", part.failure);
     }
 
     #[test]

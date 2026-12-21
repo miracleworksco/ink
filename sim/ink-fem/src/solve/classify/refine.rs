@@ -320,20 +320,22 @@ pub(in crate::solve) fn refine(
     let mut wanted = std::collections::HashSet::new();
     let short = loop {
         crate::solve::halt()?;
-        cur.par_iter_mut().for_each(|c| {
+        cur.par_iter_mut().try_for_each(|c| {
+            halt()?;
             if c.thin & PROPERTY != 0 && !c.unconfirmed_material {
                 let (ctr, size) = place(grid, c);
                 if st.material_held(ctr, size, c.level) {
                     c.thin &= !PROPERTY;
                 }
             }
-        });
+            Ok::<_, SolveError>(())
+        })?;
         // A sliver splits beside a directly split cell, never beside a split sliver: a run would cascade.
         let cells: Vec<&[Classified]> = cur.chunk_by(|a, b| key(a) == key(b)).collect();
         let direct: Vec<bool> = cells
             .par_iter()
-            .map(|cell| cell[0].level < MAX_DEPTH && (refine_here(&cell[0]) || cell.iter().any(wants) || cell.iter().any(|c| thin_hold_split(c).is_some())))
-            .collect();
+            .map(|cell| halt().map(|()| cell[0].level < MAX_DEPTH && (refine_here(&cell[0]) || cell.iter().any(wants) || cell.iter().any(|c| thin_hold_split(c).is_some()))))
+            .collect::<Result<_, _>>()?;
         wanted.extend(cells.iter().zip(&direct).filter(|&(_, &d)| d).map(|(cell, _)| key(&cell[0])));
         let split: Vec<bool> = cells
             .iter()
@@ -350,7 +352,11 @@ pub(in crate::solve) fn refine(
             }
             break true;
         }
-        let made: Vec<_> = cells.par_iter().zip(&split).filter(|&(_, &s)| s).map(|(cell, _)| children(cell)).collect();
+        // Charge the projected children before materializing them. The settled
+        // mesh is checked again with the actual surface and cut-cell counts.
+        let projected = cur.len() + 7 * n_split;
+        st.budget.check(s, memory::Cells { full: projected as f64, cut: 0.0, surface: 0.0 })?;
+        let made: Vec<_> = cells.par_iter().zip(&split).filter(|&(_, &s)| s).map(|(cell, _)| halt().map(|()| children(cell))).collect::<Result<_, _>>()?;
         for (cell, &split) in cells.iter().zip(&split) {
             if split {
                 absent.remove(&key(&cell[0]));
@@ -367,7 +373,11 @@ pub(in crate::solve) fn refine(
         cur.par_sort_unstable_by_key(|c| st.order(c));
     };
     crate::solve::halt()?;
-    if let Some((c, fi)) = cur.par_iter().find_map_first(|c| if short && h < judge * (1.0 - 1e-9) { thin_hold_split(c) } else { thin_hold(c) }.map(|fi| (c, fi))) {
+    if let Some((c, fi)) = cur
+        .par_iter()
+        .take_any_while(|_| !ink_kernel::stop::reached())
+        .find_map_first(|c| if short && h < judge * (1.0 - 1e-9) { thin_hold_split(c) } else { thin_hold(c) }.map(|fi| (c, fi)))
+    {
         let (ctr, size) = place(grid, c);
         return Err(SolveError::named(
             s,
@@ -382,6 +392,7 @@ pub(in crate::solve) fn refine(
             ),
         ));
     }
+    halt()?;
     // A layer told before material with no point found.
     let first = absent.values().find(|a| a.1).or(absent.values().next()).copied();
     let uncounted = first.map(|(at, told)| {

@@ -15,7 +15,7 @@ pub(super) fn clear(v: &mut ModelView, claim: &Claim, span: (f64, f64)) -> Optio
     if ![p, q].iter().any(|p| p.at.r.iter().any(|row| g.depends_on_t(row[2])))
         || !v.ctx.p_spans.is_empty()
         || !claims::banded_reads(v, &[a, b]).is_empty()
-        || v.doc.inexact(&[a, b], &[]).any()
+        || v.inexact(&[a, b], &[]).any()
     {
         return None;
     }

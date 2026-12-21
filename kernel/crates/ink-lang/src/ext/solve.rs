@@ -9,6 +9,59 @@ pub struct ProvidedParam {
     pub(crate) allocation: Option<Arc<materials::Allocation>>,
 }
 
+/// Where a number param's default is written: what "apply to file" rewrites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamSource {
+    pub file: std::path::PathBuf,
+    pub line: u32,
+    /// 1-based, in characters (as `Sexp::col`).
+    pub col: u32,
+}
+
+/// How a viewer shows a param changed live (`Doc::live`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Live {
+    /// It reaches joint drives alone: a viewer poses the parts it moves.
+    Pose,
+    /// It reaches shapes, paints or placements, never read at load: a viewer sweeps it as the timeline.
+    Sweep,
+    /// Something read its value at load (a count, a range, a box, an import, a solve): only a reload shows it changed.
+    Rebuild,
+    /// It reaches claims alone: nothing drawn changes.
+    Claims,
+    /// Ink works it out (a solve, a measured or published mass, an estimate): it follows what it
+    /// reads, and a value given it is refused, so a viewer offers no control for it.
+    Solved,
+}
+
+impl Live {
+    pub fn name(self) -> &'static str {
+        match self {
+            Live::Pose => "pose",
+            Live::Sweep => "sweep",
+            Live::Rebuild => "rebuild",
+            Live::Claims => "claims",
+            Live::Solved => "solved",
+        }
+    }
+}
+
+/// `k`'s value `v` refused by its `(limits lo hi)`.
+pub(crate) fn beyond_limits(k: &str, (lo, hi): (f64, f64), v: f64) -> String {
+    format!("'{k}' is (limits {lo} {hi}): a value of it lies in [{lo}, {hi}], not {v}")
+}
+
+/// `k` given the canonical `(from, to)`, one value twice or a range's two ends, refused by its `(limits lo hi)`
+/// when either end lies beyond them. A tolerance band is no given value: it is not held to the limits.
+pub(crate) fn given_beyond_limits(k: &str, (lo, hi): (f64, f64), (from, to): (f64, f64)) -> Option<String> {
+    let beyond: Vec<String> = [from, to].iter().filter(|v| !(lo <= **v && **v <= hi)).map(f64::to_string).collect();
+    match beyond.len() {
+        0 => None,
+        _ if from == to => Some(beyond_limits(k, (lo, hi), from)),
+        _ => Some(format!("'{k}' is (limits {lo} {hi}): a range of it lies in [{lo}, {hi}], but {from}:{to} reaches {}", beyond.join(" and "))),
+    }
+}
+
 /// The definitions behind a missing-mass refusal, for grouping check diagnostics.
 #[derive(Clone)]
 pub struct MissingMass {
@@ -404,7 +457,9 @@ impl Doc {
                 params[i] = *v;
                 continue;
             }
-            let i = self.param_index(k).ok_or_else(|| {
+            // What ink works out (a published mass's density) has a param but no name in scope: it is refused as solved, not unknown.
+            let solved = |i: &usize| providers.owner(*i).is_some() || self.solved_params.contains(i);
+            let i = self.param_index(k).or_else(|| self.params.iter().position(|p| p.name == *k).filter(solved)).ok_or_else(|| {
                 let hint = match self.def(k) {
                     Some(v) if let Some((r, _)) = self.ranged_of(v) => {
                         let n = &self.params[r].name;
@@ -417,6 +472,14 @@ impl Doc {
             })?;
             if let Some(p) = providers.owner(i) {
                 return Err(format!("'{k}' is solved by '{}'; override its inputs instead", p.name()));
+            }
+            if self.solved_params.contains(&i) {
+                return Err(format!("'{k}' is set by a solve; override its inputs instead"));
+            }
+            if let Some(&limits) = self.param_limits.get(&i)
+                && !(limits.0 <= *v && *v <= limits.1)
+            {
+                return Err(beyond_limits(k, limits, *v));
             }
             params[i] = *v;
         }

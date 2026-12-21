@@ -20,11 +20,17 @@ pub(super) type Xfs = Vec<[f64; 12]>;
 pub(super) struct Unsolved {
     pub(super) times: Vec<f64>,
     first: Option<String>,
+    /// The values the open gives the params (`Options::params`), at every moment as at the first.
+    params: Vec<(String, ink::lang::Given)>,
 }
 
 impl Unsolved {
+    pub(super) fn given(params: &[(String, ink::lang::Given)]) -> Unsolved {
+        Unsolved { params: params.to_vec(), ..Unsolved::default() }
+    }
+
     pub(super) fn ctx(&mut self, doc: &ink::lang::Doc, t: f64, ctx0: &Ctx) -> Ctx {
-        doc.ctx(&[], t).unwrap_or_else(|e| {
+        doc.ctx(&self.params, t).unwrap_or_else(|e| {
             self.times.push(t);
             self.first.get_or_insert_with(|| e.to_string());
             ctx0.clone()
@@ -103,6 +109,80 @@ pub(super) fn solved_on_t(
         })
         .collect();
     g.subst(root, &map)
+}
+
+/// A param swept as the timeline (`Options::sweep`): each root reads `Sweep::value(t)` in the
+/// param's place and the moment held in t's, both at once (`Graph::subst`).
+pub(super) struct Swept(Vec<(ink::graph::Var, ink::graph::NodeId)>);
+
+impl Swept {
+    pub(super) fn prepare(
+        doc: &mut ink::lang::Doc,
+        s: &super::Sweep,
+        target: Option<&str>,
+        items: &[ink::lang::Item],
+        params: &[(String, ink::lang::Given)],
+    ) -> Result<(Swept, Ctx), String> {
+        use ink::graph::{BinOp, Var};
+        use ink::lang::Live;
+        let name = &s.name;
+        let k = doc.param_index(name).ok_or_else(|| format!("sweep: '{name}' is no number param of this file"))?;
+        if !(s.lo.is_finite() && s.hi.is_finite() && s.lo < s.hi && s.t.is_finite()) {
+            return Err(format!("sweep: '{name}' sweeps from {} to {} at t = {}: finite, lo < hi", s.lo, s.hi, s.t));
+        }
+        if let Some(&(lo, hi)) = doc.param_limits.get(&k)
+            && !(lo <= s.lo && s.hi <= hi)
+        {
+            return Err(format!("sweep: '{name}' is (limits {lo} {hi}): it sweeps within them, not {} to {}", s.lo, s.hi));
+        }
+        let mut live = target.and_then(|name| doc.live_in(name)).unwrap_or_else(|| doc.live());
+        match live.swap_remove(k) {
+            (Live::Sweep, _) => {}
+            (Live::Rebuild, why) => return Err(format!("sweep: '{name}' is read at load ({}): a reload with its value draws it", why.unwrap_or_default())),
+            (class, _) => return Err(format!("sweep: '{name}' changes no shape, paint or placement drawn (it is {})", class.name())),
+        }
+        let paints = |it: &ink::lang::Item| ink::lang::look::Look::of(&it.attrs).channels().into_iter().flatten();
+        let placements = |it: &ink::lang::Item| it.instance.iter().flat_map(|(_, x)| x.r.iter().flatten().chain(&x.t).copied()).collect::<Vec<_>>();
+        let roots: Vec<_> = items.iter().flat_map(|it| std::iter::once(it.shape).chain(paints(it)).chain(placements(it))).collect();
+        // An instance path or a field has no named drawing for live_in. Check the selected roots.
+        if target.is_none() && !doc.params_read(&roots).contains(&k) {
+            return Err(format!("sweep: '{name}' changes no shape, paint or placement drawn"));
+        }
+        if doc.solves_read(&roots).iter().any(|&i| doc.solves[i].on_t) {
+            return Err(format!("sweep: a solve on t reads what is drawn, so t cannot be '{name}': a reload with its value draws it"));
+        }
+        let ctx = doc.ctx(params, s.t).map_err(|e| format!("sweep: {e}"))?;
+        // Prove the original expressions at held file time, before t becomes the playhead.
+        // The kernel checks directions globally, but ranged magnitudes only for supplied
+        // fields. Include the whole document, as ctx does at a point (e.g. density off-screen).
+        let scope = ctx.with_band(k as u32, (s.lo, s.hi));
+        doc.check_conditions(&scope, None, &[], false, None).map_err(|e| format!("sweep: {}", e.message))?;
+        let fields: Vec<_> = (0..doc.g.nodes.len() as u32).collect();
+        doc.check_conditions(&scope, None, &[], false, Some(&fields)).map_err(|e| format!("sweep: {}", e.message))?;
+        let g = &mut doc.g;
+        let (t, one, lo, hi) = (g.var(Var::T), g.constant(1.0), g.constant(s.lo), g.constant(s.hi));
+        let rest = g.bin(BinOp::Sub, one, t);
+        let (from, to) = (g.bin(BinOp::Mul, lo, rest), g.bin(BinOp::Mul, hi, t));
+        let value = g.bin(BinOp::Add, from, to);
+        let held = g.constant(s.t);
+        Ok((Swept(vec![(Var::Param(k as u32), value), (Var::T, held)]), ctx))
+    }
+
+    pub(super) fn root(&self, doc: &mut ink::lang::Doc, n: ink::graph::NodeId) -> ink::graph::NodeId {
+        doc.g.subst(n, &self.0)
+    }
+
+    /// Each item's shape and placement, swept.
+    pub(super) fn items(&self, doc: &mut ink::lang::Doc, items: &mut [ink::lang::Item]) {
+        for it in items {
+            it.shape = self.root(doc, it.shape);
+            if let Some((_, x)) = &mut it.instance {
+                for n in x.r.iter_mut().flatten().chain(&mut x.t) {
+                    *n = self.root(doc, *n);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn with_span(ctx: &Ctx, a: f64, b: f64) -> Ctx {
@@ -520,7 +600,7 @@ pub(super) fn build_motion(inputs: MotionInputs, doc: Option<&ink::lang::Doc>, i
             failed_note = None;
         } else {
             let doc = doc.unwrap();
-            let failed = std::cell::RefCell::new(Unsolved::default());
+            let failed = std::cell::RefCell::new(Unsolved::given(&cx.o.params));
             let at = |t: f64| -> (Xfs, bool) {
                 let before = failed.borrow().times.len();
                 let ctx = failed.borrow_mut().ctx(doc, t, ctx0);

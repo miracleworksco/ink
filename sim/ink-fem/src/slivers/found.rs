@@ -74,7 +74,7 @@ fn search(tape: &Tape, ctx: &Ctx, b: [I; 3], floor: f64, below: bool, most: usiz
     let mut queue = std::collections::BinaryHeap::from([(std::cmp::Reverse(order(v[0])), 0usize)]);
     let (mut undecided, mut next_ask, mut spec_work) = (false, IN_ORDER, 0usize);
     while let Some((p, i)) = queue.pop() {
-        if boxes.len() > most {
+        if boxes.len() > most || ink_kernel::stop::reached() {
             return (Found::Undecided, boxes.len().saturating_add(spec_work));
         }
         if ask && most == usize::MAX && boxes.len() > next_ask {
@@ -232,7 +232,7 @@ impl ProbeState {
     }
 
     fn stopped(&self) -> bool {
-        self.found.load(Relaxed) || self.out_of_budget.load(Relaxed)
+        self.found.load(Relaxed) || self.out_of_budget.load(Relaxed) || ink_kernel::stop::reached()
     }
 
     fn take(&self, want: usize) -> usize {

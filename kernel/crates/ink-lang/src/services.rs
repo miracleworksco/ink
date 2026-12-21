@@ -159,7 +159,7 @@ impl Doc {
             let f = self.field(src, env)?;
             self.check_materialized_speed(src, f)?;
             self.bake(&[f]);
-            from = self.inexact(&[f], &[]).samples;
+            from = self.inexact_inputs(&[f], &[]).samples;
             inner = from.iter().map(|s| s.what.clone()).collect();
             let mut text = src.to_string();
             if text.chars().count() > 80 {
@@ -538,7 +538,7 @@ impl Doc {
                 };
                 let fe = f;
                 let f = self.field(f, env)?;
-                let sampled = self.inexact(&[f], &[]);
+                let sampled = self.inexact_inputs(&[f], &[]);
                 if !sampled.solved.is_empty() {
                     self.exact_at_load(fe, f)?;
                 }

@@ -1,0 +1,6 @@
+design = "opamp"
+
+[layout]
+miller_side_um = 22
+stub_nm = 0
+sink_vias_nm = [14850, 17850, 20850, 23850]

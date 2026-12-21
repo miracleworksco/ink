@@ -51,7 +51,7 @@ fn thin_hold_sliver_beside_wanted_cell_splits_once() {
     };
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (classified, _, _, missed) = classify(&st);
+    let (classified, _, _, missed) = classify(&st).unwrap();
     let has_sliver = classified.iter().any(|c| c.frac < MIN_FRACTION);
     assert!(has_sliver, "setup should produce at least one sliver cell");
 

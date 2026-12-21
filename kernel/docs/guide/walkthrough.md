@@ -34,9 +34,11 @@ writes meshes and cutting outlines.
 ## 2. Set it up
 
 Set ink up as [the guide](../GUIDE.md#set-it-up) says. On connecting,
-ink sends the agent a one-page tour of the language; the full reference
-(`ink spec`) and the [examples](../../examples/README.md) are there when
-it needs them. A local build works if the agent shows you this:
+ink gives the agent a few lines on using it: its units, where help is,
+and that a call that runs is not a claim proven. The language's tour
+(`ink spec --section Tour`), the full reference (`ink spec`) and the
+[examples](../../examples/README.md) are there when it needs them. A
+local build works if the agent shows you this:
 
 <!-- run -->
 ```sh
@@ -287,6 +289,12 @@ agent's, not ink's, so it should tell you. It should also say what's
 outside the brief: nothing keeps the pin from sliding out yet, and
 nothing checks the parts for strength.
 
+`at-rest` is a second top-level assembly, so the agent skill's
+one-command proof, `ink check swing.ink --stage proof --require-proven`,
+covers `root` alone: it lists `other_assemblies` and
+`full_motion_clearance` under `remaining` and exits 3, incomplete.
+`ink require` answers every claim, `pin-fit` at rest among them.
+
 The agent checks the new file's own claims:
 
 <!-- run -->
@@ -322,12 +330,12 @@ ink interfere swing.ink
 ```
 
 ```json
-{"ok": true, "all_pairs_proven_clear": true, "accuracy": 0.1, "overlapping_pairs": 0, "undecided_pairs": 0,
- "pairs": [{"pair": ["root/b", "root/lever"], "status": "holds", "accuracy": 0.1,
+{"ok": true, "all_pairs_proven_clear": true, "accuracy": 0.05, "overlapping_pairs": 0, "undecided_pairs": 0,
+ "pairs": [{"pair": ["root/b", "root/lever"], "status": "holds", "accuracy": 0.05,
             "motion": {"how": "t ranged", "span": [0, 1]}},
-           {"pair": ["root/b", "root/pin"], "status": "holds", "accuracy": 0.1,
+           {"pair": ["root/b", "root/pin"], "status": "holds", "accuracy": 0.05,
             "motion": {"how": "t ranged", "span": [0, 1]}},
-           {"pair": ["root/lever", "root/pin"], "status": "holds", "accuracy": 0.1}]}
+           {"pair": ["root/lever", "root/pin"], "status": "holds", "accuracy": 0.05}]}
 ```
 
 Here `all_pairs_proven_clear` is true over the whole swing. Check
@@ -336,9 +344,10 @@ floating parts. `interfere` exits 0 and returns `ok: true` whenever it
 answers, even with an overlap. `ink require` exits 0 only when every
 claim is yes. Touching is not overlapping, so the pin
 pressed into the fork passes. Interference lets
-through an overlap no deeper than its accuracy, so a shaft up to 0.4 mm
-over its bore's diameter would pass: a fine fit needs its own claim, as
-`pin-fit` is.
+through an overlap a little deeper than its accuracy: at the default
+0.05 mm, a shaft up to about 0.15 mm over its bore's diameter passes,
+and about 0.2 mm (four times the accuracy) comes back unknown. A fine fit
+needs its own claim, as `pin-fit` is.
 
 To see it half way through the swing:
 

@@ -79,5 +79,5 @@ pub(super) fn strip(g: &Graph, ctx: &Ctx, sheet: &[Value], report: &Report) -> O
         }
         edge = b.x + b.allowance / 2.;
     }
-    Some(Strip { thickness: report.thickness_mm, opening: report.opening_mm, length, bends })
+    Some(Strip { thickness: report.thickness_mm, opening: report.opening_mm, length, bends, named_radius: false })
 }

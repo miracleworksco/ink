@@ -126,9 +126,21 @@ impl Doc {
     /// Keep the inputs of a failed drawing so a viewer can retry on repair.
     /// Named targets need the ordinary evaluator, including all defaults.
     pub fn load_drawing_reads(registry: &'static Registry, path: &Path, dirs: &[PathBuf], default_target: bool) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::load_drawing_reads_given(registry, path, dirs, default_target, &[])
+    }
+
+    /// As `load_drawing_reads`, its params given `overrides` (as `--param`): what reads them at
+    /// load (a count, a `range`, a box) reads the values given.
+    pub fn load_drawing_reads_given(
+        registry: &'static Registry,
+        path: &Path,
+        dirs: &[PathBuf],
+        default_target: bool,
+        overrides: &[(String, Given)],
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let mut drawing_reads = Vec::new();
         if default_target {
-            match Self::read_mode(registry, path, &[], false, dirs, true) {
+            match Self::read_mode(registry, path, overrides, false, dirs, true) {
                 Ok(doc) if (!doc.drawing.as_ref().is_some_and(|draw| draw.deferred) || doc.assembly("root").is_some() || doc.body("root").is_some()) && !doc.needs_full_eval() => {
                     return Ok(doc);
                 }
@@ -137,7 +149,7 @@ impl Doc {
             }
         }
         // The fallback can fail earlier, for example on a claim the drawing skipped.
-        Self::read_file(registry, path, &[], false, dirs).map_err(|(e, mut files)| {
+        Self::read_file(registry, path, overrides, false, dirs).map_err(|(e, mut files)| {
             files.extend(drawing_reads);
             (e, files)
         })

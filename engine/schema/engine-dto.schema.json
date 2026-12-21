@@ -361,6 +361,22 @@
       ],
       "type": "object"
     },
+    "DroppedParamDto": {
+      "description": "A value given a param that a load refused, and why.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
     "EngineEvent": {
       "oneOf": [
         {
@@ -811,6 +827,13 @@
           },
           "type": "array"
         },
+        "droppedParams": {
+          "description": "Values given that the last load refused, dropped from `params`.",
+          "items": {
+            "$ref": "#/$defs/DroppedParamDto"
+          },
+          "type": "array"
+        },
         "engineProtocol": {
           "format": "uint32",
           "minimum": 0,
@@ -885,6 +908,14 @@
           },
           "type": "array"
         },
+        "params": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "description": "Values the viewer gives the file's params (`POST /params`), canonical: the view is not the\nfile's own. Absent: the file's values.",
+          "type": "object"
+        },
         "partColors": {
           "additionalProperties": {
             "items": {
@@ -924,6 +955,21 @@
             }
           ]
         },
+        "shownSweep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SweepDto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The sweep the scene at `bundleRevision` was drawn with, preview or exact: its timeline is\nthat sweep's, even while another open builds. Absent: the scene's timeline is the file's."
+        },
+        "showsFile": {
+          "description": "The scene shows the file's own values, asked and drawn: checks and mass describe only such\na scene, so they wait (unavailable) while it previews others.",
+          "type": "boolean"
+        },
         "slice": {
           "anyOf": [
             {
@@ -951,6 +997,17 @@
             "$ref": "#/$defs/SubsystemDto"
           },
           "type": "array"
+        },
+        "sweep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SweepDto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A param swept as the timeline (`POST /params/sweep`): `t` and `timeSpan` are the sweep's."
         },
         "t": {
           "format": "double",
@@ -1021,7 +1078,8 @@
         "boxes",
         "bundleRevision",
         "refining",
-        "mcpUrl"
+        "mcpUrl",
+        "showsFile"
       ],
       "type": "object"
     },
@@ -1615,6 +1673,40 @@
       "required": [
         "id",
         "name"
+      ],
+      "type": "object"
+    },
+    "SweepDto": {
+      "description": "A param swept as the timeline: at playhead `u` of `[0, 1]` it is `lo * (1 - u) + hi * u`, every\nother param as `params` gives it, and the file's own time held at `t`.",
+      "properties": {
+        "hi": {
+          "format": "double",
+          "type": "number"
+        },
+        "lo": {
+          "format": "double",
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "description": "The viewer tab that armed it (`POST /params/sweep`'s `writer.tab`): only it may disarm it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "t": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "lo",
+        "hi",
+        "t"
       ],
       "type": "object"
     },

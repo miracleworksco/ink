@@ -9,6 +9,8 @@ pub mod placed;
 pub(crate) mod program;
 mod refine;
 #[cfg(test)]
+mod sweep_tests;
+#[cfg(test)]
 mod tests;
 
 /// The kernel, with the simulation packages, that loads what this opens: a caller that loads
@@ -62,6 +64,45 @@ pub struct Options {
     pub save_fit_seconds: f64,
     /// Optional named assembly, body, or target path to open instead of the file's default (`root`).
     pub target: Option<String>,
+    /// Values given the file's params (as `--param`, canonical unless a unit says otherwise):
+    /// what reads them at load reads these.
+    pub params: Vec<(String, Given)>,
+    /// One param swept as the timeline (`Sweep`), in place of the file's motion.
+    pub sweep: Option<Sweep>,
+}
+
+pub use ink::lang::Given;
+
+/// A value for a param, canonical (as `ink check` reports it), with its quantity's canonical unit
+/// where one is named: a param written in another unit, or of a quantity besides length and angle,
+/// takes one (as `--param` does).
+pub fn given(value: f64, unit: Option<&str>) -> Result<Given, String> {
+    let Some(name) = unit else { return Ok(Given::from(value)) };
+    let u = ink::lang::units::unit(name).ok_or_else(|| format!("'{name}' is no unit"))?;
+    if u.name != u.quantity.unit() {
+        return Err(format!("'{name}' is not the canonical unit of {}, {}: a value is given in it", u.quantity.name(), u.quantity.unit()));
+    }
+    Ok(Given { unit: Some(u), ..Given::from(value) })
+}
+
+/// One param swept as the timeline: at moment `u` of `[0, 1]` it is `value(u)`, every other param
+/// as `Options::params` gives it and real time held at `t`. Each moment is drawn exactly as an open
+/// with the param given that value draws it, so a slider over the param is the timeline's playhead.
+/// Refused (`sweep: ...`) unless the param is live (`ink::lang::Live::Sweep`) and the kernel
+/// can prove its conditions throughout the requested interval at the held time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sweep {
+    pub name: String,
+    pub lo: f64,
+    pub hi: f64,
+    pub t: f64,
+}
+
+impl Sweep {
+    /// The param's value at moment `u`: `lo` at 0 and `hi` at 1, exactly.
+    pub fn value(&self, u: f64) -> f64 {
+        self.lo * (1.0 - u) + self.hi * u
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +133,8 @@ impl Default for Options {
             fit_in_background: true,
             save_fit_seconds: 0.35,
             target: None,
+            params: Vec::new(),
+            sweep: None,
         }
     }
 }
@@ -293,7 +336,7 @@ fn open_here(
     let began = Instant::now();
     let entry_canonical = path.canonicalize().ok();
     let dirs: Vec<std::path::PathBuf> = entry_canonical.as_deref().and_then(import_root_of).into_iter().collect();
-    let doc = ink::lang::Doc::load_drawing_reads(ink::registry(), path, &dirs, o.target.is_none()).map_err(|(e, files)| {
+    let doc = ink::lang::Doc::load_drawing_reads_given(ink::registry(), path, &dirs, o.target.is_none(), &o.params).map_err(|(e, files)| {
         *reads = files;
         let said = if e.line > 0 { format!("{}:{}:{}: {}", e.file, e.line, e.col, e.message) } else { e.message.clone() };
         match &e.hint {
@@ -309,6 +352,8 @@ fn open_here(
 
 struct OpenCtx<'a> {
     o: &'a Options,
+    /// What a swept param's and t's reads become (`Options::sweep`).
+    sweep: Option<motion::Swept>,
     ctx0: ink::eval::Ctx,
     all: ink::eval::Ctx,
     t0: f64,
@@ -355,17 +400,25 @@ fn open_loaded(
     let studies = studies(&doc);
     let document_studies = document_studies(&doc);
     check_cancelled()?;
-    let (items, what) = items_for(&mut doc, o.target.as_deref())?;
+    let (mut items, what) = items_for(&mut doc, o.target.as_deref())?;
     let target = if what == "root" { Some("root") } else { what.strip_prefix("assembly ") };
     let item_products = catalog::products(&doc, &items, target);
-    let (t0, t1) = doc.t_span.unwrap_or((0.0, 1.0));
-    let ctx0 = doc.ctx(&[], t0)?;
+    let (sweep, ctx0, (t0, t1)) = if let Some(s) = &o.sweep {
+        let drawn = target.or_else(|| what.strip_prefix("body "));
+        let (swept, mut ctx) = motion::Swept::prepare(&mut doc, s, drawn, &items, &o.params)?;
+        swept.items(&mut doc, &mut items);
+        ctx.t = 0.0;
+        (Some(swept), ctx, (0.0, 1.0))
+    } else {
+        let span = doc.t_span.unwrap_or((0.0, 1.0));
+        (None, doc.ctx(&o.params, span.0)?, span)
+    };
     let all = motion::with_span(&ctx0, t0, t1);
     let windows = ((o.windows_per_s * (t1 - t0)).ceil().min(o.most_windows as f64) as usize).max(1);
     let window_ends = bodies::window_ends(t0, t1, windows);
     let windows = window_ends.len() - 1;
     let load_s = began.elapsed().as_secs_f64();
-    let cx = OpenCtx { o, ctx0, all, t0, t1, windows, cache, generation, cancel, on_progress, phase: Phases::new(began) };
+    let cx = OpenCtx { o, sweep, ctx0, all, t0, t1, windows, cache, generation, cancel, on_progress, phase: Phases::new(began) };
     cx.phase.mark("load");
 
     let began = Instant::now();

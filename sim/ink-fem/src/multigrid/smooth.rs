@@ -92,7 +92,7 @@ pub(super) fn max_eigen(sys: &System, inv: &[f64]) -> f64 {
             s
         };
         b = w2.sqrt();
-        if b <= 1e-12 * a.abs() {
+        if b <= 1e-12 * a.abs() || ink_kernel::stop::reached() {
             break;
         }
         beside.push(b);

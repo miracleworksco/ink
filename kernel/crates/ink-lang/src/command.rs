@@ -319,6 +319,14 @@ pub fn param_args(a: &Args) -> Result<ParamArgs, InkError> {
     Ok(p)
 }
 
+/// A number `--param`'s ends in canonical units: a range's `lo` and `hi` as [`param_args`] reads them
+/// (its value is their middle), else its one value twice.
+pub fn given_ends(g: &crate::Given) -> (f64, f64) {
+    let end = |s: &str| crate::sexp::number(s.trim()).ok().map(|(v, _)| v);
+    let range = g.text.as_deref().and_then(|t| t.split_once(':'));
+    range.and_then(|(lo, hi)| Some((end(lo)?, end(hi)?))).unwrap_or((g.value, g.value))
+}
+
 /// The `--param` values (each repeatable or comma-separated, as [`param_args`] reads them) of a
 /// command that builds the model at one value of each param: a range is refused.
 pub fn one_value_params(cmd: &str, given: Vec<String>) -> Result<Vec<(String, crate::Given)>, InkError> {
@@ -347,6 +355,10 @@ pub fn claim_scope(s: &ModelView, a: &Args) -> Result<crate::view::ClaimScope, I
     }
     for (k, r) in &params.ranges {
         let i = index(k)?;
+        // Each end, against the declaration the name resolves to (an import's too), before any proof covers it.
+        if let Some(m) = s.doc.param_limits.get(&i).and_then(|&l| crate::given_beyond_limits(k, l, *r)) {
+            return Err(InkError { hint: Some(format!("range {k} within its limits, or widen them where it is declared")), ..InkError::msg(m) });
+        }
         spans.retain(|x| x.0 != i);
         spans.push((i, *r));
     }
@@ -430,7 +442,7 @@ pub fn extend(out: &mut J, more: J) {
 }
 
 pub fn inexact_reads(s: &ModelView, out: &mut J, roots: &[NodeId]) {
-    let x = s.doc.inexact(roots, &s.certified());
+    let x = s.inexact(roots, &s.certified());
     if x.any() && out.is_object() {
         let names: Vec<String> = s.doc.params.iter().map(|p| p.name.clone()).collect();
         inexact_fields(out, &x, &names);
@@ -471,6 +483,9 @@ pub fn inexact_fields(r: &mut J, x: &Inexact, names: &[String]) {
     }
     if !x.typical.is_empty() {
         r["typical_strengths"] = json!(x.typical);
+    }
+    if !x.offsets.is_empty() {
+        r["offsets"] = json!(x.offsets);
     }
 }
 

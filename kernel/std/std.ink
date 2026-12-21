@@ -1393,7 +1393,21 @@
 ; shaft) keeps its motion, which is claimed to mesh: drive:.../mesh-PATH.
 ; The belt's material follows a clamp where one holds it. Its claims are
 ; named drive:ASSEMBLY/NAME/...: closure, mesh-PATH, in-plane-PATH,
-; clamp-PATH. (attr drive ...) on its body is the solved drive, as data.
+; seats-PATH, support-PATH, clamp-PATH. seats-PATH is the belt drawn round
+; each wheel, where the drive puts it (belt-ring), over the arc it wraps on
+; the wheel at some moment of the motion (all the way round where the wheel
+; turns far enough, or the arc is not bounded), against the wheel's shape:
+; it touches, no overlap and no gap (its lands on a pulley's tips and its
+; teeth in the grooves, its back on an idler's drum), so a groove too
+; shallow or narrow, or a wheel larger or smaller than its numbers, fails.
+; support-PATH is the wheel's rim, in that contact band along the belt's
+; two edges, over the same arc, the same every tooth (an idler's every 360/13
+; degrees, less on a short arc), both ways: a pulley with teeth ground off,
+; or a drum touching the belt at one land and short of it elsewhere, fails
+; it (a set screw tapped through the middle of the teeth is not read). The
+; contact band, where interfere lets belt and wheel overlap, then leaves
+; only the teeth entering and leaving the wheel unchecked.
+; (attr drive ...) on its body is the solved drive, as data.
 ;
 ; A roller chain: (drive chain (chain ANSI-25) (sprocket motor 16)
 ;   (sprocket driven 32) (links 48) (tension 0N 0.98))
@@ -1408,8 +1422,11 @@
 ;          (fit MM) (tension T0 MORE ...) (advance MM) (phase MM) (attr K V)
 ; Its body is every link drawn (roller-chain-around). Each run is a
 ; (chain-span ...) on its mean line, T0 0N for a chain hung slack. Its
-; claims: closure, mesh-PATH, in-plane-PATH, and wrap-PATH, 120 degrees or
-; more on a sprocket that passes power. A rim without TEETH gaps on its
+; claims: closure, mesh-PATH, in-plane-PATH, seats-PATH, and wrap-PATH,
+; 120 degrees or more on a sprocket that passes power. seats-PATH is the
+; chain drawn all the way round each wheel (roller-chain-ring) clear of
+; it: a roller seats with clearance by standard (ASME B29.1), so a fat or
+; misplaced tooth, or a rim in its links' way, fails. A rim without TEETH gaps on its
 ; pitch circle, or gaps narrower than the chain's rollers, is refused, as
 ; are fewer than 7 teeth and an odd or fractional count of links.
 ;
@@ -1432,8 +1449,18 @@
 ;          (fit MM) (tension T0 MORE ...) (advance MM) (attr K V)
 ; Its body is a round section along its path in space (cable-along). Each
 ; run is a (cable-span ...). Its claims: closure (it keeps its length over
-; the motion), bend-PATH (D/d the rope's least or more), fleet-PATH and
-; grip-PATH (a capstan the design holds does not slip).
+; the motion), bend-PATH (D/d the rope's least or more), fleet-PATH,
+; grip-PATH (a capstan the design holds does not slip), seats-PATH and
+; support-PATH. seats-PATH: the rope drawn round a wheel's groove where the
+; drive puts it (a torus at RADIUS plus half the rope, at FRAME where
+; given), over the arc it wraps on the wheel at some moment of the motion,
+; touches the wheel's shape, no overlap and no gap, so a wheel larger or
+; smaller than its RADIUS fails. support-PATH: the wheel within half the
+; rope's diameter of it, over that arc, is the same every 360/13 degrees
+; (less on a short arc), both ways, so a drum touching the rope at one land
+; and short of it elsewhere fails. bend-PATH is true given the radius;
+; seats-PATH and support-PATH are what prove it. A fairlead's radius is
+; taken as written: the corner it rounds lies in a plane its runs set.
 (fn timing-belt (profile width) (vec "timing-belt" profile width))
 (fn drive-belt-pitch (b) (get b "pitch"))
 (fn drive-belt-pld (b) (get b "pitch-line-differential"))
@@ -1441,6 +1468,24 @@
 (fn drive-belt-thickness (b) (+ (get b "back") (get b "tooth-height")))
 ; The pitch path's radius round a smooth drum the belt's back runs on.
 (fn belt-back-pitch-r (b drum) (+ drum (- (get b "back") (get b "pitch-line-differential"))))
+; A drive's member drawn all the way round one of its wheels, where the
+; drive's numbers put it, in the wheel's own coordinates: what its
+; seats-PATH claim holds to the wheel's shape. Inside a wrap the member and
+; its wheel move as one (mesh-PATH proves it does not slip), so whether its
+; teeth seat is a question with no time in it. r is the pitch path's
+; radius round the wheel and rho its stations a radian (r, but on a
+; sprocket); shift is how far round from the wheel's +x a belt's land or a
+; chain's pin is, mm along it; z is the member's plane. Two half turns:
+; one arc of 2 pi has no chord.
+(fn drive-ring-path (r rho)
+  (path-loop (vec (path-arc (vec 0 0 0) (vec 0 0 1) r (vec 1 0 0) pi rho) (path-arc (vec 0 0 0) (vec 0 0 1) r (vec -1 0 0) pi rho))
+             (vec 0 0 1)))
+; A belt b width wide round a wheel: side 1 teeth in (a pulley's), -1 out
+; (on an idler, its back on the drum).
+(fn belt-ring (b r width side shift z) (move (belt-along b (drive-ring-path r r) width side shift) 0 0 z))
+; A roller chain of standard c round a wheel, a pin every pitch.
+(fn roller-chain-ring (c r rho shift z)
+  (move (roller-chain-along c (vec (get c "pitch") (get c "pitch")) (drive-ring-path r rho) shift) 0 0 z))
 ; The angle (degrees) belt-loop-path's loop wraps circle i.
 (fn belt-loop-wrap (circles i) (* (/ 180 pi) (abs (nth (nth (nth (belt-loop-path circles) 0) (* 2 i)) 6))))
 ; Coordinate axis (0 x, 1 y) of circle i of belt-loop-path's circles where
@@ -1950,16 +1995,41 @@
 
 ; Load-time, like bounds. Change the pose and reload to reroute. A path is
 ; tangent lines and arcs of radius at least bend. Try straight, then detours
-; towards bias (default +z) and around the span. Failure to find a clear
-; corridor is an error. Use inf for empty space, min to add earlier cables.
-(fn routed-paths (a b obstacles radius gap bend count pitch bias)
+; towards bias (default +z) and around the span. Clear is first where the
+; obstacles' value exceeds the wire's reach; where nothing is, where their
+; solid lies out of reach (a cut's value in its mouth is its overshoot, so
+; a cable leaves an open box by its solid). A bundle whose one corridor
+; crosses its wires (pin rows turned or facing) routes each wire on its own,
+; bridging those before it. Failure to find a clear corridor is an error
+; naming where the straight run meets material, or the wire that finds no
+; way. Use inf for empty space, min to add earlier cables. A port that
+; reads t is read where the model loads, and claimed to stay put over the
+; motion (cable:FILE:LINE/from or /to): a cable does not follow a part.
+; Given a length (mm, pin centre to pin centre), every wire is cut to it:
+; too short is an error naming the least length that lays out, and the
+; slack bows toward bias, then around the span, clear and within bend.
+(fn routed-paths (a b obstacles radius gap bend count pitch bias more ...)
   (map (lambda (ps) (cable-path ps (nth a 3) 0))
-       (route-pieces a b obstacles radius gap bend count pitch bias)))
+       (if (== (len more) 0) (route-pieces a b obstacles radius gap bend count pitch bias)
+         (if (== (len more) 1) (route-pieces a b obstacles radius gap bend count pitch bias (nth more 0))
+           (error "expected one optional cable length")))))
+; Options, in any order: a routing direction (vec x y z), and a bought
+; cable's (length MM), which is a list of one.
+(fn length (mm) (vec mm))
+(fn routing-length? (o) (== (len o) 1))
 (fn routing-bias (opts)
-  (if (== (len opts) 0) (vec 0 0 1)
-    (if (== (len opts) 1) (nth opts 0) (error "expected one optional routing direction"))))
+  (let ((dirs (fold (lambda (acc o) (if (routing-length? o) acc (concat acc (vec o)))) (vec) opts)))
+    (if (== (len dirs) 0) (vec 0 0 1)
+      (if (== (len dirs) 1) (nth dirs 0) (error "expected one optional routing direction")))))
+(fn routing-length (opts)
+  (let ((ls (fold (lambda (acc o) (if (routing-length? o) (concat acc o) acc)) (vec) opts)))
+    (if (<= (len ls) 1) ls (error "expected one cable length"))))
+(fn routing (a b obstacles radius gap bend count pitch opts)
+  (let ((l (routing-length opts)))
+    (if (== (len l) 0) (routed-paths a b obstacles radius gap bend count pitch (routing-bias opts))
+      (routed-paths a b obstacles radius gap bend count pitch (routing-bias opts) (nth l 0)))))
 (fn route-path (a b obstacles radius gap bend opts ...)
-  (nth (routed-paths a b obstacles radius gap bend 1 0 (routing-bias opts)) 0))
+  (nth (routing a b obstacles radius gap bend 1 0 opts) 0))
 
 ; A shallow arc can have a kilometre-wide supporting circle. Bound its
 ; tube by the chord box plus the sagitta and the section radius. This
@@ -1996,30 +2066,49 @@
 (fn cut-lengths (cable) (map path-length (cable-paths cable)))
 ; One colour per pin, pitch centre-to-centre. Gap also applies between wires.
 (fn wire-bundle (a b obstacles pitch radius gap bend colors opts ...)
-  (let ((paths (routed-paths a b obstacles radius gap bend (len colors) pitch (routing-bias opts))))
+  (let ((paths (routing a b obstacles radius gap bend (len colors) pitch opts)))
     (vec paths (map (lambda (p) (tag routed-cable (routed-wire p radius))) paths) colors (vec radius))))
 
+; A connector holds its lead flat. Give each lead its own first and last
+; piece, a port's lead long, so the twist can run only between them.
+(fn line-split (p ds)
+  (let ((a (nth p 2)) (b (nth p 3))
+        (pts (concat (vec a) (map (lambda (d) (+ a (* (/ d (nth p 1)) (- b a)))) ds) (vec b))))
+    (map (lambda (i) (path-line (nth pts i) (nth pts (+ i 1)))) (range (- (len pts) 1)))))
+(fn ribbon-leads (P la lb)
+  (let ((pieces (nth P 0)) (one (== (len pieces) 1)) (head (nth pieces 0)) (tail (nth pieces -1))
+        (cut (lambda (p d other) (* (== (nth p 0) 0) (> d 1e-9) (< (+ d 1e-9 (* one other)) (nth p 1)))))
+        (from (if (cut head la lb) (vec la) (vec)))
+        (to (if (cut tail lb la) (vec (- (nth tail 1) lb)) (vec))))
+    (cable-path (if one (line-split head (concat from to))
+                  (concat (line-split head from) (slice pieces 1 -1) (line-split tail to)))
+                (nth P 1) 0)))
 ; Carry the width direction through each bend by rotation about its axis.
-; Spread the residual roll needed at the far socket over straight runs by
-; length. Each bend is an exact annular sector in its own plane, with the
-; section at a constant angle to the axis. No faceting or sampled lengths.
+; Spread the residual roll needed at the far socket by length over the
+; straights between the leads; the leads, in their connectors, stay flat.
+; Each bend is an exact annular sector in its own plane, with the section
+; at a constant angle to the axis. No faceting or sampled lengths.
 (fn ribbon-sweep (P end-row width thickness)
-  (let ((pieces (nth P 0))
-        (frames (fold (lambda (acc p)
-                        (let ((prev (nth acc -1)) (w (nth prev 0)) (s (nth prev 1)))
+  (let ((pieces (nth P 0)) (last (- (len pieces) 1))
+        (free (lambda (i) (* (== (nth (nth pieces i) 0) 0) (> i 0) (< i last))))
+        (frames (fold (lambda (acc i)
+                        (let ((p (nth pieces i)) (prev (nth acc -1)) (w (nth prev 0)) (s (nth prev 1)))
                           (concat acc (vec (if (== (nth p 0) 0)
-                            (vec w (+ s (nth p 1)))
+                            (vec w (+ s (* (free i) (nth p 1))))
                             (vec (rmf-step (path-piece-tangent p 0) w (path-piece-tangent p (nth p 1))) s))))))
-                      (vec (vec (nth P 1) 0)) pieces))
+                      (vec (vec (nth P 1) 0)) (range (len pieces))))
         (back (nth (nth frames -1) 0)) (tn (path-piece-tangent (nth pieces -1) (nth (nth pieces -1) 1)))
         (twist (atan2 (dot (cross back end-row) tn) (dot back end-row)))
-        (rate (/ twist (nth (nth frames -1) 1))))
+        (run (nth (nth frames -1) 1))
+        (rate (if (> run 0) (/ twist run)
+                (if (< (abs twist) 1e-9) 0
+                  (error "a ribbon turned between its sockets needs a straight between its leads to twist along: give it a (length MM), whose slack has straights")))))
     (vec twist (reduce min (map (lambda (p i)
       (let ((f (nth frames i)) (w (nth f 0)) (line (== (nth p 0) 0))
             (u (if line w (nth p 3))) (t0 (path-piece-tangent p 0))
             (c (path-piece-coords (vec pieces u 1 (nth P 3)) i))
             (s (- (nth c 0) (nth (nth P 3) i)))
-            (roll (* rate (+ (nth f 1) (if line (clamp s 0 (nth p 1)) 0))))
+            (roll (* rate (+ (nth f 1) (if (free i) (clamp s 0 (nth p 1)) 0))))
             (angle (+ roll (atan2 (dot (cross u w) t0) (dot u w))))
             (across (- (* (cos angle) (nth c 2)) (* (sin angle) (nth c 1))))
             (high (+ (* (sin angle) (nth c 2)) (* (cos angle) (nth c 1)))))
@@ -2028,7 +2117,7 @@
 ; The half diagonal bounds all orientations, including during a twist.
 (fn ribbon-cable (a b obstacles width thickness gap bend color opts ...)
   (if (<= (min width thickness) 0) (error "ribbon width and thickness must be positive")
-    (let ((p (route-path a b obstacles (* 0.5 (len2 width thickness)) gap bend (routing-bias opts)))
+    (let ((p (ribbon-leads (nth (routing a b obstacles (* 0.5 (len2 width thickness)) gap bend 1 0 opts) 0) (nth a 2) (nth b 2)))
           (sweep (ribbon-sweep p (nth b 3) width thickness)))
       (vec (vec p) (vec (tag routed-cable (nth sweep 1))) (vec color) (vec width thickness (nth sweep 0))))))
 
@@ -3719,6 +3808,65 @@
         (optional (couple (mesh-lines oa ka p n (nth m 0)) 0 (nth m 3)))
         (data teeth (vec za zb) module mo face face ratio (/ zb za) pitch-angles (vec (rad->deg da) (rad->deg db))
               pressure-angle (nth m 0) backlash (nth m 1))))))
+; The outer box (bounds) of a rack's teeth, s its shape in the rack's
+; coordinates (pitch line y = 0, teeth facing +y), mo its module, c its
+; bottom clearance: from half a module below its pitch line to its tip
+; line, its tooth spaces (air with metal half a pitch either side along
+; x) and the teeth beside them. A plate, a finger or a blank end is no
+; tooth space, so a rack cut into a larger part is measured by its teeth,
+; not by the part. Air and metal are counted c deep, so a face that runs
+; along x is neither: the span found is about c short of the teeth at each
+; end, and bounds' box, up to about a 256th of the rack's size too big,
+; gives some of that back. Nothing there is an error: no rack of this
+; module.
+(fn rack-teeth (s mo c)
+  (let ((h (* 0.5 pi mo))
+        (band (max (- y mo) (- (* -0.5 mo) y)))
+        (metal (+ s c))
+        (gap (max (- c s) (warp metal (+ x h) y z) (warp metal (- x h) y z) band))
+        (tooth (max metal band (min (warp gap (+ x h) y z) (warp gap (- x h) y z)))))
+    (bounds (min gap tooth)
+            (error "a rack of a mesh has no teeth of this module where its pinion works: no gap in its material, half a module below its pitch line to its tip line, with metal half a pitch either side along its x (its teeth facing +y)"))))
+; Where along its pitch line, in a rack's teeth box (rack-teeth's), a rack
+; of module mo has teeth: (vec (vec x0 x1) ...), in order, each run
+; unbroken. At x a rack shows a tooth pattern when, within two thirds of a
+; pitch either side along its pitch line (y = 0, z the box's middle), it
+; has both metal and a space c deep, read at nine points a sixth of a
+; pitch apart: a whole tooth and a whole space lie in that window, and one
+; point falls well inside each. A recessed or toothless stretch, or a
+; tooth ground off, shows none: a break. Breaks are looked for a pitch in
+; from each end of the box, by bounds over at most twelve pitches at a
+; time (so its 256th is a fraction of a module), then the teeth inside a
+; break's box, and so on, eight deep; past that the whole box counts as a
+; break. Every box bounds gives is the most a break can span, so a run is
+; never longer than its teeth; the box's own ends are rack-teeth's.
+(fn rack-pattern (s mo c zc)
+  (let ((q (/ (* pi mo) 6))
+        (line (warp s x 0 zc))
+        (reads (map (lambda (k) (warp line (+ x (* (- k 4) q)) y z)) (range 9))))
+    (max (+ (reduce min reads) c) (- c (reduce max reads)))))
+(fn rack-breaks (pat a b w depth)
+  (if (> (- b a) (* 12 w))
+    (let ((m (* 0.5 (+ a b)))) (concat (rack-breaks pat a m w depth) (rack-breaks pat m b w depth)))
+    (let ((line (max (- (abs y) 0.01) (- (abs z) 0.01)))
+          (found (bounds (max (neg pat) line (slab-x a b)) (vec))))
+      (if (== (len found) 0) (vec)
+        (let ((b0 (nth (nth found 0) 0)) (b1 (nth (nth found 1) 0))
+              (teeth (if (<= depth 0) (vec) (bounds (max pat line (slab-x b0 b1)) (vec)))))
+          (if (== (len teeth) 0) (vec (vec b0 b1))
+            (let ((t0 (nth (nth teeth 0) 0)) (t1 (nth (nth teeth 1) 0)))
+              (concat (vec (vec b0 t0)) (rack-breaks pat t0 t1 w (- depth 1)) (vec (vec t1 b1))))))))))
+(fn rack-runs (s mo c box)
+  (let ((x0 (nth (nth box 0) 0)) (x1 (nth (nth box 1) 0)) (w (* pi mo)))
+    (if (<= (- x1 x0) (* 3 w)) (vec (vec x0 x1))
+      (let ((zc (* 0.5 (+ (nth (nth box 0) 2) (nth (nth box 1) 2))))
+            (breaks (rack-breaks (rack-pattern s mo c zc) (+ x0 w) (- x1 w) w 8))
+            (cut (fold (lambda (acc br) (vec (concat (nth acc 0) (vec (vec (nth acc 1) (nth br 0)))) (nth br 1)))
+                       (vec (vec) x0) breaks)))
+        (concat (nth cut 0) (vec (vec (nth cut 1) x1)))))))
+; How far inside one of runs (rack-runs') a point at along lies, along x:
+; the most of min(along - x0, x1 - along) over them.
+(fn rack-along (runs along) (reduce max (map (lambda (r) (min (- along (nth r 0)) (- (nth r 1) along))) runs)))
 ; A pinion A, z teeth (or (vec z centre-teeth)) of module mo, on a rack B
 ; along its x, its teeth along its z facing +y, its pitch line its x axis
 ; (std's involute-rack-2d, extruded along z). Claims:
@@ -3728,15 +3876,20 @@
 ;   rack's z.
 ; faces-meet: the least of how far the pinion's teeth overlap the rack's
 ;   across it, and how far inside the rack's teeth along it the pitch
-;   point lies.
+;   point lies. The rack's teeth are read off its shape (rack-teeth): a
+;   rack cut over part of a larger body is as long as its teeth, and a
+;   pitch point within about a module and a half of a cut end, where the
+;   last tooth space is partial, is off it. Its teeth are runs (rack-runs):
+;   a pitch point over a recessed or toothless stretch, or a ground-off
+;   tooth, between two runs is off them too.
 ; Its lead, the rack's travel per turn of the pinion, is pi mo z.
 (fn rack-mesh (z mo more ...)
   (lambda (fa fb sa sb aa ab)
     (let ((m (mesh-numbers mo more))
           (oa (get fa "origin")) (axis (get fa "z")) (ob (get fb "origin")) (xb (get fb "x")) (yb (get fb "y"))
           (span (z-span (mesh-teeth sa z mo)))
-          (rack (bounds (max sb (- y mo) (- (* -0.5 mo) y))
-                        (error "a rack of a mesh has no material where its pinion's teeth work, from half a module below its pitch line to its tip line, along its x with its teeth facing +y")))
+          (rack (rack-teeth sb mo (nth m 4)))
+          (runs (rack-runs sb mo (nth m 4) rack))
           (ov (mesh-overlap oa axis span ob (get fb "z") (z-span rack)))
           (face (- (nth ov 1) (nth ov 0)))
           (r0 (* 0.5 mo (gear-centre-teeth z)))
@@ -3746,7 +3899,7 @@
       (relation rack-mesh
         (claim pitch-line (dot (- oa ob) yb) (+ r0 (mesh-close m)) (+ r0 (nth m 2)) (accuracy 1e-6))
         (claim parallel-axes (norm (cross axis (get fb "z"))) 0 (mesh-tilt m (mesh-face ov span)) (accuracy 1e-9))
-        (claim faces-meet (min face (- along (nth (nth rack 0) 0)) (- (nth (nth rack 1) 0) along)) 0 (* 2 (- (nth span 1) (nth span 0)))
+        (claim faces-meet (min face (rack-along runs along)) 0 (* 2 (- (nth span 1) (nth span 0)))
                (accuracy 1e-6))
         (for g (end-declared aa "gear" 3)
           (claim a-teeth (gear-teeth (nth g 0)) (gear-teeth z) (gear-teeth z))
@@ -3758,6 +3911,35 @@
           (claim b-pressure-angle (nth r 1) (nth m 0) (nth m 0) (accuracy 1e-9)))
         (optional (couple (mesh-lines oa axis p e (nth m 0)) 0 (nth m 3)))
         (data teeth (gear-teeth z) module mo lead (* pi mo (gear-teeth z)) pressure-angle (nth m 0) backlash (nth m 1))))))
+; A carriage A on a linear rail B along B's x: (relate carriage rail
+; (rail-guide)). Claims:
+; on-rail: how far inside the rail's ends the carriage's own ends lie,
+;   along the rail. A carriage run past an end fails, over the motion
+;   that runs it there.
+; along-rail: the sine of the angle between A's x and B's x.
+; Its lengths are read from the shapes by bounds, as a mesh's faces are,
+; a box up to about a 256th of each part's size too big: failing, the
+; carriage is off the rail; holding, it is on it but for the rail's share
+; of that slack. The carriage's ends are its whole shape's, its box placed
+; by its frame, end seals and a grease nipple included (relate a
+; carriage's block, at a frame of it, where only the block need stay on
+; the rail). Each claim is decided to 1e-6 mm (1e-9 for the sine).
+(fn rail-guide ()
+  (lambda (fa fb sa sb)
+    (let ((ra (bounds sb (error "a rail-guide's rail has no shape: (relate CARRIAGE RAIL (rail-guide)), the rail along its x")))
+          (ca (bounds sa (error "a rail-guide's carriage has no shape: (relate CARRIAGE RAIL (rail-guide))")))
+          (xb (get fb "x"))
+          ; the carriage's box along the rail: its frame's origin, and each of its axes' share of the box
+          (k (vec (dot (get fa "x") xb) (dot (get fa "y") xb) (dot (get fa "z") xb)))
+          (o (dot (- (get fa "origin") (get fb "origin")) xb))
+          (ends (map (lambda (i) (vec (* (nth k i) (nth (nth ca 0) i)) (* (nth k i) (nth (nth ca 1) i)))) (vec 0 1 2)))
+          (lo (+ o (reduce + (map (lambda (e) (min (nth e 0) (nth e 1))) ends))))
+          (hi (+ o (reduce + (map (lambda (e) (max (nth e 0) (nth e 1))) ends))))
+          (r0 (nth (nth ra 0) 0)) (r1 (nth (nth ra 1) 0)))
+      (relation rail-guide
+        (claim on-rail (min (- lo r0) (- r1 hi)) 0 (- r1 r0) (accuracy 1e-6))
+        (claim along-rail (norm (cross (get fa "x") xb)) 0 0 (accuracy 1e-9))
+        (data rail-length (- r1 r0) carriage-length (- (nth (nth ca 1) 0) (nth (nth ca 0) 0)))))))
 
 ; Couplings by a belt, a chain or a screw: relations (relate A B KIND), A
 ; the input (the motor's side), giving what A and B exert on each other

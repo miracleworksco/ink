@@ -17,12 +17,16 @@ use crate::inner::EngineInner;
 
 mod loader;
 mod viewer;
+pub(crate) use loader::{ArmSweep, Armed, OpenRequest};
+pub(crate) use viewer::SWEEP_HOLDS_TIMELINE;
 pub(crate) mod watcher;
 
 #[cfg(test)]
 mod tests_api;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_params;
 
 /// Background poll cadence for refreshing the project model catalog in synchronous tests.
 #[cfg(test)]
@@ -307,7 +311,7 @@ impl Engine {
                         g.checks.clear();
                         g.set_check_metadata(None);
                         g.checks_retried = false;
-                        g.checks_state = if g.model_checks.start(file) { EvidenceState::Pending } else { EvidenceState::Unavailable };
+                        g.start_checks(file);
                         changed = true;
                     }
                 }
@@ -335,17 +339,24 @@ impl Engine {
             if g.loading {
                 return;
             }
-            if let Some((path, due)) = g.deferred_evidence.as_ref()
+            // An answer lands only on a scene it may describe: the file's own values, asked and shown.
+            if !g.evidence_eligible() {
+                if g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing | MassStatus::Moving) {
+                    g.withhold_evidence();
+                    changed = true;
+                }
+            } else if let Some((path, due, _)) = g.deferred_evidence.as_ref()
                 && std::time::Instant::now() >= *due
             {
                 let path = path.clone();
                 g.deferred_evidence = None;
-                g.checks_state = if g.model_checks.start(path) { EvidenceState::Pending } else { EvidenceState::Unavailable };
+                g.start_checks(path);
                 g.start_mass();
             }
             let assembly = g.assembly.clone();
             let sources = assembly.sources;
-            if let Some(done) = g.model_checks.poll()
+            let eligible = g.evidence_eligible();
+            if let Some(done) = g.model_checks.poll().filter(|_| eligible)
                 && done.asked == g.assembly.file
             {
                 // Retry an unverified answer once in case files raced the CLI.
@@ -354,7 +365,7 @@ impl Engine {
                 let result = done.result.and_then(|run| model_checks::verify(run, sources));
                 if answered && result.is_err() && !g.checks_retried {
                     g.checks_retried = true;
-                    g.model_checks.start(done.asked);
+                    g.start_checks(done.asked);
                     changed |= g.checks_meta.is_some();
                 } else {
                     g.checks_state = match &result {
@@ -368,7 +379,7 @@ impl Engine {
                 }
                 g.set_check_metadata(result.ok().filter(|run| !run.reported_error));
             }
-            if let Some((result, files)) = g.requirements.poll_for(&assembly) {
+            if let Some((result, files)) = g.requirements.poll_for(&assembly).filter(|_| eligible) {
                 if !files.is_empty() {
                     notify_watch = true;
                 }
@@ -382,7 +393,7 @@ impl Engine {
                 g.checks.extend(model_checks::results(&result, &assembly));
                 changed = true;
             }
-            if let Some(done) = g.model_mass.poll()
+            if let Some(done) = g.model_mass.poll().filter(|_| eligible)
                 && done.asked.model == g.assembly.file
             {
                 let answered = done.result.is_ok();

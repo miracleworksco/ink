@@ -16,12 +16,12 @@
 (require shell-rounded (disjoint (probe 1.09 1.09 0) (shape-of slabs-shell)))
 (require shell-sharp-inside (subset (probe 0.92 0.92 0) (shape-of slabs-shell)))
 
-; A pocket's mouth is a 0 its shape keeps out: the field is not the
-; distance outside, so a shell closes the mouth, and ink check says so.
+; A pocket's mouth is a 0 its shape keeps out, no distance outside: a shell
+; closes it, ink check says so, and what reads it is not proven (not as written).
 ; expect-warning: offset.ink:23): (offset-shape f h): the field is not shown to be the distance outside its shape
 (def pocket (subtract (move (box 40 40 10) 20 20 5) (move (box 20 20 5) 20 20 7.5)))
 (body pocket-shell (shape (shell pocket 1)))
-; expect-status: mouth-is-air fails
+; expect-status: mouth-is-air fails estimate
 (require mouth-is-air (disjoint (probe 20 20 10) (shape-of pocket-shell)))
 ; Shrunk, a subtract is exact.
 (body pocket-shrunk (shape (offset-shape pocket -1)))

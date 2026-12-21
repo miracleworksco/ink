@@ -71,6 +71,7 @@ fn torque_turn(nodes: &[(u32, f64)], pos: impl Fn(u32) -> V3, t: V3) -> (V3, V3)
 pub enum SolveError {
     InvalidMirror(String),
     Failed(String),
+    Budget(String),
     Named {
         message: String,
         template: NamedMessage,
@@ -137,7 +138,7 @@ impl From<&str> for SolveError {
 impl std::fmt::Display for SolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidMirror(s) | Self::Failed(s) | Self::Named { message: s, .. } => f.write_str(s),
+            Self::InvalidMirror(s) | Self::Failed(s) | Self::Budget(s) | Self::Named { message: s, .. } => f.write_str(s),
             Self::Stopped => f.write_str("the solve was stopped by the time limit"),
         }
     }
@@ -283,7 +284,7 @@ pub(crate) mod sampling {
 /// their count): all a solve reads of the shape's and materials' fields before its holds, and what
 /// `settle::keep` keeps.
 fn sampled(st: &Study, refinements: &[crate::Refinement]) -> Result<(Cells, Option<(V3, String)>), SolveError> {
-    let (classified, said, missed_at, mut missed) = classify(st);
+    let (classified, said, missed_at, mut missed) = classify(st)?;
     halt()?;
     let (split, short, lost, uncounted, apart) = refine(st, classified, refinements, missed.branches)?;
     if missed_at.is_none() {
@@ -312,17 +313,26 @@ fn solve_with(
     halt()?;
     let st = Study::new(s, ctx)?;
     let h = st.h;
+    // Refuse an oversized comparison before even unpacking cached cells.
+    if let Some(previous) = warm
+        && s.split_as.is_some_and(|base| h < base)
+        && h < previous.h
+    {
+        st.budget.refinement(s, previous.report.volume)?;
+    }
 
     halt()?;
     // Written while the setup goes on; waited for where this returns.
     let mut _keeping = None;
     let (cells, missed_at) = if let Some(cached) = cells_in {
+        st.budget.check(s, cached.cells.counted)?;
         memory::warn(s, h, cached.cells.counted, false);
         (cached.cells.clone(), cached.missed_at.clone())
     } else {
         match cells_at.and_then(|k| kept(k, &st)) {
             Some((cells, missed_at)) => {
                 // Said as `settle` says it.
+                st.budget.check(s, cells.counted)?;
                 memory::warn(s, h, cells.counted, false);
                 if let Some(slot) = cells_out {
                     *slot = Some(std::sync::Arc::new(SampledCells { cells: cells.clone(), missed_at: missed_at.clone() }));
@@ -477,7 +487,7 @@ fn solve_after_sample(
 
     let t1 = Instant::now();
     let need_base_mg = s.modes > 0 || (s.transient.is_none() && redesign.is_none());
-    let mg = need_base_mg.then(|| Multigrid::build(&sys, &mesh.final_idx));
+    let mg = need_base_mg.then(|| Multigrid::build(&sys, &mesh.final_idx)).transpose()?;
     halt()?;
     let Modes { modes_out, rigid_modes, mass_kg, modal_u, mut mode_shapes, modal_iters, modal_ok } = if s.modes > 0 {
         modal(&model, &sys, mg.as_ref().expect("base multigrid"), &rigid, warm)?
@@ -530,7 +540,7 @@ fn solve_after_sample(
     let Reactions { reactions, reaction_moments, free_motions, free_motion_fixes, amplitudes } = reactions(&model, &sys, &u, &freed, &loads);
     let energy = dot(&u, &rhs.f_loads);
 
-    let mut cell_field: Vec<[f64; 6]> = sys.cells.par_iter().map(|c| field_of(st, &sys, c, &u)).collect();
+    let mut cell_field: Vec<[f64; 6]> = sys.cells.par_iter().map(|c| halt().map(|()| field_of(st, &sys, c, &u))).collect::<Result<_, _>>()?;
 
     let Supports { near_support, possible_cuts, unstated_holds, cuts, planes } = supports(&model, &sys, &mut surf);
     let near: Vec<bool> = near_support.iter().map(|&f| f != NO_FIX).collect();

@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://ink.build/brand/header.svg?theme=dark">
-  <img alt="ink" src="https://ink.build/brand/header.svg?theme=light" width="240" height="160">
+  <source media="(prefers-color-scheme: dark)" srcset="https://inkbuild.com/brand/header.svg?theme=dark">
+  <img alt="ink" src="https://inkbuild.com/brand/header.svg?theme=light" width="240" height="160">
 </picture>
 
 **Ink is an open-source implicit CAD kernel and engineering design toolkit for agents.**
@@ -33,7 +33,7 @@
 
 <img src="docs/media/electronics-pcb.webp" alt="LOLIN S2 Mini with USB-C and side buttons" width="49%"> <img src="docs/media/electronics-enclosure.webp" alt="The same board on standoffs in a cutaway enclosure" width="49%">
 
-Electronics tools run on [ink.build](https://ink.build/) separately from the MIT-licensed kernel.
+Electronics tools run on [inkbuild.com](https://inkbuild.com/) separately from the MIT-licensed kernel.
 
 ## Try it
 

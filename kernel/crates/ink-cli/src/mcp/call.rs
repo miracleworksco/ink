@@ -137,8 +137,7 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
             }
         },
     };
-    // Live requests may upload a design even when the plugin produces no local files.
-    let live = cmd == "buy" && ["live", "live-catalog"].iter().any(|k| a.opts.contains_key(*k));
+    let live = goes_live(cmd, &a);
     if live && write == Some(false) {
         return fail(format!("Live vendor calls require explicit approval and {WRITE}."));
     }
@@ -502,9 +501,24 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
+/// A live buy request may upload a design even when the plugin produces no local files: `--live`,
+/// `--live-catalog`, `--live-vendor NAME` (CAD uploads to that vendor) and any later `--live-*`.
+fn goes_live(cmd: &str, a: &Args) -> bool {
+    cmd == "buy" && a.opts.keys().any(|k| k == "live" || k.starts_with("live-"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_live_buy_flag_needs_write_approval() {
+        let live = |cmd: &str, flag: &str| goes_live(cmd, &Args::parse(&[cmd.to_string(), flag.to_string(), "--".into(), "plan".into(), "model.ink".into()]));
+        for flag in ["--live", "--live-catalog", "--live-vendor=oshcut"] {
+            assert!(live("buy", flag), "{flag} reaches a vendor, so the read-only tool must refuse it");
+        }
+        assert!(!live("buy", "--json") && !live("bom", "--live"));
+    }
 
     #[test]
     fn step_freeform_error_hint_enrichment() {

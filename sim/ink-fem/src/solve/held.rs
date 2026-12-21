@@ -346,7 +346,7 @@ fn finish_held(
     with_holds.dedup();
     let cell_terms = CellTerms { reads: &reads, held_parts, lent: &lent, lent_to: &lent_to, absorbed: &absorbed, inert: &inert };
     // Each cell's constant is twice its bound; an unbounded one (singular eigenproblem) is refused by name.
-    let first: Vec<Built> = with_holds.par_iter().map(|&ci| cell_terms.build(ci, None)).collect();
+    let first: Vec<Built> = with_holds.par_iter().map(|&ci| super::halt().map(|()| cell_terms.build(ci, None))).collect::<Result<_, _>>()?;
     let constants: HashMap<usize, f64> = first.iter().map(|x| (x.0, 2.0 * x.4)).collect();
     if let Some(&ci) = with_holds.iter().find(|ci| !constants[ci].is_finite()) {
         let fix = held_parts.iter().find(|p| p.cell == ci).map(|p| p.fix).or_else(|| lent_to.get(&ci).map(|l| lent[l[0]].fix)).unwrap_or(0);
@@ -362,7 +362,7 @@ fn finish_held(
             ),
         ));
     }
-    let built: Vec<Built> = first.into_par_iter().map(|x| if x.5 { x } else { cell_terms.build(x.0, Some(&constants)) }).collect();
+    let built: Vec<Built> = first.into_par_iter().map(|x| super::halt().map(|()| if x.5 { x } else { cell_terms.build(x.0, Some(&constants)) })).collect::<Result<_, _>>()?;
     let mut free_matrix: HashMap<usize, Vec<f64>> = HashMap::new();
     let mut free_material: HashMap<usize, HeldGeometry> = HashMap::new();
     for (ci, kf, cls, crs, _, _) in built {

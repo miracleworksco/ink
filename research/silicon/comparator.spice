@@ -1,0 +1,39 @@
+* SKY130A StrongARM clocked dynamic comparator with 2-finger folded core and CMOS output buffers.
+* Reset (CLK=0): FN=FP=QN=QP=VDD -> OUTP=0, OUTN=0.
+* Evaluate (CLK=1): INP > INN -> FN falls faster -> QN=0, QP=VDD -> OUTP=VDD, OUTN=0.
+
+.subckt comparator CLK INP INN OUTP OUTN VDD VGND
+* Split symmetric 2-finger LVT tail clock switch (4 x 2 um = 8 um total)
+Xtail_l0 TAIL CLK VGND VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xtail_l1 TAIL CLK VGND VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xtail_r0 TAIL CLK VGND VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xtail_r1 TAIL CLK VGND VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+
+* 2-finger folded LVT differential input pair (2 x 2 um = 4 um each, low kickback)
+Xinp0    FN INP TAIL VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xinp1    FN INP TAIL VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xinn0    FP INN TAIL VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+Xinn1    FP INN TAIL VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2
+
+* 2-finger folded cross-coupled regenerative latch (LVT NMOS 2x2.5 um, PMOS 2x1.2 um)
+Xln0     QN QP FN VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2.5
+Xln1     QN QP FN VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2.5
+Xlp0     QP QN FP VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2.5
+Xlp1     QP QN FP VGND sky130_fd_pr__nfet_01v8_lvt L=0.15 W=2.5
+Xpn0     QN QP VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xpn1     QN QP VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xpp0     QP QN VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+Xpp1     QP QN VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=1.2
+
+* 4x low-capacitance PMOS precharge switches (full reset of FN, FP, QN, QP when CLK=0)
+Xrst_fn  FN CLK VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=0.5
+Xrst_fp  FP CLK VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=0.5
+Xrst_qn  QN CLK VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=0.5
+Xrst_qp  QP CLK VDD VDD sky130_fd_pr__pfet_01v8 L=0.15 W=0.5
+
+* Symmetric CMOS output inverter buffers (low gate load on QN/QP, rail-to-rail drive)
+Xinv_p_n OUTP QN VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xinv_p_p OUTP QN VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xinv_n_n OUTN QP VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xinv_n_p OUTN QP VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+.ends comparator

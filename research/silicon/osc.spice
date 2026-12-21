@@ -1,0 +1,123 @@
+* SKY130A Bandgap-Biased Ping-Pong RC Relaxation Oscillator (osc).
+* High-Z VREF gate input (0 pA DC load on Bandgap), common-centroid A-B-A
+* 3-unit xhigh_po_1p41 V-to-I divider (VBUF = VREF, VMID = VREF/3), matched
+* 22x22 um MIM ping-pong ramp capacitors, dual PMOS-input continuous-time
+* comparators, deadlock-free EN-gated 2-NAND SR latch, and rail-to-rail output buffer.
+* First-order frequency f_osc ~ 1 / (2 * (2 * R_u * C_mim + t_d)), canceling VREF & VDD.
+
+.subckt osc EN VREF OUT VDD VGND
+* 1. Enable inverter (EN=0 -> ENB=1 standby, EN=1 -> ENB=0 active)
+Xinv_en_n ENB EN VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xinv_en_p ENB EN VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+
+* 2. Bandgap-referenced V-to-I core (VBUF = VREF, VMID = VREF/3 = 0.406 V for 1.62 V headroom)
+* Common-centroid A-B-A matched xhigh_po_1p41 bank (R_a = 2 * 28.6 kOhm, R_b = 1 * 28.6 kOhm)
+Xra0 VBUF NRA  VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xra1 NRA  VMID VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrb0 VMID VGND VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+
+* V-to-I reference PMOS (6 matched units, L=1.0 W=8 -> W=48 um, low Vov at 1.62 V SS -40C)
+Xmp_v2i_0 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_v2i_1 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_v2i_2 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_v2i_3 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_v2i_4 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_v2i_5 VBUF VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+
+* Self-biased NMOS-input V-to-I error OTA (high-Z VREF gate)
+Xmp_ob   VNBIAS  VGP     VDD    VDD  sky130_fd_pr__pfet_01v8 L=1   W=8
+Xmn_ob   VNBIAS  VNBIAS  VGND   VGND sky130_fd_pr__nfet_01v8 L=2   W=4
+Xmn_ot0  VTAILO  VNBIAS  VGND   VGND sky130_fd_pr__nfet_01v8 L=2   W=4
+Xmn_ot1  VTAILO  VNBIAS  VGND   VGND sky130_fd_pr__nfet_01v8 L=2   W=4
+
+Xmn_inb0 VODIODE VBUF    VTAILO VGND sky130_fd_pr__nfet_01v8 L=2   W=2
+Xmn_inr0 VGP     VREF    VTAILO VGND sky130_fd_pr__nfet_01v8 L=2   W=2
+
+Xmp_ol0  VODIODE VODIODE VDD    VDD  sky130_fd_pr__pfet_01v8 L=1   W=8
+Xmp_ol1  VODIODE VODIODE VDD    VDD  sky130_fd_pr__pfet_01v8 L=1   W=8
+Xmp_ol2  VGP     VODIODE VDD    VDD  sky130_fd_pr__pfet_01v8 L=1   W=8
+Xmp_ol3  VGP     VODIODE VDD    VDD  sky130_fd_pr__pfet_01v8 L=1   W=8
+
+* Miller compensation MIM capacitor (12x12 um ~ 290 fF) between VGP and VBUF
+Xccomp VGP VBUF sky130_fd_pr__cap_mim_m3_1 W=12 L=12
+
+* Standby shutdown clamps & EN-gated startup circuit
+Xmp_sd   VGP    EN   VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=2
+Xmn_sd   VNBIAS ENB  VGND VGND sky130_fd_pr__nfet_01v8 L=0.5 W=2
+Xmsu_p1  VSU1   ENB  VDD  VDD  sky130_fd_pr__pfet_01v8 L=6   W=0.6
+Xmsu_p2  VSU    ENB  VSU1 VDD  sky130_fd_pr__pfet_01v8 L=6   W=0.6
+Xmsu_n1  VSU    VBUF VGND VGND sky130_fd_pr__nfet_01v8 L=1   W=4
+Xmsu_n2  VSU    ENB  VGND VGND sky130_fd_pr__nfet_01v8 L=1   W=2
+Xmsu_k   VGP    VSU  VGND VGND sky130_fd_pr__nfet_01v8 L=2   W=1
+
+* 3. Matched 2:1 ping-pong charging mirrors (I_chg = I_ref/2) & 22x22 um MIM ramp capacitors
+Xmp_ca0 VCA VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ca1 VCA VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ca2 VCA VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+
+Xmp_cb0 VCB VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cb1 VCB VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cb2 VCB VGP VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=8
+
+Xca VCA VGND sky130_fd_pr__cap_mim_m3_1 W=22 L=22
+Xcb VCB VGND sky130_fd_pr__cap_mim_m3_1 W=22 L=22
+
+Xmn_ra_q  VCA Q   VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=4
+Xmn_ra_en VCA ENB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2
+Xmn_rb_q  VCB QB  VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=4
+Xmn_rb_en VCB ENB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2
+
+* 4. Dual symmetric PMOS-input continuous-time comparators (CMP_A, CMP_B)
+* Comparator A: VCA > VMID -> CMAB = 0 (active-low into self-recovering NAND latch)
+Xmp_cta0 VTAILA VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cta1 VTAILA VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cta2 VTAILA VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cta3 VTAILA VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ca_in0a CMAN VCA  VTAILA VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_ca_in0b CMAN VCA  VTAILA VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_ca_in1a CMAO VMID VTAILA VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_ca_in1b CMAO VMID VTAILA VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmn_ca_ld0 CMAN CMAN VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=2
+Xmn_ca_ld1 CMAO CMAN VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=2
+Xmn_ca_sd  CMAO ENB  VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=1
+Xmn_ca_s2  CMAB CMAO VGND   VGND sky130_fd_pr__nfet_01v8 L=0.3 W=4
+Xmp_ca_l0  CMAB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ca_sd  CMAB EN   VDD    VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=1
+
+* Comparator B: VCB > VMID -> CMBB = 0 (active-low into self-recovering NAND latch)
+Xmp_ctb0 VTAILB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ctb1 VTAILB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ctb2 VTAILB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_ctb3 VTAILB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cb_in0a CMBN VCB  VTAILB VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_cb_in0b CMBN VCB  VTAILB VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_cb_in1a CMBO VMID VTAILB VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmp_cb_in1b CMBO VMID VTAILB VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=6
+Xmn_cb_ld0 CMBN CMBN VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=2
+Xmn_cb_ld1 CMBO CMBN VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=2
+Xmn_cb_sd  CMBO ENB  VGND   VGND sky130_fd_pr__nfet_01v8 L=0.5 W=1
+Xmn_cb_s2  CMBB CMBO VGND   VGND sky130_fd_pr__nfet_01v8 L=0.3 W=4
+Xmp_cb_l0  CMBB VGP  VDD    VDD  sky130_fd_pr__pfet_01v8 L=1 W=8
+Xmp_cb_sd  CMBB EN   VDD    VDD  sky130_fd_pr__pfet_01v8 L=0.5 W=1
+
+* 5. Deadlock-free EN-gated 2-NAND SR latch + 2-stage rail-to-rail CMOS output buffer
+* NAND1: Q = NAND(CMAB, QB). When CMAB=0 & CMBB=0, Q=QB=1 discharges both caps (self-recovering!).
+Xmp_n1_0 Q    CMAB VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmp_n1_1 Q    QB   VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmn_n1_0 Q    CMAB NN1A VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xmn_n1_1 NN1A QB   VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+
+* NAND2: QB = NAND(CMBB, Q, EN) -> forces QB=1 (and thus Q=0) when EN=0
+Xmp_n2_0 QB   CMBB VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmp_n2_1 QB   Q    VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmp_n2_2 QB   EN   VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmn_n2_0 QB   CMBB NN2A VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xmn_n2_1 NN2A Q    NN2B VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xmn_n2_2 NN2B EN   VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+
+* 2-stage rail-to-rail output buffer (OUT = Q)
+Xmn_ob1 OUTB Q    VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=1
+Xmp_ob1 OUTB Q    VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=2
+Xmn_ob2 OUT  OUTB VGND VGND sky130_fd_pr__nfet_01v8 L=0.15 W=2
+Xmp_ob2 OUT  OUTB VDD  VDD  sky130_fd_pr__pfet_01v8 L=0.15 W=4
+.ends osc

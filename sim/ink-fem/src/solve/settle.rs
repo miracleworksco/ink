@@ -266,6 +266,7 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
     left.extend(slivers.left.iter().filter(|c| c.unconfirmed_material || c.thin & PROPERTY != 0).map(|c| (place(grid, c).0, PROPERTY)));
     left.extend(slivers.unalike.iter().map(|&at| (at, PROPERTY)));
     let counted = memory::Cells::of(&classified, dims);
+    st.budget.check(s, counted)?;
     memory::warn(s, h, counted, said);
     super::halt()?;
     let glued = glued(st, &classified);

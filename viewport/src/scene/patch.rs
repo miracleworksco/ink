@@ -410,15 +410,11 @@ impl Scene {
                 held.insert(r, (at as usize, words));
             }
         }
-        self.moment_at = self.meta.len() as u32;
-        let words = m.moment_words();
-        self.meta.resize(self.meta.len() + words.max(1), 0);
-        let fence_at = self.meta.len() as u32;
-        self.meta.push(0);
-        let grids_at = self.meta.len() as u32;
-        self.meta.extend(crate::grids::words(&m.grids, grids_at));
+        // The interpreter's table, then the tail (`Moving::tail`): the scene's words end with
+        // its moments, fence, grids and the table's place, which the formulas' text reads back
+        // from their end (the same text wherever they are).
         let table_at = self.meta.len() as u32;
-        self.interp = crate::interp::table_cached(&m, table_at, self.moment_at, grids_at, &mut self.notes, self.gpu_dir.as_deref()).and_then(|w| {
+        self.interp = crate::interp::table_cached(&m, table_at, &mut self.notes, self.gpu_dir.as_deref()).and_then(|w| {
             let mut runs: HashMap<(u32, u32), usize, MixHash> = HashMap::default();
             let mut steps = Vec::with_capacity(records.len());
             for &r in &records {
@@ -441,7 +437,10 @@ impl Scene {
         if let Err(e) = &self.interp {
             self.notes.push(format!("formulas made shader code, not interpreted: {e}"));
         }
-        (self.grids_at, self.fence_at) = (grids_at, fence_at);
+        let at = self.meta.len() as u32;
+        let tail = m.tail_at(at);
+        self.meta.extend(m.tail(at, self.interp.is_ok().then_some(table_at)));
+        (self.moment_at, self.fence_at, self.grids_at) = (tail.moments, tail.fence, tail.grids);
         let t0 = m.t0;
         for p in &m.parts {
             if let Some(&b) = p.bodies.first() {
@@ -459,7 +458,7 @@ impl Scene {
 
     pub fn changing_wgsl(&self) -> String {
         match &self.moving {
-            Some(m) => m.wgsl(self.moment_at, self.grids_at, self.fence_at),
+            Some(m) => m.wgsl(),
             None => crate::shapes::none(),
         }
     }

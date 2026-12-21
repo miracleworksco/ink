@@ -14,15 +14,29 @@ pub struct Check {
 
 #[derive(Clone, Debug)]
 pub enum Test {
-    Value { e: NodeId, cmp: Cmp, v: NodeId },
-    PathThickness { pts: Vec<[NodeId; 3]>, v: NodeId },
-    Offset { f: NodeId, d: NodeId },
+    Value {
+        e: NodeId,
+        cmp: Cmp,
+        v: NodeId,
+    },
+    PathThickness {
+        pts: Vec<[NodeId; 3]>,
+        v: NodeId,
+    },
+    /// `(offset-shape f d)`, built as `out` (f - d). `exact`: f is shown to be the distance on both sides of its
+    /// shape, so `out` is the spec's offset by any amount.
+    Offset {
+        f: NodeId,
+        d: NodeId,
+        out: NodeId,
+        exact: bool,
+    },
 }
 
 impl Test {
     fn nodes(&self) -> Vec<NodeId> {
         match self {
-            Test::Value { e, v, .. } | Test::Offset { f: e, d: v } => vec![*e, *v],
+            Test::Value { e, v, .. } | Test::Offset { f: e, d: v, .. } => vec![*e, *v],
             Test::PathThickness { pts, v, .. } => pts.iter().flatten().copied().chain([*v]).collect(),
         }
     }
@@ -233,7 +247,9 @@ impl Doc {
         }
         let f = ink_core::distance::exact(&mut self.g, f);
         let out = self.g.sub(f, d);
-        self.state(Test::Offset { f, d }, format!("(offset-shape {fe} {de})"));
+        let reach = ink_core::distance::reach(&self.g, f);
+        let exact = [1.0, -1.0].into_iter().all(|d| reach.grows((d, d), f64::INFINITY) == ink_core::distance::Grows::Exact);
+        self.state(Test::Offset { f, d, out, exact }, format!("(offset-shape {fe} {de})"));
         Ok(Value::Field(out, None))
     }
 
@@ -268,23 +284,8 @@ impl Doc {
                     }
                 }
                 Test::Offset { d, .. } if self.g.as_const(*d) == Some(0.0) => {}
-                Test::Offset { f, d } => {
-                    // Bounded outward in the proofs' context: a float of a real expression may not be its value.
-                    let ranges = (0..self.params.len()).any(|k| self.has_range(k));
-                    let unscoped = |n: NodeId| {
-                        self.params_read(&[n])
-                            .into_iter()
-                            .any(|k| ctx.p_spans.get(k as u32).is_none() && (self.has_range(k) || (ranges && self.solves.iter().any(|s| s.owns.contains(&k)))))
-                    };
-                    let d = if unscoped(*d) {
-                        ink_core::interval::I::ENTIRE
-                    } else {
-                        ink_core::eval::eval_interval(&Tape::new(&self.g, *d), ctx, [ink_core::interval::I::point(0.0); 3], None)
-                    };
-                    let slope = if unscoped(*f) { f64::INFINITY } else { ink_core::distance::slope(&self.g, *f, ctx) };
-                    let grows = ink_core::distance::reach(&self.g, *f).grows((d.lo, d.hi), slope);
-                    let sampled = self.g.sources(&[*f]).into_iter().filter(|s| matches!(s.kind, "mesh" | "redistance")).collect::<Vec<_>>();
-                    if let Some(why) = offset_failure(grows, d.lo > 0.0, slope, &sampled) {
+                Test::Offset { f, d, .. } => {
+                    if let Some(why) = self.offset_shortfall(*f, self.offset_distance(*d, ctx), ctx) {
                         out.push(format!("{head}: {}: {why}", x.text));
                     }
                 }
@@ -326,6 +327,37 @@ impl Doc {
             }
         }
         out
+    }
+}
+
+impl Doc {
+    /// A param `n` reads whose range the proofs' context does not span: its value there is not one number.
+    fn unscoped(&self, n: NodeId, ctx: &Ctx) -> bool {
+        let ranges = (0..self.params.len()).any(|k| self.has_range(k));
+        self.params_read(&[n]).into_iter().any(|k| ctx.p_spans.get(k as u32).is_none() && (self.has_range(k) || (ranges && self.solves.iter().any(|s| s.owns.contains(&k)))))
+    }
+
+    /// An offset's distance, bounded outward in the proofs' context: a float of a real expression may not be its value.
+    pub(crate) fn offset_distance(&self, d: NodeId, ctx: &Ctx) -> ink_core::interval::I {
+        if self.unscoped(d, ctx) {
+            return ink_core::interval::I::ENTIRE;
+        }
+        let tape = Tape::new(&self.g, d);
+        let origin = [ink_core::interval::I::point(0.0); 3];
+        if ctx.t_span.is_some() && self.g.depends_on_t(d) {
+            ink_core::eval::eval_interval_scope(&tape, ctx, origin, None)
+        } else {
+            ink_core::eval::eval_interval(&tape, ctx, origin, None)
+        }
+    }
+
+    /// Why `(offset-shape f d)`, d within `d`, is not the shape the spec says (everything within d of f's shape, or
+    /// for d < 0 what lies farther than -d inside it); None where it is that shape.
+    pub(crate) fn offset_shortfall(&self, f: NodeId, d: ink_core::interval::I, ctx: &Ctx) -> Option<String> {
+        let slope = if self.unscoped(f, ctx) { f64::INFINITY } else { ink_core::distance::slope(&self.g, f, ctx) };
+        let grows = ink_core::distance::reach(&self.g, f).grows((d.lo, d.hi), slope);
+        let sampled = self.g.sources(&[f]).into_iter().filter(|s| matches!(s.kind, "mesh" | "redistance")).collect::<Vec<_>>();
+        offset_failure(grows, d.lo > 0.0, slope, &sampled)
     }
 }
 

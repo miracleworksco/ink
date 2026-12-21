@@ -1,6 +1,6 @@
 use crate::occupancy::Classified;
 use crate::surface::split_cells;
-use crate::{Physics, Setup};
+use crate::{Physics, Setup, SolveError};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cells {
@@ -45,16 +45,20 @@ pub(crate) fn needed(s: &Setup, c: Cells) -> f64 {
     any + f * c.full + k * c.cut + a * c.surface + PER_MODE * s.modes as f64 * (c.full + c.cut)
 }
 
-pub(crate) fn available() -> Option<f64> {
+fn available() -> Option<f64> {
     if let Ok(v) = std::env::var("INK_MEMORY") {
         match bytes(&v) {
             Some(b) => return Some(b),
             None => eprintln!("ink: INK_MEMORY '{v}' is not a size (bytes, or a number with K, M or G: 8G, 512MB); it is not used"),
         }
     }
+    system_available(true)
+}
+
+fn system_available(with_swap: bool) -> Option<f64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = |key: &str| meminfo.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map(|k| k * 1024.0);
-    let swap = kb("SwapFree:").unwrap_or(0.0);
+    let swap = if with_swap { kb("SwapFree:").unwrap_or(0.0) } else { 0.0 };
     let mut least = kb("MemAvailable:")? + swap;
     // cgroup v2: "0::/path"; each group from it up to the root may cap it.
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
@@ -70,12 +74,78 @@ pub(crate) fn available() -> Option<f64> {
                 let swap_left = num("memory.swap.max").map_or(swap, |m| (m - num("memory.swap.current").unwrap_or(0.0)).clamp(0.0, swap));
                 least = least.min((max - held).max(0.0) + swap_left);
             }
-            if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") || dir.as_os_str() == "/sys/fs/cgroup" {
+            if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") {
                 break;
             }
         }
     }
     Some(least)
+}
+
+/// The fitted estimate can be as low as 0.31 of peak RSS. Use the same headroom as
+/// solves_at_once, but never rely on swap or on INK_MEMORY (an advisory override).
+/// Sample once per grid so earlier grids retained by the document count against the
+/// next one, and this grid's own partial allocations aren't charged twice.
+pub(crate) struct Budget {
+    limit: f64,
+    index: f64,
+}
+
+impl Budget {
+    const SHARE: f64 = 0.3;
+
+    pub(crate) fn parallelism(need: f64) -> usize {
+        let limit = Self::new(0).limit;
+        available().map_or(1, |have| (limit.min(Self::SHARE * have) / need.max(1.0)) as usize).max(1)
+    }
+
+    pub(crate) fn new(total: i64) -> Self {
+        // Use the standard verification envelope where the OS doesn't expose available RAM.
+        let ram = system_available(false).unwrap_or(16.0 * 1024.0_f64.powi(3));
+        Self::within(ram, total)
+    }
+
+    fn within(ram: f64, total: i64) -> Self {
+        Self { limit: Self::SHARE * ram, index: total as f64 * size_of::<u32>() as f64 }
+    }
+
+    /// Estimate the occupied cells before a finer comparison grid starts. A
+    /// previous volume avoids charging a thin shell for the air in its bounds.
+    pub(crate) fn refinement(&self, s: &Setup, volume: f64) -> Result<(), SolveError> {
+        self.check(s, Cells { full: volume / s.h.powi(3), cut: 0.0, surface: 0.0 })
+    }
+
+    pub(crate) fn check(&self, s: &Setup, cells: Cells) -> Result<(), SolveError> {
+        self.meshing(s, cells, 0)
+    }
+
+    /// A field whose interval cannot exclude air may need many boundary
+    /// walks even if few cells have material. Bound the working set too.
+    pub(crate) fn meshing(&self, s: &Setup, cells: Cells, scratch: usize) -> Result<(), SolveError> {
+        self.check_bytes(s, needed(s, cells).max(scratch as f64), (cells.full + cells.cut) * s.physics.ndof() as f64)
+    }
+
+    /// Actual explicit element matrices (including supports and laminates) and the
+    /// four PCG scratch vectors can exceed the fit on a fragmented mesh.
+    pub(crate) fn assembly(&self, s: &Setup, nodes: usize, matrices: usize) -> Result<(), SolveError> {
+        let d = s.physics.ndof() as f64;
+        let dofs = nodes as f64 * d;
+        let entries = matrices as f64 * (8.0 * d).powi(2) + 4.0 * dofs;
+        self.check_bytes(s, entries * size_of::<f64>() as f64, dofs)
+    }
+
+    fn check_bytes(&self, s: &Setup, bytes: f64, dofs: f64) -> Result<(), SolveError> {
+        let need = bytes + self.index;
+        if need > self.limit {
+            return Err(SolveError::Budget(format!(
+                "refinement memory budget exceeded at {} mm (about {dofs:.0} DOFs, {} estimated, {} budget). Use a larger cell size or a smaller study",
+                s.h,
+                size(need),
+                size(self.limit)
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn bytes(v: &str) -> Option<f64> {
@@ -124,6 +194,22 @@ pub(crate) fn warn(s: &Setup, h: f64, c: Cells, said: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_sheet_refinement_and_explicit_matrices_are_budgeted_before_allocation() {
+        let (mut s, _) = crate::cache_validation_tests::Bar::BORED.setup();
+        let volume = 60.0 * 30.0 * 1.6;
+        let budget = Budget::within(10.0 * 1024.0_f64.powi(3), 0);
+        s.h = 0.2;
+        budget.refinement(&s, volume).unwrap();
+        s.h = 0.1;
+        let refusal = budget.refinement(&s, volume).unwrap_err();
+        assert!(matches!(refusal, SolveError::Budget(_)));
+        assert!(refusal.to_string().contains("0.1 mm"), "{refusal}");
+        // 24 × 24 doubles per independent elastic matrix, even on a mesh
+        // whose full cells would normally share a single matrix.
+        assert!(matches!(budget.assembly(&s, 1_000_000, 1_000_000), Err(SolveError::Budget(_))));
+    }
 
     #[test]
     fn sizes_read_as_written() {

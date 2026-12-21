@@ -396,7 +396,7 @@ fn claims_on_simulated_fields_are_numerical() {
 (require inside-box (subset graded (box 100 100 100)))
 (require plain (subset bar (box 100 100 100)))";
     let d = doc(src);
-    let measured = |n: &str| d.asserts.iter().find(|a| a.name == n).is_some_and(|a| d.inexact(&d.claim_roots(&a.claim), &[]).any());
+    let measured = |n: &str| d.asserts.iter().find(|a| a.name == n).is_some_and(|a| d.inexact_inputs(&d.claim_roots(&a.claim), &[]).any());
     assert!(measured("inside-box") && !measured("plain"));
 }
 

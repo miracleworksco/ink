@@ -30,6 +30,7 @@ pub(super) struct Study<'a> {
     pub(super) dims: [i64; 3],
     pub(super) lo: V3,
     pub(super) total_cells: i64,
+    pub(super) budget: crate::memory::Budget,
     pub(super) grid: Grid,
     pub(super) root: Cell,
     pub(super) local: Local<'a>,
@@ -95,13 +96,15 @@ impl<'a> Study<'a> {
 
         // Grid lines at multiples of h from the origin, not from the (slack) bounds: a face at a
         // round coordinate then lies on cell boundaries, and the 2h grid nests in this one.
-        let first: [i64; 3] = std::array::from_fn(|a| (s.lo[a] / h).floor() as i64 - 1);
-        let dims: [i64; 3] = std::array::from_fn(|a| (s.hi[a] / h).ceil() as i64 + 1 - first[a]);
+        let first: [i64; 3] = std::array::from_fn(|a| ((s.lo[a] / h).floor() as i64).saturating_sub(1));
+        let dims: [i64; 3] = std::array::from_fn(|a| ((s.hi[a] / h).ceil() as i64).saturating_add(1).saturating_sub(first[a]));
         let lo: V3 = std::array::from_fn(|a| first[a] as f64 * h);
-        let total_cells = dims.iter().product::<i64>();
-        if total_cells > 400_000_000 {
-            return Err(format!("grid of {dims:?} cells is too fine; increase res").into());
+        let total_cells = dims.into_iter().fold(1i64, i64::saturating_mul);
+        if dims.iter().any(|&n| n <= 0) || total_cells > 400_000_000 {
+            return Err(SolveError::Budget(format!("refinement grid budget exceeded at {h} mm: grid of {dims:?} cells is too fine; increase res")));
         }
+        let budget = crate::memory::Budget::new(total_cells);
+        budget.assembly(s, 0, 0)?;
         let hi_grid: V3 = [lo[0] + dims[0] as f64 * h, lo[1] + dims[1] as f64 * h, lo[2] + dims[2] as f64 * h];
         let (grid, root) = root_for(lo, hi_grid, h, 1);
         let local = Local::new(&s.shape, ctx, grid.origin, 4.0 * h).with_bounds(hi_grid);
@@ -147,6 +150,7 @@ impl<'a> Study<'a> {
             dims,
             lo,
             total_cells,
+            budget,
             grid,
             root,
             local,

@@ -1,0 +1,19 @@
+{
+  "name": "silicon",
+  "summary": "SKY130 analog verification and GDS inspection.",
+  "spec_section": "Silicon",
+  "spec_file": "README.md",
+  "executable": "ink-silicon",
+  "commands": [
+    {
+      "name": "silicon",
+      "help": "SKY130 analog/mixed-signal verification (mirror, opamp, bandgap, comparator, sar_adc, ldo, osc, shuttle). Run sim, drc, lvs, check, gds, view, or precheck.",
+      "read_help": "SKY130 sim, drc, lvs or check [config.toml]. Use precheck for the shuttle and --fault spacing|open|ratio for the mirror.",
+      "write_help": "SKY130 gds or view [config.toml] --out DIR. Use view --input FILE.gds to inspect another SKY130 design.",
+      "writes": "by_action",
+      "reads_when_action": ["sim", "drc", "lvs", "check", "precheck"],
+      "writes_when_action": ["view", "gds"],
+      "reads_words": true
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 //! One moment of the run as a tool: effort, speed, tension and loads at that moment.
 
 use crate::num::{ceil3, floor3, round3, rounding_note};
-use crate::{AtMoment, Effort, KIN_STEPS, between_note, open_fact, speed_band, unsettled_masses, within};
+use crate::{AtMoment, Effort, KIN_STEPS, between_note, jump_note, open_fact, speed_band, unsettled_masses, within};
 use ink_claims::{About, Claims, Covers, Fact, Strength, Tool, Unavailable, Unsettled, Verdict};
 use ink_dynamics::{OFF_LINE, add_up};
 
@@ -21,7 +21,11 @@ impl<'a> Effort<'a> {
             None => "the rate of its drive as written, at that moment".into(),
         });
         let near = [moment.checked_sub(1), Some(moment + 1)].into_iter().flatten().filter_map(|i| kin.rate[k].get(i).copied());
-        speed_band(&mut fact, rate, near);
+        let j = self.joints.iter().position(|(p, ..)| *p == self.actuators[k].0)?;
+        match self.between(j, &kin.t, moment, kin.span) {
+            Ok(between) => speed_band(&mut fact, rate, near, between),
+            Err(step) => return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Undecided), jump_note(step))),
+        }
         Some(fact)
     }
 
@@ -43,6 +47,9 @@ impl<'a> Effort<'a> {
             && let Some(why) = run.model.missing_pull_pretension(&about.on)
         {
             return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Lacks), why.why));
+        }
+        if let Some(why) = self.beside_gap(run, moment) {
+            return Some(open_fact(fact, Verdict::NotSettled(Unsettled::Undecided), why));
         }
         match run.model.pull(&about.on, m)? {
             Err(why) if why.contains("have no mass") => Some(open_fact(fact, Verdict::NotSettled(Unsettled::Lacks), why)),
@@ -124,27 +131,36 @@ impl<'a> Effort<'a> {
         if !self.view.borrow().ctx.p_spans.is_empty() {
             return None;
         }
-        let times: Vec<f64> = match self.run.get() {
+        let (times, span): (Vec<f64>, _) = match self.run.get() {
             Some(Ok(run)) => {
                 if let Some(why) = self.other_moment(run, moment).filter(|_| early) {
                     return Some(open_fact(fact, undecided, why));
                 }
-                run.at.iter().map(|(_, m)| m.t).collect()
+                (run.at.iter().map(|(_, m)| m.t).collect(), run.span)
             }
             _ => match self.kin() {
-                Some(kin) => kin.t.clone(),
-                None if start_run => self.run().as_ref().ok()?.at.iter().map(|(_, m)| m.t).collect(),
+                Some(kin) => (kin.t.clone(), kin.span),
+                None if start_run => {
+                    let run = self.run().as_ref().ok()?;
+                    (run.at.iter().map(|(_, m)| m.t).collect(), run.span)
+                }
                 None => return None,
             },
         };
-        let view = &*self.view.borrow();
-        let at = |i: usize| times.get(i).map(|&t| view.doc.scalar(rate, &ink_dynamics::Ctx { t, ..view.ctx.clone() }));
-        let speed = at(moment).filter(|x| x.is_finite())?;
-        (fact.value, fact.strength, fact.covers) = (Some(speed), Some(Strength::Estimated), vec![("t".into(), Covers::One)]);
-        fact.notes.push(format!("at t = {}", times[moment]));
-        fact.notes.push(said.unwrap_or_else(|| format!("the rate of {path}'s drive as written")));
-        let near = [moment.checked_sub(1), Some(moment + 1)].into_iter().flatten().filter_map(at);
-        speed_band(&mut fact, speed, near);
+        let speed = {
+            let view = &*self.view.borrow();
+            let at = |i: usize| times.get(i).map(|&t| view.doc.scalar(rate, &ink_dynamics::Ctx { t, ..view.ctx.clone() }));
+            let speed = at(moment).filter(|x| x.is_finite())?;
+            (fact.value, fact.strength, fact.covers) = (Some(speed), Some(Strength::Estimated), vec![("t".into(), Covers::One)]);
+            fact.notes.push(format!("at t = {}", times[moment]));
+            fact.notes.push(said.unwrap_or_else(|| format!("the rate of {path}'s drive as written")));
+            let near: Vec<f64> = [moment.checked_sub(1), Some(moment + 1)].into_iter().flatten().filter_map(at).collect();
+            (speed, near)
+        };
+        match self.between(j, &times, moment, span) {
+            Ok(between) => speed_band(&mut fact, speed.0, speed.1.into_iter(), between),
+            Err(step) => return Some(open_fact(fact, undecided, jump_note(step))),
+        }
         Some(fact)
     }
 }
@@ -195,6 +211,13 @@ impl Tool for AtMoment<'_> {
             return Some(open_fact(fact, undecided, why));
         }
         let m = &run.at.get(self.moment)?.1;
+        // A speed whose drive is a formula of t is bounded between the moments by intervals (`Effort::between`),
+        // whatever the run follows; an effort or reaction beside a step the run does not follow is not.
+        let j = self.effort.joints.iter().position(|(p, ..)| p == path);
+        let bounded = speed && j.is_some_and(|j| self.effort.moved[j].0.is_some());
+        if let Some(why) = self.effort.beside_gap(run, self.moment).filter(|_| !bounded) {
+            return Some(open_fact(fact, undecided, why));
+        }
         if let Some((name, Some(local))) = across {
             let turn = effort == "torque";
             match ink_dynamics::reaction_in(run, path, m.t, &local)? {
@@ -244,7 +267,11 @@ impl Tool for AtMoment<'_> {
                 .filter_map(|i| run.at.get(i))
                 .filter(|(_, m)| m.unsolved.is_none())
                 .map(|(_, m)| m.rate[k]);
-            speed_band(&mut fact, m.rate[k], near);
+            let times: Vec<f64> = run.at.iter().map(|(_, m)| m.t).collect();
+            match j.map_or(Ok(None), |j| self.effort.between(j, &times, self.moment, run.span)) {
+                Ok(between) => speed_band(&mut fact, m.rate[k], near, between),
+                Err(step) => return Some(open_fact(fact, undecided, jump_note(step))),
+            }
             return Some(fact);
         }
         let x = m.effort[k];

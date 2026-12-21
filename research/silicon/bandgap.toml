@@ -1,0 +1,5 @@
+# SKY130A Kuijk CMOS-BJT Bandgap Voltage Reference (~1.22 V, -40 to +85 C)
+design = "bandgap"
+
+[layout]
+res_length_um = 20

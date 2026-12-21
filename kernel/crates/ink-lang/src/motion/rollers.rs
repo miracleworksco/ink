@@ -113,7 +113,7 @@ fn rigid(v: &ModelView, p: Placed, ctx: &Ctx) -> Option<Isometry> {
 // on each closed time interval to lie strictly inside the target.
 fn contained(v: &mut ModelView, a: u32, b: u32, span: (f64, f64)) -> Option<()> {
     let g = &v.doc.g;
-    if !v.ctx.p_spans.is_empty() || v.doc.inexact(&[a, b], &[]).any() || [a, b].iter().any(|&f| g.motion_reads(f).iter().any(|m| matches!(m, MotionRead::Drive(_)))) {
+    if !v.ctx.p_spans.is_empty() || v.inexact(&[a, b], &[]).any() || [a, b].iter().any(|&f| g.motion_reads(f).iter().any(|m| matches!(m, MotionRead::Drive(_)))) {
         return None;
     }
     let target = Tape::new(g, b);

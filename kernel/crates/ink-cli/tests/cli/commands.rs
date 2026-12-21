@@ -6,6 +6,7 @@ mod loose;
 mod mesh;
 mod print;
 mod queries;
+mod render;
 mod require;
 mod sliced;
 mod zip;

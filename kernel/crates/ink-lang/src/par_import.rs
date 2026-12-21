@@ -453,6 +453,8 @@ impl Doc {
                 self.param_requirements = std::mem::take(&mut best.param_requirements);
                 self.param_exact = std::mem::take(&mut best.param_exact);
                 self.set_at = std::mem::take(&mut best.set_at);
+                self.param_limits = std::mem::take(&mut best.param_limits);
+                self.param_source = std::mem::take(&mut best.param_source);
                 self.cases = std::mem::take(&mut best.cases);
                 Some((bidx, pcount, parent_was_std))
             } else {
@@ -655,6 +657,12 @@ impl Doc {
             }
             for (k, v) in child.set_at {
                 self.set_at.insert(pmap[k], v);
+            }
+            for (k, v) in child.param_limits {
+                self.param_limits.insert(pmap[k], v);
+            }
+            for (k, v) in child.param_source {
+                self.param_source.insert(pmap[k], v);
             }
             self.cases.extend(child.cases);
             param_map = pmap;
@@ -890,7 +898,7 @@ impl Doc {
             ch.test = match ch.test {
                 check::Test::Value { e, cmp, v } => check::Test::Value { e: map_node(e), cmp, v: map_node(v) },
                 check::Test::PathThickness { pts, v } => check::Test::PathThickness { pts: pts.into_iter().map(|p| p.map(&map_node)).collect(), v: map_node(v) },
-                check::Test::Offset { f, d } => check::Test::Offset { f: map_node(f), d: map_node(d) },
+                check::Test::Offset { f, d, out, exact } => check::Test::Offset { f: map_node(f), d: map_node(d), out: map_node(out), exact },
             };
             self.checks.push(ch);
         }
@@ -1587,7 +1595,7 @@ fn collect_child_roots(child: &Doc, child_par: &ParState) -> Vec<NodeId> {
                 }
                 roots.push(*v);
             }
-            check::Test::Offset { f, d } => roots.extend([*f, *d]),
+            check::Test::Offset { f, d, out, .. } => roots.extend([*f, *d, *out]),
         }
     }
     for mg in &child.magnitudes {

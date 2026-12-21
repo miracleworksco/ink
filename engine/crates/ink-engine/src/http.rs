@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::dto::{ENGINE_PROTOCOL_VERSION, EngineEvent};
+use crate::engine::Armed;
 use crate::engine::Engine;
-use crate::inner::{EngineInner, NO_VIEWER, PendingCommand, Pick};
+use crate::inner::{EngineInner, Expect, NO_VIEWER, PendingCommand, Pick, Write, Writer};
 use crate::load::{BundleResult, Reads, all_unchanged};
 
 fn json_ok<T: Serialize>(value: &T) -> Response {
@@ -35,6 +36,9 @@ fn json_ok<T: Serialize>(value: &T) -> Response {
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
+
+/// Why checks, studies and verify reports wait: the view previews values the file does not say.
+pub(crate) const PREVIEWING: &str = "checks describe the file's own values: reset or apply the previewed values to check them";
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     let body = serde_json::json!({ "error": msg.into() });
@@ -239,12 +243,18 @@ struct CheckScene {
 pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) -> Response {
     use ink_agent::checks::{case_sources, run_ink, sources_of};
     let Ok(scene) = serde_json::from_slice::<CheckScene>(&body) else { return json_err(StatusCode::BAD_REQUEST, "expected the current scene") };
+    // Checks describe the file's own values: never a preview of others.
     let sources_for_scene = |g: &EngineInner| {
-        g.current_sources().filter(|_| !g.loading && g.instance_id == scene.instance_id && g.bundle_revision == scene.bundle_revision && g.case_revision == scene.case_revision)
+        g.current_sources().filter(|_| {
+            !g.loading && g.evidence_eligible() && g.instance_id == scene.instance_id && g.bundle_revision == scene.bundle_revision && g.case_revision == scene.case_revision
+        })
     };
     let stale = || json_err(StatusCode::CONFLICT, "the files changed during analysis");
     let (ink, file, sources) = {
         let g = engine.inner.lock().unwrap();
+        if !g.evidence_eligible() {
+            return json_err(StatusCode::CONFLICT, PREVIEWING);
+        }
         let Some(sources) = sources_for_scene(&g) else { return stale() };
         let Some(ink) = g.ink_cli_path.clone() else { return json_err(StatusCode::SERVICE_UNAVAILABLE, "ink is unavailable") };
         (ink, g.assembly.file.clone(), sources)
@@ -368,9 +378,9 @@ pub(crate) async fn handle_bundle_with_headers(State(engine): State<Engine>, uri
                 {
                     let mut g = engine.inner.lock().unwrap();
                     if g.shown.as_ref().is_some_and(|s| s.revision == rev)
-                        && let Some((_, due)) = &mut g.deferred_evidence
+                        && let Some((_, due, after_bundle)) = &mut g.deferred_evidence
                     {
-                        let after_frame = std::time::Instant::now() + Duration::from_millis(900);
+                        let after_frame = std::time::Instant::now() + *after_bundle;
                         if after_frame < *due {
                             *due = after_frame;
                         }
@@ -574,6 +584,157 @@ pub(crate) async fn handle_open(State(engine): State<Engine>, body: Bytes) -> Re
     state_response(&mut engine.inner.lock().unwrap())
 }
 
+/// `POST /params`: values for the open file's params, canonical (as `ink check` reports them);
+/// `{}` is the file's own. `units` names a value's canonical unit where its param needs one (one
+/// written in another unit, or of a quantity besides length and angle). `settle`: the picture
+/// shown is right (a slider let go), so no preview flashes before the exact one. `writer` and
+/// `expect` (`EngineInner::admit`): a write a tab made before its later one, or against an engine,
+/// file or target no longer open, is refused (409, `stale`) rather than undoing what came after.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParamsRequest {
+    values: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    units: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    settle: bool,
+    #[serde(default)]
+    writer: Option<Writer>,
+    #[serde(default)]
+    expect: Option<Expect>,
+}
+
+/// Values for params, canonical, and the canonical unit named for some of them (`/params`).
+type Values = (std::collections::BTreeMap<String, f64>, std::collections::BTreeMap<String, String>);
+
+/// `values` and `units` checked as `/params` takes them, or why not (a 400).
+fn checked_values(values: std::collections::BTreeMap<String, f64>, units: std::collections::BTreeMap<String, String>) -> Result<Values, String> {
+    if let Some(k) = units.keys().find(|k| !values.contains_key(*k)) {
+        return Err(format!("units names {k}, which values gives no value"));
+    }
+    let inputs = crate::load::OpenInputs { params: values, units, sweep: None };
+    inputs.given()?;
+    Ok((inputs.params, inputs.units))
+}
+
+/// A write refused: late (`stale`), or with no model open.
+fn refused_write(e: String) -> Response {
+    let stale = e.starts_with("stale:");
+    let body = serde_json::json!({ "error": e, "stale": stale });
+    (StatusCode::CONFLICT, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+}
+
+pub(crate) async fn handle_params(State(engine): State<Engine>, body: Bytes) -> Response {
+    let req = match serde_json::from_slice::<ParamsRequest>(&body) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    let (values, units) = match checked_values(req.values, req.units) {
+        Ok(checked) => checked,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    let write = Write { writer: req.writer, expect: req.expect };
+    if let Err(e) = engine.set_params(values, units, req.settle, &write) {
+        return refused_write(e);
+    }
+    state_response(&mut engine.inner.lock().unwrap())
+}
+
+/// `POST /params/sweep`: `name` swept from `lo` to `hi` (canonical) as the timeline, at the
+/// values `/params` gives the rest (or `values`, given with it); `value`, its value now, where the
+/// playhead starts; `heldT`, the routine's own time (seconds) it holds while the sweep lasts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SweepRequest {
+    name: String,
+    lo: f64,
+    hi: f64,
+    #[serde(default)]
+    value: Option<f64>,
+    #[serde(default)]
+    held_t: Option<f64>,
+    #[serde(default)]
+    values: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(default)]
+    units: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    writer: Option<Writer>,
+    #[serde(default)]
+    expect: Option<Expect>,
+}
+
+/// The state, with how a write to it ended (`arm`: `accepted`, `pending`).
+fn state_with_arm(g: &mut EngineInner, status: StatusCode, arm: &str) -> Response {
+    let mut state = match serde_json::to_value(g.snapshot_dto()) {
+        Ok(state) => state,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    };
+    state["arm"] = serde_json::json!(arm);
+    (status, [(CONTENT_TYPE, "application/json")], state.to_string()).into_response()
+}
+
+/// Answers with how this very sweep's open ended: `200` and the state once it draws (`arm:
+/// "accepted"`), `202` still parsing past the wait budget (`arm: "pending"`: the state says how it
+/// ends), or `409`: `{"arm": "refused", "fallback": "rebuild", "why"}` when the kernel refuses it
+/// (a param read at load, by a solve, or drawn nowhere: `/params` shows it), `arm: "superseded"`
+/// when a later change opened first, `arm: "failed"` when the open failed otherwise.
+pub(crate) async fn handle_arm_sweep(State(engine): State<Engine>, body: Bytes) -> Response {
+    let req = match serde_json::from_slice::<SweepRequest>(&body) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    if req.name.trim().is_empty() || req.lo >= req.hi || req.value.is_some_and(|v| !v.is_finite()) || req.held_t.is_some_and(|t| !t.is_finite()) {
+        return json_err(StatusCode::BAD_REQUEST, "a sweep names a param and runs from lo to hi, lo < hi");
+    }
+    let values = match req.values.map(|values| checked_values(values, req.units)).transpose() {
+        Ok(values) => values,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    let write = Write { writer: req.writer, expect: req.expect };
+    let arm = crate::engine::ArmSweep { name: req.name, lo: req.lo, hi: req.hi, value: req.value, held_t: req.held_t, values };
+    let ended = |arm: &str, error: &str| {
+        let body = serde_json::json!({ "error": error, "arm": arm });
+        (StatusCode::CONFLICT, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+    };
+    match engine.arm_sweep(arm, &write).await {
+        Err(e) => refused_write(e.to_string()),
+        Ok(Armed::Refused(why)) => {
+            let body = serde_json::json!({ "error": why, "fallback": "rebuild", "why": why, "arm": "refused" });
+            (StatusCode::CONFLICT, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+        }
+        Ok(Armed::Superseded) => ended("superseded", "a later change opened the model first"),
+        Ok(Armed::Failed(message)) => ended("failed", &message),
+        Ok(Armed::Pending) => state_with_arm(&mut engine.inner.lock().unwrap(), StatusCode::ACCEPTED, "pending"),
+        Ok(Armed::Accepted) => state_with_arm(&mut engine.inner.lock().unwrap(), StatusCode::OK, "accepted"),
+    }
+}
+
+/// `DELETE /params/sweep`: the timeline is the file's own again, at the values `/params` gives.
+/// A body's `writer` drops only a sweep its tab armed, and is ordered with that tab's other writes.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DisarmRequest {
+    #[serde(default)]
+    writer: Option<Writer>,
+    #[serde(default)]
+    expect: Option<Expect>,
+}
+
+pub(crate) async fn handle_disarm_sweep(State(engine): State<Engine>, body: Bytes) -> Response {
+    let req = if body.iter().all(u8::is_ascii_whitespace) {
+        DisarmRequest::default()
+    } else {
+        match serde_json::from_slice::<DisarmRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        }
+    };
+    if let Err(e) = engine.disarm_sweep(&Write { writer: req.writer, expect: req.expect }) {
+        return refused_write(e);
+    }
+    state_response(&mut engine.inner.lock().unwrap())
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CommandResult {
@@ -770,7 +931,7 @@ pub(crate) async fn handle_inspect(State(engine): State<Engine>, body: Bytes) ->
         Ok(state) => json_ok(&state),
         Err(e) => {
             let msg = format!("{e:#}");
-            let status = if msg.contains("model changed") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+            let status = if msg.contains("model changed") || msg.contains(crate::engine::SWEEP_HOLDS_TIMELINE) { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
             json_err(status, msg)
         }
     }
@@ -925,6 +1086,7 @@ pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, request: a
         // guard cannot safely authorize an overlay unless paired with `target` or `bundleRevision`.
         let partial_fingerprint_guard = report.source_fingerprint.is_some() && report.target.is_none() && report.bundle_revision.is_none();
         let disk_changed = watched_check.is_some_and(|(watched, unchanged)| !unchanged || !Arc::ptr_eq(&watched, &g.watched));
+        let guarded = report.source_fingerprint.is_some();
         if g.load_gen != generation
             || g.loading
             || partial_fingerprint_guard
@@ -935,6 +1097,10 @@ pub(crate) async fn handle_post_overlay(State(engine): State<Engine>, request: a
             || report.instance_id.is_some_and(|id| id != g.instance_id)
         {
             return json_err(StatusCode::CONFLICT, "overlay does not match the current model");
+        }
+        // A guarded report checked the file's own values: it says nothing of a preview of others.
+        if guarded && !g.evidence_eligible() {
+            return json_err(StatusCode::CONFLICT, PREVIEWING);
         }
         g.upsert_overlay(report.overlay, pre_encoded);
         engine.broadcast_locked(&mut g);
@@ -1031,6 +1197,10 @@ pub(crate) fn start_solve(
         let Some(sources) = g.current_sources() else {
             return Err((StatusCode::CONFLICT, "model is not ready"));
         };
+        // A study solves the file's own values, so its field would lie on a preview of others.
+        if !g.evidence_eligible() {
+            return Err((StatusCode::CONFLICT, PREVIEWING));
+        }
         g.solve_jobs.insert(job_id.clone(), cancel.clone());
         let _ = engine.events.send(EngineEvent::OverlayProgress { job_id: job_id.clone(), stage: "solving".into(), message: Some(format!("Solving {label}…")), fraction: None });
         (g.assembly.file.clone(), g.assembly.what.clone(), sources, g.watched.clone())
@@ -1062,7 +1232,7 @@ pub(crate) fn start_solve(
             let mut g = engine.inner.lock().unwrap();
             // A cancelled job already emitted its terminal event. Commit all fields together.
             let Some(flag) = g.solve_jobs.remove(&id) else { return };
-            if flag.load(Ordering::Relaxed) || g.assembly.file != file || g.assembly.what != target || g.current_sources() != Some(sources) {
+            if flag.load(Ordering::Relaxed) || !g.evidence_eligible() || g.assembly.file != file || g.assembly.what != target || g.current_sources() != Some(sources) {
                 let _ = engine.events.send(EngineEvent::OverlayFailed { job_id: id, error: "model changed".into(), cancelled: true });
                 return;
             }

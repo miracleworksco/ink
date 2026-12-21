@@ -1,10 +1,12 @@
 //! At one resolved pose, measure jacket-to-mechanism distance. A guide
-//! removes only the part inside a proven tunnel, never a whole conductor.
+//! removes only the part inside a proven tunnel, never a whole conductor,
+//! and only from a moving part shown to stay out of that tunnel: its two
+//! ends are open.
 use super::*;
 use crate::{Item, Value};
 use ink_core::graph::{BinOp, Graph, Node, UnOp};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Serialize)]
 pub struct CableReport {
@@ -78,7 +80,7 @@ fn tunnel(v: &mut ModelView, it: &Item, dims: &Value) -> Result<u32, InkError> {
         }
     }
     v.want(&[it.shape])?;
-    if v.doc.inexact(&[it.shape], &v.certified()).any() {
+    if v.inexact(&[it.shape], &v.certified()).any() {
         return Err(bad());
     }
     let tape = Tape::new(&v.doc.g, it.shape);
@@ -169,20 +171,22 @@ pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result
     if cables.is_empty() || hazards.is_empty() {
         return Ok(report);
     }
-    for cable in &mut cables {
-        for &bore in &bores {
-            *cable = subset_field(&mut v.doc.g, *cable, bore);
-        }
-    }
-    let mut fields = [cables.as_slice(), hazards.as_slice()].concat();
+    let mut fields = [cables.as_slice(), hazards.as_slice(), bores.as_slice()].concat();
     fields.extend(seats.iter().flatten().map(|(_, zone)| *zone));
     v.want(&fields)?;
-    if v.doc.inexact(&fields, &v.certified()).any() {
+    if v.inexact(&fields, &v.certified()).any() {
         return Err(InkError::msg("cable clearance needs exact geometry for the cables, seats and moving parts"));
     }
     v.bounds_all(&fields);
-    for ((&a, cable), plug) in cables.iter().zip(&report.cables).zip(plugs) {
-        for ((&b, hazard), seat) in hazards.iter().zip(&report.moving_parts).zip(&seats) {
+    // A bore hides the jacket inside it only from a hazard shown disjoint from the bore, as a disjoint claim
+    // shows it: one that may reach in through an open end is measured against the jacket there. Disjoint, not
+    // farther than the margin: a part running past the guide's wall stays exempt from what the wall encloses.
+    let tol = v.accuracy();
+    let outside: Vec<Vec<usize>> = hazards.iter().map(|&h| (0..bores.len()).filter(|&k| shape::apart(v, bores[k], h, 0.0, None, tol).status == Status::Holds).collect()).collect();
+    let mut cut: HashMap<(usize, Vec<usize>), u32> = HashMap::new();
+    for (((i, &whole), cable), plug) in cables.iter().enumerate().zip(&report.cables).zip(plugs) {
+        for (((j, &b), hazard), seat) in hazards.iter().enumerate().zip(&report.moving_parts).zip(&seats) {
+            let a = *cut.entry((i, outside[j].clone())).or_insert_with(|| outside[j].iter().fold(whole, |c, &k| subset_field(&mut v.doc.g, c, bores[k])));
             // A moving connector holds its own termination only. Leave
             // the same lead exposed to every other moving body.
             let a = match (plug, seat) {
@@ -268,5 +272,33 @@ mod tests {
         assert!((f.clearance_mm.unwrap() - 2.).abs() < 0.001);
         assert!((f.hazard_point_mm.unwrap()[0] - 3.).abs() < 0.001);
         assert_eq!(check(5, 0).findings.len(), 1);
+    }
+
+    /// A 30 x 30 x 40 sleeve with a 20 x 20 bore, declared as a 24 x 24 x 38 tunnel. A slider's L-shaped finger
+    /// goes in at the bore's open end 4.5 mm off the wire and turns in to `reach` mm from it, 7 mm inside the
+    /// tunnel: the wire there is measured against it, and the finger 0.5 mm away is a finding.
+    #[test]
+    fn a_guide_does_not_hide_the_wire_from_a_part_that_reaches_into_it() {
+        let finger = |reach: f64| {
+            report(&format!(
+                r#"(import "std")
+              (param reach {reach})
+              (body wire (shape (cylinder-z 0.5 120)) (attr flexible-cable true))
+              (body sleeve (shape (subtract (box 30 30 40) (box 20 20 60))) (attr cable-guide (vec 24 24 38)))
+              (body finger (shape (min (move (box 1 1 14) 5.5 0 19)
+                                       (move (box (- 6 (+ 0.5 reach)) 1 1) (* 0.5 (+ 6 (+ 0.5 reach))) 0 12.5)
+                                       (move (box 4 10 2) 7 0 26))))
+              (assembly root (instance loom wire) (instance guide sleeve) (instance slider finger (at) (slide z 0)))"#
+            ))
+            .unwrap()
+        };
+        let near = finger(0.5);
+        let [f] = &near.findings[..] else { panic!("{:?}", near.findings) };
+        assert_eq!((f.hazard.as_str(), f.status), ("root/slider", "failed"));
+        // The witness's distance, an upper bound: the tip is 1 mm off the axis of a 0.5 mm wire.
+        let clearance = f.clearance_mm.unwrap();
+        assert!((clearance - 0.5).abs() < 1e-3 && f.lower_mm <= clearance, "{f:?}");
+        // 4.5 mm off the wire inside the tunnel is measured too, and clear of 4.
+        assert!(finger(4.5).findings.is_empty(), "{:?}", finger(4.5).findings);
     }
 }

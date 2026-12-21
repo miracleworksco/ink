@@ -343,7 +343,9 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
             }
         }
 
-        // Die support, both sides out to V/2.
+        // Die support, both sides out to V/2: the flat blank laid on the die spans the V or drops into it. That
+        // need is exact for the unbent sheet. What a leg needs as it draws in through the stroke is more
+        // (`sweep::support_least`), and the planner holds each stroke to it.
         for sgn in [-1.0, 1.0] {
             let reach = |d: f64| probe.material(&line.strip(if sgn > 0.0 { [0.0, d] } else { [-d, 0.0] }), &skip, eps);
             match reach(opening / 2.0) {
@@ -413,8 +415,10 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
     }
 
     // Bends closer than the die allows in either order: whichever goes
-    // second rests on the web between them, the other's zone already bent.
-    let need = opening / 2.0;
+    // second rests on the web between them, the other's zone already bent,
+    // and needs what any die of the opening needs through its stroke.
+    let need = |l: &Line| super::sweep::support_least(l.row.inside_radius_mm, l.row.allowance_mm, th, opening, l.row.angle_deg);
+    let half_v = opening / 2.0;
     for (i, p) in lines.iter().enumerate() {
         for q in &lines[i + 1..] {
             if (p.e[0] * q.e[1] - p.e[1] * q.e[0]).abs() > 1e-9 {
@@ -426,7 +430,7 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
                 }
                 for (a, b) in [(p, q), (q, p)] {
                     let zone = b.strip([-0.5 * b.row.allowance_mm, 0.5 * b.row.allowance_mm]);
-                    if let Found::Fails(at) | Found::Unknown(at) = probe.apart(&a.strip([-need, need]), &zone, eps) {
+                    if let Found::Fails(at) | Found::Unknown(at) = probe.apart(&a.strip([-half_v, half_v]), &zone, eps) {
                         out.push(format!(
                             "Unverified: bend {}'s zone runs under the die of bend {} near ({:.2}, {:.2}); support with one of them already bent is not modeled",
                             b.row.bend, a.row.bend, at[0], at[1]
@@ -442,12 +446,16 @@ fn check_into(g: &Graph, ctx: &Ctx, sheet: &[Value], rules: &Rules, report: &Rep
             }
             let gap = a[1].abs();
             let web = |first: &Line| gap - 0.5 * first.row.allowance_mm;
-            if web(p) < need && web(q) < need {
+            // Each order: the flat the second bend has, and what it needs. Said of the order that comes nearer.
+            let [x, y] = [(web(p), need(q)), (web(q), need(p))];
+            if x.0 < x.1 && y.0 < y.1 {
+                let (has, needs) = if x.1 - x.0 <= y.1 - y.0 { x } else { y };
                 out.push(format!(
-                    "Bends {} and {} are {gap:.2} mm apart: whichever is bent second has {:.2} mm of flat on the die, under the {need:.2} mm the {opening:.2} mm V-die needs",
+                    "Bends {} and {} are {gap:.2} mm apart: whichever is bent second has {:.2} mm of flat on the die, under the {:.2} mm the {opening:.2} mm V-die needs",
                     p.row.bend,
                     q.row.bend,
-                    web(p).max(web(q)).max(0.0)
+                    has.max(0.0),
+                    (needs * 100.0).floor() / 100.0
                 ));
             }
         }
@@ -841,6 +849,24 @@ mod tests {
         assert!(got.iter().any(|m| m.starts_with("Bends 1 and 2 are 6.00 mm apart")), "{got:?}");
         let two = format!("{} {}", bend_at(30.0), "(sheet-bend (vec 45 0) (vec 45 120) 90 r)");
         assert_eq!(issues(&OSH(), &sheet(&rect(0.0, 0.0, 80.0, 120.0), "", "0.4", &two)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_web_under_what_any_die_needs_is_too_close() {
+        // The m07 shroud's U: 0.063 in 5052, R 0.9906, 12.80 mm (8T) die. Any die of that opening needs 7.74 mm of
+        // flat beside the second bend at 45 degrees of its stroke (sharp shoulders; the modeled die needs 7.90),
+        // though V/2 is only 6.40. A web of 7.30 mm fails in either order; 7.80 does not.
+        let half = 0.5 * std::f64::consts::FRAC_PI_2 * (0.9906 + 0.4 * 1.6002);
+        let least = super::super::sweep::support_least(0.9906, 2.0 * half, 1.6002, 8.0 * 1.6002, 90.0);
+        assert!((7.74..7.75).contains(&least), "{least}");
+        let two = |web: f64| format!("{} (sheet-bend (vec {x} 0) (vec {x} 120) 90 r)", bend_at(30.0), x = 30.0 + web + half);
+        let got = issues(&OSH(), &sheet(&rect(0.0, 0.0, 80.0, 120.0), "", "0.4", &two(7.30)));
+        assert!(
+            got.iter()
+                .any(|m| m.starts_with("Bends 1 and 2 are 8.58 mm apart: whichever is bent second has 7.30 mm of flat on the die, under the 7.74 mm the 12.80 mm V-die needs")),
+            "{got:?}"
+        );
+        assert_eq!(issues(&OSH(), &sheet(&rect(0.0, 0.0, 80.0, 120.0), "", "0.4", &two(7.80))), Vec::<String>::new());
     }
 
     /// The plane turned 30 degrees about (10, -20): what the checks on a bend

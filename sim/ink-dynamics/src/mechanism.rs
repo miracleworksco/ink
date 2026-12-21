@@ -31,6 +31,45 @@ pub fn rate_bounds(doc: &Doc, rate: NodeId, ctx: &Ctx, span: (f64, f64)) -> (f64
     (i.lo, i.hi)
 }
 
+/// A drive's speed over spans of t: its rate's formula (`drive_rate`) bounded by intervals, where its
+/// position is shown not to jump there (a step in position is an unbounded speed, which the rate's
+/// formula, each branch's own slope, drops). Compiled once, asked over any span.
+pub struct SpeedBound {
+    drive: ink_core::tape::Tape,
+    rate: ink_core::tape::Tape,
+}
+
+impl SpeedBound {
+    pub fn new(doc: &Doc, drive: NodeId, rate: NodeId) -> SpeedBound {
+        SpeedBound { drive: ink_core::tape::Tape::new(&doc.g, drive), rate: ink_core::tape::Tape::new(&doc.g, rate) }
+    }
+
+    /// The rate at moment `t`, as `Doc::scalar` reads it.
+    pub fn at(&self, ctx: &Ctx, t: f64) -> f64 {
+        ink_core::eval::eval_point(&self.rate, &Ctx { t, ..ctx.clone() }, [0.0; 3])
+    }
+
+    /// Whether the drive may jump in `span` (false only where it is shown not to).
+    pub fn jumps(&self, ctx: &Ctx, span: (f64, f64)) -> bool {
+        // The tape's switch list omits partial operations. For example, a
+        // negative base to a varying power can jump with a zero symbolic rate.
+        !ink_core::eval::continuous_in_time(&self.drive, ctx, [ink_core::interval::I::point(0.0); 3], span)
+    }
+
+    /// The least and most the rate's formula can be at any moment of `span`, where the drive does not jump
+    /// there (`jumps`); None where the bound is not finite. Each switch read by cases too: a clamp's slope,
+    /// read in each term of a product's rate, is one case of its switch in all of them at once, where plain
+    /// bounds pair one term's branch with another's (a smoothstep's rate of 0 at its top read as 4/3 of
+    /// its peak, however short the span).
+    pub fn rate(&self, ctx: &Ctx, span: (f64, f64)) -> Option<(f64, f64)> {
+        let scope = Ctx { t: 0.5 * (span.0 + span.1), t_span: Some(span), ..ctx.clone() };
+        let b = [ink_core::interval::I::point(0.0); 3];
+        let plain = ink_core::eval::eval_interval_scope(&self.rate, &scope, b, None);
+        let i = ink_core::interval::meet(plain, ink_core::eval::eval_interval_cases(&self.rate, &scope, b));
+        (i.lo.is_finite() && i.hi.is_finite() && i.lo <= i.hi).then_some((i.lo, i.hi))
+    }
+}
+
 pub fn build_kinematic(reload: &Reload, target: &str, gravity: [f64; 3], t: f64, reactions: &[String]) -> R<Model> {
     build_as(reload, target, gravity, t, reactions, false, true, &[])
 }

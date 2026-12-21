@@ -112,7 +112,8 @@ impl Doc {
                 }
             }
             "param" => {
-                let usage = "usage: (param name default-value [(tol lo hi)] [(cases v ...)]). tol: deviations from the value, lo <= hi. (param d 8 (tol 0 0.022)) is 8.000..8.022. \
+                let usage = "usage: (param name default-value [(tol lo hi)] [(limits lo hi)] [(cases v ...)]). tol: deviations from the value, lo <= hi. (param d 8 (tol 0 0.022)) is 8.000..8.022. \
+                             limits: the values it may take, lo < hi, the default between (a viewer's slider runs over them). \
                              cases: other values ink require checks every claim at. A text param: (param name \"Ada\" [(chars \"ABC...\")] [(len lo hi)] [(cases \"...\" ...)])";
                 let (name, default, opts) = match args {
                     [name, default, opts @ ..] => (name, default, opts),
@@ -128,16 +129,17 @@ impl Doc {
                 if let Value::Str(text) = dv {
                     return self.text_param(form, name, n, text, opts, usage);
                 }
-                let (mut tol, mut cases) = (None, None);
+                let (mut tol, mut cases, mut limits) = (None, None, None);
                 for o in opts {
                     match o.list().and_then(|l| l.first()).and_then(|h| h.sym()) {
                         Some("tol") if tol.is_none() => tol = Some(o),
                         Some("cases") if cases.is_none() => cases = Some(o),
+                        Some("limits") if limits.is_none() => limits = Some(o),
                         _ => {
                             if let (Some(u), SK::Num(_, None, _)) = (o.sym().filter(|u| crate::units::unit(u).is_some()), &default.k) {
                                 return Err(self.err(o, format!("a unit is written onto its number, with no space: {default}{u}")));
                             }
-                            return Err(self.err_hint(o, "a number param takes (tol lo hi) and (cases v ...)", Some(usage.into())));
+                            return Err(self.err_hint(o, "a number param takes (tol lo hi), (limits lo hi) and (cases v ...)", Some(usage.into())));
                         }
                     }
                 }
@@ -153,6 +155,15 @@ impl Doc {
                 let mut exacts: Vec<(u64, ink_core::exact::Ratio)> = exact.map(|r| (v.to_bits(), r)).into_iter().collect();
                 let requirement = units::UnitRequirement::of(default, v, said.as_deref());
                 let mut tol = tol.map(|t| self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, _)| b)).transpose()?;
+                let limits = limits.map(|l| self.param_limits_of(&n, l, v, default, said.as_deref(), requirement.as_ref(), usage)).transpose()?;
+                // Before anything reads the value: a count read at load is never built at a value the limits refuse.
+                if let Some(l) = limits
+                    && let Some((_, g)) = self.overrides.iter().find(|(k, _)| *k == n)
+                    && !g.value.is_nan()
+                    && let Some(m) = given_beyond_limits(&n, l, crate::command::given_ends(g))
+                {
+                    return Err(self.err_hint(form, m, Some(format!("give {n} values in its limits, or widen them where it is declared"))));
+                }
                 if let Some(rule) = requirement {
                     self.param_requirements.insert(n.clone(), rule);
                 }
@@ -176,6 +187,11 @@ impl Doc {
                         };
                         let f = self.as_field(x, e)?;
                         let x = self.g.as_const(f).filter(|x| x.is_finite()).ok_or_else(|| self.err(e, "a case is a constant finite number, as the default is"))?;
+                        if let Some(l) = limits
+                            && !(l.0 <= x && x <= l.1)
+                        {
+                            return Err(self.err(e, format!("a case of {n} is {x}, beyond its (limits {} {})", l.0, l.1)));
+                        }
                         exacts.extend(self.g.real_value(f).and_then(|r| r.ratio).map(|r| (x.to_bits(), r)));
                         vs.push(Given { unit, ..Given::from(x) });
                     }
@@ -194,6 +210,11 @@ impl Doc {
                     if let Some(rule) = g.requirement.clone() {
                         self.param_requirements.entry(n.clone()).or_insert(rule);
                     }
+                    if let Some(l) = limits
+                        && !(l.0 <= g.value && g.value <= l.1)
+                    {
+                        return Err(g.error(format!("{}'s {}, given by this import", self.file, beyond_limits(&w, l, g.value)), g.line, 0));
+                    }
                     self.set_at.insert(self.params.len(), (v, format!("{}:{}", g.file, g.line)));
                     (v, said, tol) = (g.value, g.said.or_else(|| said.map(|s| Arc::new(units::Said { explicit_when: Some(self.g.constant(0.0)), ..(*s).clone() }))), g.tol.or(tol));
                 }
@@ -211,6 +232,12 @@ impl Doc {
                 if !exacts.is_empty() {
                     self.param_exact.insert(self.params.len(), exacts);
                 }
+                if let Some(l) = limits {
+                    self.param_limits.insert(self.params.len(), l);
+                }
+                let file = &self.files[self.scope.file as usize];
+                let at = file.member.as_ref().map_or_else(|| file.path.clone(), |m| m.family.clone());
+                self.param_source.insert(self.params.len(), ParamSource { file: at, line: default.line, col: default.col });
                 let p = Param { name: n, default: v, tol };
                 if let Some(w) = p.outside_band() {
                     let w = format!("{}:{}: {w}", self.file, form.line);
@@ -578,5 +605,56 @@ impl Doc {
         self.local_assembly = local;
         (self.file, self.scope) = saved;
         r.map(|_| (env, texts))
+    }
+}
+
+impl Doc {
+    /// A number param's `(limits lo hi)`: each end a constant of the default's quantity, lo < hi, the default between.
+    #[allow(clippy::too_many_arguments)]
+    fn param_limits_of(
+        &mut self,
+        name: &str,
+        l: &Sexp,
+        default: f64,
+        written: &Sexp,
+        said: Option<&units::Said>,
+        rule: Option<&units::UnitRequirement>,
+        usage: &str,
+    ) -> R<(f64, f64)> {
+        let Some([_, lo, hi]) = l.list() else {
+            return Err(self.err_hint(l, "expected (limits lo hi): the values the param may take", Some(usage.into())));
+        };
+        let end = |d: &mut Doc, e: &Sexp| -> R<f64> {
+            let mut v = d.eval(e, &mut Vec::new())?;
+            match said {
+                Some(s) => d.fits(&mut v, e, s.unit.quantity, "a limit")?,
+                None => {
+                    if let Value::Field(_, Some(s)) = &v
+                        && !matches!(s.unit.quantity, Quantity::Length | Quantity::Other)
+                    {
+                        return Err(d.err(e, format!("a limit of {name} is {}, but its default {written} is a bare number (mm, or a pure number)", s.unit.quantity.name())));
+                    }
+                }
+            }
+            let explicit = matches!(&v, Value::Field(_, Some(s)) if s.explicit_when.is_none());
+            let f = d.as_field(v, e)?;
+            let x = d.g.as_const(f).filter(|x| x.is_finite()).ok_or_else(|| d.err(e, "a limit is a constant finite number, as the default is"))?;
+            if let Some(rule) = rule {
+                rule.check(name, &format!("limit {e}"), explicit, x == 0.0).map_err(|m| d.err(e, m))?;
+            }
+            Ok(x)
+        };
+        let (a, b) = (end(self, lo)?, end(self, hi)?);
+        if a >= b {
+            return Err(self.err_hint(l, format!("limits need lo < hi, got {a} >= {b}"), Some(usage.into())));
+        }
+        if !(a <= default && default <= b) {
+            return Err(self.err_hint(
+                l,
+                format!("{name}'s default {written} is beyond its (limits {a} {b})"),
+                Some("the default is one of the values the param may take: lo <= default <= hi".into()),
+            ));
+        }
+        Ok((a, b))
     }
 }

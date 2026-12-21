@@ -3,7 +3,7 @@ use crate::shapes::March;
 use crate::viewer::draw::{Gpu, Model};
 use crate::viewer::watch;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -171,18 +171,97 @@ fn open_with(
     opened.map_err(|error| Failed { error, files })
 }
 
+/// Gives the pages freed so far back to the system, one trim at a time.
+///
+/// `malloc_trim` walks every arena; several at once (opens, previews and refits on
+/// their own threads) fight over the arenas' locks and the process's page tables:
+/// 16 opens at once spent 83 s in the kernel for 9 s of work.
 pub(crate) fn release_freed() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    static TRIM: AtomicU8 = AtomicU8::new(IDLE);
+    one_at_a_time(&TRIM, || {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            // SAFETY: glibc's malloc_trim only returns free pages of its own
+            // arenas to the system; it is safe from any thread at any time.
+            unsafe {
+                malloc_trim(0);
+            }
         }
-        // SAFETY: glibc's malloc_trim only returns free pages of its own
-        // arenas to the system; it is safe from any thread at any time.
-        unsafe {
-            malloc_trim(0);
+    });
+}
+
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const AGAIN: u8 = 2;
+
+/// Runs `trim` unless one runs already; a call made while it runs asks for one
+/// more after it, which starts after the call, so no freed page is kept that a
+/// trim of its own would have given back.
+fn one_at_a_time(state: &AtomicU8, trim: impl Fn()) {
+    let mut seen = state.load(Ordering::Acquire);
+    loop {
+        let (from, to) = match seen {
+            IDLE => (IDLE, RUNNING),
+            RUNNING => (RUNNING, AGAIN),
+            _ => return,
+        };
+        match state.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) if from == IDLE => break,
+            Ok(_) => return,
+            Err(now) => seen = now,
         }
     }
+    loop {
+        trim();
+        if state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return;
+        }
+        state.store(RUNNING, Ordering::Release);
+    }
+}
+
+#[test]
+fn trims_run_one_at_a_time_and_a_call_during_one_gets_another() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    let state = AtomicU8::new(IDLE);
+    let (inside, most, trims) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let trim = || {
+        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        trims.fetch_add(1, Ordering::SeqCst);
+        std::thread::yield_now();
+        inside.fetch_sub(1, Ordering::SeqCst);
+    };
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| (0..500).for_each(|_| one_at_a_time(&state, trim)));
+        }
+    });
+    assert_eq!(most.load(Ordering::SeqCst), 1, "two trims ran at once");
+    assert!((1..=16 * 500).contains(&trims.load(Ordering::SeqCst)));
+    assert_eq!(state.load(Ordering::SeqCst), IDLE);
+
+    // A call while a trim runs returns at once, and the running one trims again for it.
+    let (started, asked) = (Barrier::new(2), Barrier::new(2));
+    let runs = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            one_at_a_time(&state, || {
+                if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    started.wait();
+                    asked.wait();
+                }
+            })
+        });
+        started.wait();
+        one_at_a_time(&state, || panic!("a second trim at once"));
+        asked.wait();
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the call made during the trim was not trimmed for");
+    assert_eq!(state.load(Ordering::SeqCst), IDLE);
 }
 
 #[allow(clippy::too_many_arguments)]

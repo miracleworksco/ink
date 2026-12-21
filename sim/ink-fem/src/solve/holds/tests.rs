@@ -48,7 +48,7 @@ fn a_hold_reads_each_samples_material_where_it_is() {
     };
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = super::super::classify::classify(&st);
+    let (cur, _, _, _) = super::super::classify::classify(&st).unwrap();
     let cells = super::super::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let mut held_parts = Vec::new();
     let tables = field_holds(&st, &cells, &[0], &mut held_parts).expect("field_holds must succeed");
@@ -203,7 +203,7 @@ fn field_holds_rejects_distant_downscaled_fixes_and_guards_mask_capacity() {
     let setup = make_box_setup(fixes, plane_x_ge(-0.5, 1.0));
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = super::super::classify::classify(&st);
+    let (cur, _, _, _) = super::super::classify::classify(&st).unwrap();
     let cells = super::super::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let field: Vec<usize> = (0..setup.fixes.len()).collect();
     let mut held_parts = Vec::new();
@@ -226,7 +226,7 @@ fn field_holds_rejects_distant_downscaled_fixes_and_guards_mask_capacity() {
     let too_many: Vec<Fix> = (0..=MAX_CELL_FIXES).map(|k| field_fix(&format!("f_{k}"), plane_x_le(-1.0, 1.0))).collect();
     let setup_over = make_box_setup(too_many, plane_x_ge(1.0, 1.0));
     let st_over = Study::new(&setup_over, &ctx).unwrap();
-    let (cur_over, _, _, _) = super::super::classify::classify(&st_over);
+    let (cur_over, _, _, _) = super::super::classify::classify(&st_over).unwrap();
     let cells_over = super::super::settle::settle(&st_over, cur_over, false, false, &[], &[]).unwrap();
     let field_over: Vec<usize> = (0..setup_over.fixes.len()).collect();
     let mut parts_over = Vec::new();
@@ -244,7 +244,7 @@ fn field_holds_guards_many_distinct_crossing_planes_in_one_sample() {
     let setup = make_box_setup(fixes, plane_x_ge(-0.5, 1.0));
     let ctx = Ctx::new(0.0, vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = super::super::classify::classify(&st);
+    let (cur, _, _, _) = super::super::classify::classify(&st).unwrap();
     let cells = super::super::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let field: Vec<usize> = (0..setup.fixes.len()).collect();
     let mut held_parts = Vec::new();
@@ -281,7 +281,7 @@ fn owns_and_on_face_are_scale_invariant_on_sample_faces() {
         let setup = make_box_setup(vec![field_fix("box", region_box(scale))], plane_x_ge(1.0, 1.0));
         let ctx = Ctx::new(0.0, vec![]);
         let st = Study::new(&setup, &ctx).unwrap();
-        let (cur, _, _, _) = super::super::classify::classify(&st);
+        let (cur, _, _, _) = super::super::classify::classify(&st).unwrap();
         let cells = super::super::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
         let mut held_parts = Vec::new();
         field_holds(&st, &cells, &[0], &mut held_parts).expect("field_holds must succeed");
@@ -377,7 +377,7 @@ fn a_fix_is_shown_touching_by_the_cells_holding_most_as_by_every_cell() {
         let mut setup = make_box_setup(vec![field_fix("held", Arc::new(Tape::new(&g, held)))], Arc::new(Tape::new(&g, zero)));
         (setup.shape, setup.lo, setup.hi) = (Arc::new(Tape::new(&g, shape)), [0.0; 3], [2.0, 1.0, 1.0]);
         let st = Study::new(&setup, &ctx).unwrap();
-        let (cur, _, _, _) = super::super::classify::classify(&st);
+        let (cur, _, _, _) = super::super::classify::classify(&st).unwrap();
         let cells = super::super::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
         let mut held_parts = Vec::new();
         match field_holds(&st, &cells, &[0], &mut held_parts) {

@@ -306,10 +306,9 @@ fn shaders() -> Vec<(String, String)> {
         .map(|(k, f)| MovingPart { body: k as u32, bodies: vec![k as u32], formula: f, name: format!("p{k}"), paint: None, own: vec![], first: k as u32 })
         .collect();
     let moving = Moving { t0: 0.0, t1: 1.0, parts, grids, boxed: vec![] };
-    let (at, grids_at, fence_at) = (1000, 100_000, 99_999);
     let all: Vec<u32> = (0..n).collect();
-    let group = moving.wgsl_group(at, grids_at, fence_at, &Group { code: all.clone(), mine: all });
-    let whole = moving.wgsl(at, grids_at, fence_at);
+    let group = moving.wgsl_group(&Group { code: all.clone(), mine: all });
+    let whole = moving.wgsl();
     let mut out = Vec::new();
     use ink_viewport::frame;
     for fused in [false, true] {

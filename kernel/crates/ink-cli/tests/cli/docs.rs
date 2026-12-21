@@ -314,6 +314,18 @@ fn docs_show_what_ink_answers(docs: &[&str]) {
     assert!(p.is_empty(), "the docs are stale:\n{}", p.join("\n"));
 }
 
+/// A number a doc writes shows what ink answered rounded to its last digit; one half a digit off
+/// could round either way, so it is shown by neither (the walkthrough once showed 0.05 as 0.1).
+#[test]
+fn a_shown_number_is_the_answer_to_its_last_digit() {
+    for (lit, got) in [("0.1", 0.1), ("0.1", 0.14), ("0.1", 0.0501), ("0.15", 0.1 + 0.05), ("2e-3", 0.0021), ("5", 5.0), ("0.05", 0.05)] {
+        assert!(same_number(lit, got), "{lit} shows {got}");
+    }
+    for (lit, got) in [("0.1", 0.05), ("0.1", 0.15), ("0.1", 0.2), ("2e-3", 0.0025), ("5", 5.1), ("0.05", 0.1)] {
+        assert!(!same_number(lit, got), "{lit} does not show {got}");
+    }
+}
+
 #[test]
 fn the_reference_shows_what_ink_answers() {
     docs_show_what_ink_answers(&["README.md", "docs/IR.md"]);
@@ -365,8 +377,9 @@ fn a_picture_is_matched_to_its_shape() {
 #[test]
 fn a_shown_answer_is_matched_to_its_digits() {
     let got: Value = serde_json::json!({"a": 7.375, "w": [22.6875, 0.0, 0.42], "rows": [{"n": "x", "v": 1}, {"n": "y", "v": 2}], "s": "holds"});
-    assert!(differs(&shown(r#"{"a": 7.38, "w": [22.69, 0, 0.4], "rows": [{"n": "y"}], "s": "holds"}"#), &got, "").is_empty());
+    assert!(differs(&shown(r#"{"a": 7.375, "w": [22.69, 0, 0.4], "rows": [{"n": "y"}], "s": "holds"}"#), &got, "").is_empty());
     assert!(!differs(&shown(r#"{"a": 7.36}"#), &got, "").is_empty(), "7.375 is not 7.36");
+    assert!(!differs(&shown(r#"{"a": 7.38}"#), &got, "").is_empty(), "7.375 is half way to 7.38: it rounds either way");
     assert!(!differs(&shown(r#"{"w": [22.69, 0]}"#), &got, "").is_empty(), "a list of numbers is shown whole");
     assert!(!differs(&shown(r#"{"rows": [{"n": "y"}, {"n": "x"}]}"#), &got, "").is_empty(), "in order");
     assert!(!differs(&shown(r#"{"s": "fails"}"#), &got, "").is_empty());

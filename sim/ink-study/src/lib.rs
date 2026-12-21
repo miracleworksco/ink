@@ -4,7 +4,9 @@
 //!
 //! A value is the study's own cells checked on cells twice and four times
 //! as coarse (`ink_lang::claims::ladder`); its band is that grid error plus
-//! the solver's fitted read error. A fact is open, with no number, where
+//! the solver's fitted read error, reaching what the value leaves out (the
+//! stress at a support's margin, unbounded at a loaded sharp corner) as a
+//! claim on the study counts it. A fact is open, with no number, where
 //! the solver says its number is not the part's, or where the study reads
 //! a ranged param. `Studies` takes a part's studies as its load cases and
 //! gives the worst, open where any case is.
@@ -94,18 +96,20 @@ impl<'a> Studied<'a> {
             Ok(run) => run,
             // Stopped by the call's time limit: the fact is the call's stop, not outside the study.
             Err(e) if e.open == Some(Open::Stopped) => return open(fact, Verdict::Stopped, e.message.clone()),
+            Err(e) if e.open == Some(Open::Lacks) => return open(fact, undecided, e.message.clone()),
             Err(e) => return open(fact, outside, e.message.clone()),
         };
         let Some(mut read) = run.metric(what) else { return open(fact, outside, format!("the solve has no {what}")) };
-        let mut grid = (0.0, String::new());
+        let (mut grid, mut ladder) = ((0.0, String::new()), None);
         if read.value.is_ok() && read.unseen.is_none() {
             let metric = FormMetric { package: "sim", form: self.study.clone(), metric: what, shape: None, of: None };
             match claims::ladder(&mut self.view.borrow_mut(), &metric, None, &read) {
-                Ok(ladder) => {
-                    let ((error, how), [_, x2, x4], [_, h2, h4]) = (ladder.error(), ladder.values, &ladder.named);
+                Ok(l) => {
+                    let ((error, how), [_, x2, x4], [_, h2, h4]) = (l.error(), l.values, &l.named);
                     grid =
                         (error, format!("its grid error about {} {unit} ({how}: {} on cells of {h2}, {} on cells of {h4})", claims::sig(error), claims::sig(x2), claims::sig(x4)));
-                    read = ladder.finest;
+                    read = l.finest.clone();
+                    ladder = Some(l);
                 }
                 Err((_, why)) if ink_sim::stop::reached() => {
                     return open(fact, Verdict::Stopped, format!("the call's time limit passed before the grids twice and four times as coarse were checked: {why}"));
@@ -137,13 +141,29 @@ impl<'a> Studied<'a> {
         let fitted = read.read_error.filter(|r| !r.proven);
         let (low, high) = claims::widened(value, grid.0);
         let (under, over) = fitted.map_or((value, value), |r| r.span(value));
-        (fact.value, fact.band, fact.strength) = (Some(value), Some((low - (value - under), high + (over - value))), Some(Strength::Estimated));
+        let mut band = (low - (value - under), high + (over - value));
+        // What the value leaves out is counted in its band, as a claim on the study counts it
+        // (ink_lang::claims::metric): a part is no better than its stress there, which a rating has no
+        // (excluding KEY) to set aside.
+        let mut counted = vec![];
+        for e in &read.excluded {
+            let Some((lo, hi)) = with_excluded(e, value, ladder.as_ref(), fitted) else {
+                return open(fact, undecided, format!("{}: its value there is no number; {}", e.what, e.decide));
+            };
+            if lo < band.0 || hi > band.1 {
+                band = (band.0.min(lo), band.1.max(hi));
+                let reaches = if hi.is_finite() { format!("up to {} {unit}", claims::sig(hi)) } else { "past any bound".to_string() };
+                counted.push(format!("its band counts what the value leaves out, and so reaches {reaches}: {}; {}", e.what, e.decide));
+            }
+        }
+        (fact.value, fact.band, fact.strength) = (Some(value), Some(band), Some(Strength::Estimated));
         fact.left_out.clone_from(&self.left_out);
         fact.left_out.extend(read.excluded.iter().map(|e| format!("{}: {} {unit} with it", e.what, claims::sig(e.value))));
         fact.notes.push(format!("a linear static finite-cell solve on {cells}"));
         fact.notes.push(grid.1);
         fact.notes.extend(fitted.map(|r| r.how.to_string()));
         fact.notes.extend(read.warnings);
+        fact.notes.extend(counted);
         fact
     }
 }
@@ -182,6 +202,31 @@ impl Tool for Studied<'_> {
     }
 }
 
+/// The least and most a part's peak may be with what `e` leaves out counted, beside `value` without it: the
+/// left-out value spread by its own grid error (where its three grids read one that is not singular) and the
+/// fitted read error, kept on its side of `value`, as `ink_lang::claims::metric` spreads it; unbounded where
+/// it is (a loaded sharp corner). None where it is no number.
+fn with_excluded(e: &ink_lang::Excluded, value: f64, ladder: Option<&claims::Ladder>, fitted: Option<ink_lang::ReadError>) -> Option<(f64, f64)> {
+    if e.value.is_nan() {
+        return None;
+    }
+    if e.value.is_infinite() {
+        return Some((value.min(e.value), value.max(e.value)));
+    }
+    let (error, side) = match ladder {
+        Some(l) if !e.singular => l.excluded_error(e.key),
+        _ => (0.0, 0.0),
+    };
+    let (ra, rb) = fitted.map_or((e.value, e.value), |r| r.span(e.value));
+    let (below, above) = (e.value - ra, rb - e.value);
+    let (lo, hi) = match side {
+        s if s > 0.0 => ((e.value - error - below).max(value), e.value + error + above),
+        s if s < 0.0 => (e.value - error - below, (e.value + error + above).min(value)),
+        _ => (ra, rb),
+    };
+    (!lo.is_nan() && !hi.is_nan()).then_some((lo, hi))
+}
+
 /// Every static elastic study of the parts under a target: a part's load cases.
 pub struct Studies<'a>(Vec<Studied<'a>>);
 
@@ -211,9 +256,9 @@ impl Tool for Studies<'_> {
     }
 }
 
-/// The fact with the highest band top; but a case not known is a part not
-/// known, so first any whose number is no range (it must reach `Claims`
-/// beside a stated fact), then any open or numberless one.
+/// The maximum of the demands takes the maximum at each end of the band.
+/// First keep any unreadable case (it must reach `Claims` beside a stated
+/// fact), then any open or numberless one.
 fn worst(mut facts: Vec<Fact>) -> Option<Fact> {
     if let Some(open) = facts.iter().position(Fact::unreadable).or_else(|| facts.iter().position(|f| f.open() || f.range().is_none())) {
         return Some(facts.swap_remove(open));
@@ -222,6 +267,18 @@ fn worst(mut facts: Vec<Fact>) -> Option<Fact> {
     let worst = (0..facts.len()).max_by(|&a, &b| high(&facts[a]).total_cmp(&high(&facts[b])))?;
     let mut fact = facts.swap_remove(worst);
     if !facts.is_empty() {
+        // Keep the upper bound's explanations (including any singularity).
+        // Another study can still prove an overload or set the nominal peak.
+        let (lo, hi) = fact.range().unwrap();
+        let low = |f: &Fact| f.range().unwrap().0;
+        if let Some(floor) = facts.iter().max_by(|a, b| low(a).total_cmp(&low(b))).filter(|f| low(f) > lo) {
+            fact.band = Some((low(floor), hi));
+            fact.notes.push(format!("{} sets the lower bound", floor.from));
+        }
+        if let Some(peak) = facts.iter().max_by(|a, b| a.value.partial_cmp(&b.value).unwrap()).filter(|f| f.value > fact.value) {
+            fact.value = peak.value;
+            fact.notes.push(format!("{} sets the peak value", peak.from));
+        }
         fact.notes.push(format!("the worst of its {} studies; the others: {}", facts.len() + 1, facts.iter().map(|f| f.from.as_str()).collect::<Vec<_>>().join(", ")));
         for other in facts {
             fact.left_out.extend(other.left_out.into_iter().filter(|l| !fact.left_out.contains(l)).collect::<Vec<_>>());
@@ -240,6 +297,25 @@ mod tests {
     impl Tool for Cases {
         fn ask(&self, _: &About, _: &mut Claims) -> Option<Fact> {
             worst(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn an_unbounded_load_case_does_not_hide_a_proven_overload() {
+        let stress = about("max-stress", "p");
+        let case = |name, value, band| Fact { band: Some(band), strength: Some(Strength::Estimated), ..Fact::stated(stress.clone(), value, "MPa", name) };
+        let corner = case("corner", 10.0, (8.0, f64::INFINITY));
+        let heavy = case("heavy", 500.0, (480.0, 520.0));
+        let rule = Rule { about: about("ok", ""), says: Says::Ordered(vec![Term::Read(stress.clone()), Term::Number(240.0, "MPa".into())]), from: String::new() };
+        let design = Design { facts: vec![], rules: vec![rule] };
+        for cases in [vec![corner.clone(), heavy.clone()], vec![heavy, corner]] {
+            let tool = Cases(cases);
+            let tools: &[&dyn Tool] = &[&tool];
+            let mut claims = Claims::new(&design, tools);
+            assert_eq!(claims.answer(&about("ok", "")).held, Some(Verdict::No));
+            let fact = claims.answer(&stress);
+            assert_eq!((fact.value, fact.range()), (Some(500.0), Some((480.0, f64::INFINITY))));
+            assert!(fact.notes.iter().any(|n| n.contains("heavy")), "{fact:?}");
         }
     }
 

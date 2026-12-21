@@ -78,7 +78,7 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
             }
         };
         let reads = s.doc.placed_reads(std::slice::from_ref(it));
-        let exact_shape = !s.doc.inexact(&reads, &[]).any();
+        let exact_shape = !s.inexact(&reads, &[]).any();
         let vol = I::new(found.lo[10], found.hi[10]);
         let volume = match (whole, exact_shape) {
             (true, true) => json!({"estimate": n(found.volume()), "bounds": [n(vol.lo), n(vol.hi)]}),
@@ -98,7 +98,7 @@ pub(crate) fn cmd_mass(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 total = Some(total.map_or(own, |t| t.plus(&own)));
                 let mut m = mass_json(Some(&own), &shape);
                 if whole && exact_shape {
-                    let bounds = if !s.doc.inexact(&[rho], &[]).any() { Some(I::new(found.lo[0], found.hi[0])) } else { s.doc.provided_bounds(rho, &s.ctx).map(|d| mul_o(d, vol)) };
+                    let bounds = if !s.inexact(&[rho], &[]).any() { Some(I::new(found.lo[0], found.hi[0])) } else { s.doc.provided_bounds(rho, &s.ctx).map(|d| mul_o(d, vol)) };
                     if let Some(b) = bounds {
                         m["mass_bounds"] = json!([n(b.lo), n(b.hi)]);
                     }

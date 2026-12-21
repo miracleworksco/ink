@@ -142,7 +142,6 @@ pub(super) struct Formula {
 
 pub(super) struct Texts {
     pub(super) moving: std::sync::Arc<shapes::Moving>,
-    pub(super) at: (u32, u32, u32),
     pub(super) interp: bool,
     pub(super) text: crate::interp::Text,
     /// The formulas the interpreter runs beside the native groups
@@ -159,24 +158,16 @@ impl Texts {
             let text = crate::interp::Text::of_ids(&s.meta, &ids).with_spill_buf();
             (ids, text)
         });
-        Some(Texts {
-            moving,
-            at: (s.moment_at, s.grids_at, s.fence_at),
-            interp,
-            text: s.interp_text.with_spill_buf(),
-            hybrid,
-            ranged: Default::default(),
-            quick: Default::default(),
-        })
+        Some(Texts { moving, interp, text: s.interp_text.with_spill_buf(), hybrid, ranged: Default::default(), quick: Default::default() })
     }
 
     fn made(&self, budget: usize, most: usize, held: shapes::Held) -> Result<Vec<String>, String> {
-        let (m, (moment_at, grids_at, fence_at)) = (&self.moving, self.at);
+        let m = &self.moving;
         let emit = match held {
             shapes::Held::Ranged => shapes::Moving::wgsl_group,
             shapes::Held::Native | shapes::Held::Sampled => shapes::Moving::wgsl_sampled,
         };
-        Ok(m.groups(budget, most, held)?.iter().map(|g| emit(m, moment_at, grids_at, fence_at, g)).collect())
+        Ok(m.groups(budget, most, held)?.iter().map(|g| emit(m, g)).collect())
     }
 
     fn ranged(&self) -> Result<&Vec<String>, String> {
@@ -288,9 +279,9 @@ impl Sheets {
 
     pub(super) fn compiled(&self) -> &str {
         self.compiled.get_or_init(|| {
-            let (m, (moment_at, grids_at, fence_at)) = (&self.texts.moving, self.texts.at);
+            let m = &self.texts.moving;
             let ids = if self.boxes { m.ids() } else { vec![] };
-            m.wgsl_clear(moment_at, grids_at, fence_at, &shapes::Group { code: ids.clone(), mine: ids }, &self.painted)
+            m.wgsl_clear(&shapes::Group { code: ids.clone(), mine: ids }, &self.painted)
         })
     }
 
@@ -323,8 +314,8 @@ impl Sheets {
             Some(_) => (crate::interp::wgsl(self.texts.text.paint()).as_str(), Cross::Sampling),
             None if !self.boxes => (self.compiled(), Cross::Sampling),
             None => {
-                let (m, (moment_at, grids_at, fence_at)) = (&self.texts.moving, self.texts.at);
-                (self.lean.get_or_init(|| m.wgsl_clear(moment_at, grids_at, fence_at, &shapes::Group::default(), &self.painted)).as_str(), Cross::Sampling)
+                let m = &self.texts.moving;
+                (self.lean.get_or_init(|| m.wgsl_clear(&shapes::Group::default(), &self.painted)).as_str(), Cross::Sampling)
             }
         })
     }
@@ -422,7 +413,7 @@ pub fn formula_texts(s: &crate::scene::Scene) -> Result<(Vec<String>, Vec<String
         return Ok((vec![], vec![], String::new()));
     };
     let t = Texts::new(s, false).unwrap();
-    Ok((t.ranged()?.clone(), t.quick()?.clone(), m.wgsl_group(s.moment_at, s.grids_at, s.fence_at, &shapes::Group::default())))
+    Ok((t.ranged()?.clone(), t.quick()?.clone(), m.wgsl_group(&shapes::Group::default())))
 }
 
 pub(super) fn formula_settle(device: &wgpu::Device, checked: bool, build: frame::Build, changing: &str, kept: bool) -> Pass {

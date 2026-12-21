@@ -13,7 +13,7 @@ fn film_facets_clip_to_cells_and_land_over_absorbed_slivers_with_exact_area() {
     let side_film = film("side", face(&shape, [0.0, 1.0, 0.0]), ambient, h_film);
     let setup = make_setup(Physics::Heat, shape.clone(), 0.1, [-0.5, -1.5, -1.5], [4.5, 1.5, 1.5], 0.5, vec![cold, side_film], vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     assert!(!cells.slivers.taken.is_empty(), "expected x in [4.0, 4.014] slivers to be absorbed");
     assert!(cells.slivers.left.is_empty(), "expected no dropped slivers");
@@ -91,7 +91,7 @@ fn film_facets_clip_to_cells_and_land_over_absorbed_slivers_with_exact_area() {
         let f = film("partial", RegionSel::Field(plane_x_ge(1.37, scale)), ambient, h_film);
         let s = make_setup(Physics::Heat, shape.clone(), 0.1, [-0.5, -1.5, -1.5], [4.5, 1.5, 1.5], 0.5, vec![f], vec![]);
         let st = Study::new(&s, &ctx).unwrap();
-        let (cur, _, _, _) = crate::solve::classify::classify(&st);
+        let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
         let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
         let mut surf = Surfaces::new(&st, &cells);
         let holds = hold_fixes(&st, &cells, &mut surf).unwrap();
@@ -130,7 +130,7 @@ fn face_fix_clips_to_cells_and_lands_over_absorbed_slivers_with_exact_reaction()
     let load = Load { name: "pull".into(), region: face(&shape, [0.0, 1.0, 0.0]), total: [0.0; 3], total_t: None, pressure: Some(Arc::new(Tape::new(&gt, top_p))), torque: None };
     let setup = make_setup(Physics::Elastic { nu: 0.0 }, shape.clone(), 1000.0, [-0.5, -1.5, -1.5], [4.5, 1.5, 1.5], 0.5, vec![face_fix], vec![load]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     assert!(!cells.slivers.taken.is_empty(), "expected x in [4.0, 4.014] slivers to be absorbed");
     assert!(cells.slivers.left.is_empty(), "expected no dropped slivers");
@@ -176,7 +176,7 @@ fn face_fix_clips_to_cells_and_lands_over_absorbed_slivers_with_exact_reaction()
     let tilted_film = film("other_film", face(&tilted, n_tilted.map(|v| -v)), 20.0, 0.001);
     let t_setup = make_setup(Physics::Heat, tilted, 0.1, [-2.5, -2.5, -1.5], [2.5, 2.5, 1.5], 0.5, vec![tilted_fix, tilted_film], vec![]);
     let t_st = Study::new(&t_setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&t_st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&t_st).unwrap();
     let t_cells = crate::solve::settle::settle(&t_st, cur, false, false, &[], &[]).unwrap();
     let mut t_surf = Surfaces::new(&t_st, &t_cells);
     let t_holds = hold_fixes(&t_st, &t_cells, &mut t_surf).unwrap();
@@ -217,7 +217,7 @@ fn contact_per_point_volume_projection_and_sharp_edge_normal() {
     let make_contact = || normal_contact("contact", face(&shape, n_plus));
     let setup = make_setup(Physics::Elastic { nu: 0.0 }, shape.clone(), 1000.0, [-2.0, -2.0, -1.0], [2.0, 2.0, 1.0], 0.5, vec![make_z_hold(), x_vol, make_contact()], vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
     let holds = hold_fixes(&st, &cells, &mut surf).unwrap();
@@ -251,7 +251,7 @@ fn contact_per_point_volume_projection_and_sharp_edge_normal() {
     let box_contact = normal_contact("top_contact", face(&box_shape, [0.0, 1.0, 0.0]));
     let box_setup = make_setup(Physics::Elastic { nu: 0.0 }, box_shape, 1000.0, [-0.5, -1.5, -1.5], [2.5, 1.5, 1.5], 0.5, vec![box_contact], vec![]);
     let bst = Study::new(&box_setup, &ctx).unwrap();
-    let (bcur, _, _, _) = crate::solve::classify::classify(&bst);
+    let (bcur, _, _, _) = crate::solve::classify::classify(&bst).unwrap();
     let bcells = crate::solve::settle::settle(&bst, bcur, false, false, &[], &[]).unwrap();
     let mut bsurf = Surfaces::new(&bst, &bcells);
     let bholds = hold_fixes(&bst, &bcells, &mut bsurf).unwrap();
@@ -269,7 +269,7 @@ fn contact_per_point_volume_projection_and_sharp_edge_normal() {
     let setup_straddle =
         make_setup(Physics::Elastic { nu: 0.0 }, shape.clone(), 1000.0, [-2.0, -2.0, -1.0], [2.0, 2.0, 1.0], 0.5, vec![make_z_hold(), x_half, make_contact()], vec![]);
     let st2 = Study::new(&setup_straddle, &ctx).unwrap();
-    let (cur2, _, _, _) = crate::solve::classify::classify(&st2);
+    let (cur2, _, _, _) = crate::solve::classify::classify(&st2).unwrap();
     let cells2 = crate::solve::settle::settle(&st2, cur2, false, false, &[], &[]).unwrap();
     let mut surf2 = Surfaces::new(&st2, &cells2);
     let holds2 = hold_fixes(&st2, &cells2, &mut surf2).unwrap();
@@ -302,7 +302,7 @@ fn a_films_points_are_summed_as_they_land_and_kept_only_beside_a_hold() {
     let side_film = film("side", face(&shape, [0.0, 1.0, 0.0]), 120.0, 0.001);
     let setup = make_setup(Physics::Heat, shape.clone(), 0.1, [-0.5, -1.5, -1.5], [4.5, 1.5, 1.5], 0.5, vec![cold, side_film], vec![]);
     let st = Study::new(&setup, &ctx).unwrap();
-    let (cur, _, _, _) = crate::solve::classify::classify(&st);
+    let (cur, _, _, _) = crate::solve::classify::classify(&st).unwrap();
     let mut cells = crate::solve::settle::settle(&st, cur, false, false, &[], &[]).unwrap();
     let mut surf = Surfaces::new(&st, &cells);
     let mut holds = hold_fixes(&st, &cells, &mut surf).unwrap();

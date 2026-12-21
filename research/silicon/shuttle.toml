@@ -1,0 +1,11 @@
+# SKY130A Tiny Tapeout 2x2 mixed-signal shuttle tile (tt_um_miracleworks_analog)
+# Integrates all 6 verified macros: Kuijk Bandgap Reference + Bandgap-fed LDO
+# (ua[0..2]), Bandgap-biased RC Relaxation Oscillator (ui_in[2], uio_out[1],
+# fed on-chip by BG_VREF), Two-Stage Miller Op-Amp (ua[3..6]), Standalone
+# StrongARM Clocked Comparator (ua[3..4], ui_in[1], uo_out[7], uio_out[0]),
+# and 6-Bit 1.25 MSPS SAR ADC (ua[7], clk, rst_n, ui_in[0], uo_out[6:0]).
+design = "shuttle"
+
+[layout]
+miller_side_um = 22
+ldo_miller_side_um = 32

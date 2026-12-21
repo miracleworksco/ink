@@ -310,7 +310,7 @@ impl Passes {
         let ao_kept = ao_formula.is_none_or(crate::interp::is_wgsl);
         let paints = match paint_interp {
             Some(_) => Some(crate::interp::wgsl_for(s.interp_text.paint(), frame::PIXEL_LANES).clone()),
-            None => s.moving.as_ref().map(|m| m.wgsl_paint(s.moment_at, s.grids_at, s.fence_at)),
+            None => s.moving.as_ref().map(|m| m.wgsl_paint()),
         };
         // (A grain reads `insts`, as paint does: the `//B:` lines, looks.rs `Finish`.)
         let grained = tables.grained();
@@ -457,7 +457,7 @@ impl Passes {
                             Some(_) => formula_settle(device, checked, build, crate::interp::wgsl(crate::interp::Text::default()), true),
                             None => {
                                 let m = s.moving.as_ref().unwrap();
-                                let none = m.wgsl_group(s.moment_at, s.grids_at, s.fence_at, &shapes::Group::default());
+                                let none = m.wgsl_group(&shapes::Group::default());
                                 formula_settle(device, checked, build, &none, false)
                             }
                         };

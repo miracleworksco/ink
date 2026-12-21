@@ -1,0 +1,18 @@
+* NMOS differential pair, mirror load, PMOS gain stage and Miller capacitor.
+.subckt opamp PLUS MINUS BIAS OUT VDD VGND
+Xref BIAS BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xtail TAIL BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xminus DIODE MINUS TAIL VGND sky130_fd_pr__nfet_01v8 L=1 W=2
+Xplus MID PLUS TAIL VGND sky130_fd_pr__nfet_01v8 L=1 W=2
+Xdiode DIODE DIODE VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=3
+Xload MID DIODE VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=3
+Xdrive0 OUT MID VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xdrive1 OUT MID VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xdrive2 OUT MID VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xdrive3 OUT MID VDD VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xsink0 OUT BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xsink1 OUT BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xsink2 OUT BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xsink3 OUT BIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xcc MID OUT sky130_fd_pr__cap_mim_m3_1 W={side} L={side}
+.ends opamp

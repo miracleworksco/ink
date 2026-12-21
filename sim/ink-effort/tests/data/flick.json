@@ -1,0 +1,1 @@
+{"ratings": {"motor-speed": {"ordered": [{"read": "speed"}, {"number": 1000, "unit": "deg/s"}], "sizes": true, "from": "motor top speed 1000 deg/s"}}}

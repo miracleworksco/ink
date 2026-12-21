@@ -370,12 +370,13 @@ pub(super) fn loads(
     if let Some((rho, g)) = &s.body {
         src_f.fill(0.0);
         src_micro_abs.fill(0.0);
-        body_load(model, sys, &mut src_f, &mut src_micro_abs, &mut out, rho, g);
+        body_load(model, sys, &mut src_f, &mut src_micro_abs, &mut out, rho, g)?;
         commit_source(sys, f, f_loads_abs, &mut exact, &mut nonzero_count, &mut src_f, &mut src_micro_abs, 2);
         f_loads.iter_mut().zip(&src_f).for_each(|(l, v)| *l += v);
     }
     out.pressure_error = vec![None; out.applied.len() + s.loads.len()];
     for (li, l) in s.loads.iter().enumerate() {
+        super::halt()?;
         src_f.fill(0.0);
         src_micro_abs.fill(0.0);
         match &l.pressure {
@@ -392,13 +393,13 @@ pub(super) fn loads(
     Ok((out, exact))
 }
 
-fn body_load(model: &Model, sys: &System, f: &mut [f64], f_loads_abs: &mut [f64], out: &mut Loads, rho: &Arc<Tape>, g: &[f64; 3]) {
+fn body_load(model: &Model, sys: &System, f: &mut [f64], f_loads_abs: &mut [f64], out: &mut Loads, rho: &Arc<Tape>, g: &[f64; 3]) -> Result<(), SolveError> {
     let Model { st, cells, mesh, .. } = *model;
     let final_pos = &mesh.final_pos;
     let Study { s, ctx, ndof, ref grid, ref xis, .. } = *st;
     let slivers_left = &cells.slivers.left;
     let Loads { ref mut applied, ref mut applied_moments, ref mut held_load, ref mut held_moment, ref mut footprints, .. } = *out;
-    let parts: Vec<([f64; 8], f64)> = sys.cells.par_iter().map(|c| model.sample_cell(c, None, Some(rho))).collect();
+    let parts: Vec<([f64; 8], f64)> = sys.cells.par_iter().map(|c| super::halt().map(|()| model.sample_cell(c, None, Some(rho)))).collect::<Result<_, _>>()?;
     let mut total = [0.0; 3];
     let mut total_m = [0.0; 3];
     let mut footprint = Gather::new();
@@ -441,6 +442,7 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], f_loads_abs: &mut [f64]
     let mut dropped_weight = [0.0; 3];
     let mut dropped_moment = [0.0; 3];
     for sl in slivers_left {
+        super::halt()?;
         let (ctr, size) = place(grid, sl);
         let pts: Vec<V3> = xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
         let tape = sl.tape.as_deref().unwrap_or(&s.shape);
@@ -517,6 +519,7 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], f_loads_abs: &mut [f64]
     if let Some(body_m) = applied_moments.last_mut() {
         body_m.iter_mut().zip(dropped_moment).for_each(|(t, w)| *t += w);
     }
+    Ok(())
 }
 
 /// Probes strictly in solid (`tape <= 0`) over each sample's spread box, else its own solid point, so a hold

@@ -1,0 +1,9 @@
+{
+  "ratings": {
+    "motor-peak": {"ordered": [{"read": "peak-torque"}, {"number": 150, "unit": "N*mm"}], "sizes": true, "from": "motor peak 150 N mm"},
+    "weak-motor": {"ordered": [{"read": "peak-torque"}, {"number": 100, "unit": "N*mm"}], "sizes": true, "from": "a motor of 100 N mm"},
+    "motor-torque": {"ordered": [{"read": "torque"}, {"number": 150, "unit": "N*mm"}], "sizes": true, "from": "motor torque 150 N mm"},
+    "motor-speed": {"ordered": [{"read": "speed"}, {"number": 400, "unit": "deg/s"}], "sizes": true, "from": "motor top speed 400 deg/s"},
+    "slow-motor": {"ordered": [{"read": "speed"}, {"number": 300, "unit": "deg/s"}], "sizes": true, "from": "a motor of 300 deg/s"}
+  }
+}

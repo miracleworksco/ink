@@ -56,7 +56,7 @@ fn ask_in(
         return Ok(Asked::Done(checked(Status::Unknown, Evidence::Unsolved(e))));
     }
     let tol = claim_accuracy(v, &claim, opts.accuracy);
-    let inexact = v.doc.inexact(&roots, &v.certified());
+    let inexact = v.inexact(&roots, &v.certified());
     let inputs = v.doc.claim_motion_inputs(&claim, original_bound);
     let jump = crate::motion::jumps(v, &claim, &inputs);
     let motion = v.motion.filter(|&s| moves(v, &inputs, s));
@@ -177,7 +177,7 @@ pub(crate) fn validate(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64
             return Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Unsolved(e)) });
         }
     }
-    if let Some((what, why)) = v.doc.inexact(roots, &[]).samples.iter().find_map(|s| Some((s.what.clone(), s.undecided.clone()?))) {
+    if let Some((what, why)) = v.inexact(roots, &[]).samples.iter().find_map(|s| Some((s.what.clone(), s.undecided.clone()?))) {
         let e = InkError::msg(format!("it reads {what}, on which no claim is decided: {why}"));
         return Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Unsolved(e)) });
     }
@@ -208,7 +208,7 @@ fn finished(v: &ModelView, claim: &Claim, roots: &[u32], c: Check, tol: f64, ine
 pub(crate) fn finish_later(v: &ModelView, claim: &Claim, bound: Option<u32>, c: Check, opts: ClaimOptions) -> Check {
     let roots: Vec<u32> = v.doc.claim_roots(claim).into_iter().chain(bound).collect();
     let tol = claim_accuracy(v, claim, opts.accuracy);
-    let inexact = v.doc.inexact(&roots, &v.certified());
+    let inexact = v.inexact(&roots, &v.certified());
     finished(v, claim, &roots, c, tol, inexact)
 }
 

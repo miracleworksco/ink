@@ -615,6 +615,8 @@ pub fn shown(text: &str) -> Value {
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("a shown answer is not JSON ({e}):\n{text}"))
 }
 
+/// Whether a doc that writes `lit` shows `got`: `got` rounded to `lit`'s last digit is `lit`. A value
+/// half a digit off (0.05 shown as 0.1) rounds either way, so `lit` does not show it.
 pub fn same_number(lit: &str, got: f64) -> bool {
     if !lit.contains(['.', 'e', 'E']) {
         return lit.parse::<f64>().is_ok_and(|w| w == got);
@@ -622,7 +624,7 @@ pub fn same_number(lit: &str, got: f64) -> bool {
     let (mant, exp) = lit.split_once(['e', 'E']).map_or((lit, 0), |(m, e)| (m, e.parse::<i32>().unwrap()));
     let decimals = mant.split_once('.').map_or(0, |(_, d)| d.len() as i32);
     let want: f64 = lit.parse().unwrap();
-    (got - want).abs() <= 0.5 * 10f64.powi(exp - decimals) * (1.0 + 1e-9)
+    (got - want).abs() < 0.5 * 10f64.powi(exp - decimals) * (1.0 - 1e-9)
 }
 
 pub fn differs(want: &Value, got: &Value, at: &str) -> Vec<String> {

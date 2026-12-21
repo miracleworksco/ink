@@ -27,9 +27,11 @@ fn one_drive_is_its_belt_its_couplings_its_turns_and_its_claims() {
     let s = sc("drive");
     let f = s.model("drive.ink", &loop_of(STATIONS, "(teeth 92) (advance s)", "  (instance out shaft (frame-of driven))"));
     let st = statuses(&run(&s, &["require", &f]));
-    // It closes on its teeth, and the pulley the design turns meshes it over the whole motion.
-    for claim in ["drive:root/stage/belt/closure", "drive:root/stage/belt/mesh-motor"] {
-        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    // It closes on its teeth, the pulley the design turns meshes it over the whole motion, and the belt drawn round
+    // each wheel sits on it: its teeth in the pulleys' grooves, its back on the idler's drum.
+    for claim in ["closure", "mesh-motor", "seats-motor", "seats-driven", "seats-idler"] {
+        let claim = format!("drive:root/stage/belt/{claim}");
+        assert_eq!(st.get(&claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
     }
     let d = run(&s, &["check", &f]);
     let stage = d["assemblies"].as_array().unwrap().iter().find(|a| a["name"] == "root/stage").unwrap_or_else(|| panic!("{}", pretty(&d)));
@@ -85,6 +87,57 @@ fn a_slab_is_no_pulley_and_a_wrong_tooth_count_is_none_either() {
     let miscounted = s.model("miscounted.ink", &loop_of("(pulley motor 24) (pulley driven 48) (idler idler 8)", "(teeth 92) (advance s)", ""));
     let e = refused(&s, &["check", &miscounted]);
     assert!(message_of(&e).contains("'driven' is no 48-tooth pulley"), "{}", pretty(&e));
+}
+
+/// A 92 tooth GT2 loop on std's 24 and 60 tooth pulleys, flanges outside the 6 mm belt.
+/// With fill > 0 each pulley keeps its tooth count and its tips, its grooves filled to a core `fill` under its tip
+/// circle: at 0.35 a GT2 tooth (0.75 mm tall) cannot seat, though the rim the drive reads for its phase still shows
+/// its grooves and the mesh band lets belt and pulley overlap there.
+const FILLED: &str = "(import \"std\")\n(t-span 0 2s)\n(param fill 0)\n(def ca (sync-belt-center-distance 2 24 60 92))\n\
+    (fn pulley (n)\n  (let ((tip (- (/ n pi) 0.254)))\n    (min (extrude-z (gt-pulley-teeth-2d n 2 0) -3.5 3.5) (cylinder-z (select (- 0 fill) (- tip fill) 0.1) 7)\n\
+    \x20        (move (cylinder-z (+ 1.2 (/ n pi)) 1) 0 0 4) (move (cylinder-z (+ 1.2 (/ n pi)) 1) 0 0 -4))))\n\
+    (body small (shape (pulley 24)) (attr density 2.7g/cm3))\n(body large (shape (pulley 60)) (attr density 2.7g/cm3))\n\
+    (def s (* 15 (/ t 1s)))\n\
+    (assembly root\n  (instance motor small (at) (turn z (* (/ 180 pi) (/ s (/ 24 pi)))))\n  (instance driven large (at (move ca 0 0)))\n  \
+    (drive belt (timing-belt gt2-2mm 6) (pulley motor 24) (pulley driven 60) (teeth 92) (advance s) (attr density 1.31g/cm3)))\n";
+
+#[test]
+fn a_pulley_whose_grooves_are_filled_does_not_seat_its_belt() {
+    let s = sc("drive-filled");
+    let m = s.model("filled.ink", FILLED);
+    let whole = [("closure", "holds"), ("mesh-motor", "holds"), ("seats-driven", "holds"), ("seats-motor", "holds"), ("support-driven", "holds"), ("support-motor", "holds")];
+    assert_eq!(short(&s, &[&m]), map(whole));
+    // The band still lets the belt and each pulley overlap where its teeth enter and leave, and says so, naming the
+    // claim that holds its teeth in the grooves.
+    let d = run(&s, &["interfere", &m]);
+    assert_eq!(d["all_pairs_proven_clear"], true, "{}", pretty(&d));
+    for wheel in ["motor", "driven"] {
+        let p = d["pairs"].as_array().unwrap().iter().find(|p| p["pair"][0] == format!("root/{wheel}") && p["pair"][1] == "root/belt").unwrap();
+        let band = &p["relations"][0];
+        assert!(
+            band["kind"] == "drive-mesh"
+                && band["skipped"].as_str().is_some_and(|w| w.contains("entering and leaving"))
+                && strs(&band["claims"]) == [format!("drive:root/belt/seats-{wheel}")],
+            "{}",
+            pretty(p)
+        );
+    }
+    // Filled 0.35 mm: the belt cannot seat on either pulley, and nothing else the drive claims changes.
+    let full = short(&s, &[&m, "--param", "fill=0.35"]);
+    // Filled evenly, each pulley's rim is still the same at every tooth.
+    let filled = [("closure", "holds"), ("mesh-motor", "holds"), ("seats-driven", "fails"), ("seats-motor", "fails"), ("support-driven", "holds"), ("support-motor", "holds")];
+    assert_eq!(full, map(filled));
+}
+
+#[test]
+fn an_idler_drawn_larger_or_smaller_than_its_radius_does_not_seat() {
+    let s = sc("drive-idler-seat");
+    for (drum, seats) in [("8", "holds"), ("8.2", "fails"), ("7.8", "fails")] {
+        let text = loop_of(STATIONS, "(teeth 92) (advance s)", "").replace("(cylinder-z 8 7)", &format!("(cylinder-z {drum} 7)"));
+        let st = statuses(&run(&s, &["require", &s.model("idler.ink", &text)]));
+        let want = [("seats-idler", seats), ("seats-motor", "holds"), ("seats-driven", "holds"), ("closure", "holds")];
+        assert!(want.iter().all(|(c, v)| st.get(&format!("drive:root/stage/belt/{c}")).map(String::as_str) == Some(*v)), "drum {drum}: {st:?}");
+    }
 }
 
 #[test]
@@ -423,6 +476,21 @@ fn a_disc_is_no_sprocket_and_another_chains_sprocket_is_none_either() {
 }
 
 #[test]
+fn a_sprocket_with_a_fat_tooth_does_not_seat_its_chain() {
+    let s = sc("drive-chain-seat");
+    let st = statuses(&run(&s, &["require", &s.model("seated.ink", &chain_of("ANSI-25", "c", CHAIN, "(links 48)", ""))]));
+    assert!(["seats-motor", "seats-driven"].iter().all(|c| st[&format!("drive:root/stage/chain/{c}")] == "holds"), "{st:?}");
+    // A bump on the flank of the seat on the motor sprocket's +x, above its pitch circle (16.27 mm): inside the roller
+    // seated there, clear of the points the rim is read at, and inside the mesh band.
+    let fat = chain_of("ANSI-25", "c", CHAIN, "(links 48)", "")
+        .replace("(body s32 ", "(body s16-fat (shape (min (wheel ANSI-25 16) (move (cylinder-z 0.5 2) 17.1 0 0))) (attr density 7.85g/cm3))\n(body s32 ")
+        .replace("(instance motor s16 ", "(instance motor s16-fat ");
+    let st = statuses(&run(&s, &["require", &s.model("fat.ink", &fat)]));
+    let want = [("seats-motor", "fails"), ("seats-driven", "holds"), ("mesh-motor", "holds"), ("closure", "holds")];
+    assert!(want.iter().all(|(c, v)| st.get(&format!("drive:root/stage/chain/{c}")).map(String::as_str) == Some(*v)), "{st:?}");
+}
+
+#[test]
 fn a_power_sprocket_wraps_a_third_of_a_turn_and_an_idler_need_not() {
     let s = sc("drive-chain-wrap");
     // A 13 tooth sprocket inside the loop, pressing its lower run out a little: it holds a few degrees of chain.
@@ -459,7 +527,7 @@ fn a_tendon_runs_from_plane_to_plane_and_keeps_its_length() {
     let s = sc("drive-cable");
     let f = s.model("tendon.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, TENDON, ""));
     let st = statuses(&run(&s, &["require", &f]));
-    for claim in ["closure", "bend-drum", "bend-idler", "fleet-drum", "fleet-idler"] {
+    for claim in ["closure", "bend-drum", "bend-idler", "fleet-drum", "fleet-idler", "seats-drum", "seats-idler"] {
         assert_eq!(st.get(&format!("drive:root/arm/tendon/{claim}")).map(String::as_str), Some("holds"), "{claim}: {st:?}");
     }
     let d = run(&s, &["check", &f]);
@@ -541,6 +609,13 @@ fn a_wheels_groove_may_be_at_a_frame_of_its_part() {
     let cable = d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/arm/tendon").unwrap_or_else(|| panic!("{}", pretty(&d)));
     let drum = &cable["attrs"]["drive"]["data"]["stations"][1];
     assert!((f64_of(&drum["fleet_deg"]) - (3.0f64 / 60.0).atan().to_degrees()).abs() < 0.05, "{}", pretty(drum));
+    // The rope is drawn round the groove at its frame, in the part's coordinates: on a drum moved to z -6..0 it sits
+    // on the drum 3 mm down (a groove read at +3 would be 3 mm clear of it), and it holds; at the drum's own z = 0, its
+    // top edge, so does the plain station; a frame 10 mm down is off the drum.
+    let st = |me: &Scratch, text: &str| statuses(&run(me, &["require", &me.model("groove-seat.ink", text)]))["drive:root/arm/tendon/seats-drum"].clone();
+    let low = two.replace("(shape (subtract (cylinder-z 9 6) (cylinder-z 2.5 10)))", "(shape (subtract (move (cylinder-z 9 6) 0 0 -3) (cylinder-z 2.5 10)))");
+    assert_eq!(st(&s, &low), "holds");
+    assert_eq!(st(&s, &two.replace("(frame low (at (move 0 0 -3)))", "(frame low (at (move 0 0 -10)))")), "fails");
     // One groove cannot be met twice.
     let twice = TENDON.replace("(sheave idler -8)", "(sheave idler -8) (capstan drum 9)");
     let e = refused(&s, &["check", &s.model("twice.ink", &tendon("cable 0.6 wire-rope-7x19", "(neg rd)", WINDS, &twice, ""))]);
@@ -573,6 +648,21 @@ fn a_loop_of_cable_turns_its_sheave_and_a_capstan_that_slips_fails() {
     // The cable written to pass the capstan 3% faster than its rim turns.
     let st = statuses(&run(&s, &["require", &s.model("slips.ink", &cable_loop("(* 1.03 r (/ pi 180) a)"))]));
     assert_eq!(st["drive:root/stage/rope/grip-motor"], "fails", "{st:?}");
+}
+
+#[test]
+fn a_sheave_smaller_or_larger_than_its_radius_does_not_seat_its_cable() {
+    let s = sc("drive-cable-seat");
+    // The far sheave said to be 12 mm, its body a pin of radius 12, 4 (a D/d of 8, far under 7x49's least) or 20.
+    for (far, seats) in [("12", "holds"), ("4", "fails"), ("20", "fails")] {
+        let text = cable_loop("(* r (/ pi 180) a)")
+            .replace("(def r 12.5)", &format!("(body pin (shape (subtract (cylinder-z {far} 6) (cylinder-z 1 10))) (attr density 2.7g/cm3))\n(def r 12.5)"))
+            .replace("(instance far drum ", "(instance far pin ");
+        let st = statuses(&run(&s, &["require", &s.model("pin.ink", &text)]));
+        // bend-far is true given the radius written, and stays so: seats-far is what proves the radius.
+        let want = [("seats-far", seats), ("seats-motor", "holds"), ("bend-far", "holds"), ("closure", "holds"), ("grip-motor", "holds")];
+        assert!(want.iter().all(|(c, v)| st.get(&format!("drive:root/stage/rope/{c}")).map(String::as_str) == Some(*v)), "far {far}: {st:?}");
+    }
 }
 
 /// Between two wheels whose axes are not parallel no formula gives the run: std's cable-run takes each end's

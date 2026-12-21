@@ -301,6 +301,46 @@ fn sheet_origin(tape: &Tape, ctx: &ink::eval::Ctx, mut lo: V3, hi: V3, how: &mut
     lo
 }
 
+/// How thick the material behind the surface at `at` is (INFINITY: thicker than `res`), as most of it is: each point,
+/// moved onto the surface, is stepped inward along the field's normal, in steps 2^(1/4) apart from `res` / 1024 to `res`,
+/// to where the field turns positive again, an upper bound within a step; of those that went inside, the first eighth.
+/// A sheet thinner than a mesh's cells is drawn in stripes or not at all, and the mesh sees only what it sampled inside.
+fn behind(tape: &Tape, ctx: &ink::eval::Ctx, at: &[V3], res: f64) -> f64 {
+    use ink::v3::{norm, scale, sub};
+    const SAMPLES: usize = 256;
+    const STEPS: usize = 41;
+    // How far outside the surface, along the field's unit normal, and that normal.
+    let normal = |g: &[f64; 4]| {
+        let d = [g[1], g[2], g[3]];
+        let l = norm(d);
+        (l > 0.0 && l.is_finite() && g[0].is_finite()).then(|| (g[0] / l, scale(d, 1.0 / l)))
+    };
+    let mut at: Vec<V3> = at.iter().step_by((at.len() / SAMPLES).max(1)).copied().collect();
+    let mut grads = ink::eval::eval_grads(tape, ctx, &at);
+    for _ in 0..2 {
+        for (p, g) in at.iter_mut().zip(&grads) {
+            if let Some((off, n)) = normal(g) {
+                *p = sub(*p, scale(n, off));
+            }
+        }
+        grads = ink::eval::eval_grads(tape, ctx, &at);
+    }
+    let depth = |k: usize| res * 2f64.powf((k as f64 - (STEPS - 1) as f64) / 4.0);
+    let lines: Vec<V3> =
+        at.iter().zip(&grads).filter_map(|(&p, g)| normal(g).map(|(_, n)| (p, n))).flat_map(|(p, n)| (0..STEPS).map(move |k| sub(p, scale(n, depth(k))))).collect();
+    let mut f = Vec::new();
+    ink::eval::eval_points(tape, ctx, &lines, &mut f);
+    let mut thick: Vec<f64> = f
+        .chunks(STEPS)
+        .filter_map(|line| {
+            let inside = line.iter().position(|&v| v < 0.0)?;
+            Some(line[inside..].iter().position(|&v| v > 0.0).map_or(f64::INFINITY, |out| depth(inside + out)))
+        })
+        .collect();
+    thick.sort_by(f64::total_cmp);
+    thick.get(thick.len() / 8).copied().unwrap_or(f64::INFINITY)
+}
+
 /// Print advice only needs the surface. For a proven box its twelve triangles
 /// are exact, including the bed footprint, at any sampling resolution.
 fn box_surface(bounds: [[f64; 2]; 3]) -> Mesh {
@@ -424,6 +464,22 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     let mut rescue = Rescue::new(how.budget);
     if how.seen && (how.by_area || sized && tol.is_none()) {
         let mut retries = vec![Some(0); jobs.len()];
+        // A body whose first mesh drew nothing though its surface was measured is there: a view sized by bounds (which
+        // a swept body's may overstate many times over) meshes it as that surface plans, and finer than its material,
+        // gauged at some 1000 points of that surface, then at what it draws.
+        let rescuing: Vec<bool> = (0..jobs.len()).map(|j| made[j].0.tris.is_empty() && areas[j] > 0.0 && !how.by_area).collect();
+        let mut thick: Vec<f64> = (0..jobs.len())
+            .into_par_iter()
+            .map(|j| match rescuing[j] {
+                true => {
+                    let (lo, hi, _, _) = boxes[j];
+                    let cells = (max_extent(lo, hi) / (areas[j] / 1000.0).sqrt()).min(RES_CELLS);
+                    let at: Vec<V3> = ink::feature::surface(&tapes[j], ctx, lo, hi, cells).0.into_iter().map(|p| p.0).collect();
+                    behind(&tapes[j], ctx, &at, made[j].2.res)
+                }
+                false => f64::INFINITY,
+            })
+            .collect();
         loop {
             let live: Vec<(usize, usize, usize, f64)> =
                 (0..jobs.len()).filter(|&j| times[j] > 1.0).map(|j| (j, made[j].2.uniform_triangles, made[j].0.tris.len(), own[j])).collect();
@@ -449,22 +505,32 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
                         let target = if thin > 0.0 { thin / 2.0 } else { q.res / 2.0 };
                         let estimate = if u.thinnest > 0.0 { u.thinnest.min(q.res) } else { q.res };
                         target.min(estimate / 2f64.powf(0.25)).max((at_1[j] / how.budget).sqrt())
+                    } else if rescuing[j] && (blank || thick[j] < q.res) {
+                        if blank && attempts >= 3 {
+                            return None;
+                        }
+                        // As its surface plans, then a quarter as coarse each time it still draws nothing; under its
+                        // material, as gauged or as the mesh saw it.
+                        let surface = match (blank, attempts) {
+                            (false, _) => f64::INFINITY,
+                            (true, 0) => (areas[j] / (6.0 * div * div)).sqrt(),
+                            (true, _) => q.res / 4.0,
+                        };
+                        let seen = if u.thinnest > 0.0 { u.thinnest.min(q.res) } else { f64::INFINITY };
+                        surface.min(thick[j].min(seen) / 2f64.powf(0.25))
                     } else if free(j) && u.thinnest > 0.0 {
                         u.thinnest.min(q.res) / 2f64.powf(0.25)
                     } else {
                         return None;
                     };
-                    let h = ladder(next).max(how.finest).max(ladder(max_extent(lo, hi) / RES_CELLS));
+                    // Half a pixel bounds the detail drawn, not whether a sheet thinner than that is drawn at all.
+                    let finest = if rescuing[j] { 0.0 } else { how.finest };
+                    let h = ladder(next).max(finest).max(ladder(max_extent(lo, hi) / RES_CELLS));
                     let drawn = 2.0 * u.material as f64 * q.res * q.res;
-                    (u.refused == 0.0 && h < q.res).then(|| Refine {
-                        job: j,
-                        res: h,
-                        cost: (times[j] * own[j] * (q.res / h).powi(2)).max(at_1[j] / (h * h)),
-                        drawn,
-                        blank,
-                        rescued: false,
-                        cap: f64::INFINITY,
-                    })
+                    // A blank mesh's work is the search of its bounds: what its measured surface plans is the guide.
+                    let planned = at_1[j] / (h * h);
+                    let cost = if blank && rescuing[j] { planned } else { (times[j] * own[j] * (q.res / h).powi(2)).max(planned) };
+                    (u.refused == 0.0 && h < q.res).then_some(Refine { job: j, res: h, cost, drawn, blank, rescued: false, cap: f64::INFINITY })
                 })
                 .collect();
             let again = afford(candidates, &mut room, &mut rescue);
@@ -482,6 +548,9 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
                 // A change of grid phase can also miss a previously visible part.
                 if !m.0.tris.is_empty() || r.blank {
                     retries[r.job] = retries[r.job].map(|n| n + 1);
+                    if rescuing[r.job] && !m.0.tris.is_empty() {
+                        thick[r.job] = behind(&tapes[r.job], ctx, &m.0.verts, m.2.res);
+                    }
                     (made[r.job], own[r.job]) = (m, c);
                 } else {
                     retries[r.job] = None;

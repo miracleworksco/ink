@@ -205,6 +205,44 @@ fn die_radius(opening: f64) -> f64 {
     ((opening - 4.0) / 8.0).max(1.0)
 }
 
+/// Too little flat beside the bend for the die: certain under what any die of the opening needs, else unsettled,
+/// since `Support::most` is an upper bound for an assumed die.
+fn shoulder(flange: usize, run: f64, opening: f64, support: Support) -> Hit {
+    if run < support.least {
+        let least = (support.least * 100.0).floor() / 100.0;
+        return Hit {
+            flange,
+            obstacle: format!("V die shoulder: {run:.2} mm of flat beside the bend, and no {opening:.2} mm V-die supports less than {least:.2}"),
+            uncertain: false,
+            stock: true,
+        };
+    }
+    Hit { flange, obstacle: format!("V die shoulder: {run:.2} mm of flat beside the bend, and a {opening:.2} mm opening needs {:.2}", support.most), uncertain: true, stock: false }
+}
+
+/// A punch's nose radius, from its outline's own tip arc: chord c and bulge b give c (1 + b^2) / (4 b).
+fn nose_radius(outline: &Outline, tip: usize) -> f64 {
+    let (p, q) = (outline[tip], outline[(tip + 1) % outline.len()]);
+    let (c, b) = ((q[0] - p[0]).hypot(q[1] - p[1]), p[2].abs());
+    c * (1.0 + b * b) / (4.0 * b)
+}
+
+/// A tool's radius is designated to one decimal (Wilson's R1): its last digit is the resolution of what the
+/// drawing says, so a drawn radius is under the nose only by more than half of it. Not a margin to tune.
+const NOSE_DIGIT: f64 = 0.1;
+
+fn designated(r: f64) -> f64 {
+    (r / NOSE_DIGIT).round() * NOSE_DIGIT
+}
+
+/// Why a drawn inside radius is one this punch cannot form: the model seats the nose inside the drawn zone
+/// (`Bend::edge`), which only a nose no larger than the drawn radius fits. A shop that names its tooling radius
+/// (`Strip::named_radius`) has said what its punch makes, and that outranks our reading of its drawing.
+fn under_nose(radius: f64, named: bool, outline: &Outline, tip: usize, name: &str) -> Option<String> {
+    let nose = designated(nose_radius(outline, tip));
+    (!named && radius < nose - NOSE_DIGIT / 2.0).then(|| format!("{name} tip: its R{nose} nose cannot form a {radius} mm inside radius; the part takes the nose's"))
+}
+
 pub(super) fn sweep(strip: &Strip, done: u64, active: usize, tool: Tool) -> Result<(), Hit> {
     let (outline, tip, mirror, name) = profile(tool);
     bend(strip, done, active, outline, tip, mirror, name)
@@ -397,8 +435,43 @@ struct Pose {
     centre: I,
 }
 
+/// The flat a leg needs beside the bend to stay on the die's shoulder through the stroke, measured flat from
+/// the bend line: `least` what any V-die of this opening needs, `most` what the modeled die needs.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Support {
+    pub(super) least: f64,
+    pub(super) most: f64,
+}
+
+/// Half angles to which a sharper die shoulder never needs more flat: with shoulder radius p the need is
+/// (V/2 + p tan 37.5 - sin h (r + t + p)) / cos h + h rn, whose slope in p, (tan 37.5 - sin h) / cos h, is
+/// positive while sin h < tan 37.5 (h under 50.1 degrees).
+const SHARP_LEAST: f64 = 50.0;
+
+/// What any V-die of `opening` needs (`Support::least`) for a bend of `angle` degrees: the need of a
+/// sharp-shouldered die, maximised over the stroke as far as `SHARP_LEAST` and rounded down. It is never under
+/// V/2, the need at h = 0, nor ever over what a die of any shoulder radius needs.
+pub(super) fn support_least(radius: f64, allowance: f64, t: f64, opening: f64, angle: f64) -> f64 {
+    let hf = angle.abs().to_radians() / 2.0;
+    let sharp = Bend { rm: radius + t / 2.0, rn: allowance / (2.0 * hf), rd: 0.0, r: radius, cx: opening / 2.0, t };
+    let top = hf.min(SHARP_LEAST.to_radians());
+    let mut least = opening / 2.0;
+    if !(top > 0.0 && sharp.rn.is_finite()) {
+        return least;
+    }
+    for k in 0..=64 {
+        let at = sharp.pose(I::point(top * k as f64 / 64.0));
+        let rest = sharp.rest(&at);
+        // Past where the zone itself would sit on the corner the formula does not apply: no bound from there.
+        if rest.lo >= 0.0 {
+            least = least.max(add_o(rest, mul(at.h, sharp.rn)).lo);
+        }
+    }
+    least
+}
+
 impl Bend {
-    fn setup(radius: f64, allowance: f64, t: f64, opening: f64, hf: f64) -> Option<(Self, f64)> {
+    fn setup(radius: f64, allowance: f64, t: f64, opening: f64, hf: f64) -> Option<(Self, Support)> {
         let rd = die_radius(opening);
         let b = Self { rm: radius + t / 2.0, rn: allowance / (2.0 * hf), rd, r: radius, cx: opening / 2.0 + rd * (DIE_FACE.to_radians() / 2.0).tan(), t };
 
@@ -412,7 +485,8 @@ impl Bend {
             }
             reach = reach.max(add_o(rest, mul(at.h, b.rn)).hi);
         }
-        Some((b, reach))
+        let least = support_least(radius, allowance, t, opening, 2.0 * hf.to_degrees()).min(reach);
+        Some((b, Support { least, most: reach }))
     }
 
     fn pose(&self, h: I) -> Pose {
@@ -531,7 +605,7 @@ enum Other {
 }
 
 fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, mirror: f64, name: &str) -> Result<(), Hit> {
-    let unknown = |obstacle: String| Hit { flange: active, obstacle, uncertain: true };
+    let unknown = |obstacle: String| Hit { flange: active, obstacle, uncertain: true, stock: false };
     let Some(fold) = strip.bends.get(active) else { return Err(unknown("no such bend".into())) };
     let t = strip.thickness;
     let total = fold.angle.abs();
@@ -549,10 +623,15 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
             flange: active,
             obstacle: format!("{name} flank: its {:.0} degree tip cannot form past {:.0} degrees", 180.0 - 2.0 * flank, 2.0 * flank),
             uncertain: false,
+            stock: false,
         });
     }
+    if let Some(obstacle) = under_nose(fold.radius, strip.named_radius, outline, tip, name) {
+        return Err(Hit { flange: active, obstacle, uncertain: false, stock: true });
+    }
     let hf = total.to_radians() / 2.0;
-    let (b, reach) = Bend::setup(fold.radius, fold.allowance, t, strip.opening, hf).ok_or_else(|| unknown("V die: the bend's radius does not fit this opening".into()))?;
+    let (b, support) = Bend::setup(fold.radius, fold.allowance, t, strip.opening, hf).ok_or_else(|| unknown("V die: the bend's radius does not fit this opening".into()))?;
+    let reach = support.most;
     let steps = (total / 2.0 / CHORD).ceil().max(1.0) as usize;
     let zone = (steps, b.rm * (1.0 - (hf / (2.0 * steps as f64)).cos()));
     let mut pieces = Vec::new();
@@ -560,11 +639,7 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
         let run = side(strip, done, active, out, zone, reach, &mut pieces);
         if run < reach {
             let flange = if out { active + 1 } else { active };
-            return Err(Hit {
-                flange,
-                obstacle: format!("V die shoulder: {run:.2} mm of flat beside the bend, and a {:.2} mm opening needs {reach:.2}", strip.opening),
-                uncertain: true,
-            });
+            return Err(shoulder(flange, run, strip.opening, support));
         }
     }
 
@@ -600,7 +675,7 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
         let within =
             [(Part::Punch, inside(&punch, [m[0], m[1] - t])), (Part::Ram, in_ram([m[0], m[1] - t])), (Part::Die, !p.over && inside(&die, m)), (Part::Bed, !p.over && in_bed(m))];
         if let Some((part, _)) = within.iter().find(|w| w.1) {
-            return Err(Hit { flange: p.flange, obstacle: format!("{} at 0 of {total:.0} degrees", label(*part)), uncertain: !part.measured() });
+            return Err(Hit { flange: p.flange, obstacle: format!("{} at 0 of {total:.0} degrees", label(*part)), uncertain: !part.measured(), stock: false });
         }
     }
 
@@ -630,7 +705,7 @@ fn bend(strip: &Strip, done: u64, active: usize, outline: &Outline, tip: usize, 
             Other::Tool(j) => label(edges[j].part),
             Other::Sheet(j) => format!("flange {}", pieces[j].flange + 1),
         };
-        Hit { flange: pieces[i].flange, obstacle: format!("{obstacle} at {:.0} of {total:.0} degrees", 2.0 * h.to_degrees()), uncertain }
+        Hit { flange: pieces[i].flange, obstacle: format!("{obstacle} at {:.0} of {total:.0} degrees", 2.0 * h.to_degrees()), uncertain, stock: false }
     };
     let placed = |at: &Pose, core: bool| {
         let sheet: Vec<Option<Seg>> = pieces.iter().map(|p| if core { p.core } else { Some(p.ends) }.map(|e| e.map(|e| b.place(e, p.side, at)))).collect();
@@ -699,7 +774,7 @@ mod tests {
     /// 1.5 mm sheet, 1.5 mm inside radius, K 0.4, 12 mm die.
     fn strip(length: f64, bends: &[(f64, f64)]) -> Strip {
         let bends = bends.iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: 1.5, allowance: angle.abs().to_radians() * (1.5 + 0.4 * T) }).collect();
-        Strip { thickness: T, length, bends, opening: 12.0 }
+        Strip { thickness: T, length, bends, opening: 12.0, named_radius: false }
     }
 
     const TOOLS: [Tool; 4] = [Tool::StraightRight, Tool::StraightLeft, Tool::GooseneckLeft, Tool::GooseneckRight];
@@ -788,8 +863,72 @@ mod tests {
         assert!(!hit.uncertain && hit.obstacle.contains("cannot form past 94"), "{hit:?}");
         let hit = sweep(&strip(100.0, &[(50.0, 151.0)]), 0, 0, Tool::StraightRight).unwrap_err();
         assert!(hit.uncertain && hit.obstacle.contains("flattening"), "{hit:?}");
+        // 4 mm of flat is under what any 12 mm V-die needs (6 at h = 0, 7.1 at 45 degrees), whatever its shoulder
+        // radius: a certain failure, not one about the assumed die.
         let hit = sweep(&strip(100.0, &[(4.0, 90.0)]), 0, 0, Tool::StraightRight).unwrap_err();
-        assert!(hit.uncertain && hit.flange == 0 && hit.obstacle.starts_with("V die shoulder"), "{hit:?}");
+        assert!(!hit.uncertain && hit.flange == 0 && hit.obstacle.starts_with("V die shoulder") && hit.obstacle.contains("no 12.00 mm V-die"), "{hit:?}");
+    }
+
+    /// The m07 shroud's U on its second stroke: 0.063 in 5052 (1.6002 mm), R 0.9906, K 0.4, 8T die (12.8016
+    /// mm), `web` of flat between the second bend's line and the first bend's zone, the first leg `leg` long.
+    fn shroud(leg: f64, web: f64) -> Strip {
+        let (th, r) = (1.6002, 0.9906);
+        let ba = std::f64::consts::FRAC_PI_2 * (r + 0.4 * th);
+        let (a, b) = (leg, leg + web + ba / 2.0);
+        let bends = [(a, 90.0), (b, 90.0)].iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: r, allowance: ba }).collect();
+        Strip { thickness: th, length: b + 56.0, bends, opening: 8.0 * th, named_radius: true }
+    }
+
+    #[test]
+    fn a_web_under_any_dies_need_is_a_collision() {
+        // Any 12.80 mm V-die, sharp-shouldered or not, needs 7.74 mm beside this bend (at 45 of its 90 degrees);
+        // the modeled die (R1.1 shoulders) needs 7.90. Under the first, no die forms it; between them, only the
+        // assumed die is shown not to.
+        let least = support_least(0.9906, std::f64::consts::FRAC_PI_2 * (0.9906 + 0.4 * 1.6002), 1.6002, 8.0 * 1.6002, 90.0);
+        assert!((7.74..7.75).contains(&least), "{least}");
+        for tool in TOOLS {
+            let hit = sweep(&shroud(56.0, 7.30), 0b01, 1, tool).unwrap_err();
+            assert!(
+                !hit.uncertain && hit.flange == 1 && hit.obstacle == "V die shoulder: 7.30 mm of flat beside the bend, and no 12.80 mm V-die supports less than 7.74",
+                "{tool}: {hit:?}"
+            );
+            let hit = sweep(&shroud(56.0, 7.80), 0b01, 1, tool).unwrap_err();
+            assert!(hit.uncertain && hit.obstacle == "V die shoulder: 7.80 mm of flat beside the bend, and a 12.80 mm opening needs 7.90", "{tool}: {hit:?}");
+        }
+        // The same flat beside a single bend, run to the blank's edge: 8 mm is enough for the modeled die. (On
+        // the U a first leg that long swings into the punch on this narrow a web.)
+        let edge = |run: f64| {
+            let Strip { bends, .. } = shroud(56.0, 8.0);
+            Strip { bends: vec![Fold { x: run, ..bends[1] }], length: run + 56.0, ..shroud(56.0, 8.0) }
+        };
+        for tool in TOOLS {
+            sweep(&edge(8.0), 0, 0, tool).unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+            assert!(!sweep(&edge(7.30), 0, 0, tool).unwrap_err().uncertain);
+        }
+    }
+
+    #[test]
+    fn a_radius_under_the_punch_nose_is_not_formed() {
+        // 0.5 mm sheet on a 4 mm die. Both punches have an R1 nose: a drawn 0.5 mm radius is the nose's 1 mm in the part.
+        let thin = |r: f64, named: bool| {
+            let bends = vec![Fold { id: 0, x: 30.0, angle: 90.0, radius: r, allowance: std::f64::consts::FRAC_PI_2 * (r + 0.4 * 0.5) }];
+            Strip { thickness: 0.5, length: 60.0, bends, opening: 4.0, named_radius: named }
+        };
+        assert!((nose_radius(&ACUTE, ACUTE_TIP) - 1.0).abs() < 1e-3 && (nose_radius(&SWAN, SWAN_TIP) - 1.0).abs() < 1e-3);
+        for tool in TOOLS {
+            let hit = sweep(&thin(0.5, false), 0, 0, tool).unwrap_err();
+            let name = if matches!(tool, Tool::StraightRight | Tool::StraightLeft) { "acute punch" } else { "swan neck punch" };
+            assert!(
+                !hit.uncertain && hit.stock && hit.obstacle == format!("{name} tip: its R1 nose cannot form a 0.5 mm inside radius; the part takes the nose's"),
+                "{tool}: {hit:?}"
+            );
+        }
+        sweep(&thin(1.0, false), 0, 0, Tool::StraightRight).unwrap();
+        // R1 to its designation's last digit: OSH Cut's 0.039 in (0.9906 mm) for this very tool is its R1.
+        sweep(&thin(0.9906, false), 0, 0, Tool::StraightRight).unwrap();
+        assert!(sweep(&thin(0.94, false), 0, 0, Tool::StraightRight).unwrap_err().obstacle.starts_with("acute punch tip"));
+        // A shop that names its tooling radius has said what its punch makes.
+        sweep(&thin(0.94, true), 0, 0, Tool::StraightRight).unwrap();
     }
 
     /// 0.063 in 5052 sheet (`1.6002 mm`, `R=1.65 mm`, `K=0.4`, 8T = `12.8016 mm` die).
@@ -798,7 +937,7 @@ mod tests {
         let r = 1.65;
         let ba = std::f64::consts::FRAC_PI_2 * (r + 0.4 * th);
         let bends = bends.iter().enumerate().map(|(id, &(x, angle))| Fold { id, x, angle, radius: r, allowance: ba * angle.abs() / 90.0 }).collect();
-        Strip { thickness: th, length, bends, opening: 8.0 * th }
+        Strip { thickness: th, length, bends, opening: 8.0 * th, named_radius: false }
     }
 
     #[test]

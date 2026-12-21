@@ -229,6 +229,8 @@ async fn serve_http(args: CliArgs, started: Instant, engine: &Engine) -> anyhow:
         .route("/events", get(handle_events))
         .route("/project", post(handle_project))
         .route("/open", post(handle_open))
+        .route("/params", post(http::handle_params))
+        .route("/params/sweep", post(http::handle_arm_sweep).delete(http::handle_disarm_sweep))
         .route("/camera", post(handle_camera))
         .route("/select", post(handle_select))
         .route("/inspect", post(handle_inspect))

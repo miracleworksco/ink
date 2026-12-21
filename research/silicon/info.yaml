@@ -1,0 +1,27 @@
+project:
+  top_module: tt_um_miracleworks_analog
+  tiles: "2x2"
+  analog_pins: 8
+  uses_vapwr: false
+pinout:
+  ua[0]: Bandgap-fed LDO regulated output (LDO_VOUT, ~1.218 V, 10 uA..5 mA)
+  ua[1]: Bandgap-fed LDO Kelvin feedback sense (LDO_VSENSE)
+  ua[2]: Kuijk bandgap voltage reference tap (BG_VREF, ~1.218 V, wired on-chip to LDO & OSC VREF)
+  ua[3]: Shared high-Z non-inverting input (OPAMP_VINP / CMP_INP)
+  ua[4]: Shared high-Z inverting input (OPAMP_VINN / CMP_INN)
+  ua[5]: Two-stage Miller op-amp output (OPAMP_VOUT)
+  ua[6]: Two-stage Miller op-amp bias current input (OPAMP_IBIAS, 10 uA; 0=standby)
+  ua[7]: 6-bit charge-redistribution SAR ADC analog input (SAR_VIN, 0..1.8 V)
+  ui[0]: SAR ADC conversion start / continuous-mode enable (START)
+  ui[1]: Standalone StrongARM comparator clock (CMP_CLK, 0=standby)
+  ui[2]: Bandgap-biased ping-pong RC relaxation oscillator enable (OSC_EN, 0=standby)
+  uo[0]: SAR ADC output bit 0 (D0, LSB)
+  uo[1]: SAR ADC output bit 1 (D1)
+  uo[2]: SAR ADC output bit 2 (D2)
+  uo[3]: SAR ADC output bit 3 (D3)
+  uo[4]: SAR ADC output bit 4 (D4)
+  uo[5]: SAR ADC output bit 5 (D5, MSB)
+  uo[6]: SAR ADC conversion done / data valid (DONE)
+  uo[7]: Standalone StrongARM comparator non-inverting output (CMP_OUTP)
+  uio[0]: Standalone StrongARM comparator inverting output (CMP_OUTN)
+  uio[1]: Bandgap-biased ping-pong RC relaxation oscillator clock output (OSC_OUT, ~7 MHz)

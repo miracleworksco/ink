@@ -1,0 +1,83 @@
+* SKY130A Bandgap-Referenced Cap-Less Folded-Cascode LDO Voltage Regulator.
+* 1.8 V nominal supply (1.62..1.98 V) -> 1.200 V regulated output (10 uA..5 mA).
+* Architecture:
+*   - Self-biased 1:4 beta-multiplier current reference (~2.5 uA) + startup
+*   - Wide-swing NMOS & PMOS cascode bias generators
+*   - NMOS-input folded-cascode error amplifier (common-centroid A-B-B-A diff pair)
+*   - 40-finger interdigitated PMOS pass device (2x20 shared-diffusion, L=0.4u W=10u)
+*     enclosed in N-well (VDD) and P-sub (VGND) guard rings
+*   - Matched 1:2 common-centroid (B-A-B) xhigh_po_1p41 poly feedback divider
+*   - Miller + LHP-zero nulling compensation (2x 32x32 um MIM caps + 2x parallel poly Rz)
+* Pins:
+*   VREF   : 0.800 V bandgap reference input
+*   VSENSE : Kelvin feedback sense pin (tied to VOUT in normal operation)
+*   VOUT   : 1.200 V regulated output
+*   VDD    : 1.8 V power supply
+*   VGND   : Ground return
+.subckt ldo VREF VSENSE VOUT VDD VGND
+* 1. Self-biased beta-multiplier current reference (~2.5 uA)
+Xmpb1 VNBIAS VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmpb2 VPBIAS VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+
+Xmnb1   VNBIAS VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_0 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_1 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_2 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnb2_3 VPBIAS VNBIAS VRS  VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xrb0    VRS    VGND   VGND      sky130_fd_pr__res_xhigh_po_1p41 l=20
+
+* Startup circuit (turns off once VNBIAS rises above Vth_n)
+Xmsu1 VSU1   VGND   VDD  VDD  sky130_fd_pr__pfet_01v8 L=8 W=0.6
+Xmsu2 VSU    VGND   VSU1 VDD  sky130_fd_pr__pfet_01v8 L=8 W=0.6
+Xmsun VSU    VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xmsuk VPBIAS VSU    VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=1
+
+* Wide-swing cascode bias generators (1x I_ref each)
+Xmp_ncas VNCAS VPBIAS VDD  VDD  sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmn_ncas VNCAS VNCAS  VGND VGND sky130_fd_pr__nfet_01v8 L=4 W=1
+
+Xmn_pcas VPCAS VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmp_pcas VPCAS VPCAS  VDD  VDD  sky130_fd_pr__pfet_01v8 L=4 W=1.5
+
+* 2. NMOS-input folded-cascode error amplifier
+Xmtail VTAIL VNBIAS VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+
+* Common-centroid NMOS differential pair (A-B-B-A)
+Xmin1_0 VP1 VFB  VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin1_1 VP1 VFB  VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin2_0 VP2 VREF VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmin2_1 VP2 VREF VTAIL VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+
+* Top PMOS folded current sources (1.5x I_ref = W=6 + W=3 per side)
+Xmtop1a VP1 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmtop1b VP1 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=3
+Xmtop2a VP2 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=6
+Xmtop2b VP2 VPBIAS VDD VDD sky130_fd_pr__pfet_01v8 L=2 W=3
+
+* PMOS cascode transistors
+Xmpc1 VN1   VPCAS VP1 VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+Xmpc2 VGATE VPCAS VP2 VDD sky130_fd_pr__pfet_01v8 L=1 W=6
+
+* Bottom NMOS wide-swing cascode current mirror
+Xmn1  VN1S  VN1   VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmn2  VN2S  VN1   VGND VGND sky130_fd_pr__nfet_01v8 L=2 W=4
+Xmnc1 VN1   VNCAS VN1S VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+Xmnc2 VGATE VNCAS VN2S VGND sky130_fd_pr__nfet_01v8 L=1 W=4
+
+* 3. 40-finger interdigitated PMOS pass device (2x20 shared-diffusion, W_tot=400 um)
+Xmpass VOUT VGATE VDD VDD sky130_fd_pr__pfet_01v8 L=0.4 W=10 m=40
+
+* 4. Matched 1:2 common-centroid (B-A-B) xhigh_po_1p41 poly feedback divider
+*    VOUT = 1.5 * VREF = 1.200 V
+Xrfb1_0 VSENSE VFB  VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrfb2_0 VFB    NF2  VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrfb2_1 NF2    VGND VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+
+* 5. Miller + LHP-zero nulling compensation (VOUT <-> VGATE)
+*    Rz = 2 parallel xhigh_po_1p41 l=20 (~14.3 kOhm)
+*    Cm = 2 x 32x32 um SKY130 MIM capacitors (~4.1 pF)
+Xrz0 VGATE NMZ VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xrz1 VGATE NMZ VGND sky130_fd_pr__res_xhigh_po_1p41 l=20
+Xcm0 NMZ   VOUT sky130_fd_pr__cap_mim_m3_1 W=32 L=32
+Xcm1 NMZ   VOUT sky130_fd_pr__cap_mim_m3_1 W=32 L=32
+.ends ldo

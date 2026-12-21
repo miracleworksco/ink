@@ -160,9 +160,9 @@ fn extrude(poly: &[P], lo: f64, hi: f64) -> Solid {
     Solid::prism(&base, [0., 0., hi - lo])
 }
 
-pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize, tool: Tool) -> Result<bool, Hit> {
+pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize, tool: Tool, named_radius: bool) -> Result<bool, Hit> {
     let m = &r.bends[active];
-    let unknown = |why: &str| Hit { flange: tree.sides[active][0], obstacle: why.into(), uncertain: true };
+    let unknown = |why: &str| Hit { flange: tree.sides[active][0], obstacle: why.into(), uncertain: true, stock: false };
     let (_, len) = axis(m);
     let (t, w, hf, half) = (r.thickness_mm, r.opening_mm / 2., m.angle_deg.to_radians() / 2., m.allowance_mm / 2.);
     let parts = panels(tree, r, done, active).ok_or_else(|| unknown("cannot triangulate flange"))?;
@@ -185,21 +185,26 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
     let (outline, tip, mirror, _) = profile(tool);
     // The held legs lie entirely in the section of this isolated bend.
     // Reuse its nose, flank, ram and die seating checks. A hit beyond the
-    // actual polygon's span is only a possible obstruction.
+    // actual polygon's span is only a possible obstruction; one about the
+    // stock is not: each run is the farthest any held material reaches.
     let strip = Strip {
         thickness: t,
         length: runs[0] + runs[1],
         opening: 2. * w,
         bends: vec![Fold { id: 1, x: runs[0], angle: m.angle_deg, radius: m.inside_radius_mm, allowance: 2. * half }],
+        named_radius,
     };
     super::sweep(&strip, 0, 0, tool).map_err(|mut hit| {
         hit.flange = tree.sides[active][1 - hit.flange];
-        if m.angle_deg <= 4. * outline[tip][2].abs().atan().to_degrees() + 2e-9 {
+        if m.angle_deg <= 4. * outline[tip][2].abs().atan().to_degrees() + 2e-9 && !hit.stock {
             hit.uncertain = true;
         }
         hit
     })?;
-    let (b, reach) = Bend::setup(m.inside_radius_mm, m.allowance_mm, t, r.opening_mm, hf).ok_or_else(|| unknown("V die setup"))?;
+    let (b, support) = Bend::setup(m.inside_radius_mm, m.allowance_mm, t, r.opening_mm, hf).ok_or_else(|| unknown("V die setup"))?;
+    // Material missing from part of the shoulder's band (a notch, a taper) is not shown to stop the bend, only
+    // not shown to let it: the rules' flange support check makes it a finding at V/2.
+    let reach = support.most;
     for side in [-1., 1.] {
         if !supported(&parts, side, half, reach, len) {
             return Err(unknown("insufficient flat on the V die shoulder"));
@@ -257,7 +262,7 @@ pub(in crate::brake) fn sweep(tree: &Tree, r: &Report, done: u64, active: usize,
         let mut close = None;
         let mut need_short = false;
         for (i, p) in parts.iter().enumerate().filter(|(_, p)| !p.held) {
-            let hit = |what: &str, uncertain| Hit { flange: p.face, obstacle: format!("{what} at {:.2}°", 2. * h.to_degrees()), uncertain };
+            let hit = |what: &str, uncertain| Hit { flange: p.face, obstacle: format!("{what} at {:.2}°", 2. * h.to_degrees()), uncertain, stock: false };
             let s = &placed[i];
             let [min, max] = s.bounds();
             let pad = MARGIN + p.sag + travel[i];

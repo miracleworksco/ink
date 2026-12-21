@@ -1,0 +1,7 @@
+# SKY130A Bandgap-Referenced Cap-Less Folded-Cascode LDO Voltage Regulator
+# 1.8 V supply (1.62..1.98 V) -> 1.200 V regulated output, 10 uA..5 mA load
+design = "ldo"
+
+[layout]
+miller_side_um = 32
+res_length_um = 20

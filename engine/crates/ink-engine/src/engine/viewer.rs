@@ -11,6 +11,9 @@ use crate::dto::{EngineEvent, PlaybackIntent};
 use crate::engine::Engine;
 use crate::inner::{EngineInner, NO_VIEWER, PendingCommand};
 
+/// Why a seek waits: a geometry slider holds the timeline.
+pub(crate) const SWEEP_HOLDS_TIMELINE: &str = "a geometry slider holds the timeline: seek once it is let go";
+
 async fn await_command<T>(name: &str, reply: oneshot::Receiver<anyhow::Result<T>>) -> anyhow::Result<T> {
     tokio::time::timeout(std::time::Duration::from_secs(30), reply)
         .await
@@ -278,6 +281,10 @@ impl Engine {
         if let Some((project, revision, _, _)) = &prepared {
             anyhow::ensure!(g.current_sources().is_some() && g.bundle_revision == *revision && g.project == *project, "model changed while reading overlay");
         }
+        // A sweep owns the timeline: `t` is a place along it, and the routine's own time is held
+        // where the sweep was armed (`POST /params/sweep`'s `heldT`). A seek, a moment of the
+        // routine, would land on the sweep's clock instead, so it waits until the sweep ends.
+        anyhow::ensure!(req.t.is_none() || (g.inputs.sweep.is_none() && g.shown_inputs.sweep.is_none()), "{SWEEP_HOLDS_TIMELINE}");
         let shown = matches!(g.build, BuildStatus::Ok { .. }).then_some(g.assembly.as_ref());
         if let Some(colors) = inspect_colors(&req, shown)? {
             g.part_colors = colors.into_iter().collect();

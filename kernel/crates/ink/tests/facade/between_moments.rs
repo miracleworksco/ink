@@ -226,3 +226,33 @@ fn a_gantry_wheel_clears_the_last_wrap_but_is_struck_when_the_first_run_crosses_
     let a = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     assert_ne!(a.asserts[0].check.status, Status::Holds);
 }
+
+/// An arm that steps from 0 to 90 degrees past a post at 45: at every moment it is at 0 or at 90, clear of the
+/// post, and as written it never passes it. A joint that jumps is not a motion, so its clearance is never a yes
+/// (wherever the step falls, not only on a bisection point). Swept by a ramp, it strikes the post.
+#[test]
+fn an_arm_that_jumps_past_a_post_between_moments_is_never_a_yes() {
+    let arm = |drive: &str| {
+        format!(
+            r#"(import "std")
+(t-span 0 1s)
+(body arm (shape (move (box 40 2 2) 25 0 0)))
+(body post (shape (move (cylinder-z 1.5 10) 30 0 0)))
+(assembly root
+  (instance post post (at (rot-z 45)))
+  (instance a arm (at) (turn z {drive})))
+(require clear (disjoint (shape-of root/a) (shape-of root/post)))
+"#
+        )
+    };
+    for at in ["0.5s", "0.37s", "0.123456s"] {
+        let jumped = &asked("between-arm-jump", &arm(&format!("(select (- t {at}) 0 90)")))[0].1;
+        assert_eq!(jumped.status, Status::Unknown, "{at}: {jumped:?}");
+        assert!(format!("{:?}", jumped.evidence).contains("joint 'root/a' jumps by 90 degrees"), "{at}: {jumped:?}");
+    }
+    let swept = &asked("between-arm-ramp", &arm("(* 90 (clamp (/ t 1s) 0 1))"))[0].1;
+    assert_eq!(swept.status, Status::Fails, "{swept:?}");
+    // A dwell that ramps on from where it stood, short of the post: no jump, and a yes.
+    let dwell = &asked("between-arm-dwell", &arm("(select (- t 0.5s) 0 (* 40 (/ (- t 0.5s) 1s)))"))[0].1;
+    assert!(proven(dwell), "{dwell:?}");
+}

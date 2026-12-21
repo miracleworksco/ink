@@ -198,9 +198,50 @@ pub(crate) struct EngineStateDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) build_progress: Option<BuildProgressDto>,
     pub(crate) mcp_url: String,
+    /// Values the viewer gives the file's params (`POST /params`), canonical: the view is not the
+    /// file's own. Absent: the file's values.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) params: BTreeMap<String, f64>,
+    /// A param swept as the timeline (`POST /params/sweep`): `t` and `timeSpan` are the sweep's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sweep: Option<SweepDto>,
+    /// The sweep the scene at `bundleRevision` was drawn with, preview or exact: its timeline is
+    /// that sweep's, even while another open builds. Absent: the scene's timeline is the file's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_sweep: Option<SweepDto>,
+    /// The scene shows the file's own values, asked and drawn: checks and mass describe only such
+    /// a scene, so they wait (unavailable) while it previews others.
+    pub(crate) shows_file: bool,
+    /// Values given that the last load refused, dropped from `params`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dropped_params: Vec<DroppedParamDto>,
     #[serde(skip)]
     #[cfg_attr(test, schemars(skip))]
     pub(crate) sse_json: OnceLock<Arc<String>>,
+}
+
+/// A param swept as the timeline: at playhead `u` of `[0, 1]` it is `lo * (1 - u) + hi * u`, every
+/// other param as `params` gives it, and the file's own time held at `t`.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SweepDto {
+    pub(crate) name: String,
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    pub(crate) t: f64,
+    /// The viewer tab that armed it (`POST /params/sweep`'s `writer.tab`): only it may disarm it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<String>,
+}
+
+/// A value given a param that a load refused, and why.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DroppedParamDto {
+    pub(crate) name: String,
+    pub(crate) reason: String,
 }
 
 impl EngineStateDto {

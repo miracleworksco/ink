@@ -341,7 +341,7 @@ pub fn distance(v: &mut ModelView, fa: u32, fb: u32, opts: ClaimOptions) -> Resu
         let again = query::min_distance(&ways, &v.ctx, far, Some(seed), tol, finest, query::BOXES);
         found = query::MinDistance { lower: again.lower.max(found.lower), tested: found.tested + again.tested, ..again };
     }
-    let proven = (v.whole(fa) || v.whole(fb)) && !v.doc.inexact(&[fa, fb], &v.certified()).any();
+    let proven = (v.whole(fa) || v.whole(fb)) && !v.inexact(&[fa, fb], &v.certified()).any();
     let stopped = found.ended == Some(query::Ended::Stopped);
     let undecided = matches!(found.ended, Some(query::Ended::Finest | query::Ended::Limit)).then(|| found.upper.map_or(far, |u| u.0) - tol);
     Ok(Distance { lower: if proven { found.lower } else { 0.0 }, upper: found.upper, undecided, boxes: found.tested, stopped })

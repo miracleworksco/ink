@@ -106,7 +106,11 @@ fn reads_faces(st: &Study) -> bool {
 /// A solve stopped by the call's time limit is the claim's stop (`Open::Stopped`: `ink require` says
 /// "stopped"), not a failure of the study.
 pub(crate) fn solve_error(name: &str, e: SolveError) -> InkError {
-    if e.is_stopped() { InkError::time_limit(format!("the solve of study '{name}'")) } else { InkError::msg(format!("study '{name}': {e}")) }
+    match e {
+        SolveError::Stopped => InkError::time_limit(format!("the solve of study '{name}'")),
+        SolveError::Budget(why) => InkError { open: Some(lang::Open::Lacks), ..InkError::msg(format!("study '{name}': {why}")) },
+        _ => InkError::msg(format!("study '{name}': {e}")),
+    }
 }
 
 /// Study `name` set up and not solved, with its shape's tape, and the report of its solve where one

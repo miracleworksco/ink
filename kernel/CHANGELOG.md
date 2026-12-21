@@ -1,5 +1,35 @@
 # Changes
 
+## 0.3.8
+
+### Design, wiring and live controls
+
+- **Bought cables at their real length.** Give a wire bundle, ribbon or route a fixed length, as in `(ribbon-cable … (length 150mm))`, and Ink cuts every wire to it, measured pin centre to pin centre. The slack bows out in 3D as a chain of tangent arcs, so the length is exact by construction. It settles to the least bending and twist, stays within the bend radius and is pushed clear of obstacles. A length that is too short is refused with the shortest length that does route (`cable length 90.0 mm is too short: the shortest clear route found needs 100.4 mm`). Leave the length out and routing is unchanged.
+- **Cables in tighter places.** Routes can now leave open-top boxes, connect pin rows that are turned or face each other, and end on moving parts. A new claim checks that each end stays on its port throughout the motion.
+- **Parameter limits and live sliders.** `(param wall 2mm (limits 1.2mm 4mm))` refuses values outside the range, whether they come from overrides, imports or `cases`, including both ends of a range. `ink check` reports each parameter's limits, how it can update live, and where it is defined. When the kernel can prove the geometry stays valid across a parameter's whole range, the viewer and live engine sweep it the way the timeline plays motion, with no rebuild (engine `POST /params` and `/params/sweep`). Otherwise they fall back to a fast rebuild and say why.
+- **Viewer.** Formula shader text is now identical across whole rebuilds, so the browser no longer recompiles every shader after an edit. In one large model, this removed 4.8 MB of shader code and 0.96–1.35 s of compile time. Default `ink render` no longer drops a thin routed ribbon whose bounds overstate its size.
+
+### Verification
+
+- **Racks, rails and wheels.** A rack is judged by its teeth, so a pinion that runs off the end or into a toothless gap is caught. `(relate CARRIAGE RAIL (rail-guide))` checks that a carriage stays on its rail and in line with it throughout the motion. Each belt or chain wheel is checked against its real shape all the way around the arc the member wraps, so one good contact can no longer stand in for the rest.
+- **No pass on what was not shown.** Press-brake checks fail a U-channel that no die can form and a punch nose wider than the drawn inside radius. A joint that jumps between the moments searched is reported (`joint 'root/a' jumps by 90 degrees at t = 0.5`), not passed. Claims that read an inexact `offset-shape` are now estimated at the moment, span and parameter values asked, not at load values. A moving part inside a cable guide is no longer hidden from the cable-clearance check.
+
+### Parts and manufacturing tools
+
+These highlights cover optional tools and parts available separately from the core source release.
+
+- **Fixed-length cables you can buy.** New catalog parts include Molex Premo-Flex FFC jumpers (15 and 22 conductors, 102–305 mm) and JST GH pre-crimped leads. Each comes from a dated DigiKey listing. A finished cable is bought by the piece at the shortest listed length that covers the run. A run longer than every listed length is held rather than spliced. Cut-to-order MISUMI extrusions get real part numbers for each cut. A cut off MISUMI's 0.5 mm step or outside 50–4000 mm stays a quote and gives the reason.
+- **Honest slicing.** Without supports, a flat ledge or a finger hanging off a bridge now fails `--verify` instead of slicing "verified". With `--supports`, every ledge must be held up where it hangs farthest. The printed CoreXY motor mounts and all eleven printed parts of the Voron reference now slice without supports.
+- **STEP and drawings.** STEP verification now catches a missing hole down to Ø0.5 mm or a missing 0.1 mm chamfer where Ink's own mesh is coarse. Earlier versions could pass both. Racks and lead-screw steppers from std now export. Drawings check each thread against its bore and cut narrow DXF slits finer, or refuse them.
+- **Faster verification.** Cold runs of the verification tool on a reference assembly were 1.85× faster at the median, with unchanged results.
+- **Electrical checks.** Mains clearance now covers unnamed and fused live copper. Reversed supplies fail, and flyback diode polarity must be proven from the board. Each fuse is checked against the wire it protects. Exports are byte-identical across runs. Over MCP, agents can run `simulate` and `catalog-board`.
+
+### Desktop
+
+- A featured six-axis camera cable harness starter (Kestrel) opens with its motion playing and all six sliders live. Its three stock-length cables are priced, and nothing needs to be cut or spliced.
+- The model, camera, Measure points and selection stay on screen while the same file rebuilds. Verdicts arrive 0.7–0.9 s sooner when you reload the scene already on screen. Each bundled example opens as your own writable copy, so updates cannot wipe your edits.
+- Windows finds installed slicers and ffmpeg, and cancelling a job stops its whole process tree. Labs settings now link to Workflows.
+
 ## 0.3.7
 
 Versions 0.3.5 and 0.3.6 were desktop-only releases. Both shipped with Ink 0.3.4.
@@ -30,7 +60,6 @@ These highlights cover optional tools and parts available separately from the co
 ### Reference designs
 
 - **Commercial hardware.** All 20 reference assemblies pass their stricter design, bearing-seat, and fastener-engagement checks.
-- **Machining simulations.** Tested parts across planetary actuator, linear axis, and CoreXY carriage plates with both LinuxCNC and GRBL output, meeting the 0.05 mm leftover-stock limit across over 2 million sampled points.
 
 ## 0.3.4
 
@@ -64,7 +93,7 @@ Ink 0.3.0 is the first release with GPU fluid flow, chains, cables, timing belts
 
 ### Drives and assemblies
 
-- **Roller chains.** Ink draws each link, checks for a whole number of links and verifies sprocket geometry, engagement and wrap. On ink.build, `ink bom` counts the links and connecting link. Standard sizes span ANSI #25–#60 and ISO 04B–10B.
+- **Roller chains.** Ink draws each link, checks for a whole number of links and verifies sprocket geometry, engagement and wrap. On inkbuild.com, `ink bom` counts the links and connecting link. Standard sizes span ANSI #25–#60 and ISO 04B–10B.
 - **3D cables.** Route wire rope or cord over sheaves, capstans and fairleads on different axes. Ink reports cut length and checks length through the motion, bend radius, fleet angle and capstan grip.
 - **Timing belts.** One drive definition builds the belt, couples its spans and turns free pulleys. Ink checks tooth count and engagement for closed loops and cut length for open runs. The standard library includes GT2 and HTD profiles.
 - **Assembly tools.** Offset and mirror frames, drill matching bolt patterns, check thread compatibility and share loads across parallel paths. Sheet metal gains tabs, lances, hems and per-bend K-factors.

@@ -470,7 +470,7 @@ pub(super) fn extract_bodies(
     cx: &OpenCtx,
 ) -> Result<ExtractedBodies, String> {
     let mut moments: Option<Vec<(f64, Ctx)>> = None;
-    let mut unsolved = Unsolved::default();
+    let mut unsolved = Unsolved::given(&cx.o.params);
     // Each body once, in the order the items first name it: its shape solved on t (the doc's to
     // change, so one at a time), then its tape and bounds all at once, then its looks in order (so
     // its index, and the palette's colour it takes, are the order's).
@@ -534,6 +534,7 @@ pub(super) fn extract_bodies(
         for (k, ch_node) in ch.into_iter().enumerate() {
             if let Some(n) = ch_node {
                 let n = solved_on_t(doc, n, &mut moments, &cx.ctx0, window_ends, &mut unsolved);
+                let n = cx.sweep.as_ref().map_or(n, |s| s.root(doc, n));
                 match doc.g.as_const(n) {
                     Some(c) => look[k] = c.clamp(0.0, 1.0) as f32,
                     None => paint.push((k, n)),

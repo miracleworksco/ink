@@ -513,12 +513,14 @@ pub(super) fn buckling(
     if s.modes == 0 && s.transient.is_none() && s.physics.ndof() == 3 && !redesigned && solved {
         let mut mg = mg.expect("static elastic solve built multigrid");
         let pre = rayon::scope(|_| BucklePrestress::build(sys, u, cell_field, held_geometry, h));
+        super::halt()?;
         let warm_mode = warm.filter(|prev| cuts.is_empty() && prev.physics.ndof() == 3 && !prev.mode_shapes.is_empty() && prev.report.modes.is_empty()).map(|prev| {
             let mut v = vec![0.0; sys.ndofs];
             prev.interpolate_field_into(&prev.mode_shapes[0], final_pos, &mut v);
             v
         });
         let (mut b, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotations.iter().map(|&i| &holds[i]), warm_mode.as_deref());
+        super::halt()?;
         *mode_shapes = shapes;
         parity_sectors = 1;
         // Loads reversed: this solution negated (not for a mirror-cut part, whose sectors each take their own).
@@ -540,6 +542,7 @@ pub(super) fn buckling(
             let mut reversed = vec![false; s.fixes.len()];
             let zero = vec![0.0; sys.ndofs];
             for mask in 1..(1 << cuts.len()) {
+                super::halt()?;
                 if b.failure.is_some() {
                     mode_shapes.clear();
                     break;
@@ -620,7 +623,7 @@ pub(super) fn buckling(
                 sys.hold(&rigid);
                 let inc_ok = fast_ok && mg.update_cut_deltas(sys, &deltas);
                 if !inc_ok {
-                    mg = Multigrid::build(sys, final_idx);
+                    mg = Multigrid::build(sys, final_idx)?;
                 }
                 let (next, shapes) = buckle_with_prestress(sys, &mg, &pre, 1.0, final_pos, rotates.iter().map(|&i| &rigid[i]), None);
                 parity_sectors += 1;

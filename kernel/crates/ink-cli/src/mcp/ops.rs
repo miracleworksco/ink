@@ -304,12 +304,10 @@ pub(super) fn normalize(cmd: &str, given: &Map<String, J>, schema: &J) -> Result
             return Err(format!("unknown option --{k} for {}{near}", name(cmd)));
         };
         let norm = check_value(k, v, prop_schema)?;
-        if call.get(k).is_some() || call["options"].get(k).is_some() {
+        // An option may share a name with the call's own `command` (hw sim's `--command`).
+        let slot = if OWN.contains(&k.as_str()) { call.as_object_mut().unwrap() } else { call["options"].as_object_mut().unwrap() };
+        if slot.insert(k.clone(), norm).is_some() {
             return Err(format!("duplicate argument '{k}'"));
-        }
-        match OWN.contains(&k.as_str()) {
-            true => call[k] = norm,
-            false => _ = call["options"].as_object_mut().unwrap().insert(k.clone(), norm),
         }
     }
     let has = |k: &str| call.get(k).is_some() || call["options"].get(k).is_some();

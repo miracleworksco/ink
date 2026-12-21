@@ -191,7 +191,7 @@ fn made(fs: &[Changing], grids: &std::sync::Arc<Vec<Grid>>) -> Result<(), String
     let moving = Moving { t0: 0.0, t1: 1.0, parts, grids: grids.clone(), boxed: vec![] };
     let all: Vec<u32> = (0..n as u32).collect();
     for march in [ink_viewport::shapes::Cross::Proof, ink_viewport::shapes::Cross::Sampling] {
-        let text = ink_viewport::frame::lit_formula_march(false, &moving.wgsl_group(1000, 100_000, 99_999, &Group { code: all.clone(), mine: all.clone() }), march, 1);
+        let text = ink_viewport::frame::lit_formula_march(false, &moving.wgsl_group(&Group { code: all.clone(), mine: all.clone() }), march, 1);
         let module = naga::front::wgsl::parse_str(&text).map_err(|e| e.emit_to_string(&text))?;
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).map_err(|e| format!("{e:?}"))?;
     }

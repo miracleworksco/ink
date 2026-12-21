@@ -14,7 +14,7 @@ fn published_mass_derives_density_at_the_defaults_and_the_moment() {
             let density = eval_point(&Tape::new(&d.g, rho), &ctx, [0.0; 3]);
             let mass = density * w * 10.0 * (10.0 + time);
             assert!((mass / (19.9 * w / 20.0) - 1.0).abs() < 0.01, "{mass}");
-            assert!(d.inexact(&[rho], &[]).any(), "measured volume must not become an exact density");
+            assert!(d.inexact_inputs(&[rho], &[]).any(), "measured volume must not become an exact density");
         }
     }
     for bad in ["-1", "x", "\"199\"", "2mm"] {

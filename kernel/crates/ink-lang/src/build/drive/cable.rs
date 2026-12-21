@@ -527,6 +527,43 @@ impl Doc {
                 let text = "the capstan grips: the cable stays where it met it as the model loads, value = fit - slip >= 0".to_string();
                 self.drive_claim(c, format!("drive:{asm}/{name}/grip-{path}"), text, value, vec![("slip".into(), slip), ("fit".into(), fit)])?;
             }
+            // The bend above is true given the RADIUS written; this proves it. The rope drawn round the groove where
+            // the drive puts it, in its groove's coordinates (the part's, where it names no frame), over the arc it
+            // wraps on the wheel at some moment of the motion, read now the drive has turned it, touches the wheel:
+            // a pin smaller than written leaves a gap, a wheel larger overlaps it. On a V groove RADIUS is where the
+            // rope's inner side runs, so the rope touches its flanks. And the wheel's rim within half the rope's
+            // diameter of it, over that arc, is the same every step both ways: one land at RADIUS, the rest of the
+            // rim short of it, touches the rope and is held to it nowhere else.
+            {
+                let wheel = self.end_shape(&path).map_err(|m| self.err(&at, m))?;
+                let (wheel, placed) = match &stops[i].groove {
+                    Some(g) => {
+                        let child = self.end_child(&path).map_err(|m| self.err(&at, m))?;
+                        let Some(local) = self.frames_of(&child).iter().find(|(n, _)| n == g).map(|(_, xf)| *xf) else {
+                            unreachable!("a groove's frame was found when its station was read")
+                        };
+                        let back = self.inverse(&local);
+                        let Value::Field(w, _) = self.to_world(&Value::Field(wheel, None), &back) else { unreachable!("a placed field is a field") };
+                        (w, self.frame_of(&path, Some(g)).ok().map(|f| f.0))
+                    }
+                    None => (wheel, self.frame_of(&path, None).ok().map(|f| f.0)),
+                };
+                let (major, minor, wide) = (num(self, r), num(self, half), num(self, 2.0 * half));
+                let torus = self.std_field("torus-z", vec![major.clone(), minor], &at)?;
+                let band = self.std_field("torus-z", vec![major, wide], &at)?;
+                let sweep = {
+                    let arc_k = num(self, arc_at[i].unwrap() as f64);
+                    let sweep = self.std_field("cable-sweep", vec![route.clone(), arc_k], &at)?;
+                    self.load_eval(sweep)
+                };
+                let [before, entry] = runs[k_in];
+                let arc = placed.and_then(|xf| self.loaded_arc(&xf, before, entry, runs[k_out][0], dir > 0.0, sweep));
+                let step = match arc {
+                    Some((a, b)) => (std::f64::consts::TAU / 13.0).min(0.5 * (b - a)),
+                    None => std::f64::consts::TAU / 13.0,
+                };
+                self.drive_support(c, &format!("drive:{asm}/{name}"), &path, "cable", "step", wheel, torus, band, arc, step)?;
+            }
             row["turned_by"] = serde_json::json!(if free.is_some() {
                 "drive"
             } else if holds_end {
