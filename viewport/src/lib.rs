@@ -65,8 +65,8 @@ pub use overlay::{
 };
 pub use shapes::March;
 pub use viewer::arrows::Arrow;
-pub use viewer::draw::{Gpu, InstanceMode, SharedGpu};
-pub use viewer::view::{Look, Picked};
+pub use viewer::draw::{Gpu, InstanceMode, SharedGpu, instance_descriptor};
+pub use viewer::view::{Look, PASSES, Picked};
 pub use viewport::{CameraPose, Drag, Event, FrameInfo, FrameSubmission, Image, Input, LookMode, SlicePlane, SpaceMouse, ViewPreset, Viewport, path_matches};
 
 pub type OpenOptions = ink_open::Options;

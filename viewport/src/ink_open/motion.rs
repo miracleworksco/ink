@@ -116,15 +116,8 @@ pub(super) fn solved_on_t(
 pub(super) struct Swept(Vec<(ink::graph::Var, ink::graph::NodeId)>);
 
 impl Swept {
-    pub(super) fn prepare(
-        doc: &mut ink::lang::Doc,
-        s: &super::Sweep,
-        target: Option<&str>,
-        items: &[ink::lang::Item],
-        params: &[(String, ink::lang::Given)],
-    ) -> Result<(Swept, Ctx), String> {
-        use ink::graph::{BinOp, Var};
-        use ink::lang::Live;
+    /// The param swept, by index: a sweep of no param, or beyond its limits, is refused.
+    pub(super) fn within(doc: &ink::lang::Doc, s: &super::Sweep) -> Result<usize, String> {
         let name = &s.name;
         let k = doc.param_index(name).ok_or_else(|| format!("sweep: '{name}' is no number param of this file"))?;
         if !(s.lo.is_finite() && s.hi.is_finite() && s.lo < s.hi && s.t.is_finite()) {
@@ -135,6 +128,20 @@ impl Swept {
         {
             return Err(format!("sweep: '{name}' is (limits {lo} {hi}): it sweeps within them, not {} to {}", s.lo, s.hi));
         }
+        Ok(k)
+    }
+
+    pub(super) fn prepare(
+        doc: &mut ink::lang::Doc,
+        s: &super::Sweep,
+        target: Option<&str>,
+        items: &[ink::lang::Item],
+        params: &[(String, ink::lang::Given)],
+    ) -> Result<(Swept, Ctx), String> {
+        use ink::graph::{BinOp, Var};
+        use ink::lang::Live;
+        let name = &s.name;
+        let k = Self::within(doc, s)?;
         let mut live = target.and_then(|name| doc.live_in(name)).unwrap_or_else(|| doc.live());
         match live.swap_remove(k) {
             (Live::Sweep, _) => {}
@@ -541,6 +548,7 @@ fn eval_group_row(group_tuples: &[[usize; 12]], dyn_slot: &[Option<usize>], cons
     group_tuples.iter().map(|p| p.map(|i| dyn_slot[i].map_or(const_vals[i], |k| row[k]))).collect()
 }
 
+#[derive(Clone)]
 pub(super) struct BuiltMotion {
     pub(super) motion: Option<Table>,
     pub(super) motion_off: (f64, usize),

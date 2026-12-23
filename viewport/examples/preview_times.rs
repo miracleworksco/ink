@@ -9,6 +9,7 @@ use ink_viewport::bundle;
 use ink_viewport::ink_open::{self, BodyCache, Options, PreviewFrame};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -22,7 +23,7 @@ fn main() {
     for f in &files {
         let cache = BodyCache::new();
         for pass in ["cold", "warm"] {
-            let cancel = AtomicBool::new(false);
+            let cancel = Arc::new(AtomicBool::new(false));
             let t = Instant::now();
             let mut first: Option<(f64, usize)> = None;
             let mut batches = 0usize;

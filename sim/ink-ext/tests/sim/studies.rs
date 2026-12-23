@@ -441,7 +441,7 @@ fn materials_come_from_the_ir_library() {
     assert_eq!(ink::materials::instead("unobtainium"), None);
     // An accepted alias is the material itself, not a spelling to correct.
     assert_eq!(ink::materials::lookup("acetal").unwrap()["canonical-name"].as_str(), Some("pom-c-tecaform-ah-stock"));
-    assert_eq!(ink::materials::names().len(), 44);
+    assert_eq!(ink::materials::names().len(), 45);
     assert_eq!(ink::materials::fluids(), ["water-liquid-20c-1bar", "air-unspecified-reference", "oil-unspecified-reference"]);
     assert_eq!(ink::materials::lookup("water").unwrap()["viscosity"].as_f64(), Some(0.00100160));
 }

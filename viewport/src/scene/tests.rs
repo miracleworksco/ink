@@ -1,6 +1,6 @@
 use super::body::{build_body_aligned, build_body_shared};
 use super::pack::{Slices, hash_words, pack_slices};
-use super::tlas::tlas;
+use super::tlas::{refit, tlas, tree_cost};
 use super::*;
 use ink_core::hash::MixHash;
 use std::collections::HashMap;
@@ -620,4 +620,31 @@ fn patched_box_counts_stay_those_of_a_whole_build() {
         assert_eq!(scene.boxes, whole([again, &twin_b, &still]), "body 0 edited again to {n} boxes");
     }
     assert_ne!(twins.0, twins.1, "bodies of stores of their own share no root");
+}
+
+#[test]
+fn a_tree_fitted_to_moved_bodies_holds_each_where_it_is() {
+    let at = |i: usize, t: f32| {
+        let lo = [(i % 10) as f32 * 10.0 + if i.is_multiple_of(3) { t } else { 0.0 }, (i / 10) as f32 * 10.0, 0.0];
+        (lo, lo.map(|v| v + 5.0))
+    };
+    let boxes = |t: f32| (0..60).map(|i| at(i, t)).collect::<Vec<_>>();
+    let mut tree = tlas(&boxes(0.0));
+    let made = tree_cost(&tree);
+    let moved: Vec<_> = boxes(7.0).into_iter().map(Some).collect();
+    assert!(refit(&mut tree, &moved));
+    let mut seen = [false; 60];
+    for n in &tree {
+        if n.b == u32::MAX {
+            assert_eq!((n.lo, n.hi), at(n.a as usize, 7.0));
+            assert!(!std::mem::replace(&mut seen[n.a as usize], true));
+        } else {
+            for k in [&tree[n.a as usize], &tree[n.a as usize + 1]] {
+                assert!((0..3).all(|a| n.lo[a] <= k.lo[a] && k.hi[a] <= n.hi[a]), "a node holds its children");
+            }
+        }
+    }
+    assert!(seen.iter().all(|s| *s) && tree_cost(&tree) > 0.0 && made > 0.0);
+    let gone: Vec<_> = moved.iter().enumerate().map(|(i, b)| b.filter(|_| i != 7)).collect();
+    assert!(!refit(&mut tree, &gone), "a body with no box has the tree made again");
 }

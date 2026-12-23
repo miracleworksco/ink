@@ -191,7 +191,7 @@ impl Tape {
         built.finish(ssa, outputs)
     }
 
-    fn fixed_of(ssa: &[Ins]) -> (Vec<bool>, Vec<u64>, Vec<(u32, u32, u32)>, Vec<u32>) {
+    pub(super) fn fixed_of(ssa: &[Ins]) -> (Vec<bool>, Vec<u64>, Vec<(u32, u32, u32)>, Vec<u32>) {
         let n = ssa.len();
         let (mut fixed, mut pmask) = (vec![false; n], vec![0u64; n]);
         for (i, ins) in ssa.iter().enumerate() {

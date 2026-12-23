@@ -6,6 +6,7 @@ mod docs;
 pub(crate) mod doctor;
 mod fastener;
 pub(crate) mod inspect;
+mod overlap;
 pub(crate) mod plugins;
 pub(crate) mod queries;
 pub(crate) mod require;

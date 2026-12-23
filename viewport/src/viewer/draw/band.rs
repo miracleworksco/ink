@@ -16,6 +16,8 @@ pub struct Drew {
     pub wall_ms: f64,
     pub passes: Vec<(&'static str, f64)>,
     pub submissions: u32,
+    /// The longest of them, ms: what the driver's watchdog is held against.
+    pub longest_ms: f64,
     pub rounds: u32,
     pub left: u32,
     pub beyond: u32,
@@ -231,6 +233,7 @@ impl PictureDraw {
         self.round_ms += used;
         self.round_max_ms = self.round_max_ms.max(used);
         self.drew.submissions += 1;
+        self.drew.longest_ms = self.drew.longest_ms.max(used).max(clock.floor_ms);
         self.drew.wall_ms += wall;
         self.drew.gpu_ms = self.drew.gpu_ms.zip(ms).map(|(a, b)| a + b);
         for &(name, ms) in &clock.each {

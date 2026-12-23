@@ -14,17 +14,30 @@ use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
 use axum::routing::{get, post};
-use ink_agent::viewer_mcp::ViewerMcpServer;
-use ink_app_core::live_agent::find_ink;
 use tokio::net::TcpListener;
 
+use crate::find_ink::find_ink;
+use crate::viewer_mcp::ViewerMcpServer;
+
+mod answers;
+#[doc(hidden)] // for ../../tests, which read the real catalog
+pub mod assembly;
+mod catalog;
+mod checks;
 pub mod cli;
 mod dto;
 mod engine;
+mod find_ink;
 mod http;
 mod inner;
+mod is_inside;
 mod load;
+mod mass;
+mod model_checks;
+mod model_mass;
+mod runs;
 mod spacemouse_bridge;
+mod viewer_mcp;
 
 use crate::engine::Engine;
 use crate::http::{
@@ -168,8 +181,8 @@ async fn serve(args: CliArgs, started: Instant) -> anyhow::Result<()> {
     // Watchers, MCP and blocking loads can all outlive HTTP. Disconnect the workers
     // here so their child guards run before process exit, even on startup failure.
     let workers = {
-        use ink_app_core::model_checks::{ModelChecks, Requirements};
-        use ink_app_core::model_mass::ModelMass;
+        use crate::model_checks::{ModelChecks, Requirements};
+        use crate::model_mass::ModelMass;
         let mut g = engine.inner.lock().unwrap();
         g.clear_loaded_model(&engine.events);
         (

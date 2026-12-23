@@ -400,7 +400,11 @@ fn deflate_chunk(parts: &[&[u8]], level: Compression, last: bool) -> (Vec<u8>, C
     let total: usize = parts.iter().map(|p| p.len()).sum();
     let mut crc = Crc::new();
     let mut c = Compress::new(level, false);
-    let mut out = Vec::with_capacity(total / 2 + 64);
+    // A non-final chunk must have room for the entire sync flush. When
+    // miniz exhausts the output it can return on the next call after just
+    // draining a pending block, without ever writing the sync marker. Use
+    // extra space for incompressible data and block headers.
+    let mut out = Vec::with_capacity(if last { total / 2 + 64 } else { total + total.div_ceil(8) + 64 });
     let mut fed = 0u64;
     for &part in parts {
         crc.update(part);
@@ -912,6 +916,26 @@ mod tests {
         assert_eq!(bin[go..go + 11 * 2 * 48], *bytemuck::cast_slice::<[f32; 12], u8>(&table.group_xf));
         let rels: Vec<[f32; 12]> = table.groups.iter().flat_map(|g| g.rel.iter().copied()).collect();
         assert_eq!(bin[ro..ro + 4 * 48], *bytemuck::cast_slice::<[f32; 12], u8>(&rels));
+    }
+
+    #[test]
+    fn a_full_output_buffer_does_not_swallow_the_chunk_boundary() {
+        // A run followed by noise fills the output as miniz consumes the
+        // final input. The second chunk must start on a byte boundary.
+        let mut x = 11u32;
+        let mut bytes: Vec<u8> = (0..=GZIP_CHUNK)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        bytes[..109_600].fill(0);
+        let gz = gzip_slices(&[&bytes], Compression::default());
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut decoded).unwrap();
+        assert_eq!(decoded, bytes);
     }
 
     #[test]

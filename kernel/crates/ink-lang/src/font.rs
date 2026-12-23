@@ -305,13 +305,13 @@ impl Doc {
         let key = if VENDORED.iter().any(|v| v.0 == n_) {
             n_.clone()
         } else if [".ttf", ".otf", ".TTF", ".OTF"].iter().any(|x| n_.ends_with(x)) {
-            let path = self.dir().join(&n_);
+            let path = self.find(n, &n_)?;
             let key = path.canonicalize().unwrap_or(path.clone()).to_string_lossy().to_string();
             if self.fonts.files.contains_key(&key) {
                 self.read_again(&path);
             } else {
                 let bytes =
-                    std::fs::read(&path).inspect_err(|_| self.files_read.push((path.clone(), None))).map_err(|er| self.err(n, format!("cannot read {}: {er}", shown(&path))))?;
+                    load::read_file(&path).inspect_err(|_| self.files_read.push((path.clone(), None))).map_err(|er| self.err(n, format!("cannot read {}: {er}", shown(&path))))?;
                 self.read(&shown(&path), Some(&path), &bytes);
                 if harfrust::Font::new(bytes.clone(), 0).is_none_or(|font| Face::new(&bytes, &font).is_err()) {
                     return Err(self.err(n, format!("{} is not a font ink reads", shown(&path))));

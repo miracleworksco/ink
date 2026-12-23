@@ -151,14 +151,22 @@ impl Passes {
 
     /// The floor's map made again (ground.rs), laid over a model of bounds `lo`..`hi` whose floor
     /// is at `lo[2]`, from the scene as `set` last gave it (its eye, placements, cut and solid
-    /// tree): false outside the studio, which has none.
-    pub fn bake_ground(&self, device: &wgpu::Device, queue: &wgpu::Queue, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    /// tree): false outside the studio, which has none. `reuse`: only bodies that move (`GpuInst::lo`)
+    /// are anywhere they were not when it was made last.
+    pub fn bake_ground<'a>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        (lo, hi): ([f32; 3], [f32; 3]),
+        reuse: bool,
+        clock: &dyn Fn() -> Option<wgpu::ComputePassTimestampWrites<'a>>,
+    ) -> bool {
         let Some((ground, cast)) = &self.ground else {
             return false;
         };
-        ground.place(queue, lo, hi);
+        ground.place(queue, lo, hi, reuse);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ground") });
-        ground.bake(&mut enc, &cast.pipeline, cast.group.borrow().as_ref().expect("bound"));
+        ground.bake(&mut enc, &cast.pipeline, cast.group.borrow().as_ref().expect("bound"), clock);
         queue.submit([enc.finish()]);
         true
     }

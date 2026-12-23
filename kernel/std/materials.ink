@@ -10,7 +10,8 @@
 ; (material NAME).
 ; Printed values apply only to the named process/direction.
 ; Compatibility aliases resolve silently; lookup retains the requested name and
-; adds canonical-name. Other spelling hints remain refused. See std/README.md.
+; adds canonical-name. Another spelling of one of these is refused with the name
+; to write; a name of none, or of several (nylon), warns. See std/README.md.
 
 ; pla: Prusament PLA, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.
 (def pla-prusament-fff-horizontal (data
@@ -67,6 +68,7 @@
   (capacity 1800) ; ensinger-manual; typical; p91, ISO 22007-4:2008; specific heat converted J/g K to J/kg K.
 ))
 (def nylon-pa12 pa12-tecamid12-stock) ; accepted compatibility alias
+(def pa12 pa12-tecamid12-stock) ; accepted compatibility alias
 
 ; polycarbonate: Ensinger TECANAT natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pc-tecanat-stock (data
@@ -137,6 +139,7 @@
   (capacity 1500) ; ensinger-manual; typical; p90, ISO 22007-4:2008; specific heat converted J/g K to J/kg K.
 ))
 (def nylon-pa66 pa66-tecamid66-stock) ; accepted compatibility alias
+(def pa66 pa66-tecamid66-stock) ; accepted compatibility alias
 
 ; pom: Ensinger TECAFORM AH natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pom-c-tecaform-ah-stock (data
@@ -202,6 +205,21 @@
   (capacity 1800) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
 ))
 (def tpu tpu-polyflex95-reference) ; accepted compatibility alias
+
+; pmma: PLEXIGLAS GS 0F00/0Z09 cast acrylic (PMMA) sheet at 23 C and 50% relative humidity. Not extruded XT, impact-modified Resist or a print.
+(def pmma-plexiglas-gs-cast (data
+  (condition "Roehm PLEXIGLAS GS 0F00/0Z09 cast acrylic (PMMA) sheet; typical values at 23 C and 50% relative humidity. Not extruded XT, impact-modified Resist or a print. Brittle: tensile is short-term strength at break, and the maker's maximum safety stress is 5 to 10 MPa.")
+  (evidence "std/material-sources.json#pmma-plexiglas-gs-cast")
+  (strength-kind "tensile: datasheet typical")
+  (E 3300) ; roehm-plexiglas-gs; typical; p4, short-term tensile modulus, ISO 527-2/1B/1.
+  (nu 0.37) ; roehm-plexiglas-gs; typical; p4, ISO 527-1, 5% per min to 2% dilatation, 23 C.
+  (density 1190kg/m3) ; roehm-plexiglas-gs; typical; p4, 1.19 g/cm3, ISO 1183.
+  (tensile 80) ; roehm-plexiglas-gs; datasheet typical; p4, 23 C, ISO 527-2/1B/5; extruded XT is 72 MPa.
+  (k 0.19) ; roehm-plexiglas-gs; typical; p5, DIN 52612.
+  (capacity 1470) ; roehm-plexiglas-gs; typical; p5, 1.47 J/g K converted to J/kg K; no test standard given.
+))
+(def pmma pmma-plexiglas-gs-cast) ; accepted compatibility alias
+(def acrylic pmma-plexiglas-gs-cast) ; accepted compatibility alias
 
 ; polystyrene: Unfilled polystyrene, unspecified grade/process; legacy physical values are unsourced.
 (def polystyrene-unfilled-unspecified (data
@@ -663,8 +681,9 @@
   (aluminium-7075 aluminum-7075)
   (al7075 aluminum-7075)
   (ss304 stainless-304)
-  (pa12 nylon-pa12)
-  (nylon nylon-pa12)
+  (plexiglas pmma)
+  (plexiglass pmma)
+  (perspex pmma)
   (pc polycarbonate)
   (aluminium aluminum-6061)
   (aluminum aluminum-6061)
@@ -673,7 +692,6 @@
   (stainless stainless-304)
   (stainless-steel stainless-304)
   (pp polypropylene)
-  (pa66 nylon-pa66)
   (nylon-66 nylon-pa66)
   (delrin pom)
   (ps polystyrene)
@@ -810,3 +828,5 @@
 ; https://www.concast.com/files/C51000.pdf
 ; ati-316l-product: ATI, ATI 316L Austenitic Stainless Steel. Undated manufacturer product data.
 ; https://www.atimaterials.com/Products/ati-316l
+; roehm-plexiglas-gs: Roehm GmbH, PLEXIGLAS GS / PLEXIGLAS XT product description. Ref. No. 211-1, 04/25.
+; https://www.plexiglas.de/files/plexiglas-content/pdf/technische-informationen/211-1-EN-PLEXIGLAS-GS-XT.pdf

@@ -369,7 +369,7 @@ pub(super) fn comment_hint(at: &Sexp) -> Option<String> {
 
 const DRIVE: &str = "a timing belt is one drive in its assembly, after the wheels it runs round: (drive belt (timing-belt gt2-2mm 6) (pulley motor-pulley 20) (pulley driven 60) (teeth 140) (tension 15lbf 0.95)); `ink spec --section Drives`";
 const CHAIN: &str = "a roller chain is one drive in its assembly, after the sprockets it runs round: (drive chain (chain ANSI-25) (sprocket motor-sprocket 16) (sprocket driven 32) (links 48) (tension 0N 0.98)); `ink spec --section Drives`";
-const WIRING: &str = "connect two (port-at frame lead) ports with wire-bundle or ribbon-cable, (length MM) for a bought cable, then use (cable-shape run) and (cut-lengths run). See `ink spec --section 'Routed wiring'`";
+const WIRING: &str = "connect two (port-at frame lead) ports with wire-bundle or ribbon-cable, (length MM) for a bought cable, (folded RADIUS) for a flat ribbon that creases instead of twisting, then use (cable-shape run) and (cut-lengths run). See `ink spec --section 'Routed wiring'`";
 const CABLE: &str = "a cable or tendon is one drive in its assembly, after the wheels it runs round, in any planes: (drive tendon (cable 0.6 wire-rope-7x19) (anchor drum (vec 0 9 0)) (capstan drum 9) (sheave idler -8) (anchor link tip) (tension 20N 0.97)); `ink spec --section Drives`";
 
 const PATTERNS: &str =
@@ -429,6 +429,7 @@ pub(super) const CAD_WORDS: &[(&str, &[&str], &str)] = &[
     ("harness", &["wire-bundle", "cable-shape", "cut-lengths"], WIRING),
     ("jumper", &["wire-bundle", "ribbon-cable"], WIRING),
     ("ffc", &["ribbon-cable"], WIRING),
+    ("crease", &["ribbon-cable", "folded"], WIRING),
     ("cable", &["wire-bundle", "ribbon-cable", "cable-along", "cable-run"], CABLE),
     ("tendon", &["cable-along", "cable-run"], CABLE),
     ("rope", &["wire-rope-7x19", "braided-rope", "rope-span"], CABLE),

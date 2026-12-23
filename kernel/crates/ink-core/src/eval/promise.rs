@@ -21,6 +21,8 @@ pub(super) struct Checked {
     /// Whether the context is the one the tape's promises were first asked in: what the tape keeps
     /// is this pass's.
     asked: Option<bool>,
+    /// `promises_valid_everywhere`, in another context.
+    everywhere: Option<Box<[bool]>>,
 }
 
 impl Drop for Frames {
@@ -124,8 +126,8 @@ fn cone_ins(tape: &Tape, ctx: &Ctx, j: u32, ins: &crate::tape::Ins, s: &[I], b: 
 /// dynamic op (`Select`, `Grid`, `Read`, `CornerReach`), every non-spatial value in
 /// every non-leaping promise cone is verified once; if all are finite and defined,
 /// every non-leaping promise in the tape holds. Else a promise that holds over every box
-/// (`promise_valid_everywhere`) holds over this one. Neither answer reads the box, so the tape keeps
-/// both for the first context that asks.
+/// (`promises_valid_everywhere`) holds over this one. Neither answer reads the box, so the tape keeps
+/// both for the first context that asks, and a pass both for its own.
 pub(super) fn promise_valid_cached(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3], cache: &mut Checked) -> bool {
     if tape.promise_leaps(i) {
         return false;
@@ -138,11 +140,9 @@ pub(super) fn promise_valid_cached(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3], 
     if *cache.all_real.get_or_insert_with(|| if kept { tape.promises_all_real(all_real) } else { all_real() }) {
         return true;
     }
-    let p = tape.promise(i);
-    if kept && *p.everywhere.get_or_init(|| promise_valid_everywhere(tape, ctx, i, p)) {
-        return true;
-    }
-    promise_valid(tape, ctx, i, b)
+    let find = || promises_valid_everywhere(tape, ctx);
+    let everywhere = if kept { tape.promises_everywhere(find) } else { cache.everywhere.get_or_insert_with(find) };
+    everywhere[tape.promise_place(i)] || promise_valid(tape, ctx, i, b)
 }
 
 fn all_non_leaping_real(tape: &Tape, ctx: &Ctx) -> bool {
@@ -197,14 +197,16 @@ pub fn promise_valid(tape: &Tape, ctx: &Ctx, i: usize, b: [I; 3]) -> bool {
     holds
 }
 
-/// `promise_valid` for every box at once: a select on a condition that reads space is taken both ways.
+/// `promise_valid` of each promise, in the tape's order, for every box at once: a select on a condition that reads
+/// space is taken both ways. One pass for all of them: a routed cable's hundred share the ten thousand steps of its
+/// motion, and asked one by one over each interval of it cost a hundred times the bound they serve.
 /// Whether a value reads space is the same in each box, a value that does not is the same number in
 /// each, and a box's select keeps one branch's flags or both: what holds here holds in every box.
-fn promise_valid_everywhere(tape: &Tape, ctx: &Ctx, i: usize, p: &crate::tape::Promise) -> bool {
+fn promises_valid_everywhere(tape: &Tape, ctx: &Ctx) -> Box<[bool]> {
     let (mut s, mut f) = take_slots(tape.ssa.len());
     // No value bounded here reads it.
     let b = [I::point(0.0); 3];
-    for &j in &p.ins {
+    for &j in tape.promise_cones() {
         let ins = tape.ssa[j as usize];
         let j = j as usize;
         s[j] = I::point(0.0);
@@ -215,8 +217,11 @@ fn promise_valid_everywhere(tape: &Tape, ctx: &Ctx, i: usize, p: &crate::tape::P
         }
         f[j] = flags(&s, &f, s[j]);
     }
-    let ins = tape.ssa[i];
-    let holds = (f[ins.a as usize] | f[ins.b as usize] | f[ins.c as usize]) & UNREAL == 0;
+    let holds = tape.promise_places().map(|i| {
+        let ins = tape.ssa[i];
+        (f[ins.a as usize] | f[ins.b as usize] | f[ins.c as usize]) & UNREAL == 0
+    });
+    let holds = holds.collect();
     PROMISE_SLOTS.with(|c| c.set((s, f)));
     holds
 }
@@ -302,7 +307,7 @@ mod tests {
             let tape = tape.clone();
             for (val, right_only) in [(first, first == 0.0), (then, then == 0.0), (first, first == 0.0)] {
                 let ctx = Ctx::new(0.0, vec![val]);
-                assert_eq!(promise_valid_everywhere(&tape, &ctx, i, tape.promise(i)), !right_only);
+                assert_eq!(promises_valid_everywhere(&tape, &ctx)[tape.promise_place(i)], !right_only);
                 for b in boxes {
                     let direct = promise_valid(&tape, &ctx, i, b);
                     assert_eq!(direct, !right_only || b[0].lo >= 0.0, "p = {val} over {:?}", b[0]);

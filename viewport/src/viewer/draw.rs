@@ -6,7 +6,7 @@ use crate::lit::studio::StudioPreset;
 use crate::lit::{GBUF_BYTES, Passes, VEIL_BYTES};
 use crate::motion::Table;
 use crate::readback;
-use crate::scene::Scene;
+use crate::scene::{Scene, TNode, refit, tree_cost};
 use crate::viewer::nav::{Lens, Pose};
 use crate::viewer::view::Look;
 use std::time::Instant;
@@ -18,7 +18,7 @@ mod modes;
 pub use band::{Drew, WORK};
 pub(crate) use band::{PendingBand, PictureDraw, counts_fit};
 pub use clock::Clock;
-pub use gpu::{Gpu, SharedGpu};
+pub use gpu::{Gpu, SharedGpu, instance_descriptor};
 pub use modes::{GHOSTED, InstanceMode};
 use modes::{effective_colors, is_leaf, shown_irec, shown_room, shown_trees};
 
@@ -46,6 +46,13 @@ pub struct Model {
     ghost_root: u32,
     /// A part moved, visibility changed or the cut moved since the last floor map.
     ground_dirty: bool,
+    /// Only bodies that move are anywhere they were not when it was made.
+    ground_kept: bool,
+    /// The trees shown, to be fitted to where the bodies move while it plays (`at_time`).
+    trees: Vec<TNode>,
+    /// What they and the scene's own cost when made, and that they are fitted since.
+    trees_cost: [f64; 2],
+    loose: bool,
 }
 
 /// The light of a picture of the scene between `lo` and `hi`, its lamp turned `yaw` degrees.
@@ -65,6 +72,10 @@ impl Model {
         tables.trees.resize(tables.trees.len().max(shown_room(&scene.tlas)), bytemuck::Zeroable::zeroed());
         let base_count = tables.looks.len();
         tables.looks.resize(base_count + tables.irec.len(), [0.0; 8]);
+        scene.moves = scene.inst_body.iter().map(|&b| scene.placing[b as usize].deforming).collect();
+        for i in motion.iter().flat_map(Table::moving) {
+            scene.moves[i] = true;
+        }
         let made = crate::lit::PIPELINES_MADE.load(std::sync::atomic::Ordering::Relaxed);
         let passes = Passes::new_for(&gpu.device, &gpu.queue, &scene, &tables, pixels, false, march).map_err(|e| format!("{}: {e}", gpu.name()))?;
         let shaders_made = crate::lit::PIPELINES_MADE.load(std::sync::atomic::Ordering::Relaxed) - made;
@@ -108,6 +119,10 @@ impl Model {
             all_root: 0,
             ghost_root: NO_TREE,
             ground_dirty: true,
+            ground_kept: false,
+            trees: Vec::new(),
+            trees_cost: [0.0; 2],
+            loose: false,
         })
     }
 
@@ -140,6 +155,7 @@ impl Model {
         }
         self.modes = modes;
         self.show(gpu);
+        self.ground_kept = false;
         true
     }
 
@@ -175,11 +191,14 @@ impl Model {
         self.passes.show(&gpu.queue, &trees, &irec, [roots[1], roots[2]]);
         (self.all_root, self.ghost_root) = (roots[0], roots[3]);
         self.ground_dirty = true;
+        self.trees_cost = [tree_cost(&self.scene.tlas), tree_cost(&trees)];
+        (self.trees, self.loose) = (trees, false);
     }
 
     /// The cut through the model: through `origin`, keeping the side `normal` points to.
     pub fn set_slice(&mut self, slice: Option<([f64; 3], [f64; 3])>) {
         self.ground_dirty |= slice != self.slice;
+        self.ground_kept &= slice == self.slice;
         self.slice = slice;
     }
 
@@ -252,19 +271,42 @@ impl Model {
         crate::viewer::shade::rigid_motion(before, &self.scene.xf, &deforming, eye_before, eye_now)
     }
 
-    pub fn at_time(&mut self, gpu: &Gpu, t: f64) -> Option<(usize, f64, bool)> {
+    /// The bodies placed where they are at `t`: which moment, and whether any moved. `moving`: for a
+    /// picture among many, whose trees may be the last ones fitted to where the bodies are now, a
+    /// fortieth of making them; one at rest is of trees made for it, however it came there.
+    pub fn at_time(&mut self, gpu: &Gpu, t: f64, moving: bool) -> Option<(usize, f64, bool)> {
         let m = self.motion.as_mut()?;
-        if let Some((k, at)) = m.placed
+        let was = m.placed;
+        if let Some((k, at)) = was
             && at == t
+            && (moving || !self.loose)
         {
             return Some((k, t, false));
         }
         let (k, xf) = m.table.at(t);
-        self.scene.place(&xf);
-        self.scene.set_time(t);
         m.placed = Some((k, t));
-        self.show(gpu);
-        Some((k, t, true))
+        self.scene.set_time(t);
+        if !(moving && self.fit_trees(gpu, &xf)) {
+            self.scene.place(&xf);
+            self.show(gpu);
+        }
+        Some((k, t, was.is_none_or(|w| w.1 != t)))
+    }
+
+    /// The trees fitted to the bodies at `xf`: false where they are to be made again, for bodies
+    /// moved so far that a ray would cost a fifth more.
+    fn fit_trees(&mut self, gpu: &Gpu, xf: &[[f32; 12]]) -> bool {
+        const LOOSER: f64 = 1.2;
+        if self.trees.is_empty() || !self.scene.place_loosely(xf) || !refit(&mut self.trees, self.scene.world_bounds()) {
+            return false;
+        }
+        let now = [tree_cost(&self.scene.tlas), tree_cost(&self.trees)];
+        if (0..2).any(|k| now[k] > LOOSER * self.trees_cost[k]) {
+            return false;
+        }
+        self.passes.show_moved(&gpu.queue, &self.trees);
+        (self.ground_dirty, self.loose) = (true, true);
+        true
     }
 
     pub(crate) fn has_fitted_geometry(&self) -> bool {
@@ -281,7 +323,8 @@ impl Model {
         self.passes.make_room(&gpu.device, &gpu.queue, pixels).map_err(|e| format!("{}: {e}", gpu.name()))
     }
 
-    pub fn look(&mut self, gpu: &Gpu, pose: &Pose, lens: &Lens, (w, h): (u32, u32), look: Look, shift: Shift) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn look(&mut self, gpu: &Gpu, clock: &Clock, pose: &Pose, lens: &Lens, (w, h): (u32, u32), look: Look, shift: Shift) {
         let (r, u, mut f) = pose.axes();
         let (jx, jy) = shift.jitter;
         let (sx, sy) = (2.0 * jx / w as f64 * lens.w / lens.h * lens.scale, -2.0 * jy / h as f64 * lens.scale);
@@ -327,8 +370,10 @@ impl Model {
         // The floor's map made again, from the scene just set, where something it shows has changed
         // (never for the eye's moves: it is the same from every eye), and only where the floor is
         // drawn (its solid tree the picture's own).
-        if self.ground_dirty && self.light.flags & GROUND != 0 && self.passes.bake_ground(&gpu.device, &gpu.queue, self.scene.lo, self.scene.hi) {
-            self.ground_dirty = false;
+        let timed = || clock.writes(clock::GROUND);
+        let bounds = (self.scene.lo, self.scene.hi);
+        if self.ground_dirty && self.light.flags & GROUND != 0 && self.passes.bake_ground(&gpu.device, &gpu.queue, bounds, self.ground_kept, &timed) {
+            (self.ground_dirty, self.ground_kept) = (false, true);
         }
     }
 

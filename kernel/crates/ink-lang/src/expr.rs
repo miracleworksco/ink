@@ -17,7 +17,7 @@ pub(super) struct PathCall {
 
 impl Doc {
     fn path_call(&self, name: &str, args: &[Value]) -> Option<PathCall> {
-        let name = ["belt-loop-path", "path-link-at", "routed-paths"].into_iter().find(|&n| n == name)?;
+        let name = ["belt-loop-path", "path-link-at", "routed-paths", "folded-path"].into_iter().find(|&n| n == name)?;
         // A package can intercept a call made by std.
         if self.registry.packages.iter().flat_map(|p| p.values()).any(|n| self.files[0].bindings.contains_key(*n)) || !self.undefined_at_load.borrow().is_empty() {
             return None;
@@ -42,7 +42,7 @@ impl Doc {
         }
         let mut words = Vec::new();
         for (i, v) in args.iter().enumerate() {
-            if name == "routed-paths"
+            if matches!(name, "routed-paths" | "folded-path")
                 && i == 2
                 && let Value::Field(n, None) = v
             {
@@ -342,16 +342,32 @@ impl Doc {
     }
 
     pub(super) fn call(&mut self, f: &Callable, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        self.spend(1, at)?;
         match f {
             Callable::Builtin(name) if FORM_FUNCTIONS.contains(&name.as_str()) => self.call_form(name, args, at),
             Callable::Builtin(name) => self.apply_builtin(name, args, at),
-            Callable::User(name, d) => self.call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), args, at),
+            Callable::User(name, d) => self.call_user_fn(name, d, args, at),
             Callable::Closure(c) => {
                 let mut env = Vec::with_capacity(c.env.len() + c.params.len());
                 env.extend_from_slice(&c.env);
                 self.call_body("lambda", &c.params, c.rest, &c.body, c.file.clone(), c.scope, c.assembly.clone(), env, args, at)
             }
         }
+    }
+
+    fn call_user_fn(&mut self, name: &str, d: &FnDef, args: Vec<Value>, at: &Sexp) -> R<Value> {
+        let capture = self.construction_active() && d.scope == Scope::STD && construction::is_canonical_std_op(name);
+        if capture {
+            let saved_args = args.clone();
+            self.construction_suppress_push();
+            let res = self.call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), args, at);
+            self.construction_suppress_pop();
+            if let Ok(val) = &res {
+                self.record_std_call(name, &saved_args, val);
+            }
+            return res;
+        }
+        self.call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), args, at)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -384,6 +400,7 @@ impl Doc {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.err(at, format!("call depth exceeded {MAX_CALL_DEPTH} in '{label}' (recursion is not allowed)")));
         }
+        self.spend(1, at)?;
         self.depth += 1;
         self.inputs.push(env.len());
         self.calls.push((label.to_string(), self.file.clone(), at.line));
@@ -517,7 +534,9 @@ impl Doc {
             "real" => {
                 let [a] = args else { return Err(self.err(e, "usage: (real value) uses the value in real arithmetic")) };
                 let Value::Field(n, unit) = self.eval(a, env)? else { return Err(self.err(a, "real expects a scalar field")) };
-                return Ok(Value::Field(self.g.real(n), unit));
+                let out = self.g.real(n);
+                self.record_transparent(n, out);
+                return Ok(Value::Field(out, unit));
             }
             "lipschitz" => {
                 let [k, f] = args else { return Err(self.err(e, "usage: (lipschitz k field) promises |grad field| <= k in x y z (exact distance: 1); proofs trust it")) };
@@ -527,7 +546,9 @@ impl Doc {
                 if self.reads_moving_input(&[k, f], env) {
                     return Ok(Value::Field(f, said));
                 }
-                return Ok(Value::Field(self.g.lipschitz(f, k), said));
+                let out = self.g.lipschitz(f, k);
+                self.record_transparent(f, out);
+                return Ok(Value::Field(out, said));
             }
             "corner-reach" => {
                 let (a, b, r, guard) = match args {
@@ -541,6 +562,8 @@ impl Doc {
             "attr" => return self.eval_attr(e, args),
             "grid-bake" | "import-stl" | "redistance" | "bounds" | "profile-reach" => return self.eval_services(name, e, args, env),
             "route-pieces" if self.scope == Scope::STD => return self.route_pieces(e, args, env),
+            "fold-radius" if self.scope == Scope::STD => return self.fold_radius(e, args, env),
+            "route-folds" if self.scope == Scope::STD => return self.route_folds(e, args, env),
             "print-overhang" if self.scope == Scope::STD => return self.eval_print_overhang(e, args, env),
             "print-bridge" if self.scope == Scope::STD => return self.eval_print_bridge(e, args, env),
             "material" | "by-body" => return self.eval_materials(name, e, args, env),
@@ -628,9 +651,7 @@ impl Doc {
             if let Some(value) = path.as_ref().and_then(|k| self.path_calls.get(k)) {
                 return Ok(value.clone());
             }
-            let value = self
-                .call_body(name, &d.params, d.rest, &d.body, d.file.clone(), d.scope, None, Vec::with_capacity(d.params.len()), vals, e)
-                .map_err(|err| with_shadow(self, err))?;
+            let value = self.call_user_fn(name, &d, vals, e).map_err(|err| with_shadow(self, err))?;
             if let Some(key) = path
                 && self.path_calls.len() < 1024
                 && key.rules == self.g.rules()

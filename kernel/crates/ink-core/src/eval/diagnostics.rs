@@ -223,49 +223,7 @@ fn undefined_chunk(tape: &Tape, ctx: &Ctx, pts: &[V3], owner: &[Option<u32>]) ->
     for chunk in pts.chunks(W) {
         let lanes = chunk.len();
         values_lanes(tape, ctx, chunk, &mut v);
-        active.iter_mut().for_each(|x| *x = 0);
-        active[n - 1] = u64::MAX >> (64 - lanes);
-        for i in (0..n).rev() {
-            let m = active[i];
-            if m == 0 {
-                continue;
-            }
-            let ins = &tape.ssa[i];
-            let (a, b, c) = (ins.a as usize, ins.b as usize, ins.c as usize);
-            match ins.op {
-                Op::Bin(op) => each(m, |k| {
-                    if let Some(what) = crate::graph::undefined_bin(op, v[a][k], v[b][k]) {
-                        bad.push((k, i, what));
-                    }
-                }),
-                Op::Un(op) => each(m, |k| {
-                    if let Some(what) = crate::graph::undefined_un(op, v[a][k]) {
-                        bad.push((k, i, what));
-                    }
-                }),
-                _ => {}
-            }
-            match ins.op {
-                Op::Select => {
-                    let below = mask(lanes, |k| v[a][k] < 0.0);
-                    active[a] |= m;
-                    active[b] |= m & below;
-                    active[c] |= m & !below;
-                }
-                Op::Bin(BinOp::Min) => {
-                    active[a] |= m & mask(lanes, |k| v[a][k] <= v[b][k]);
-                    active[b] |= m & mask(lanes, |k| v[b][k] <= v[a][k]);
-                }
-                Op::Bin(BinOp::Max) => {
-                    active[a] |= m & mask(lanes, |k| v[a][k] >= v[b][k]);
-                    active[b] |= m & mask(lanes, |k| v[b][k] >= v[a][k]);
-                }
-                _ => {
-                    let (args, k) = ins.args();
-                    args[..k].iter().for_each(|&x| active[x as usize] |= m);
-                }
-            }
-        }
+        trace_undefined::<W, false>(tape, &v, lanes, &mut active, &mut bad);
         bad.sort_unstable_by_key(|&(k, i, _)| (k, i));
         for (k, i, what) in bad.drain(..) {
             match found.iter_mut().find(|u| u.ins == i && u.what == what) {
@@ -275,6 +233,66 @@ fn undefined_chunk(tape: &Tape, ctx: &Ctx, pts: &[V3], owner: &[Option<u32>]) ->
         }
     }
     found
+}
+
+/// Resolve one spatially constant dimension or placement. A scalar clamp
+/// needs both operands defined, and a square root must have a real root.
+/// As for fields, a select reads only its condition and the chosen arm.
+pub fn construction_scalar(tape: &Tape, ctx: &Ctx) -> (f64, Option<&'static str>) {
+    let mut v = vec![[0.0; 1]; tape.ssa.len()];
+    values_lanes(tape, ctx, &[[0.0; 3]], &mut v);
+    let mut bad = Vec::new();
+    trace_undefined::<1, true>(tape, &v, 1, &mut vec![0; v.len()], &mut bad);
+    (v[v.len() - 1][0], bad.last().map(|&(_, _, what)| what))
+}
+
+fn trace_undefined<const N: usize, const CONSTRUCTION: bool>(tape: &Tape, v: &[[f64; N]], lanes: usize, active: &mut [u64], bad: &mut Vec<(usize, usize, &'static str)>) {
+    let n = tape.ssa.len();
+    active.fill(0);
+    active[n - 1] = u64::MAX >> (64 - lanes);
+    for i in (0..n).rev() {
+        let m = active[i];
+        if m == 0 {
+            continue;
+        }
+        let ins = &tape.ssa[i];
+        let (a, b, c) = (ins.a as usize, ins.b as usize, ins.c as usize);
+        match ins.op {
+            Op::Bin(op) => each(m, |k| {
+                if let Some(what) = crate::graph::undefined_bin(op, v[a][k], v[b][k]) {
+                    bad.push((k, i, what));
+                }
+            }),
+            Op::Un(op) => each(m, |k| {
+                if CONSTRUCTION && op == UnOp::Sqrt && v[a][k] < 0.0 {
+                    bad.push((k, i, "sqrt of a negative number"));
+                } else if let Some(what) = crate::graph::undefined_un(op, v[a][k]) {
+                    bad.push((k, i, what));
+                }
+            }),
+            _ => {}
+        }
+        match ins.op {
+            Op::Select => {
+                let below = mask(lanes, |k| v[a][k] < 0.0);
+                active[a] |= m;
+                active[b] |= m & below;
+                active[c] |= m & !below;
+            }
+            Op::Bin(BinOp::Min) if !CONSTRUCTION => {
+                active[a] |= m & mask(lanes, |k| v[a][k] <= v[b][k]);
+                active[b] |= m & mask(lanes, |k| v[b][k] <= v[a][k]);
+            }
+            Op::Bin(BinOp::Max) if !CONSTRUCTION => {
+                active[a] |= m & mask(lanes, |k| v[a][k] >= v[b][k]);
+                active[b] |= m & mask(lanes, |k| v[b][k] >= v[a][k]);
+            }
+            _ => {
+                let (args, k) = ins.args();
+                args[..k].iter().for_each(|&x| active[x as usize] |= m);
+            }
+        }
+    }
 }
 
 #[inline(always)]

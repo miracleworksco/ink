@@ -92,12 +92,12 @@ pub type Source = (Changing, [i32; 6], [f32; 3], [f32; 3], Vec<Step>);
 
 /// Paints, those alike made once: a paint's cells shared by every part with its steps and box.
 pub fn paints(each: Vec<Option<Source>>) -> Vec<Option<Paint>> {
-    paints_kept(each, None).0
+    paints_kept(each, None, false).0
 }
 
 /// `paints`, a paint's cells taken from `cache` where an open before (of generation `g`'s cache)
 /// made them; with each paint's key (`key`), where there is a cache.
-pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, u64)>) -> (Vec<Option<Paint>>, Vec<Option<Key>>) {
+pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, u64)>, web_share: bool) -> (Vec<Option<Paint>>, Vec<Option<Key>>) {
     // Alike: identical paint steps, roots, bounds, shape steps, and grid identity.
     // Hash with Fx and verify exact equality so distinct shapes inside the same
     // bounding box never share a surface-pruned kd-tree.
@@ -141,13 +141,13 @@ pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, 
         .into_par_iter()
         .map(|i| {
             let p @ (f, roots, lo, hi, shape) = each[i].as_ref().unwrap();
-            let key = cache.and_then(|_| key(p));
+            let key = cache.and_then(|_| key(p, web_share));
             if let (Some((c, g)), Some(k)) = (cache, &key)
                 && let Some(hit) = c.paint(k, g)
             {
                 return (i, (*hit).clone(), key);
             }
-            let cells = split(f, roots, *lo, *hi, shape).map(Arc::new);
+            let cells = split(f, roots, *lo, *hi, shape, web_share).0.map(Arc::new);
             if let (Some((c, g)), Some(k)) = (cache, key) {
                 c.keep_paint(k, g, Arc::new(cells.clone()));
             }
@@ -166,12 +166,12 @@ pub(crate) fn paints_kept(each: Vec<Option<Source>>, cache: Option<(&BodyCache, 
 
 /// What a paint's cells are made from: its steps, roots, box and shape. None for a paint or shape
 /// that reads a grid (its cells hold the grids of the open that made them).
-fn key((f, roots, lo, hi, shape): &Source) -> Option<Key> {
+fn key((f, roots, lo, hi, shape): &Source, web_share: bool) -> Option<Key> {
     let reads_grid = |c: &[Step]| c.iter().any(|s| s.op == crate::compiled::GRID);
     if reads_grid(&f.code) || reads_grid(shape) {
         return None;
     }
-    let mut h = Keyed::new("paint-v3");
+    let mut h = Keyed::new(if web_share { "paint-share-v1" } else { "paint-v3" });
     h.code(&f.code).code(shape).f64s(&lo.map(f64::from)).f64s(&hi.map(f64::from));
     for &r in roots {
         h.u64(r as u64);
@@ -202,11 +202,7 @@ struct Cell {
 /// `NEAR` of the box's diagonal no picture's point is, unless the
 /// shape's fit is that far off: there a cell is not split, its paint its
 /// parent's, which holds there too.)
-fn split(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[Step]) -> Option<Cells> {
-    split_inner(f, roots, lo, hi, shape).0
-}
-
-fn split_inner(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[Step]) -> (Option<Cells>, usize) {
+fn split(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape: &[Step], web_share: bool) -> (Option<Cells>, usize) {
     let whole = f.paint_steps();
     if f.kinds.contains(&1) || whole <= LEAF_STEPS || shape.is_empty() {
         return (None, 0);
@@ -247,7 +243,10 @@ fn split_inner(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape
         cut: None,
         paint,
     }];
-    let budget = BUDGET * whole + BASE;
+    // Every split duplicates the undecided part of the paint program. For
+    // download keep roughly one program's worth of instructions plus room
+    // for small paints. An unsplit leaf still evaluates the same expression.
+    let budget = if web_share { whole + 1024 } else { BUDGET * whole + BASE };
     let splits = |c: &Cell| c.near && c.depth < DEPTH && c.paint.1 > LEAF_STEPS && c.prunable && c.stall < STALL;
     // (Most steps times area first, of cells the surface may cross.)
     let weigh = |c: &Cell| {
@@ -277,7 +276,7 @@ fn split_inner(f: &Changing, roots: &[i32; 6], lo: [f32; 3], hi: [f32; 3], shape
     // deterministic breadth-first order so peak speculative memory stays
     // bounded and the tree does not depend on thread scheduling.)
     const BATCH: usize = 64;
-    let max_budget = PAST * budget;
+    let max_budget = if web_share { budget } else { PAST * budget };
     let mut dear: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].cut.is_none()).collect();
     while !dear.is_empty() && cells.len() + 2 <= max_budget {
         let mut next = Vec::new();

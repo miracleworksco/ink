@@ -54,6 +54,31 @@ fn threads_in_phase_hold_outright_and_out_of_phase_fail() {
     assert!(verdict(&turned) == "fails", "{}", pretty(&turned));
 }
 
+/// What a contact hides and how deep, a contact that hides nothing, an overlap as deep as the accuracy, and a move that
+/// parts two solids: what a row says besides its verdict.
+#[test]
+fn a_row_says_how_deep_a_contact_hides_an_overlap_and_what_parts_one() {
+    let s = Scratch::new("overlaps-told");
+    let run = |name: &str, body: &str, more: &[&str]| {
+        let f = s.model(&format!("{name}.ink"), &format!("(import \"std\")\n(body slab (shape (box 10 10 10)))\n(body boss (shape (subtract (box 16 16 6) (cylinder-z 2.3 8))))\n(body plug (shape (cylinder-z 2.5 4)))\n(assembly root {body})"));
+        s.ink([&["interfere", &f as &str], more].concat()).ok()
+    };
+    let near = |x: &Value, want: f64| (x.as_f64().unwrap() - want).abs() < 0.01;
+    let held =
+        run("held", "(instance a slab) (instance b slab (at (move 0 0 5))) (instance c slab (at (move 90 0 0))) (contact a b (box 100 100 100)) (contact a c (box 1 1 1))", &[]);
+    assert!(near(&pairs(&held)[0]["allowed_overlap"]["depth"], 2.5), "{}", pretty(&held));
+    assert_eq!(held["contacts_holding_nothing"], json!([["root/a", "root/c"]]), "{}", pretty(&held));
+    let fit = "(relate a b (lambda (fa fb sa sb) (relation press (zone \"all\" (box 100 100 100)))))";
+    let fits = run("fits", &format!("(instance a slab) (instance b slab (at (move 0 0 10))) (instance c slab (at (move 90 0 0))) {fit} {}", fit.replace("a b", "a c")), &[]);
+    assert_eq!(fits["contacts_holding_nothing"], json!([["root/a", "root/c"]]), "a stated fit whose parts meet is not idle: {}", pretty(&fits));
+    let sunk = pairs(&run("sunk", "(instance a slab) (instance b slab (at (move 0 0 9.5)))", &[]))[0].clone();
+    assert!(near(&sunk["depth"], 0.25) && near(&sunk["parted_by"]["by"], 0.5) && sunk["parted_by"]["along"] == json!([0.0, 0.0, 1.0]), "{}", pretty(&sunk));
+    let tie = pairs(&run("tie", "(instance a boss) (instance b plug)", &["--accuracy", "0.1"]))[0].clone();
+    assert!(verdict(&tie) == "unknown" && near(&tie["overlap"]["depth"], 0.1) && tie["hint"].as_str().unwrap().contains("overlap by 0.100 mm"), "{}", pretty(&tie));
+    let pin = pairs(&run("pin", "(instance a boss) (instance b plug)", &["--accuracy", "0.05"]))[0].clone();
+    assert!(verdict(&pin) == "fails" && pin["parted_by"].is_null(), "no side step clears a plug from its hole: {}", pretty(&pin));
+}
+
 #[test]
 #[ignore = "slow: owed for a change to threads or interfere over tolerances"]
 fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear() {

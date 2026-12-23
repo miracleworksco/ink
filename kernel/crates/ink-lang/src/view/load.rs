@@ -64,19 +64,40 @@ pub(super) fn zones_bounded(doc: &Doc, ctx: &Ctx) -> Result<Vec<(u32, crate::Rea
 
 impl ModelView {
     pub fn load_in(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64) -> Result<ModelView, InkError> {
-        Self::load_for(registry, path, overrides, t, false, &[])
+        Self::load_for(registry, path, overrides, t, false, &[], false)
+    }
+
+    pub fn load_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64) -> Result<ModelView, InkError> {
+        Self::load_for(registry, path, overrides, t, false, &[], true)
     }
 
     pub fn load_importing(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64, dirs: &[PathBuf]) -> Result<ModelView, InkError> {
-        Self::load_for(registry, path, overrides, t, false, dirs)
+        Self::load_for(registry, path, overrides, t, false, dirs, false)
+    }
+
+    pub fn load_importing_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64, dirs: &[PathBuf]) -> Result<ModelView, InkError> {
+        Self::load_for(registry, path, overrides, t, false, dirs, true)
     }
 
     pub fn load_for_claims(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64) -> Result<ModelView, InkError> {
-        Self::load_for(registry, path, overrides, t, true, &[])
+        Self::load_for(registry, path, overrides, t, true, &[], false)
     }
 
-    fn load_for(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], t: f64, claim_materials: bool, dirs: &[PathBuf]) -> Result<ModelView, InkError> {
-        let doc = Doc::read_file(registry, path, overrides, claim_materials, dirs).map_err(|(e, _)| e)?;
+    fn load_for(
+        registry: &'static Registry,
+        path: &Path,
+        overrides: &[(String, Given)],
+        t: f64,
+        claim_materials: bool,
+        dirs: &[PathBuf],
+        record_construction: bool,
+    ) -> Result<ModelView, InkError> {
+        let doc = if record_construction {
+            Doc::read_file_with_construction(registry, path, overrides, claim_materials, dirs)
+        } else {
+            Doc::read_file(registry, path, overrides, claim_materials, dirs)
+        }
+        .map_err(|(e, _)| e)?;
         Self::loaded(doc, path, t)
     }
 

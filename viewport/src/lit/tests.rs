@@ -1,5 +1,5 @@
 use super::buffers::upload_geo_hi;
-use super::compile::{GROUND_CAST_B, PROOF_OVER_BUDGET, Sheets, Texts, formula_bin, geo_bindings, prep_threads};
+use super::compile::{GROUND_CAST_B, PROOF_OVER_BUDGET, Parallel, Sheets, Texts, formula_bin, geo_bindings, prep_threads};
 use super::dispatch::sum_unsure_groups;
 use super::prep::{Inbox, Received, Workers, compiling, receive};
 use super::{MOVING_ROUNDS, PREP_THREADS, Passes};
@@ -137,6 +137,26 @@ fn letting_go_stops_and_joins_the_making_threads() {
     assert_eq!(ended.load(Ordering::SeqCst), 0);
     drop(w);
     assert_eq!(ended.load(Ordering::SeqCst), 3, "a thread still running after the drop");
+}
+
+#[test]
+fn opengl_makes_shaders_on_the_asking_thread() {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = wgpu::Backends::GL;
+    let instance = wgpu::Instance::new(desc);
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("SKIPPED: no OpenGL here");
+        return;
+    };
+    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
+    let here = std::thread::current().id();
+    let ran = std::sync::Mutex::new(Vec::new());
+    let mut par = Parallel::new();
+    for _ in 0..8 {
+        par.push(|| ran.lock().unwrap().push(std::thread::current().id()));
+    }
+    par.run(&device).unwrap();
+    assert_eq!(ran.into_inner().unwrap(), [here; 8]);
 }
 
 #[test]

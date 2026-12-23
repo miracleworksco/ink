@@ -17,17 +17,17 @@ pub fn instructions(mode: ToolMode) -> String {
     match mode {
         ToolMode::Default => "Use ink_help for schemas and recipes. Units are mm, g, N, MPa, s and deg. \
             Search before modeling hardware and batch import paths for local frames. A successful call means execution only. \
-            Selected claims or one pose cannot establish full-motion clearance. Check coverage, omissions and unresolved work."
+            Before handoff run ink_check with stage proof, then answer its not_checked. Report blockers and what is left."
             .into(),
         ToolMode::Minimal => format!(
             "Use `{READ}` for reads and `{WRITE}` for writes with command, file and options. \
-            Ask command help for options. For overlaps use command interfere. Report scope and unresolved work."
+            Ask command help for options. To check a design use command check with stage proof, then answer its not_checked. Report blockers and what is left."
         ),
         ToolMode::Full => {
             let order = if plugin::runs("verify") { " Use verify draft-sequence for build order." } else { "" };
             format!(
                 "Use typed tools or ink and ink_write with command, file and options. Ask spec for section Tour when you need language syntax. \
-                For clearance use ink_interfere. Report scope and unresolved work.{order}"
+                To check a design use ink_check with stage proof, then answer its not_checked. Report blockers and what is left.{order}"
             )
         }
     }
@@ -36,14 +36,14 @@ pub fn instructions(mode: ToolMode) -> String {
 /// Concise one-line summary for MCP tool descriptions (no repeated CLI man-page prose).
 pub(super) fn brief(cmd: &str) -> &'static str {
     match cmd {
-        "check" => "Load model, bindings, claims, and warnings.",
+        "check" => "Load the model. With stage proof: is it sound, and what is left to ask?",
         "eval" => "Field value, gradient, and param/t rates at points.",
         "bounds" => "Proven outer box. May exceed part size.",
         "mass" => "Mass, volume, centre of mass, and inertia.",
         "slice" => "Cross-section loops in a plane (or DXF with out).",
         "mesh" => "STL/3MF with mesh_extents (mm) and optional print-check, or GLB.",
         "components" => "Proven cavity count and mesh shells.",
-        "interfere" => "Assembly overlaps. Read all_pairs_proven_clear within verification_scope.",
+        "interfere" => "Do any parts overlap? Read all_pairs_proven_clear within verification_scope.",
         "require" => "Check specific claims with witnesses. For collisions use command interfere.",
         "ray" => "First ray hits (point, normal, target).",
         "distance" => "Proven minimum distance between two targets.",
@@ -127,7 +127,7 @@ fn description(write: bool) -> String {
     for (_, c) in plugin::commands().filter(|(_, c)| c.on_tool(write)) {
         d += &format!("\n{}: {}", c.name, if write { &c.write_help } else { &c.read_help });
     }
-    if write { d } else { d + "\nhelp: what each option does." }
+    if write { d } else { d + "\nhelp: file COMMAND gives its options." }
 }
 
 pub fn tool(write: bool) -> J {

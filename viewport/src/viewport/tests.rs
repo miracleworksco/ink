@@ -248,25 +248,25 @@ fn a_path_matches_itself_and_what_is_under_it() {
 }
 
 #[test]
-fn background_refine_stops_when_budget_makes_no_progress() {
+fn a_background_fit_finishes_whatever_the_budget() {
     let Some((_lock, gpu)) = test_gpu() else { return };
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
     let mut vp = Viewport::new_in_memory(gpu, wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
     let opts = OpenOptions { fit: true, fit_in_background: true, fit_seconds: 1e-9, grid: 40.0, fit_grid: 40.0, ..Default::default() };
     let info = vp.load_ink_with(&file, opts).unwrap();
-    assert!(info.fit_pending > 0 && vp.refining());
-    let mut refined_events = 0usize;
+    assert!(info.fit_pending > 0 && info.fitted_bodies == 0 && vp.refining());
+    let mut last = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     while vp.refining() {
-        assert!(Instant::now() < deadline, "background refine looped instead of stopping on zero progress");
+        assert!(Instant::now() < deadline, "the background fit never finished");
         if let Some(Event::Refined(i)) = vp.poll_watch() {
-            refined_events += 1;
-            assert_eq!(i.fitted_bodies, 0);
-            assert!(!i.unfit.is_empty());
+            last = Some(i);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(refined_events, 1, "zero-progress budget pass must settle after one refine");
+    // (`fit_seconds` holds an open that waits for its fits, not the ones after the first picture.)
+    let last = last.expect("the fitted model shown");
+    assert_eq!((last.fitted_bodies, last.fit_pending, last.unfit.len()), (last.bodies, 0, 0));
 }
 
 #[test]

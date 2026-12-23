@@ -16,6 +16,10 @@ fn a_search_that_panics_is_sent_back() {
 }
 
 fn planned(src: &str, motion: Option<(f64, f64)>) -> (ModelView, Result<Plan, InkError>) {
+    planned_to(src, motion, None)
+}
+
+fn planned_to(src: &str, motion: Option<(f64, f64)>, accuracy: Option<f64>) -> (ModelView, Result<Plan, InkError>) {
     static CORE: crate::Registry = crate::Registry::new(&[]);
     let doc = crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
     let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
@@ -24,7 +28,7 @@ fn planned(src: &str, motion: Option<(f64, f64)>) -> (ModelView, Result<Plan, In
         v.set_motion(motion).unwrap();
     }
     let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-    let plan = plan(&mut v, items, target.as_ref(), None, None);
+    let plan = plan(&mut v, items, target.as_ref(), None, accuracy);
     (v, plan)
 }
 
@@ -503,6 +507,41 @@ fn matching_instance_names_do_not_cancel_relative_travel() {
     let (mut v, plan) = planned(src, None);
     let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
     assert!(pairs[0].overlaps());
+}
+
+/// A stage's platform and a pad set on the stage ride one ranged travel from different depths of the tree,
+/// their faces 0 apart throughout. Asked in the world, faces that touch over an area exhaust the search.
+#[test]
+fn parts_that_ride_one_ranged_travel_are_proved_where_they_meet() {
+    // `pad`: its height over the platform's face, and its slide.
+    let stage = |turn: &str, pad: &str, slide: &str| {
+        let src = format!(
+            r#"(import "std")
+            (def travel (ranged 0 4.5))
+            (body platform (shape (move (box 40 40 6) 0 0 25)))
+            (body pad (shape (move (box 28 28 4) 0 0 2)))
+            (assembly drive (instance platform platform (at (move 0 0 -2.25)) (slide z travel)))
+            (assembly stage (instance drive drive))
+            (assembly root (instance stage stage (at (move 0 0 4.5) {turn}))
+                           (instance pad pad (at (move 0 0 {pad}) {turn}) (slide z {slide})))"#
+        );
+        // 0.05 mm of overlap is 0.025 deep: inside the default accuracy, past this one.
+        let (mut v, plan) = planned_to(&src, None, Some(0.01));
+        let plan = plan.unwrap();
+        assert_eq!(plan.candidates.len(), 1, "{src}");
+        let framed = plan.asks.first().is_some_and(|(_, _, fr)| fr.is_some());
+        let pairs = plan.run_ranged(&mut v, None, &|_| None).unwrap();
+        (framed, pairs[0].status())
+    };
+    for turn in ["", "(rot-x 90)", "(rot-y 30) (rot-z 17)"] {
+        assert_eq!(stage(turn, "30.25", "travel"), (true, Status::Holds), "{turn}");
+        // Set 0.05 mm into the platform, it clashes at every travel.
+        assert_eq!(stage(turn, "30.2", "travel").1, Status::Fails, "{turn}");
+    }
+    // Riding, but 0.05 mm short of the travel by its end: touching at the start, a clash after it.
+    assert_eq!(stage("", "30.25", "(* travel (- 1 (/ 0.05 4.5)))"), (false, Status::Fails));
+    // Into it only midway, and back out by both ends.
+    assert_eq!(stage("", "30.25", "(- travel (* 0.05 (- 1 (abs (- (/ travel 2.25) 1)))))"), (false, Status::Fails));
 }
 
 #[test]
@@ -1082,6 +1121,37 @@ fn comoving_pair_across_two_mounted_drives_is_proved_once_in_carrier() {
 }
 
 #[test]
+fn a_moving_wire_can_leave_its_contact_zone_between_clear_ends() {
+    // Both offsets vanish at the two probe values. Only the larger one takes
+    // the wire outside its permitted radius in the middle of the motion.
+    for (scale, want) in [(0.2, Status::Holds), (4., Status::Fails)] {
+        let source = format!(
+            r#"(import "std")
+            (t-span 0 1s)
+            (def u (/ t 1s))
+            (def slide (* 10 u))
+            (def offset (* {scale} (- u (* u u))))
+            (body plug (shape (box 4 4 2)))
+            (body lead (shape (rod-z .4 .6 3 (+ slide offset) 0)))
+            (assembly root
+                (instance socket plug (at (move slide 0 0)))
+                (instance wire lead)
+                (contact socket wire (rod-z .52 .5 1.1 0 0)))"#
+        );
+        let (mut v, plan) = planned(&source, Some((0., 1.)));
+        let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving pair") };
+        assert_eq!(check.status, want, "{check:?}");
+        assert_eq!(check.accuracy, Some(0.05));
+        let motion = check.motion.as_ref().unwrap();
+        assert!(motion.ranged);
+        if want == Status::Fails {
+            assert!(motion.motion.t.is_some_and(|t| 0. < t && t < 1.), "{check:?}");
+        }
+    }
+}
+
+#[test]
 fn cable_routing_lifts_a_ribbon_over_all_three_wires() {
     let source = r##"(import "std")
         (def power (wire-bundle (cable-port (vec -50 0 0) (vec 1 0 0) 5 (vec 0 1 0))
@@ -1100,6 +1170,30 @@ fn cable_routing_lifts_a_ribbon_over_all_three_wires() {
         let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         assert!(pairs.iter().all(|p| p.status() != Status::Unknown));
         assert_eq!(pairs.iter().filter(|p| p.overlaps()).count(), collisions);
+    }
+}
+
+#[test]
+fn a_folded_ribbon_is_proven_clear_of_what_it_folds_round() {
+    // A rib across the first run and a post where the ribbon would fold.
+    let source = r##"(import "std")
+        (def rib (move (box 4 40 12) 18 0 0))
+        (def post (move (box 9 9 4) 40 0 0))
+        (def flex (ribbon-cable (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0))
+                               (cable-port (vec 40 34 0) (vec 0 -1 0) 4 (vec 1 0 0))
+                               (min rib post) 8 .3 .5 3 "#DFD6C7" (folded 1mm)))
+        (body rib (shape rib))
+        (body post (shape post))
+        (body ffc (shape (cable-shape flex)))
+        (assembly root (instance rib rib) (instance post post) (instance ribbon ffc))"##;
+    for (model, collisions) in [(source.replace("(min rib post) 8", "inf 8"), 2), (source.to_string(), 0)] {
+        let (mut v, plan) = planned(&model, None);
+        let plan = plan.unwrap();
+        assert!(plan.unbounded_items.is_empty() && plan.unsolved_items.is_empty() && !plan.planning_incomplete);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        let flex: Vec<_> = pairs.iter().filter(|p| p.items.iter().any(|i| i == "root/ribbon")).collect();
+        assert!(flex.iter().all(|p| p.status() != Status::Unknown), "every pair with the ribbon is decided");
+        assert_eq!(flex.iter().filter(|p| p.overlaps()).count(), collisions);
     }
 }
 

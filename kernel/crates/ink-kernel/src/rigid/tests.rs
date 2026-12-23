@@ -456,6 +456,23 @@ fn frame_delta_collapses_constant_real_rotations_under_moving_turn() {
 }
 
 #[test]
+fn a_deadline_during_frame_cancellation_stops_before_the_next_node() {
+    let mut g = Graph::new();
+    let (t, x) = (g.var(Var::T), g.var(Var::X));
+    let sum = g.add(t, x);
+    let root = g.sub(sum, t);
+    let ctx = Ctx { t_span: Some((0., 1.)), ..Ctx::new(0., vec![]) };
+    let expired = std::cell::Cell::new(false);
+    let reads = |v| {
+        assert!(!expired.replace(true), "kept traversing after timeout");
+        v == Var::T
+    };
+    let map = cancelled_until(&mut g, &[root], &ctx, &reads, || expired.get());
+    assert!(expired.get() && map.is_empty());
+    assert!(cancelled(&mut g, &[root], &ctx, &|v| v == Var::T).contains_key(&root));
+}
+
+#[test]
 fn what_rides_together_is_cancelled_and_nothing_else_is_rewritten() {
     let mut g = Graph::new();
     let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));

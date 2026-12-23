@@ -43,7 +43,16 @@ Each old name below remains an accepted, silent alias. Material results
 retain the requested `name`, and add the resolved `canonical-name`,
 `condition`, and `evidence` manifest reference. No alias warning is emitted:
 existing catalog models must continue to load without new warnings.
-Case/spacing variants and `other-names` remain spelling errors with hints.
+Any other name follows one rule, on a body's `(attr material "NAME")`:
+
+- Another spelling of exactly one of these (`PETG`, `Aluminium`, `delrin`,
+  or one listed in `other-names`) is an error giving the name to write.
+- Any other name loads with a warning, naming the nearest ones: it gives
+  the body no properties. That is a material std has no data for, or a
+  family it has several of: `nylon` is PA6, PA12 or PA66, whose densities
+  and stiffness differ, so none is chosen for you.
+
+`(material NAME)` needs the numbers, so there both are errors.
 Aliases target canonical definitions directly, without chains.
 
 Each alias, its canonical name and its condition are the `(def ALIAS CANONICAL)` lines and `condition` strings of [materials.ink](materials.ink).

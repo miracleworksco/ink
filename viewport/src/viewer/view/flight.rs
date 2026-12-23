@@ -191,6 +191,8 @@ impl Viewer {
         f.wall_ms = (at - pending.start).as_secs_f64() * 1e3;
         f.gpu_ms = self.clock.finish_single(&self.gpu, bytes, f.wall_ms);
         f.submissions = 1;
+        f.longest_ms = f.ms().max(self.clock.floor_ms);
+        self.floor_ms += 0.2 * (self.clock.floor_ms - self.floor_ms);
         f.rounds = 1;
         f.unfinished = counts.left.saturating_add(counts.beyond);
         f.unsure = counts.unsure;

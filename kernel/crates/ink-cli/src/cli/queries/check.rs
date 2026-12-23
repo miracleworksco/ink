@@ -875,7 +875,7 @@ struct Sources(HashMap<std::path::PathBuf, Option<String>>);
 
 impl Sources {
     fn json(&mut self, at: &ink::lang::ParamSource) -> J {
-        let src = self.0.entry(at.file.clone()).or_insert_with(|| std::fs::read_to_string(&at.file).ok());
+        let src = self.0.entry(at.file.clone()).or_insert_with(|| String::from_utf8(ink::lang::read_file(&at.file).ok()?).ok());
         let text = src.as_deref().and_then(|src| written_at(src, at.line, at.col));
         json!({"file": at.file.to_string_lossy(), "line": at.line, "col": at.col, "text": text})
     }

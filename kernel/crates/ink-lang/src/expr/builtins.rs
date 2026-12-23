@@ -1,6 +1,21 @@
 use super::*;
 
 impl Doc {
+    // A negative literal sqrt normally folds to the very same graph node
+    // as a written 0. Keep its operation until the construction pose decides
+    // which select arms are live. Ordinary field evaluation stays unchanged.
+    #[inline]
+    fn unary_field(&mut self, op: UnOp, arg: NodeId) -> NodeId {
+        if op == UnOp::Sqrt && self.construction_active() {
+            let strict = std::mem::replace(&mut self.g.strict, true);
+            let out = self.g.un(op, arg);
+            self.g.strict = strict;
+            out
+        } else {
+            self.g.un(op, arg)
+        }
+    }
+
     fn cmp_node(&mut self, name: &str, a: NodeId, b: NodeId) -> NodeId {
         let (one, zero) = (self.g.constant(1.0), self.g.constant(0.0));
         let (ab, ba) = (self.g.sub(a, b), self.g.sub(b, a));
@@ -21,28 +36,48 @@ impl Doc {
             (Builtin::Un(op), [a]) => {
                 let v0 = self.eval(a, env)?;
                 if let Value::Field(f0, None) = v0 {
-                    return Ok(Value::Field(self.g.un(op, f0), None));
+                    let out = self.unary_field(op, f0);
+                    if op == UnOp::Neg && self.construction.is_some() {
+                        self.record_builtin_neg(f0, out);
+                    }
+                    return Ok(Value::Field(out, None));
                 }
                 self.apply_builtin(name, vec![v0], at)
             }
             (Builtin::Minus, [a]) => {
                 let v0 = self.eval(a, env)?;
                 if let Value::Field(f0, None) = v0 {
-                    return Ok(Value::Field(self.g.neg(f0), None));
+                    let out = self.g.neg(f0);
+                    if self.construction.is_some() {
+                        self.record_builtin_neg(f0, out);
+                    }
+                    return Ok(Value::Field(out, None));
                 }
                 self.apply_builtin(name, vec![v0], at)
             }
             (Builtin::Minus, [a, b_arg]) => {
                 let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    return Ok(Value::Field(self.g.sub(*f0, *f1), None));
+                    let out = self.g.sub(*f0, *f1);
+                    if self.construction.is_some() {
+                        self.record_builtin_sub(*f0, *f1, out);
+                    }
+                    return Ok(Value::Field(out, None));
                 }
                 self.apply_builtin(name, vec![v0, v1], at)
             }
             (Builtin::Bin(op) | Builtin::Variadic(op), [a, b_arg]) => {
                 let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    return Ok(Value::Field(self.g.bin(op, *f0, *f1), None));
+                    let out = self.g.bin(op, *f0, *f1);
+                    if self.construction.is_some() {
+                        match op {
+                            BinOp::Min | BinOp::Max | BinOp::Emax => self.record_builtin_min_max(op, &[*f0, *f1], out),
+                            BinOp::Add => self.record_builtin_add(*f0, *f1, out),
+                            _ => {}
+                        }
+                    }
+                    return Ok(Value::Field(out, None));
                 }
                 self.apply_builtin(name, vec![v0, v1], at)
             }
@@ -51,7 +86,11 @@ impl Doc {
                 if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
                     // Matches `reduce(op, &[f0, f1, f2])`: m = 3 / 2 = 1 => bin(op, f0, bin(op, f1, f2)).
                     let r12 = self.g.bin(op, *f1, *f2);
-                    return Ok(Value::Field(self.g.bin(op, *f0, r12), None));
+                    let out = self.g.bin(op, *f0, r12);
+                    if self.construction.is_some() && matches!(op, BinOp::Min | BinOp::Max | BinOp::Emax) {
+                        self.record_builtin_min_max(op, &[*f0, *f1, *f2], out);
+                    }
+                    return Ok(Value::Field(out, None));
                 }
                 self.apply_builtin(name, vec![v0, v1, v2], at)
             }
@@ -179,7 +218,8 @@ impl Doc {
             arity(2, self)?;
             return Ok(Value::Field(self.cmp_node(name, fs[0], fs[1]), None));
         }
-        let id = match builtin(name).expect("builtin") {
+        let bkind = builtin(name).expect("builtin");
+        let id = match bkind {
             Builtin::Un(op) => {
                 arity(1, self)?;
                 // An angle said with its unit is in degrees; sin, cos and tan take radians.
@@ -190,7 +230,7 @@ impl Doc {
                         let radians = self.radians(fs[0]).unwrap_or_else(|| self.g.un(UnOp::Rad, fs[0]));
                         self.g.un(op, radians)
                     }
-                    _ => self.g.un(op, fs[0]),
+                    _ => self.unary_field(op, fs[0]),
                 }
             }
             Builtin::Bin(op) => {
@@ -215,6 +255,19 @@ impl Doc {
         };
         let (said, times) = self.said_of(name, &args, at)?;
         let id = self.scaled(id, times);
+        if self.construction.is_some() && (times - 1.0).abs() <= 1e-12 {
+            match bkind {
+                Builtin::Un(UnOp::Neg) => self.record_builtin_neg(fs[0], id),
+                Builtin::Minus => match fs.as_slice() {
+                    [a] => self.record_builtin_neg(*a, id),
+                    [a, b] => self.record_builtin_sub(*a, *b, id),
+                    _ => {}
+                },
+                Builtin::Variadic(op @ (BinOp::Min | BinOp::Max | BinOp::Emax)) => self.record_builtin_min_max(op, &fs, id),
+                Builtin::Variadic(BinOp::Add) if fs.len() == 2 => self.record_builtin_add(fs[0], fs[1], id),
+                _ => {}
+            }
+        }
         Ok(Value::Field(id, said))
     }
 

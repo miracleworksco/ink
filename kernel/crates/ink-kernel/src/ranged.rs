@@ -98,7 +98,78 @@ pub fn prove_key(tape: &Tape, except: Option<&query::Except>, ctx: &Ctx, lo: V3,
 fn prove_now(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Proof {
     let tape = &query::focus(tape, ctx, lo, hi);
     let e = except.map(|e| query::Except { a: query::focus(&e.a, ctx, lo, hi), b: query::focus(&e.b, ctx, lo, hi) });
+    if let Some(p) = prove_by_slices(tape, e.as_ref(), ctx, lo, hi, opts) {
+        return p;
+    }
     query::prove_empty_within(tape, e.as_ref(), ctx, lo, hi, opts.res, opts.floor(), opts.tol, opts.boxes)
+}
+
+/// Steps in t past which a shape is mostly its own motion: a routed cable that follows a part is ten thousand.
+const LONG_IN_TIME: usize = 2000;
+
+/// Proof over a motion a slice of it at a time, for a shape whose formulas of t are long: each slice works them out
+/// once (`Tape::held_in`, all they take over it), and is then a search of space alone, where the search of space and
+/// time together asks them all again in every box. A slice left open is halved, thrice at most; at one moment there
+/// is one. The motion is t, or the one param ranged. `None` where that proves nothing: only a proof is taken from
+/// it, as what a slice holds is more than the shape at any moment.
+fn prove_by_slices(tape: &Arc<Tape>, except: Option<&query::Except>, ctx: &Ctx, lo: V3, hi: V3, opts: &ProofOptions) -> Option<Proof> {
+    use ink_core::graph::Var;
+    use ink_core::tape::Op;
+    use rayon::prelude::*;
+    let param = match ctx.p_spans.iter().collect::<Vec<_>>()[..] {
+        [] => None,
+        [p] if !p.derived && ctx.t_span.is_none() => Some((p.k, p.span)),
+        _ => return None,
+    };
+    let steps = |t: &Tape| (0..t.ssa.len()).filter(|&i| t.axes_read(i) == 0 && !matches!(t.ssa[i].op, Op::Const(_) | Op::Frame)).count();
+    if asked(tape, except).iter().map(|t| steps(t)).max()? <= LONG_IN_TIME {
+        return None;
+    }
+    let (a, b) = param.map(|p| p.1).or(ctx.t_span).unwrap_or((ctx.t, ctx.t));
+    let limit = crate::stop::Limit::current();
+    let boxes = opts.boxes.min(1 << 14);
+    let slice = |&(a, b): &(f64, f64)| -> Option<Proof> {
+        let over = match param {
+            Some((k, _)) => ctx.with_param(k, (a, b)),
+            None if ctx.t_span.is_some() => Ctx { t: span_mid((a, b)), t_span: Some((a, b)), ..ctx.clone() },
+            None => ctx.clone(),
+        };
+        let held = |t: &Tape| {
+            let h = Arc::new(t.held_in(&over));
+            (!h.ssa.iter().any(|i| matches!(i.op, Op::Var(Var::T | Var::Param(_))))).then_some(h)
+        };
+        let e = match except {
+            Some(e) => Some(query::Except { a: held(&e.a)?, b: held(&e.b)? }),
+            None => None,
+        };
+        let still = Ctx::new(over.t, over.params.clone());
+        let p = query::prove_empty_within(&held(tape)?, e.as_ref(), &still, lo, hi, opts.res, opts.floor(), opts.tol, boxes);
+        p.exact().then_some(p)
+    };
+    let parts = if a < b { 16 } else { 1 };
+    let end = |k: usize| if k == parts { b } else { a + (b - a) * k as f64 / parts as f64 };
+    let mut open: Vec<(f64, f64)> = (0..parts).map(|k| (end(k), end(k + 1))).collect();
+    let mut res = f64::INFINITY;
+    for round in 0..4 {
+        let found: Vec<Option<Proof>> = open.par_iter().map(slice).collect();
+        let left = found.iter().filter(|p| p.is_none()).count();
+        res = found.iter().flatten().fold(res, |r, p| r.min(p.res));
+        if left == 0 {
+            return Some(Proof { verdict: Verdict::Proven, res, tol: opts.tol, exact: true, loose: Vec::new(), deepest: None });
+        }
+        // All of them open at two widths, narrower ones would be too.
+        if limit.reached() || parts == 1 || (left == open.len() && round > 0) {
+            return None;
+        }
+        open = (open.into_iter().zip(&found))
+            .filter(|(_, p)| p.is_none())
+            .flat_map(|((a, b), _)| {
+                let m = span_mid((a, b));
+                [(a, m), (m, b)]
+            })
+            .collect();
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

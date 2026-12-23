@@ -93,6 +93,13 @@ pub fn eval_interval_scope_every(tape: &Tape, ctx: &Ctx, inputs: &Inputs, b: [I;
     }
 }
 
+/// `eval_interval_every`, each value met with its mean value form over the scope: a long formula of
+/// t that takes near things from each other keeps what they share, where plain bounds lose it.
+pub fn eval_interval_by_rates(tape: &Tape, ctx: &Ctx, b: [I; 3]) -> Vec<I> {
+    let inputs = Inputs::of([tape], ctx);
+    if inputs.is_empty() { super::eval_interval_every(tape, ctx, b) } else { eval_interval_scope_every(tape, ctx, &inputs, b, false).v }
+}
+
 fn scope_run_out(tape: &Tape, ctx: &Ctx, inputs: &Inputs, b: [I; 3], choices: Option<&mut [u8]>, fork: bool) -> (I, [I; MAX_INPUTS], f64) {
     match inputs.len() {
         0 | 1 => scope_run_out_n::<1>(tape, ctx, inputs, b, choices, fork),

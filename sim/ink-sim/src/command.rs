@@ -133,6 +133,17 @@ fn reactions_of(r: &Report, heat: bool) -> Vec<J> {
         .collect()
 }
 
+/// A solve that broke down or did not reach its tolerance is an error, not an answer whose results are missing.
+fn no_results(sv: &SolvedStudy, name: &str, why: &str) -> InkError {
+    let r = &sv.sol.report;
+    let warned: Vec<String> = unresolved_warning(r, sv.sol.h, sv.physics).into_iter().chain(r.warnings.iter().cloned()).collect();
+    let warned = if warned.is_empty() { String::new() } else { format!(". Its setup warned: {}", warned.join("; ")) };
+    InkError {
+        hint: Some(format!("try other cells, --res MM, finer first; ink solve FILE --study {name} --setup gives where each load and fix landed, without solving")),
+        ..InkError::msg(format!("study '{name}' failed on cells of {} mm, so it has no results: {why}{warned}", sv.sol.h))
+    }
+}
+
 fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
     let margin = sv.margin;
     let r = &sv.sol.report;
@@ -184,7 +195,6 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
         Err(why) => json!({"unavailable": why}),
     };
     let mut results = match sv.physics {
-        _ if r.failure.is_some() => json!({"unavailable": r.failure}),
         StudyPhysics::Elastic { .. } if !r.modes.is_empty() => {
             let modes: Vec<J> = r
                 .modes
@@ -310,7 +320,7 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
                    "heat_flux_percentiles": pct()})
         }
     };
-    if let (Some(tp), Some((pt, pv, at)), None) = (r.peak_time, r.peak, &r.failure) {
+    if let (Some(tp), Some((pt, pv, at))) = (r.peak_time, r.peak) {
         let mut keep = r.history_breaks.clone();
         keep.push(pt);
         keep.sort_by(f64::total_cmp);
@@ -330,7 +340,7 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
         results["max_temperature"] = json!({"value": n(pv), "at": v3(at), "time_s": n(pt)});
     }
     let mut warnings: Vec<String> = unresolved_warning(r, sv.sol.h, sv.physics).into_iter().collect();
-    if heat && r.failure.is_none() {
+    if heat {
         // Projected coverage can agree even when sub-cell bevels change the film area.
         // At fixed |Q|, reducing A by 1% increases |Q|/(h A) by 1/99 of itself.
         use crate::receipt::words::g;
@@ -353,9 +363,6 @@ fn study_summary(sv: &SolvedStudy, study: &Study) -> J {
     warnings.extend(sv.kinematics_warning());
     warnings.extend(r.warnings.iter().cloned());
     warnings.extend(r.incomplete.iter().map(|e| e.reason(r)));
-    if let Some(why) = &r.failure {
-        warnings.push(format!("the solve failed, so it has no results: {why}"));
-    }
     warnings.extend(sv.dropped_material());
     warnings.extend(sv.hidden_modes_warning());
     let free: Vec<J> = r
@@ -460,7 +467,7 @@ fn material(s: &ModelView, physics: StudyPhysics) -> Option<J> {
 }
 
 /// Turbo (its published degree-5 sRGB fit), as std's `color-map`.
-fn turbo(t: f64) -> [f32; 3] {
+pub(crate) fn turbo(t: f64) -> [f32; 3] {
     const C: [[f64; 6]; 3] = [
         [59.28637943, -152.94239396, 132.13108234, -42.66032258, 4.61539260, 0.13572138],
         [2.82956604, 4.27729857, -14.18503333, 4.84296658, 2.19418839, 0.09140261],
@@ -491,6 +498,9 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     let worst = s.at_worst(Some("sim"), &name)?;
     let ctx = worst.as_ref().map_or_else(|| s.ctx.clone(), |(ctx, _)| ctx.clone());
     let sv = SolvedStudy::run(&mut s.doc, &ctx, &name, &RunOpts { res, ..RunOpts::default() })?;
+    if let Err(why) = sv.sol.valid() {
+        return Err(no_results(&sv, &name, &why));
+    }
     let mut out = study_summary(&sv, s.doc.form::<Study>(&name).expect("a solved study"));
     out["study"] = json!(name);
     out["sources"] = json!(format!("{:032x}", s.doc.sources()));
@@ -508,9 +518,6 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         return Ok(json!({"plain": crate::receipt::words::of(&out)}));
     }
 
-    if let (Some(_), Err(why)) = (a.get("points").or(a.get("render")), sv.sol.valid()) {
-        return Err(InkError::msg(format!("study '{name}' failed, so it has nothing to probe or render: {why}")));
-    }
     if a.get("points").is_some() {
         let pts = parse_points(a)?;
         let probes: Vec<J> = pts

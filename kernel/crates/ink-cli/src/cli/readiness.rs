@@ -4,6 +4,7 @@ use crate::{Args, Item, J, Session, json};
 use std::sync::OnceLock;
 
 pub enum Probe {
+    Fasteners,
     Attachments,
     Sourcing,
 }
@@ -18,9 +19,81 @@ pub enum Evidence {
 type Hook = fn(Probe, &mut Session, &[Item]) -> Result<Evidence, String>;
 pub(super) static PROBE: OnceLock<Hook> = OnceLock::new();
 
-/// Install the distribution's offline checks before serving any requests.
-pub fn set_readiness_probe(hook: Hook) {
+/// Install the distribution's offline checks, and its names for processes, before serving any requests.
+pub fn set_readiness_probe(hook: Hook, process: Process) {
     PROBE.set(hook).expect("readiness probe already installed");
+    PROCESS.set(process).expect("set with the probe");
+}
+
+/// Which of the checked processes a stated `(attr process ...)` is, if any, as the process check names it.
+type Process = fn(&str) -> Option<&'static str>;
+pub(super) static PROCESS: OnceLock<Process> = OnceLock::new();
+
+/// One thing to ask of a design, the command that answers it (none, where none does well enough on a
+/// large assembly), and why no command is named where the file or this `ink` gives it nothing to answer.
+pub(crate) struct Question {
+    pub ask: &'static str,
+    run: &'static str,
+    without: &'static str,
+}
+
+/// The one list: `ink --help` prints it, and a proof names the rows it leaves open.
+pub(crate) const QUESTIONS: [Question; 6] = [
+    Question { ask: "Is it sound? Loose parts, overlaps over its motion, and its requirements", run: "ink check FILE --stage proof", without: "" },
+    Question { ask: "Will its screws hold, and can a driver reach them? A proof asks this too", run: "ink verify fastener-fit FILE", without: "" },
+    Question {
+        ask: "Can its parts be made?",
+        run: "ink verify dfm FILE --process PROCESS",
+        without: "No part says how it is made: (attr process \"3d-print\"), cnc, sheet-metal or molded-plastic",
+    },
+    Question { ask: "Is it strong and stiff enough?", run: "ink solve FILE", without: "The file has no (study ...): ink spec --section Studies" },
+    Question { ask: "Can it be put together, in some order?", run: "", without: "No command settles this on a large assembly: see that each part and screw has a way in" },
+    Question { ask: "What must be bought and made?", run: "ink bom inspect FILE", without: "" },
+];
+
+impl Question {
+    /// Its command, or why there is none here.
+    pub fn answer(&self) -> Result<&'static str, String> {
+        let Some(cmd) = self.run.split(' ').nth(1) else { return Err(self.without.into()) };
+        crate::help::lacking(cmd).map_or(Ok(self.run), Err)
+    }
+}
+
+/// The questions a proof left open, each with the command to run or why none is named.
+fn not_checked(file: &str, checks: &J) -> J {
+    let screws = &checks["fasteners"];
+    let screws_read = screws["screws"].is_number() || screws["reason"] == "no_checks_declared";
+    let joined = checks["bom"]["instances"].as_u64().is_none_or(|n| n > 1);
+    let mut open = Vec::new();
+    for q in QUESTIONS.iter().skip(1) {
+        let mut runs = match q.answer() {
+            Ok(run) => vec![run.replace("FILE", file)],
+            Err(why) => {
+                if joined || !q.run.is_empty() {
+                    open.push(json!({"ask":q.ask, "why_not":why}));
+                }
+                continue;
+            }
+        };
+        if q.run.contains("fastener-fit") {
+            if screws_read {
+                continue;
+            }
+        } else if q.run.contains("PROCESS") && checks["bom"]["made_by"].is_null() || q.run.contains("solve") && checks["load"]["studies"].is_null() {
+            open.push(json!({"ask":q.ask, "why_not":"The proof stopped before it read this"}));
+            continue;
+        } else if q.run.contains("PROCESS") {
+            let made = checks["bom"]["made_by"].as_array().into_iter().flatten().filter_map(J::as_str);
+            runs = made.map(|p| runs[0].replace("PROCESS", p)).collect();
+        } else if q.run.contains("solve") && checks["load"]["studies"] == 0 {
+            runs.clear();
+        }
+        if runs.is_empty() {
+            open.push(json!({"ask":q.ask, "why_not":q.without}));
+        }
+        open.extend(runs.into_iter().map(|run| json!({"ask":q.ask, "run":run})));
+    }
+    J::Array(open)
 }
 
 const PILLARS: [&str; 5] = ["clearance", "contacts", "attachments", "manufacturing", "sourcing"];
@@ -74,10 +147,12 @@ pub(super) fn summarize(a: &Args, out: &J, summary: &mut J) {
     }
     let mut groups = Vec::new();
     // A design can pass the collision check yet violate its own stated clearance.
-    if let Some(b) = blocked("requirements") {
-        let state = if b["reason"] == "failed" { "failed" } else { "incomplete" };
-        let name = b["subject"][0].as_str().map(|s| format!(" ({s})")).unwrap_or_default();
-        groups.push(format!("{state}: requirements{name}"));
+    for check in ["requirements", "fasteners"] {
+        if let Some(b) = blocked(check) {
+            let state = if b["reason"] == "failed" { "failed" } else { "incomplete" };
+            let name = b["subject"][0].as_str().map(|s| format!(" ({s})")).unwrap_or_default();
+            groups.push(format!("{state}: {check}{name}"));
+        }
     }
     for state in ["passed", "failed", "incomplete", "warning", "not_run", "not_applicable"] {
         let names: Vec<_> = PILLARS.into_iter().filter(|p| coverage[*p]["state"] == state).collect();
@@ -87,6 +162,9 @@ pub(super) fn summarize(a: &Args, out: &J, summary: &mut J) {
     }
     summary["coverage"] = coverage;
     summary["coverage_line"] = json!(groups.join(" | "));
+    if a.get("stage") == Some("proof") {
+        summary["not_checked"] = not_checked(a.file.as_deref().unwrap_or("FILE"), checks);
+    }
 }
 
 #[test]

@@ -52,6 +52,7 @@ import {
   type ViewPresetName,
 } from './spacemouse';
 import { STUDIO_PRESETS } from './studio';
+import { pinchNotches, wheelNotches, wheelPan } from './wheel';
 
 export {
   affineBox,
@@ -218,6 +219,12 @@ export interface ViewportHandle {
   destroy(): void;
 }
 
+/** Safari's own event for a pinch, which no other browser sends. */
+interface GestureEvent extends MouseEvent {
+  /** How far apart the fingers are, of when they began. */
+  readonly scale: number;
+}
+
 function resolveStudio(preset?: number | StudioPresetName): number {
   if (typeof preset === 'number') return preset;
   if (preset === 'dark') return 1;
@@ -287,7 +294,7 @@ export async function createViewport(
   ro?.observe(canvas);
   window.addEventListener('resize', onContainerResize);
 
-  // Pointer orbit / pan / wheel zoom / click-to-pick, by one pointer at a time: a second finger
+  // Pointer orbit / pan / wheel zoom (Shift: pan) / click-to-pick, by one pointer at a time: a second finger
   // neither steals the drag nor jumps the camera (a new primary pointer starts one, so a lost
   // pointerup never wedges it), and a drag the browser cancels ends.
   let dragId: number | null = null;
@@ -316,12 +323,15 @@ export async function createViewport(
     if (panning) player.pan(dx, dy);
     else player.orbit(dx, dy);
   };
-  /** The drag by `e`'s pointer ended: whether it was one (and so may pick). */
-  const endDrag = (e: PointerEvent) => {
-    if (e.pointerId !== dragId) return false;
+  const letGo = () => {
     dragId = null;
     canvas.classList.remove('dragging');
     player.endDrag();
+  };
+  /** The drag by `e`'s pointer ended: whether it was one (and so may pick). */
+  const endDrag = (e: PointerEvent) => {
+    if (e.pointerId !== dragId) return false;
+    letGo();
     return true;
   };
   const onPointerUp = async (e: PointerEvent) => {
@@ -336,7 +346,29 @@ export async function createViewport(
   const onContextMenu = (e: MouseEvent) => e.preventDefault();
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    player.zoom(-e.deltaY / 100);
+    // (A pinch told as gestures too is zoomed by those.)
+    if (e.ctrlKey && pinchScale !== null) return;
+    if (e.shiftKey && !e.ctrlKey) player.pan(...wheelPan(e));
+    else player.zoom(wheelNotches(e), e.clientX, e.clientY);
+  };
+  // Safari tells a pinch as gesture events, and would zoom the page. One made with two fingers on
+  // the screen takes over from the first's drag.
+  let pinchScale: number | null = null;
+  const onGestureStart = (e: Event) => {
+    e.preventDefault();
+    pinchScale = 1;
+    if (dragId !== null) letGo();
+  };
+  const onGestureChange = (e: Event) => {
+    e.preventDefault();
+    const { scale, clientX, clientY } = e as GestureEvent;
+    if (pinchScale === null || !(scale > 0 && scale < Infinity)) return;
+    player.zoom(pinchNotches(Math.log(scale / pinchScale)), clientX, clientY);
+    pinchScale = scale;
+  };
+  const onGestureEnd = (e: Event) => {
+    e.preventDefault();
+    pinchScale = null;
   };
 
   canvas.addEventListener('pointerdown', onPointerDown);
@@ -346,6 +378,9 @@ export async function createViewport(
   canvas.addEventListener('lostpointercapture', onPointerCancel);
   canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('gesturestart', onGestureStart, { passive: false });
+  canvas.addEventListener('gesturechange', onGestureChange, { passive: false });
+  canvas.addEventListener('gestureend', onGestureEnd, { passive: false });
 
   let hasMotion = false;
   const onKeyDown = (e: KeyboardEvent) => {
@@ -666,6 +701,9 @@ export async function createViewport(
       canvas.removeEventListener('lostpointercapture', onPointerCancel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('gesturestart', onGestureStart);
+      canvas.removeEventListener('gesturechange', onGestureChange);
+      canvas.removeEventListener('gestureend', onGestureEnd);
       colorbar.remove();
       spaceMouse.destroy();
       player.destroy();

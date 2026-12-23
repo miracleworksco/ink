@@ -809,6 +809,7 @@ impl Passes {
             29 => wgpu::BindingResource::Sampler(&self.studio.as_ref().expect("studio IBL sampler").sampler),
             30 | 31 => wgpu::BindingResource::TextureView(&self.ground.as_ref().expect("the floor's map").0.map_view),
             33 => self.ground.as_ref().expect("the floor's map").0.place_buf.as_entire_binding(),
+            34 => self.ground.as_ref().expect("the floor's map").0.hits.as_entire_binding(),
             _ => self.buffer(binding).as_entire_binding(),
         }
     }
@@ -834,6 +835,13 @@ impl Passes {
             54 => &self.fargs,
             _ => unreachable!("unexpected binding {binding}"),
         }
+    }
+
+    /// The trees shown, with the bodies in them moved.
+    pub(crate) fn show_moved(&mut self, queue: &wgpu::Queue, trees: &[crate::scene::TNode]) {
+        self.model_eye.set(None);
+        queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(trees));
+        self.pre.get_mut().show();
     }
 
     pub fn show(&mut self, queue: &wgpu::Queue, trees: &[crate::scene::TNode], irec: &[[u32; 4]], roots: [u32; 2]) {

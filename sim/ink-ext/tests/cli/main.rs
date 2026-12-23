@@ -7,6 +7,7 @@ mod docs;
 mod dynamics;
 mod flow;
 mod help;
+mod magnetics;
 mod models;
 mod receipt;
 mod require;
@@ -16,7 +17,7 @@ mod units;
 mod withheld;
 
 pub const DOCS: &[&str] = &["README.md", "docs/START.md"];
-pub const REFERENCES: &[&str] = &["docs/SIM.md", "docs/DYNAMICS.md", "docs/TOPOLOGY.md", "docs/FLOW.md"];
+pub const REFERENCES: &[&str] = &["docs/SIM.md", "docs/DYNAMICS.md", "docs/TOPOLOGY.md", "docs/FLOW.md", "docs/MAGNETICS.md"];
 pub const QUICK_AT_LEAST: usize = 4;
 
 pub const SLOW: &[&str] = &[

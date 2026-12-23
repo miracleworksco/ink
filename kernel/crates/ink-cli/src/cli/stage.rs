@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 
 #[path = "readiness.rs"]
 pub(crate) mod readiness;
-use readiness::{Evidence, PROBE, Probe};
+use readiness::{Evidence, PROBE, PROCESS, Probe};
 
 fn checks(a: &Args) -> impl Iterator<Item = &'static str> {
     let proof = a.get("stage") == Some("proof");
-    ["load", "frames", "bom", "connectivity", "dfm", "clearance", "requirements", "attachments", "sourcing"].into_iter().filter(move |&name| match name {
+    ["load", "frames", "bom", "connectivity", "fasteners", "dfm", "clearance", "requirements", "attachments", "sourcing"].into_iter().filter(move |&name| match name {
         "connectivity" => proof,
+        "fasteners" => proof && PROBE.get().is_some(),
         "attachments" | "sourcing" => a.get("readiness").is_some(),
         _ => true,
     })
@@ -196,7 +197,7 @@ impl Report {
         }
         self.scope["outside_contact_zones"] = json!(true);
         scope_fields(&mut self.scope, &s);
-        self.record("passed", json!({"warnings": s.doc.load_warnings, "bodies": s.doc.bodies.len()}))?;
+        self.record("passed", json!({"warnings": s.doc.load_warnings, "bodies": s.doc.bodies.len(), "studies": s.doc.ext.iter().filter(|x| x.head == "study").count()}))?;
 
         self.begin("frames", checkpoint)?;
         // The loader resolves frame-of and mating names. Check the actual
@@ -219,7 +220,14 @@ impl Report {
                 *quantities.entry(name.as_str()).or_insert(0usize) += 1;
             }
         }
-        self.record("passed", json!({"instances": items.len(), "distinct_bodies": quantities.len(), "quantities": quantities}))?;
+        // A catalog part comes made.
+        let own = quantities.keys().filter_map(|name| s.doc.body(name)).filter(|b| s.doc.record_of(b.scope()).is_none());
+        let stated = own.flat_map(|b| b.attrs.iter()).filter_map(|(k, v)| match v {
+            Value::Str(p) if k == "process" || k == "fabrication" => PROCESS.get().and_then(|known| known(p.as_str())),
+            _ => None,
+        });
+        let made_by: std::collections::BTreeSet<_> = stated.collect();
+        self.record("passed", json!({"instances": items.len(), "distinct_bodies": quantities.len(), "quantities": quantities, "made_by": made_by}))?;
 
         if proof {
             self.begin("connectivity", checkpoint)?;
@@ -249,6 +257,11 @@ impl Report {
                 (verdict, report)
             };
             self.record(verdict, report)?;
+        }
+
+        // Seconds on a printer whose pairs take minutes: ask before they can use up the time.
+        if checks(a).any(|c| c == "fasteners") {
+            self.probe("fasteners", Probe::Fasteners, &mut s, &items, checkpoint)?;
         }
 
         if items.len() >= 2 {
@@ -288,21 +301,8 @@ impl Report {
                 report["reason"] = json!("native_sheet_only");
                 self.record(status, report)?;
             }
-            for (name, probe) in [("attachments", Probe::Attachments), ("sourcing", Probe::Sourcing)] {
-                self.begin(name, checkpoint)?;
-                let Some(run) = PROBE.get() else {
-                    self.record("skipped", json!({"reason":"not_installed"}))?;
-                    continue;
-                };
-                let (status, details) = match run(probe, &mut s, &items) {
-                    Ok(Evidence::Passed(v)) => ("passed", v),
-                    Ok(Evidence::Failed(v)) => ("failed", v),
-                    Ok(Evidence::Incomplete(v)) => ("unknown", v),
-                    Ok(Evidence::NotApplicable) => ("skipped", json!({"reason":"no_checks_declared"})),
-                    Err(e) => ("unknown", json!({"reason":"probe_error","detail":e})),
-                };
-                self.record(status, details)?;
-            }
+            self.probe("attachments", Probe::Attachments, &mut s, &items, checkpoint)?;
+            self.probe("sourcing", Probe::Sourcing, &mut s, &items, checkpoint)?;
         }
         if proof {
             self.begin("requirements", checkpoint)?;
@@ -322,6 +322,21 @@ impl Report {
             self.record(verdict, report)?;
         }
         Ok(())
+    }
+
+    fn probe(&mut self, name: &'static str, probe: Probe, s: &mut Session, items: &[Item], checkpoint: &dyn Fn(&Self)) -> Result<(), InkError> {
+        self.begin(name, checkpoint)?;
+        let Some(run) = PROBE.get() else {
+            return self.record("skipped", json!({"reason":"not_installed"}));
+        };
+        let (status, details) = match run(probe, s, items) {
+            Ok(Evidence::Passed(v)) => ("passed", v),
+            Ok(Evidence::Failed(v)) => ("failed", v),
+            Ok(Evidence::Incomplete(v)) => ("unknown", v),
+            Ok(Evidence::NotApplicable) => ("skipped", json!({"reason":"no_checks_declared"})),
+            Err(e) => ("unknown", json!({"reason":"probe_error","detail":e})),
+        };
+        self.record(status, details)
     }
 
     fn finish(mut self, a: &Args, result: Result<(), InkError>, start: Instant) -> J {
@@ -380,7 +395,7 @@ impl Report {
         } else if no_pairs && self.checks["requirements"]["nothing_required"].is_string() && self.checks["dfm"]["verdict"] == "skipped" {
             "no part pairs or requirements to prove. State a requirement or select a manufacturing check"
         } else {
-            "review release criteria beyond motion and requirements"
+            "answer what not_checked asks, and review release criteria beyond it"
         };
         let mut out = json!({"ok":error.is_none(), "revision":self.revision, "stage":a.get("stage"), "applied_scope":self.scope,
             "checks":self.checks, "counts":counts, "remaining":remaining, "next_action":next, "ms":round_ms(start.elapsed().as_secs_f64()*1000.),
@@ -706,6 +721,13 @@ impl Request {
                         let ids = row["findings"].as_array().into_iter().flatten().map(|finding| finding["part"].clone()).collect();
                         groups.insert("unknown", (row["unknown"].as_u64().unwrap_or(1) as usize, ids));
                     }
+                    "fasteners" => {
+                        for f in row["findings"].as_array().into_iter().flatten() {
+                            let (count, parts) = groups.entry(if f["fails"] == true { "failed" } else { "unknown" }).or_default();
+                            *count += f["count"].as_u64().unwrap_or(1) as usize;
+                            parts.push(f["part"].clone());
+                        }
+                    }
                     "bom" if row["instances"] == 0 => block("empty", J::Null),
                     "connectivity" => {
                         for part in row["loose"].as_array().into_iter().flatten().flat_map(|group| group.as_array().into_iter().flatten()) {
@@ -846,6 +868,7 @@ impl Request {
                 let found = match reason {
                     "failed" if check == "clearance" => clearance_blocker_detail(row, count),
                     "failed" | "unknown" if brake_parts.is_some() => brake_parts.and_then(|parts| brake_blocker_detail(parts, reason, &subject, count)),
+                    "failed" | "unknown" if check == "fasteners" => fastener_blocker_detail(row, reason),
                     "failed" | "unknown" if check == "printability" || check == "dfm" => print_blocker_detail(row, &subject, count),
                     _ => None,
                 };
@@ -853,7 +876,7 @@ impl Request {
                     "not_installed" => "Offline probe is not installed in this binary.",
                     "failed" if check == "connectivity" => row["detail"].as_str().unwrap_or("Evidence contradicts the requested check."),
                     "failed" | "unknown" if found.is_some() => found.as_deref().unwrap_or_default(),
-                    "unknown" | "failed" if check == "sourcing" || check == "attachments" => {
+                    "unknown" | "failed" if matches!(check, "sourcing" | "attachments" | "fasteners") => {
                         row["detail"].as_str().or_else(|| row["hold"].as_str()).or_else(|| row["findings"][0]["detail"].as_str()).unwrap_or("Offline evidence is incomplete.")
                     }
                     "undeclared_motion" => "Geometry reads t. Declare a t-span for proof.",
@@ -903,6 +926,13 @@ impl Request {
         if a.cmd == "check" && (a.get("stage").is_some() || a.get("brake-profile").is_some() || out["press_brake"].is_object()) {
             readiness::summarize(a, out, &mut summary);
         }
+        if !error && !staged && (matches!(a.cmd.as_str(), "interfere" | "require") || a.cmd == "check" && a.get("name").is_none()) {
+            summary["next"] = json!(format!(
+                "ink check {} --stage proof: overlaps over the motion, loose parts, {}requirements in one answer, and what it leaves to ask.",
+                a.file.as_deref().unwrap_or("FILE"),
+                if PROBE.get().is_some() { "screws, " } else { "" }
+            ));
+        }
         // A progress checkpoint may already contain a provisional decision.
         let fields = out.as_object_mut().unwrap();
         fields.retain(|key, _| !summary.as_object().unwrap().contains_key(key));
@@ -950,6 +980,14 @@ fn print_blocker_detail(row: &J, subject: &[J], count: usize) -> Option<String> 
     Some(format!("{name}: {said}{}", more(count)))
 }
 
+/// The first screw or bearing finding of its kind in its own words, how many there are of each, and the command for all.
+fn fastener_blocker_detail(row: &J, reason: &str) -> Option<String> {
+    let found: Vec<&J> = row["findings"].as_array()?.iter().filter(|f| (f["fails"] == true) == (reason == "failed")).collect();
+    let each: Vec<String> = found.iter().filter_map(|f| Some(format!("{} {}", f["count"], f["code"].as_str()?))).collect();
+    let what = if reason == "failed" { "" } else { "To look at, not shown wrong. " };
+    Some(format!("{what}{} ({}; all: {})", found.first()?["detail"].as_str()?, each.join(", "), row["all"].as_str()?))
+}
+
 fn more(count: usize) -> String {
     if count > 1 { format!(" (+{} more)", count - 1) } else { String::new() }
 }
@@ -964,12 +1002,16 @@ fn clearance_blocker_detail(row: &J, count: usize) -> Option<String> {
             let (a, b) = (arr.first()?.as_str()?, arr.get(1)?.as_str()?);
             let depth = p["depth"].as_f64().or_else(|| p["value"].as_f64().filter(|v| *v < 0.0).map(|v| -v));
             let witness = p["witness"].as_array().filter(|w| w.len() == 3).and_then(|w| Some([w[0].as_f64()?, w[1].as_f64()?, w[2].as_f64()?]));
-            Some((a, b, depth, witness))
+            let parted = p.get("parted_by").and_then(|m| Some((m["by"].as_f64()?, m["along"].as_array()?.iter().map(J::as_f64).collect::<Option<Vec<f64>>>()?)));
+            Some((a, b, depth, witness, parted))
         })
         .max_by(|x, y| x.2.unwrap_or(-1.0).total_cmp(&y.2.unwrap_or(-1.0)))?;
-    let (a, b, depth, witness) = worst;
+    let (a, b, depth, witness, parted) = worst;
     let depth_s = depth.map_or(String::new(), |d| format!(" by {d:.2} mm"));
-    let at_s = witness.map_or(String::new(), |[x, y, z]| format!(" at [{x:.2}, {y:.2}, {z:.2}]"));
+    let at_s = witness.map_or(String::new(), |[x, y, z]| format!(" at [{x:.2}, {y:.2}, {z:.2}]"))
+        + &parted
+            .filter(|(_, u)| u.len() == 3)
+            .map_or(String::new(), |(by, u)| format!("; between these two only, moving {b} {by:.2} mm along [{:.2}, {:.2}, {:.2}] parts them", u[0], u[1], u[2]));
     Some(if count <= 1 {
         format!("{a} and {b} overlap{depth_s}{at_s}. Separate placements, cut clearance, or add (contact ...) for intended mating.")
     } else {

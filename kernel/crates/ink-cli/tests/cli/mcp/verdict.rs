@@ -180,6 +180,11 @@ fn coverage_distinguishes_no_evidence_from_a_pass() {
         }
         assert!(out["checks"].get("attachments").is_none() && out["checks"].get("sourcing").is_none());
     }
+    // The kernel alone has no screw check: a proof says so, and so does its help.
+    let open = s.ink(["check", &file, "--stage", "proof"]).run().json()["not_checked"].clone();
+    let screws = open.as_array().unwrap().iter().find(|q| q["ask"].as_str().unwrap().contains("screws")).unwrap();
+    assert!(screws["run"].is_null() && screws["why_not"].as_str().unwrap().contains("verify plugin"), "{open}");
+    assert!(s.ink(["--help"]).run().stdout.contains(screws["why_not"].as_str().unwrap()));
     let bad = s.ink(["check", &file, "--stage", "edit", "--readiness"]).run();
     assert_eq!(bad.code, Some(1));
     assert!(bad.json()["error"]["message"].as_str().unwrap().contains("--stage proof"));
@@ -192,4 +197,5 @@ fn coverage_distinguishes_no_evidence_from_a_pass() {
     assert_eq!(stopped["execution_status"], "stopped");
     assert_eq!(stopped["verdict"], "incomplete");
     assert_eq!(stopped["coverage"]["sourcing"]["reason"], "not_reached");
+    assert!(stopped["not_checked"].as_array().unwrap().iter().all(|q| !q["why_not"].as_str().unwrap_or_default().contains("No part says")), "{}", stopped["not_checked"]);
 }

@@ -38,6 +38,10 @@ impl Operation {
         }
     }
 
+    pub fn summary(&self) -> &'static str {
+        self.summary
+    }
+
     pub fn describe(&self) -> J {
         let flags: Vec<_> = self.input["properties"]
             .as_object()
@@ -61,7 +65,7 @@ impl Operation {
         let result = match self.id.as_str() {
             "parts.info" => json!({"parts":"array","errors":"array"}),
             "check" => {
-                json!({"ok":"boolean","coverage":"state and reason per pillar","coverage_line":"string","staged":["revision","stage","applied_scope","execution_status","verdict","requested_checks","blockers","checks","counts","remaining","next_action","ms"]})
+                json!({"ok":"boolean","coverage":"state and reason per pillar","coverage_line":"string","not_checked":"what proof left to ask","staged":["revision","stage","applied_scope","execution_status","verdict","requested_checks","blockers","checks","counts","remaining","next_action","ms"]})
             }
             "interfere" => json!({"verification_scope":"object","all_pairs_proven_clear":"boolean"}),
             "require" => json!({"all_yes":"boolean","requirements":"array"}),
@@ -173,7 +177,7 @@ fn native(cmd: &'static str, write: bool) -> Operation {
     let props = input["properties"].as_object_mut().unwrap();
     match cmd {
         "check" => {
-            summary = "Check a model. Use edit for feedback, proof for requested checks. Add readiness for offline preflight.";
+            summary = "Is the design sound? proof answers what it can and lists the rest in not_checked. edit is a fast look at one pose. readiness adds offline preflight.";
             for key in ["stage", "deadline-ms", "pose", "dfm-process", "min-bend-radius"] {
                 props.insert(key.into(), ops::schema(cmd, key));
             }

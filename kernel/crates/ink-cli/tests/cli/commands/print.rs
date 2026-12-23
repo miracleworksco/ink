@@ -223,3 +223,81 @@ fn print_check_verifies_floating_rings_against_the_exact_surface() {
     let t = &d["targets"][0];
     assert!(d["printable"] == false && !t["floating_rings"].as_array().unwrap().is_empty(), "flat counterbore must still fail: {}", pretty(&d));
 }
+
+/// A flat roof held at both ends failed as an overhang by its angle alone, where the slicer and `ink
+/// verify dfm` strung it across. What fails here has a strand with air at one end, or too long a one.
+#[test]
+fn print_check_tells_a_bridge_from_a_ledge() {
+    let s = Scratch::new("print-bridge");
+    let check = |name: &str, shape: &str, args: &[&str]| {
+        let m = s.model(&format!("{name}.ink"), &format!("(import \"std\")\n(body b (shape {shape}))\n"));
+        let d = ink([&["print-check", &m], args].concat());
+        (d["printable"] == true, d["targets"][0].clone())
+    };
+    let tunnel = |w: f64| format!("(subtract (box-bounds 0 {0} 0 20 0 10) (box-bounds 4 {1} -1 21 2 6))", w + 8.0, w + 4.0);
+    let bridges = [
+        ("slot", tunnel(3.0), 3.0),
+        ("slot-turned", format!("(rotate-z {} 33)", tunnel(3.0)), 3.0),
+        ("room", "(subtract (box-bounds 0 50 0 20 0 10) (box-bounds 5 45 5 15 2 6))".into(), 10.0),
+        // Round corners step up to the roof: 13 wide, 11.83 between its walls at 45 degrees.
+        ("port", "(subtract (box-bounds 0 20 0 6 0 14) (place (extrude-z (rounded-rect-2d 13 7.2 2) -10 10) (at (rot-x 90) (move 10 3 7))))".into(), 11.83),
+        // A strap slot curved in plan.
+        ("strap", "(subtract (box-bounds 40 80 -10 10 0 10) (max (subtract (cylinder-z 72.8 6) (cylinder-z 70 8)) (- (abs y) 8)))".into(), 2.8),
+    ];
+    for (name, shape, span) in &bridges {
+        let (ok, t) = check(name, shape, &[]);
+        assert!(ok && t["overhang_clusters"] == serde_json::json!([]) && num(&t["overhang_area"]) == 0.0, "{name}: {}", pretty(&t));
+        assert!((num(&t["bridges"][0]["span"]) - span).abs() < 0.1, "{name}: {}", pretty(&t));
+        let (ok, t) = check(name, shape, &["--max-bridge", &format!("{}", span - 0.2)]);
+        assert!(!ok && t["bridges"] == serde_json::json!([]), "{name} past the limit: {}", pretty(&t));
+    }
+    let post = "(box-bounds 0 6 0 20 0 10)";
+    let roof = |z: &str| format!("(subtract (box-bounds 0 18 0 20 0 10) (max (box-bounds 4 14 -1 21 2 9) (- z {z})))");
+    // A rise of 0.08 mm between two layers' planes, 5.1 and 5.3, prints level. Through 5.1 it does not.
+    let (ok, t) = check("near-level", &roof("(+ 5.12 (* 0.008 x))"), &[]);
+    assert!(ok && (num(&t["bridges"][0]["span"]) - 10.0).abs() < 0.1, "{}", pretty(&t));
+    // A chamfered slot: its walls lean back at the limit from the roof's own ends.
+    let (ok, t) = check("chamfered", "(subtract (box-bounds 0 18 0 20 0 10) (max (box-bounds 4 14 -1 21 2 6) (- (+ (abs (- x 9)) z) 10)))", &[]);
+    assert!(ok && (num(&t["bridges"][0]["span"]) - 8.0).abs() < 0.1, "{}", pretty(&t));
+    let overhangs = [
+        ("ledge", format!("(min {post} (box-bounds 0 10 0 20 6 10))")),
+        // Two ledges from walls 3 mm apart, a 0.4 mm slit between them.
+        ("slit", format!("(subtract {} (box-bounds 5.3 5.7 -1 21 5 11))", tunnel(3.0))),
+        // Held on one side for part of its length: a ledge joined to a sound bridge.
+        ("wing", format!("(min {} (box-bounds 0 11 -4 0 6 10))", tunnel(3.0))),
+        ("long", "(subtract (box-bounds 0 48 0 20 0 10) (box-bounds 4 44 -1 21 2 6))".into()),
+        ("hole", "(subtract (box-bounds -8 8 -5 5 0 16) (move (cylinder-y 4 20) 0 0 8))".into()),
+        // Sound walls at both ends, but no one layer runs between them. Each of the tilt's 7 layers, and
+        // of the crown's 3 a side, reaches 1.33 mm past the one under it.
+        ("tilt", roof("(+ 5 (* 0.15 x))")),
+        ("crown", roof("(- 6 (* 0.15 (abs (- x 9))))")),
+        // Level for four fifths of the way, then down 0.3 mm over the last 2: 1.33 mm a layer again.
+        ("sag", roof("(- 6 (max 0 (* 0.15 (- x 12))))")),
+        // Sliced at 5.9 and 6.1, the layer at 6.1 comes 9.05 mm from the far wall and stops 0.95 short.
+        ("tilt-phase", roof("(- 6.11 (* 0.0105 (- x 4)))")),
+        ("tilt-through", roof("(+ 5 (* 0.008 x))")),
+        // Level for most of the way, then a corner the layer at 6.1 reaches 2.29 mm along.
+        ("corner-phase", roof("(- 6.11 (max 0 (* 0.04 (- x 11)) (+ 0.092 (* 0.5 (- x 13.3)))))")),
+        // Level at both walls and up a step of two layers between them: neither height runs across.
+        ("step", roof("(select (- (abs (- x 9)) 4) 6.4 6)")),
+    ];
+    for (name, shape) in &overhangs {
+        let (ok, t) = check(name, shape, &[]);
+        assert!(!ok && t["overhang_clusters"].as_array().is_some_and(|c| !c.is_empty()), "{name}: {}", pretty(&t));
+    }
+    let e = &ink_err(["print-check", &s.path("slot.ink"), "--max-bridge", "-1"])["error"];
+    assert_eq!(e["message"], "bridge limit -1 mm is not a length");
+}
+
+/// Lines a bead apart, for a bead of a nanometre, were 200 million rows: 4.8 GB asked for at once.
+#[test]
+fn a_bead_far_finer_than_the_mesh_does_not_fill_memory() {
+    let s = Scratch::new("print-bridge-fine");
+    let m = s.model("wide.ink", "(import \"std\")\n(body b (shape (subtract (box-bounds 0 180 0 200 0 100) (box-bounds 40 140 -1 201 20 60))))\n");
+    for (limit, printable) in [("0", false), ("15", false), ("100000", true)] {
+        let d = ink(["print-check", &m, "--bead-width", "0.000001", "--layer-height", "2", "--res", "2", "--max-bridge", limit]);
+        let t = &d["targets"][0];
+        assert_eq!(t["bridges"].as_array().unwrap().len(), usize::from(printable), "{limit}: {}", pretty(t));
+        assert_eq!(t["overhang_clusters"].as_array().unwrap().is_empty(), printable, "{limit}: {}", pretty(t));
+    }
+}

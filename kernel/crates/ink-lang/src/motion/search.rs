@@ -472,6 +472,10 @@ fn scoped(
         true => {
             let read = v.doc.claim_roots(&asked);
             let same = over_bands(v, roots, |v, _| Some(cancel_in_frame(v, &read, span, k, drive.as_ref()))).unwrap_or_default();
+            if ink_kernel::stop::reached() {
+                let c = claims::checked(Status::Unknown, claims::Evidence::Stopped);
+                return Ok(Try::Done(Ranged::Left("the time limit stopped the moving frame search".into(), Some(c))));
+            }
             match same.is_empty() {
                 true => asked,
                 false => with_nodes(&asked, &mut |n| v.doc.g.replace_equal(n, &same)).expect("a claim of its kind"),

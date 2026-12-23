@@ -10,7 +10,7 @@ use super::*;
 use rayon::prelude::*;
 use std::sync::Mutex;
 
-type LibKey = (PathBuf, PathBuf, PathBuf, bool, bool, usize);
+type LibKey = (PathBuf, PathBuf, PathBuf, bool, bool, bool, usize);
 
 #[derive(Default)]
 pub(super) struct ParState {
@@ -241,6 +241,10 @@ impl Doc {
                 continue;
             }
 
+            if load::allowed(base, p).is_err() {
+                slots.push(Slot::Sequential(j));
+                continue;
+            }
             let (path, absent) = import_path(base, p);
             let mut probes = Vec::new();
             let member = match family::lookup(&path, Some(&mut probes)) {
@@ -272,7 +276,7 @@ impl Doc {
                 }
             }
             let source_path = member.as_ref().map_or_else(|| path.clone(), |m| m.family.clone());
-            let Ok(src) = std::fs::read_to_string(&source_path) else {
+            let Some(src) = load::read_source(&source_path) else {
                 slots.push(Slot::Sequential(j));
                 continue;
             };
@@ -320,16 +324,16 @@ impl Doc {
         let registry = self.registry;
         let parent_std = self.std_imported;
         let parent_import_depth = self.import_depth;
+        let record_construction = self.construction.is_some();
         let par_cache = self.par.as_ref().and_then(|p| p.cache.clone());
-        let given_dirs = self.given_import_dirs().to_vec();
-        let polygons = self.source.as_ref().map(|o| o.polygons.clone()).unwrap_or_default();
+        let Some(from) = self.source.clone() else { return Ok(None) };
         let running_paths: Vec<PathBuf> = self.running.iter().map(|&r| self.files[r as usize].path.clone()).collect();
 
         let results: Vec<(usize, Option<Doc>)> = work_order
             .into_par_iter()
             .map(|slot_idx| {
                 let Slot::Parallel(prep) = &slots[slot_idx] else { unreachable!() };
-                let _dirs = crate::load::ImportDirs::set(&given_dirs);
+                let _dirs = crate::load::ImportDirs::set(&from.import_dirs, from.project.as_ref());
                 let mut child = if parent_std {
                     std_template(registry, is_drawing)
                 } else {
@@ -339,19 +343,12 @@ impl Doc {
                     }
                     d
                 };
+                if record_construction {
+                    child.construction = Some(Box::new(construction::Recorder::default()));
+                }
                 child.par = Some(ParState { cache: par_cache.clone(), no_par_import: false, track: true, ..Default::default() });
                 child.import_depth = parent_import_depth + 1;
-                child.source = Some(Origin {
-                    src: String::new(),
-                    name: prep.shown_path.clone(),
-                    path: prep.path.clone(),
-                    base: prep.dir.clone(),
-                    member: None,
-                    import_dirs: given_dirs.clone(),
-                    polygons: polygons.clone(),
-                    from_file: false,
-                    drawing: is_drawing,
-                });
+                child.source = Some(from.importing(&prep.shown_path, &prep.path, &prep.dir));
                 child.member = prep.member.clone();
                 let given_vals: Vec<ImportValue> = prep.given.iter().map(|(v, _)| v.clone()).collect();
                 let res = child.run_source_as(&prep.src, &prep.shown_path, Some(&prep.path), &prep.dir, Some(&prep.full_ns), given_vals);
@@ -410,6 +407,7 @@ impl Doc {
             && self.axes_lengths.is_empty()
             && self.value_bounds.is_empty()
             && self.texts.is_empty()
+            && self.construction.as_ref().is_none_or(|c| c.is_empty())
             && self.files.iter().skip(1).all(|f| f.bindings.values().all(|b| b.file == 0));
 
         let preadopted: Option<(usize, usize, bool)> = if can_preadopt {
@@ -956,6 +954,13 @@ impl Doc {
                 self.value_bounds.insert((map_node(n), bits), map_node(v));
             }
         }
+        if let (Some(dst), Some(src)) = (&mut self.construction, child.construction.take()) {
+            if adopt_graph && dst.is_empty() {
+                *dst = src;
+            } else {
+                dst.merge_from(*src, &map_node, &|id| is_mapped(&node_map_opt, id));
+            }
+        }
         for w in child.load_warnings {
             self.warn_once(w);
         }
@@ -1047,13 +1052,15 @@ impl Doc {
             || !self.built.is_empty()
             || !self.sheet_defs.is_empty()
             || !self.json.is_empty()
+            || self.construction.as_ref().is_some_and(|c| !c.is_empty())
             || self.defs.len() != std_defs
             || !self.files[1].bindings.is_empty()
             || !self.files[1].objects.is_empty()
         {
             return None;
         }
-        let key: LibKey = (canon.to_path_buf(), path.to_path_buf(), dir.to_path_buf(), was_std, is_drawing, self.registry as *const Registry as usize);
+        let record_construction = self.construction.is_some();
+        let key: LibKey = (canon.to_path_buf(), path.to_path_buf(), dir.to_path_buf(), was_std, is_drawing, record_construction, self.registry as *const Registry as usize);
         let tmpl: Arc<LibTemplate> = {
             let mut guard = cache.libs.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(&key) {
@@ -1063,9 +1070,7 @@ impl Doc {
                     guard.insert(key.clone(), LibSlot::Building);
                     drop(guard);
                     let registry = self.registry;
-                    let given_dirs = self.given_import_dirs().to_vec();
-                    let polygons = self.source.as_ref().map(|o| o.polygons.clone()).unwrap_or_default();
-                    let built = build_lib_template(registry, path, dir, was_std, is_drawing, &given_dirs, &polygons);
+                    let built = self.source.as_ref().and_then(|from| build_lib_template(registry, path, dir, was_std, is_drawing, record_construction, from));
                     let ret = built.clone();
                     cache.libs.lock().unwrap_or_else(|e| e.into_inner()).insert(key, LibSlot::Ready(built));
                     ret?
@@ -1242,18 +1247,11 @@ impl Doc {
     }
 }
 
-fn build_lib_template(
-    registry: &'static Registry,
-    path: &Path,
-    dir: &Path,
-    was_std: bool,
-    is_drawing: bool,
-    given_dirs: &[PathBuf],
-    polygons: &Arc<profile::Solved>,
-) -> Option<Arc<LibTemplate>> {
-    let src = std::fs::read_to_string(path).ok()?;
+#[allow(clippy::too_many_arguments)]
+fn build_lib_template(registry: &'static Registry, path: &Path, dir: &Path, was_std: bool, is_drawing: bool, record_construction: bool, from: &Origin) -> Option<Arc<LibTemplate>> {
+    let src = load::read_source(path)?;
     let root_content = Doc::content_key(src.as_bytes());
-    let _dirs = crate::load::ImportDirs::set(given_dirs);
+    let _dirs = crate::load::ImportDirs::set(&from.import_dirs, from.project.as_ref());
     let mut doc = if was_std {
         std_template(registry, is_drawing)
     } else {
@@ -1263,18 +1261,11 @@ fn build_lib_template(
         }
         d
     };
+    if record_construction {
+        doc.construction = Some(Box::new(construction::Recorder::default()));
+    }
     doc.par = Some(ParState { cache: None, no_par_import: true, track: true, ..Default::default() });
-    doc.source = Some(Origin {
-        src: String::new(),
-        name: shown(path),
-        path: path.to_path_buf(),
-        base: dir.to_path_buf(),
-        member: None,
-        import_dirs: given_dirs.to_vec(),
-        polygons: Arc::clone(polygons),
-        from_file: false,
-        drawing: is_drawing,
-    });
+    doc.source = Some(from.importing(&shown(path), path, dir));
     let base_tags = doc.g.tag_names.len();
     doc.run_source_as(&src, &shown(path), Some(path), dir, None, Vec::new()).ok()?;
     if !doc.refused.is_empty()
@@ -1296,6 +1287,7 @@ fn build_lib_template(
         || !doc.value_bounds.is_empty()
         || !doc.built.is_empty()
         || !doc.sheet_defs.is_empty()
+        || doc.construction.as_ref().is_some_and(|c| !c.is_empty())
     {
         return None;
     }
@@ -1356,6 +1348,10 @@ fn can_merge_reason(child: &Doc) -> Option<&'static str> {
     }
     if !child.unsolved_t.is_empty() {
         return Some("unsolved_t");
+    }
+    // Its sweep, if any, is by the root's names.
+    if !child.cabled.borrow().is_empty() {
+        return Some("cabled");
     }
     if !child.ranged.is_empty() {
         return Some("ranged");
@@ -1600,6 +1596,9 @@ fn collect_child_roots(child: &Doc, child_par: &ParState) -> Vec<NodeId> {
     }
     for mg in &child.magnitudes {
         mg.push_nodes(&mut roots);
+    }
+    if let Some(rec) = &child.construction {
+        rec.collect_roots(&mut roots);
     }
     roots
 }

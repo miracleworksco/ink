@@ -59,11 +59,12 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("check", "dfm-process") => (json!({"type":"string","enum":["sheet-metal","3dp"]}), "Manufacturing process."),
         ("check", "min-bend-radius") => (json!({"type":["number","string"],"x-unit":"mm"}), "Minimum inside bend radius."),
         ("inspect", "targets") => (list(), "Instance paths or named bodies."),
-        ("inspect", "frames" | "bounds" | "world") => (
+        ("inspect", "frames" | "bounds" | "world" | "construction") => (
             json!({"type":"boolean"}),
             match k {
                 "world" => "Use placed coordinates.",
                 "bounds" => "Include bounds.",
+                "construction" => "Include structured shape construction IR.",
                 _ => "Include frames.",
             },
         ),
@@ -101,11 +102,28 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             (v, help)
         }
         (_, "param" | "keys" | "hide" | "only") => (list(), help),
-        (_, "t" | "res" | "density" | "at" | "max-res" | "die-opening" | "cable-clearance" | "polygon-level" | "at-time" | "max-overhang" | "layer-height" | "bead-width") => {
-            (json!({"type":["number","string"]}), help)
-        }
+        (
+            _,
+            "t" | "res" | "density" | "at" | "max-res" | "die-opening" | "cable-clearance" | "polygon-level" | "at-time" | "max-overhang" | "max-bridge" | "layer-height"
+            | "bead-width",
+        ) => (json!({"type":["number","string"]}), help),
         (_, "size") => (json!({"type":["integer","string"]}), help),
-        (_, "nominal" | "cut-only" | "all-params" | "load" | "verbose" | "clean" | "show-unresolved" | "highlight-overhangs" | "print-check" | "contents" | "all" | "json")
+        (
+            _,
+            "nominal"
+            | "cut-only"
+            | "all-params"
+            | "load"
+            | "verbose"
+            | "clean"
+            | "no-labels"
+            | "show-unresolved"
+            | "highlight-overhangs"
+            | "print-check"
+            | "contents"
+            | "all"
+            | "json",
+        )
         | ("mesh", "strict")
         | ("require", "plain") => (json!({"type":"boolean"}), help),
         _ => (json!({"type":"string"}), help),
@@ -120,6 +138,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         (_, "max-overhang") => Some(("deg", json!(45))),
         (_, "layer-height") => Some(("mm", json!(0.2))),
         (_, "bead-width") => Some(("mm", json!(0.4))),
+        (_, "max-bridge") => Some(("mm", json!(15))),
         ("render", "size") => Some(("px", json!(1024))),
         _ => None,
     } {

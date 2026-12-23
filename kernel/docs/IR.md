@@ -595,12 +595,13 @@ builds it is small and functional:
 (range n) (range a b [step])   numbers known at load time (std's (linspace a b n): n of them from a to b)
 (len l) (concat l ...) (slice l a [b]) (flatten l) (nth l i)    negative indices count from the end;
                                concat of strings is a string; counts and indices are whole numbers,
-                               never rounded; a range has at most 1e6 elements
+                               never rounded; a list made here has at most 1e6 elements, a string
+                               1e6 bytes
 (char-codes "text")            a string's characters as their Unicode code points
 (if c then else)               c must be known at load time; use select for spatial choice
 (< a b) (<= a b) (> a b) (>= a b) (== a b)                    1 or 0 (as fields)
-(read-json "file.json")        numbers, strings, arrays; objects become data (paths: relative to the file
-                               the expression is written in)
+(read-json "file.json")        numbers, strings, arrays; objects become data (found as an import
+                               is: beside the file the expression is written in, else Libraries)
 (get data "key" [default])     default (evaluated only then) where data has no such key
 (bounds f [default])           proven bounding box, as (vec (vec x0 y0 z0) (vec x1 y1 z1)); default
                                (evaluated only then) where f is empty, else that is an error; of a
@@ -822,7 +823,7 @@ ambiguous frame. To use the instance's placement, read its frame in the
 assembly and pass it as an argument. To use the file's frame, bind it in
 a top-level def or rename the conflicting instance. So a part's `(box ...)` is std's
 box whatever its importer calls `box`, and a path a function reads
-(`read-json`, `import-stl`) is relative to its own file. A file may define
+(`read-json`, `import-stl`) is relative to its own file (else Libraries, below). A file may define
 a name std defines, once: it shadows std's for that file and its
 importers, while std's functions keep reading std's. Any other name is
 defined once. An import cycle is an error.
@@ -835,7 +836,19 @@ different directories for relative reads, give the second copy its own namespace
 **Libraries.** An import not found beside its file is read from the
 first directory of `$INK_PATH` (separated as `$PATH`'s are) holding it,
 and named by its path there in errors, claims' sources and `ink check`'s
-imports. A parts catalog is `parts/` in such a directory.
+imports. A parts catalog is `parts/` in such a directory. Every file a
+model names is found so: `(read-json "parts/DIR/PART.json")` is that
+part's record wherever the design is.
+
+**What a model may read.** A file it names must be a regular file, not a
+folder, device or pipe, of at most 16 MiB (a mesh or a font, 256 MiB). A
+folder that holds `.ink/origin.json` is a published project, maybe a
+stranger's: a model in it, at any depth, reads only what is inside that
+folder and `$INK_PATH`'s directories, and so do the files it imports. An
+absolute or network path, a `..` or a link that leads elsewhere is an
+error, and nothing at the other end is touched. (Of an `$INK_PATH`
+directory the project itself lies in, only `parts/` counts.) Any other
+model reads what its user can.
 
 ### Families
 
@@ -1718,6 +1731,21 @@ has `planning_incomplete: true`, an empty `pairs` list and no summary counts.
 After planning, pairs left unchecked by the deadline are listed as unknown
 and included in `undecided_pairs`.
 
+`depth` is how far inside both solids the deepest point is: half of how
+far one flat face is pushed into another. `parted_by` on a failing row is
+a straight move of one part proven to part the two (`move`, `by` mm,
+`along`), left out where none was found: a thread, a pin in a hole. It is
+not always the shortest, and only these two were checked. An unknown row with an `overlap` is no failed
+search: the parts overlap by about the accuracy asked, by `overlap.depth`.
+
+A row a declared contact holds has `allowed_overlap`, the deepest point
+found of what the zone hides (`depth` 0: nothing), or `{"status":
+"unknown"}` where that was not settled; those rows come deepest first. These explanations come after every
+verdict, in at most half the time the pairs took (or half a second). A plain
+`(contact ...)` its pair passes without, or any zone whose parts no
+longer meet, is named in `contacts_holding_nothing`: at this moment and
+these values, never over a motion.
+
 `auto_fastener_contact_pairs` counts pairs that hold only because their
 overlap falls inside an automatic contact zone for a catalog fastener.
 Each such row has `auto_fastener_contact: true`, and `allowed_overlap`
@@ -2164,8 +2192,9 @@ not. `ink check --load` skips surveying the bodies' surfaces: a quick
 look at a large model. `--stage edit` checks one pose (`--pose`, alias
 `--t`, default 0; default budget `--deadline-ms 2000`, optional
 `--dfm-process sheet-metal|3dp` and `--min-bend-radius MM`); `--stage
-proof` runs the declared motion, requirements and loose-part check
-(adding `--readiness` runs offline attachment, sheet-bend and order
+proof` runs the declared motion, requirements, loose-part and (with the
+verify plugin) screw checks, and lists in `not_checked` what it leaves to
+ask, with the command for each that one settles (adding `--readiness` runs offline attachment, sheet-bend and order
 preflight and reports scope in `coverage` and `coverage_line`).
 
 `ink inspect FILE` inspects named bodies, assemblies and instance paths
@@ -2564,6 +2593,14 @@ report says how far to trust it.
   replaces it. It
   is simplified to `--accuracy` (default res / 4); shading turns at the
   shape's creases only.
+- **Folded faces**. For each STL or 3MF target, `folded_faces` gives
+  one pair of triangles (numbered from one within that target) proven to
+  overlap on the same side of a shared edge. This raises a warning even
+  on a watertight mesh. STL uses equal placed binary32 positions and 3MF
+  uses shared indices at the precision chosen for the file.
+  Standalone `ink print-check` checks its unrounded triangles and counts
+  a fold as an issue. Absence of this warning says nothing about other
+  intersections, near folds, or fit.
 - **The report** (each object of `ink mesh`): `res`;
   `uniform_triangles` (before simplifying; a region drawn whole as
   triangulated) and `triangles` (in the file);
@@ -2600,7 +2637,7 @@ report says how far to trust it.
   uses its exported triangles, rounded and placed, with +z up and a bed
   at each part's lowest point. The FDM settings and checks are the same
   as for `ink print-check`, including surface normals from the model.
-  Overhangs include bridges. A slicer loads a multi-part STL as one
+  A slicer loads a multi-part STL as one
   object. File warnings flag checked parts that start more than one
   layer above the lowest checked part. Check their support in the slicer
   or export them separately.
@@ -2657,7 +2694,7 @@ report says how far to trust it.
     them. `--clean` is the default, kept for older callers (cannot be
     combined with `--show-unresolved` or `--diagnostics`).
   - `--highlight-overhangs` draws in red the faces `ink print-check`
-    counts as overhangs: leaning past `--max-overhang` (default 45 deg
+    reads as overhangs or bridges: leaning past `--max-overhang` (default 45 deg
     from vertical) and above the first layer of the lowest part drawn
     (`overhangs` gives both). Without `--view`, the sheet's top view
     becomes an iso from below.
@@ -2686,12 +2723,27 @@ sls-hollow.ink show each holding and failing.
 
 `ink print-check` makes its own unrounded mesh for each target, as
 placed, +z up. Its FDM checks give advice, not proof
-(`--max-overhang` deg, `--layer-height` and `--bead-width` mm; default
-45, 0.2, 0.4). Each target gives `bed_contact_area` (flat underside in
-the first layer), `overhang_area` and its largest `overhang_clusters`,
-`floating_islands` (outlines starting in mid-air), `floating_rings` (a
-hole whose rim starts over air), a `lifted_face` (a plate held off the
-bed by something small), `issues` in words and `printable` (none found).
+(`--max-overhang` deg, `--max-bridge`, `--layer-height` and
+`--bead-width` mm; default 45, 15, 0.2, 0.4). Each target gives
+`bed_contact_area` (flat underside in the first layer), `overhang_area`
+(what leans past the limit and is no bridge) and its largest
+`overhang_clusters`, its longest `bridges`, `floating_islands` (outlines
+starting in mid-air), `floating_rings` (a hole whose rim starts over
+air), a `lifted_face` (a plate held off the bed by something small),
+`issues` in words and `printable` (none found).
+
+A ceiling is a bridge, and no issue, where parallel strands a bead apart
+cross it in one direction, each at most `--max-bridge` long. They are
+read on the planes the part is sliced at, half a layer over the bed and
+every layer up: one layer closes each strand, landing at both ends on
+the layer below. A slot may have rounded corners for up to a quarter of
+the way across, no layer of them reaching more than 1.5 beads past the
+one below, so a corner may pass at one layer height and not at another.
+`span` is the longest strand, wall to wall. A ledge, a roof that slopes
+or crowns through one of those planes, a
+ceiling with a slit or a hole through it, too wide a ceiling and a round
+hole's crown stay overhangs. 15 mm is `ink verify dfm`'s limit too; a
+printer that sags sooner takes a lower one, and 0 allows none.
 
 Within each target, `shells` counts outward and inward surfaces joined
 along exact edges. Inward cavity walls do not count as extra pieces.
@@ -3504,7 +3556,8 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
 
 - **Paths of lines and arcs**, what a belt, chain or cable runs along:
   - pieces `(path-line a b)` and `(path-arc c u r f sweep)` (sweep in
-    radians), each tangent to the next, which may read t;
+    radians), each tangent to the next, which may read t; `(path-helix c u
+    r f sweep climb)`, an arc climbing climb mm along u per radian;
   - `(path pieces up)` open, `(path-loop pieces up)` closed;
   - `(path-length P)`; `(path-at P s)`, the frame s mm along it (x along
     the path, z `up`); `(path-point P s)`;
@@ -3583,6 +3636,16 @@ where it says (`ink std --section holes`, `moulded`, `frame`, `shafts`).
   slack. The carriage's ends are its whole shape's (end seals, a grease
   nipple); relate at a frame of its block where only the block must stay
   on the rail. Nothing relates a carriage to its rail unless written.
+- **Fits**, two parts meant to share space, for `interfere` to allow just
+  that much: `(relate INSERT PART (heat-set rx.spec [HOLE-D]))`, a heat-set
+  insert by its catalog record in a hole of HOLE-D (mm; the record's if not
+  given), claimed to suit the insert (`ink verify fastener-fit` measures
+  PART's own);
+  `(relate SCREW PART (self-tapped D HOLE-D [ENGAGED]))`, a screw of major
+  diameter D cutting its own thread in a plain hole, which `ink verify
+  fastener-fit` measures, with ENGAGED mm of thread in it (2 D if not
+  given). An insert in an undrilled or smaller hole, or either part off its
+  axis, still overlaps.
 - **Belt and screw relations**: `belt-drive`, `chain-drive`,
   `belt-span`, `cord`, `lead-screw`, `shaft-coupling`, `held`, `tensile-stiffness`,
   `share`: couplings read by a dynamics package; an ink without one refuses
@@ -3613,8 +3676,9 @@ The frame's +z points out and +x runs from first pin to last. Or specify
 
 - `(wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)])`
   routes one wire per colour in pin order. Pitch must exceed diameter plus gap.
-- `(ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)])`
-  carries a flat section, twisting along the straights to meet the far row.
+- `(ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)] [(folded RADIUS)])`
+  carries a flat section, twisting along the straights to meet the far row,
+  or with `(folded RADIUS)` folding flat (below).
 - `(route-path a b obstacles radius gap bend [bias] [(length MM)])` returns a
   single path. Bend is the minimum centreline radius, greater than the wire
   radius or the ribbon's half diagonal. Gap is surface clearance. Dimensions
@@ -3679,8 +3743,88 @@ keeps the length and reroutes. Nearby poses give nearby shapes, except
 where the slack snaps to another resting shape, as a real cable can.
 Twisting costs it, so it keeps away from a half turn of the row, where
 which way to twist is a toss-up.
-Run `ink interfere --require-proven` and `ink require` at each pose. A
-port cannot move with `t`.
+Run `ink interfere --require-proven` and `ink require` at each pose.
+
+#### Cables between ports that move
+
+Where a port of a `wire-bundle`, `ribbon-cable` or `route-path` reads `t`,
+after a `(t-span A B)`, the cable is a formula of `t`. It starts from its
+layout where the model loads and is followed from pose to pose, each
+settled from the last. It keeps one length and bows one way, and a twist
+past half a turn stays the way it went. Obstacles may read `t` too: it
+keeps clear of where each is at the moment, not of all it sweeps, and of
+all that a param's `(tol LO HI)` allows it there.
+
+The joints of its arcs are fitted by polynomials in `t`, and between two
+joints it is a pair of tangent arcs. At every moment it is an unbroken
+run of arcs, its ends on the ports. The rest is proven over intervals
+that cover the motion, never sampled, as the model loads: each conductor
+within 0.02 mm of its length, no bend under the radius, every piece clear
+of the obstacles and of the other wires. The first is a claim,
+`cable:FILE:LINE/length`, with the bound found. `cut-lengths` gives the
+length it is cut to.
+
+With no `(length MM)` it is cut to the longest of its routes over the
+motion plus 3%, to a whole millimetre, or more where that does not lay
+out. A cable that cannot follow is refused with the moment and the
+reason: too short, with a length shown to follow; pressed past its bend;
+no room; a jump from one resting shape to another; or a port whose row
+does not stay square to its exit, which is proven of both over the motion
+too.
+
+A param that moves a port does the same for a viewer: `ink check` reports
+it `"live": "sweep"`, and a sweep loads the model with the cable followed
+over the range asked, `t` held, from the value the param has. A sweep the
+cable cannot follow is refused with the same reasons. Everywhere else the
+cable is laid out at the param's one value, and the param cannot be
+ranged (`--param p=lo:hi`) in a claim.
+
+A port that reads `t` but stays, one read before any motion is stated,
+and a folded ribbon's are read once, where the model loads: the point,
+the exit and the row. Each such end is claimed to stay on its port,
+`cable:FILE:LINE/from` or `/to`, and where one line makes several cables
+each has its own: `/to`, `/to-2` and so on.
+
+#### Folded ribbons
+
+`(folded RADIUS)` lays a ribbon as a flat flex is laid by hand: never
+twisted, bent only about its own width, and turned in its own plane by
+folding flat over a crease at 45 degrees.
+
+```lisp fragment
+(def flex (ribbon-cable camera board keep-out 12 .3 .5 5 "#DFD6C7" (folded 1mm) (length 150)))
+```
+
+A fold rolls half round a cylinder of that radius along the crease. The
+ribbon comes off it a quarter turn to the side, two radii up and its other
+face out. RADIUS is to the middle of the ribbon, as bend is, and more than
+half the thickness; bend stays the least radius of every other bend, and
+need only be more than half the thickness here, not the half diagonal.
+
+The rows decide how many folds, and pin 1 always meets pin 1:
+
+| rows | folds |
+|---|---|
+| parallel, in one plane across the ribbon | none |
+| square to each other | one |
+| parallel, set apart across the ribbon | two: at least pi sqrt 2 RADIUS + thickness apart, and a width more where the rows run opposite ways and the ribbon turns back |
+
+Rows at another angle, or opposite ways in one plane, are refused.
+
+Where the folds sit and how the runs between them bend is searched for the
+shortest clear route, as for wires: it can miss one. The strip itself is
+held to gap from the obstacles by their solid, creases and all, and may not
+cross itself. A straight half a width long lies either side of each crease,
+and past each port's lead, so the leads stay flat in their sockets.
+
+The length is the ribbon's middle, pi sqrt 2 RADIUS round each fold. A
+bought length's slack is laid as waves of tangent arcs in the ribbon's own
+bend plane, toward bias first and as few as clear, or by moving a fold out.
+
+`(cable-paths flex)` lists the fold as a `path-helix` piece, so `path-at`
+follows it: x along the ribbon, z its pin row. The field is that of the
+strip, its slope at most 1 everywhere, so a clearance read from it is never
+more than the real one.
 
 #### Moving parts near wiring
 

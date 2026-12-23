@@ -18,7 +18,7 @@ mod tree;
 pub use boxes::Part;
 pub use input::{Late, body_until, body_until_lowered, fittable, guess_cells, lowered};
 pub use narrow::Memo;
-pub use stream::{Stored, fit_stream, fit_stream_with_progress};
+pub use stream::{Stored, fit_each};
 pub use tree::Built;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,11 +37,14 @@ pub struct Options {
     pub cuts: u32,
     pub levels: u32,
     pub surfaces: usize,
+    /// For a stand-in drawn until the body is fitted: a box is tried once, and drawn as a plane
+    /// near its formula where that finds nothing, so none is refused.
+    pub rough: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { tol: 0.01, least: 0.0005, cuts: 2, levels: 6, surfaces: 8 }
+        Options { tol: 0.01, least: 0.0005, cuts: 2, levels: 6, surfaces: 8, rough: false }
     }
 }
 

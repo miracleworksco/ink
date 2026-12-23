@@ -10,6 +10,10 @@ pub struct Table {
     pub(super) pp: Pp,
     pub(super) cur: Vec<Piece>,
     pub(super) spare: Lists,
+    /// The boxes of this cell whose jets no point served (boxes.rs `FUTILE`).
+    pub(in crate::fit) futile: u32,
+    /// The cell is a stand-in's (`Options::rough`).
+    pub(in crate::fit) rough: bool,
 }
 #[derive(Default)]
 pub(super) struct Lists {

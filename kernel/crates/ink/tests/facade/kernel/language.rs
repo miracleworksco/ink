@@ -372,6 +372,33 @@ fn a_material_that_is_not_in_the_library_is_warned_about() {
     }
 }
 
+/// `acrylic` only warned, having no data, where `nylon` stopped the load as a misspelling of PA12, one of
+/// three it may mean. Common plastics load by name, and a family's name warns as any unknown one does.
+#[test]
+fn a_common_plastic_loads_and_a_family_of_them_warns_with_its_members() {
+    let body = |name: &str| format!("(body b (shape (box 10 10 10)) (attr material \"{name}\"))");
+    for (name, canonical, kg_m3) in [
+        ("acrylic", "pmma-plexiglas-gs-cast", 1190.0),
+        ("pmma", "pmma-plexiglas-gs-cast", 1190.0),
+        ("pa12", "pa12-tecamid12-stock", 1020.0),
+        ("pa66", "pa66-tecamid66-stock", 1150.0),
+    ] {
+        let mut d = doc(&body(name));
+        assert!(d.load_warnings.is_empty(), "{name}: {:?}", d.load_warnings);
+        assert_eq!(ink::materials::lookup(name).unwrap()["canonical-name"], canonical, "{name}");
+        let attrs = d.body("b").unwrap().attrs.clone();
+        let (rho, _) = ink::materials::mass_density(&mut d, "b", &attrs, None).unwrap().unwrap();
+        assert!((d.g.as_const(rho).unwrap() * 1e6 - kg_m3).abs() < 1e-6, "{name}");
+    }
+    for (name, near) in [("nylon", &["'nylon-pa12'", "'nylon-pa6'", "'nylon-pa66'"][..]), ("unobtainium", &[])] {
+        let d = doc(&body(name));
+        let [w] = &d.load_warnings[..] else { panic!("{name}: {:?}", d.load_warnings) };
+        assert!(w.starts_with(&format!("test:2: body 'b': material '{name}' is not in std/materials.ink")) && near.iter().all(|n| w.contains(n)), "{w}");
+        let e = ink::load_str(&format!("(def m (material {name}))"), "t", Path::new(ROOT)).err().expect("no numbers to give");
+        assert!(e.message.contains(&format!("unknown material '{name}'")), "{e:?}");
+    }
+}
+
 #[test]
 fn extrusion_strength_claim_uses_the_specification_minimum() {
     let a = check_doc(

@@ -441,6 +441,15 @@
       "retrieved": "2026-12-05",
       "sha256": "c43d25ae41db923bd4af8a5e947c72bfe654de3f1c4f78742fe6c0d3d0500ffa",
       "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
+    },
+    "roehm-plexiglas-gs": {
+      "title": "PLEXIGLAS GS / PLEXIGLAS XT: product description",
+      "maker": "Roehm GmbH",
+      "revision": "Ref. No. 211-1, 04/25",
+      "url": "https://www.plexiglas.de/files/plexiglas-content/pdf/technische-informationen/211-1-EN-PLEXIGLAS-GS-XT.pdf",
+      "retrieved": "2026-12-22",
+      "sha256": "9b9167de2103cbde18de620eeb9d8c229707cdf813f26a56f088bd1d6ee4ef11",
+      "terms": "Individual factual values with attribution; no source table, text or layout reproduced."
     }
   },
   "materials": {
@@ -560,7 +569,8 @@
     },
     "pa12-tecamid12-stock": {
       "aliases": [
-        "nylon-pa12"
+        "nylon-pa12",
+        "pa12"
       ],
       "condition": "Ensinger TECAMID 12 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.",
       "properties": {
@@ -750,7 +760,8 @@
     },
     "pa66-tecamid66-stock": {
       "aliases": [
-        "nylon-pa66"
+        "nylon-pa66",
+        "pa66"
       ],
       "condition": "Ensinger TECAMID 66 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.",
       "properties": {
@@ -2048,6 +2059,45 @@
           "source": "wieland-c510",
           "kind": "typical",
           "note": "p4, Physical Properties table, density 8.86 g/cm3 at 20 C."
+        }
+      }
+    },
+    "pmma-plexiglas-gs-cast": {
+      "aliases": [
+        "pmma",
+        "acrylic"
+      ],
+      "condition": "Roehm PLEXIGLAS GS 0F00/0Z09 cast acrylic (PMMA) sheet; typical values at 23 C and 50% relative humidity. Not extruded XT, impact-modified Resist or a print. Brittle: tensile is short-term strength at break, and the maker's maximum safety stress is 5 to 10 MPa.",
+      "properties": {
+        "E": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "typical",
+          "note": "p4, short-term tensile modulus, ISO 527-2/1B/1."
+        },
+        "nu": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "typical",
+          "note": "p4, ISO 527-1, 5% per min to 2% dilatation, 23 C."
+        },
+        "density": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "typical",
+          "note": "p4, 1.19 g/cm3, ISO 1183."
+        },
+        "tensile": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "datasheet typical",
+          "note": "p4, 23 C, ISO 527-2/1B/5; extruded XT is 72 MPa."
+        },
+        "k": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "typical",
+          "note": "p5, DIN 52612."
+        },
+        "capacity": {
+          "source": "roehm-plexiglas-gs",
+          "kind": "typical",
+          "note": "p5, 1.47 J/g K converted to J/kg K; no test standard given."
         }
       }
     }

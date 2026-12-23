@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::clean_path;
 use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -16,19 +15,20 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::stream::{Stream, StreamExt};
-use ink_agent::viewer_mcp::{BuildStatus, CameraPose, InspectRequest, OpenRequest, Snapshot, Vec3, ViewPreset};
-use ink_app_core::catalog;
 use ink_viewport::SimOverlay;
 use ink_viewport::ink_open::{count_ink_files_bounded, import_dirs_for};
 use ink_viewport::viewer::watch;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::catalog;
+use crate::clean_path;
 use crate::dto::{ENGINE_PROTOCOL_VERSION, EngineEvent};
 use crate::engine::Armed;
 use crate::engine::Engine;
 use crate::inner::{EngineInner, Expect, NO_VIEWER, PendingCommand, Pick, Write, Writer};
 use crate::load::{BundleResult, Reads, all_unchanged};
+use crate::viewer_mcp::{BuildStatus, CameraPose, InspectRequest, OpenRequest, Snapshot, Vec3, ViewPreset};
 
 fn json_ok<T: Serialize>(value: &T) -> Response {
     match serde_json::to_vec(value) {
@@ -163,7 +163,7 @@ pub(crate) async fn handle_diagnostics(State(engine): State<Engine>) -> Response
     let binary_for_scan = binary_path.clone();
     let (catalog_path, catalog_part_count, plugins) = tokio::task::spawn_blocking(move || {
         let (cat_path, cat_count) = discover_catalog_info(&project_for_scan, binary_for_scan.as_deref());
-        let plugins: Vec<String> = ink_app_core::live_agent::find_ink_plugins().into_iter().map(|p| clean_path(&p).to_string_lossy().into_owned()).collect();
+        let plugins: Vec<String> = crate::find_ink::find_ink_plugins().into_iter().map(|p| clean_path(&p).to_string_lossy().into_owned()).collect();
         (cat_path, cat_count, plugins)
     })
     .await
@@ -241,7 +241,7 @@ struct CheckScene {
 /// A full check can load cases the automatic run never reached. Run it on
 /// the open file so only the engine's own CLI can add files to its watch.
 pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) -> Response {
-    use ink_agent::checks::{case_sources, run_ink, sources_of};
+    use crate::checks::{case_sources, run_ink, sources_of};
     let Ok(scene) = serde_json::from_slice::<CheckScene>(&body) else { return json_err(StatusCode::BAD_REQUEST, "expected the current scene") };
     // Checks describe the file's own values: never a preview of others.
     let sources_for_scene = |g: &EngineInner| {
@@ -263,7 +263,7 @@ pub(crate) async fn handle_require(State(engine): State<Engine>, body: Bytes) ->
     let args = ["require".as_ref(), "--timeout=100".as_ref()];
     // Dropping the run stops its child. Only viewer tabs subscribe to events:
     // each subscriber must answer camera, playback and snapshot requests.
-    let check = run_ink(&ink, &args, &file, &dirs, ink_app_core::model_checks::TIMEOUT);
+    let check = run_ink(&ink, &args, &file, &dirs, crate::model_checks::TIMEOUT);
     tokio::pin!(check);
     let result = loop {
         let changed = engine.build_notify.notified();
@@ -495,7 +495,7 @@ fn path_is_inside_dir(dir: &std::path::Path, file: &std::path::Path) -> bool {
 fn project_model(project: &std::path::Path, model: &str) -> Result<PathBuf, String> {
     let path = clean_path(std::path::Path::new(model));
     let resolved = project.join(&path);
-    if !ink_agent::acp::is_inside(project, &path) {
+    if !crate::is_inside::is_inside(project, &path) {
         return Err(format!("model is outside the project or unresolved: {}", resolved.display()));
     }
     match resolved.metadata() {

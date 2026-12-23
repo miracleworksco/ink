@@ -116,7 +116,7 @@ pub fn topic(name: &str) -> Option<String> {
             "When available, use viewer_state, viewer_open and viewer_camera to show the design. Use viewer_inspect to check one pose and viewer_playback for motion. Reserve viewer_snapshot for individual checks."
         }
         "verification" => {
-            "When verify is installed, ink verify check model.ink --precision draft --skip-fasteners --connectivity gives a quick check. Repeat with fasteners included and check full motion before reporting clearance. A skipped pair is unproved."
+            "ink check model.ink --stage proof answers overlaps over the motion, loose parts, requirements and, with verify installed, screws, and not_checked names each question left. While drafting, ink check model.ink --stage edit looks at one pose, and with verify installed, ink verify check model.ink --precision draft --skip-fasteners --connectivity looks at clearances. A skipped pair is unproved."
         }
         "chain" => {
             r#"Import the chain library as ch. Use (ch.chain-drive-moving "25" 16 16 (* 8 6.35) shift).
@@ -126,13 +126,13 @@ Size is a string ("25", "35", "40", "06B"). Use at least nine teeth. For equal e
             "WCP-0897 elevator block. Seat tube-seat at z=0 facing -z. WCP-0212 rollers at x=±34.925 mm straddle the moving tube's two-inch depth. WCP-0498 side bearings face inward across the 0.5in stage gap. Mirror one block per side."
         }
         "wiring" => {
-            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]) or (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)]). Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). For a bought cable add (length 150): every wire is cut to it, pin centre to pin centre, its slack bows toward bias clear of obstacles, and a length too short is refused with the shortest that lays out. STEP export of twisted ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
+            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]) or (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)] [(folded RADIUS)]). A ribbon twists to meet the far row; with (folded 1mm) it never does: it bends about its width and creases at 45 degrees, rolled at that radius, as few folds as the ports need. Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). For a bought cable add (length 150): every wire is cut to it, pin centre to pin centre, its slack bows toward bias clear of obstacles, and a length too short is refused with the shortest that lays out. STEP export of twisted or folded ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
         }
         "print" => {
             "Native SDF slicing and local print server (ink spec --section Slicer). Check fit with print.fit, slice verified G-code with print.slice, queue with print.submit, and inspect printers with print.discover, print.printers, print.queue and print.status."
         }
         "export" => {
-            "Keep target, pose and overrides fixed. Run `ink print-check fit.ink --target spacer --param bore=8 --t 1` then `ink mesh fit.ink --target spacer --param bore=8 --t 1 --out spacer.3mf`. Inspect warnings, objects and dimensions. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted ribbons or non-elementary surfaces) and drawing."
+            "Keep target, pose and overrides fixed. Run `ink print-check fit.ink --target spacer --param bore=8 --t 1` then `ink mesh fit.ink --target spacer --param bore=8 --t 1 --out spacer.3mf`. Inspect warnings, objects and dimensions. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces) and drawing."
         }
         "operations" => {
             return Some(

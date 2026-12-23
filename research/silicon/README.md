@@ -3,12 +3,11 @@
 > **Public alpha: experimental.** This is a research experiment, not part of
 > ink's stable surface. It is not available on Ink Cloud or the hosted Ink
 > MCP server, and it is not bundled in the default `ink` binary: you load it
-> as a plugin from this folder. It runs only on Linux amd64 with Docker and a
-> ~17 GB open-source EDA image (Apple Silicon and other arm64 hosts cannot run
-> the pinned amd64 image). Its commands, report format and file formats may
-> change between releases. Nothing here has been fabricated: the Tiny Tapeout
-> tile passes the upstream precheck, and foundry signoff is out of scope (see
-> [Limits](#limits)).
+> as a plugin from this folder. Run it locally with Docker on Linux (x86_64
+> or arm64) or macOS (Apple Silicon). Its commands, report format and file
+> formats may change between releases. Nothing here has been fabricated.
+> The Tiny Tapeout tile passes the upstream precheck, and foundry signoff
+> is out of scope (see [Limits](#limits)).
 
 SKY130A analog and mixed-signal macros with independent SPICE and Magic
 sources, offline verification with bounded parallel multi-corner KLU
@@ -24,13 +23,31 @@ extraction (`extresist`).
 
 ## Run
 
-From this directory on Linux amd64 with Docker and Python 3.11 or later,
-pull the pinned image once. Every subsequent container runs offline as
-the invoking user. The image occupied 16,994,501,091 bytes according to
-Docker image inspect.
+Install Python 3.11 or later and the Docker CLI.
+
+- **Linux (x86_64 or arm64)** — Start Docker Engine and make sure your
+  user can run `docker info`.
+- **macOS (Apple Silicon)** — Start Docker Desktop, OrbStack or Colima
+  (`colima start`). Use native arm64 Python and an arm64 Linux VM. Keep
+  the checkout and cache in folders shared with Docker, such as your home
+  directory. Check that `docker info` can reach the server.
+
+From this directory, pull the pinned image once and run the current mirror
+check. Docker selects the native build from the same digest on both platforms.
+If you set `DOCKER_DEFAULT_PLATFORM` for other projects, unset it before
+pulling. The amd64 image occupies about 17 GB on disk.
 
 ```sh
-docker pull hpretl/iic-osic-tools@sha256:e0fc2b1efef48bd17e26dd449b71242325217ee3754967de7d8ca8b63a999b1c
+docker pull hpretl/iic-osic-tools@sha256:2a21dd4f866df8b10a2ec1754348306339087e0315be6b7915a699a2aa869c19
+./ink-silicon check
+```
+
+The tools run offline with your user and group IDs. A successful check
+returns JSON with `"status": "pass"`. To run the other designs through
+Ink, load this folder as a plugin. Only the shuttle, precheck and full
+integration suite need the additional Tiny Tapeout checkout.
+
+```sh
 # Once for shuttle layout, precheck, and the full integration suite
 # (or clone anywhere and set SILICON_TT to that path)
 git clone https://github.com/TinyTapeout/tt-support-tools.git "$HOME/.cache/ink-silicon/tt"
@@ -86,7 +103,7 @@ evidence key. It contains the original reports and logs. The default root
 is ~/.cache/ink-silicon/stages, overridable with SILICON_CACHE. The
 Tiny Tapeout checkout defaults to ~/.cache/ink-silicon/tt, overridable
 with SILICON_TT. Keys include
-the immutable image and PDK, tool versions, relevant sources, parameters
+the immutable image, CPU architecture, PDK, tool versions, relevant sources, parameters
 and stage inputs. Layout-only edits reuse the schematic. A missing or
 changed file invalidates the answer with an error. Use `--fresh` to run
 again in new directories and replace those entries. Independent PVT corner
@@ -566,8 +583,8 @@ source strap. The macro occupies 20.22 × 7.775 µm. The centre unit is
 diode connected, with equal output units one pitch to either side. Each
 unit is a 4 µm wide, 2 µm long sky130_fd_pr__nfet_01v8.
 
-The image is hpretl/iic-osic-tools 2026.12, amd64 digest above, SKY130A
-revision 18519922fbe66f4bb44388c662ab9bb1daa19f53. The image also ships
+These measurements used the amd64 build of hpretl/iic-osic-tools 2026.12
+with SKY130A revision 18519922fbe66f4bb44388c662ab9bb1daa19f53. The image also ships
 sak-drc.sh, sak-lvs.sh and sak-pex.sh. The loop runs the tools directly
 to retain their native reports. Magic drc(full) found zero rectangles.
 KLayout sky130A_mr.drc with FEOL, BEOL and off-grid enabled found zero

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
 use axum::body::Bytes;
-use ink_app_core::assembly::{self, Assembly, PlacedPart};
 use ink_viewport::bundle::Frame;
 use ink_viewport::ink_open::cache::BodyKeys;
 use ink_viewport::ink_open::{self, BodyCache, Given, OpenFailure, OpenProgress, Opened, Options as OpenOptions, Sweep};
@@ -16,6 +15,7 @@ use ink_viewport::motion::Table;
 use ink_viewport::scene::{GeoPatch, Scene};
 use ink_viewport::viewer::watch;
 
+use crate::assembly::{self, Assembly, PlacedPart};
 use crate::dto::StudyDto;
 
 /// Patches in a row at most before a scene is built whole again (each keeps the words of the
@@ -365,7 +365,7 @@ pub(crate) fn load_progressive(
     target: Option<&str>,
     inputs: &OpenInputs,
     cache: &BodyCache,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     prev: Option<&Arc<Shown>>,
     prev_watched: &[watch::Entry],
     on_progress: &(dyn Fn(OpenProgress) + Sync),
@@ -378,7 +378,7 @@ pub(crate) fn load_progressive(
     let mut preview: Option<(Arc<Shown>, PreviewMeta)> = None;
     let opened = ink_open::open_progressive_tracked(path, &opts, cache, seconds, cancel, on_progress, |frame| {
         let loaded = match frame {
-            ink_open::PreviewFrame::First(opened) => finish_opened(path, *opened, entry_target.as_deref(), t0, prev, Some(prev_watched), Some(cancel)).map_err(|e| e.message)?,
+            ink_open::PreviewFrame::First(opened) => finish_opened(path, *opened, entry_target.as_deref(), t0, prev, Some(prev_watched), Some(&**cancel)).map_err(|e| e.message)?,
             ink_open::PreviewFrame::Fitted(batch) => {
                 let Some((base, meta)) = &preview else { return Ok(()) };
                 if base.patches + 1 >= MOST_PATCHES || cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -415,7 +415,7 @@ pub(crate) fn load_progressive(
         Some((shown, meta)) => (Some(shown), meta.watched.as_slice()),
         None => (prev, prev_watched),
     };
-    finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched), Some(cancel))
+    finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched), Some(&**cancel))
 }
 
 /// Builds the watched file table, reusing verified `Content::Key` stamps from `prev_watched` when

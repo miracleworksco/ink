@@ -1,5 +1,5 @@
 use super::store::{Item, Store, cell_slope, steps_lipschitz};
-use super::stream::stream;
+use super::stream::fit_and_store;
 use super::*;
 use crate::ink_open::program::{Node, Program};
 use crate::scene::{self, Dump};
@@ -184,6 +184,92 @@ fn curved_boxes_cut_to_the_cell() {
     assert!(at_cell * 4 > b.cells.len() && parts > fitted, "{fitted} fitted, {at_cell} of {} boxes cells", b.cells.len());
 }
 
+/// Two walls worked out two ways, alike but for rounding, meeting in std's way of a rounding: which
+/// is the farther out is nowhere sure, and nothing hangs on it. (A printer's joint was left with
+/// 217,000 refused boxes, most by such pairs; 72,000 since they are told.)
+#[test]
+fn walls_that_differ_by_rounding_alone_are_fitted() {
+    let (s, o) = (0.5, Options::default());
+    let round = "(let ((u (+ (- (len3 x y z) 8) 1)) (v (- (sqrt (+ (* z z) (+ (* y y) (* x x)))) 7))) (- (+ (len2 (max u 0) (max v 0)) (min (max u v) 0)) 1))";
+    let b = cut(&[round], s, &o, None).pop().flatten().unwrap();
+    let f = cut(&[round], s, &Options { levels: 0, ..o }, None).pop().flatten().unwrap();
+    check(&b, &f, s, &o);
+    let t = &mut tree::Table::default();
+    let refused = (0..b.cells.len()).flat_map(|c| b.fit(c, &o, t).iter().map(|p| p.built.state).collect::<Vec<_>>()).filter(|&s| s == 0).count();
+    assert!(refused * 20 < b.cells.len(), "{refused} of {} boxes refused", b.cells.len());
+}
+
+/// A rounding worked out through a quotient, a clamp and a root of its own, as a ball rolled into a
+/// leaning corner is: smooth as it comes out, so fitted, and near the formula at every point.
+#[test]
+fn a_smooth_rounding_is_fitted_however_it_is_worked_out() {
+    let (s, o) = (0.5, Options::default());
+    let c = "(clamp (/ (+ 3 (* 0.02 x)) 12) -0.95 0.95)";
+    let roll = format!(
+        "(let ((c {c}) (u (+ (- x 6) 2)) (v (+ (- (+ (* 0.25 x) (* 0.968 y)) 5) 2)))
+           (max (select (max (- (* c v) u) (- (* c u) v) (neg u) (neg v)) (- (sqrt (max 0 (/ (- (+ (square u) (square v)) (* 2 c u v)) (- 1 (square c))))) 2) (max (- u 2) (- v 2)))
+             (- -6 x) (- -6 y) (- (abs z) 3)))"
+    );
+    let b = cut(&[&roll], s, &o, None).pop().flatten().unwrap();
+    let f = cut(&[&roll], s, &Options { levels: 0, ..o }, None).pop().flatten().unwrap();
+    check(&b, &f, s, &o);
+    let t = &mut tree::Table::default();
+    let states: Vec<i32> = (0..b.cells.len()).flat_map(|c| b.fit(c, &o, t).iter().map(|p| p.built.state).collect::<Vec<_>>()).collect();
+    let refused = states.iter().filter(|&&s| s == 0).count();
+    assert!(refused * 10 < states.len(), "{refused} of {} boxes refused", states.len());
+}
+
+/// A fitted surface faces where the formula's does, not only lies where it does: a polished part
+/// shows its normals.
+#[test]
+fn a_fitted_rounding_faces_as_its_formula_does() {
+    let (s, o) = (0.5, Options::default());
+    let edge = "(extrude-z-round (rounded-rect-2d 12 8 2) -3 3 1)";
+    let b = cut(&[edge], s, &o, None).pop().flatten().unwrap();
+    let (whole, t) = (b.programs[b.full as usize].clone(), &mut tree::Table::default());
+    let (mut n, mut worst) = (0, 0.0f64);
+    for p in (0..b.cells.len()).flat_map(|c| b.fit(c, &o, t).into_owned()).filter(|p| p.built.state == 1 && p.built.atoms.len() == 1) {
+        for k in 0..27usize {
+            let at: [f64; 3] = std::array::from_fn(|a| p.lo[a] as f64 + (p.hi[a] - p.lo[a]) as f64 * ((k / [1, 3, 9][a] % 3) as f64 * 0.4 + 0.1));
+            let value = |d: [f64; 3]| algebra::values_at(&whole, &[std::array::from_fn(|a| at[a] + d[a]); 27])[0];
+            if value([0.0; 3]).abs() > 0.02 {
+                continue;
+            }
+            let unit = |g: [f64; 3]| g.map(|v| v / g.iter().map(|v| v * v).sum::<f64>().sqrt());
+            let step = |a: usize, h: f64| std::array::from_fn(|k| if k == a { h } else { 0.0 });
+            let own = unit(std::array::from_fn(|a| value(step(a, 1e-5)) - value(step(a, -1e-5))));
+            let fit = unit(algebra::gradient(&p.built.atoms[0], at));
+            (n, worst) = (n + 1, worst.max((0..3).map(|a| (own[a] - fit[a]).powi(2)).sum::<f64>().sqrt()));
+        }
+    }
+    // (4 are of the jets' trees, whose normals are right at a point; judged by place alone, 9.)
+    assert!(n > 500 && worst < 5.0 * boxes::LEAN, "a normal {worst:.4} radians out, of {n}");
+}
+
+/// What stands in for a body not fitted yet: every box has a surface to draw, none is left to the
+/// formula, and it is near the body's own.
+#[test]
+fn a_stand_in_leaves_nothing_to_its_formula() {
+    let (s, wave) = (1.0, "(max (- z (* 0.8 (sin x) (sin y))) (- -4 z) (rect-2d 20 20))");
+    let o = Options { rough: true, cuts: 0, tol: 0.02, least: 0.02, ..Options::default() };
+    let b = cut(&[wave], s, &o, None).pop().flatten().unwrap();
+    let exact = b.programs[b.full as usize].clone();
+    let made = streamed(std::slice::from_ref(&b), &o, &Late::new(None)).pop().flatten().unwrap();
+    assert_eq!(made.refused, 0);
+    assert!(made.boxes > 400 && made.store.cells.iter().all(|c| made.store.programs[c.program as usize].closed == 3), "{} boxes", made.boxes);
+    let t = &mut tree::Table::default();
+    let (mut n, mut off) = (0, 0);
+    for p in (0..b.cells.len()).flat_map(|c| b.fit(c, &o, t).into_owned()).filter(|p| p.built.state == 1) {
+        for k in 0..27usize {
+            let at: [f64; 3] = std::array::from_fn(|a| p.lo[a] as f64 + (p.hi[a] - p.lo[a]) as f64 * ((k / [1, 3, 9][a] % 3) as f64 * 0.4 + 0.1));
+            let v = algebra::values_at(&exact, &[at; 27])[0];
+            n += 1;
+            off += (v.abs() > 0.15 * s && tree::run(&p.built.ops, &p.built.atoms, at) != (v < 0.0)) as usize;
+        }
+    }
+    assert!(off * 200 < n, "{off} of {n} points on the wrong side by over a seventh of a cell");
+}
+
 /// std's repeats (a floor, clamped along a row; of an atan2 about an axis) are fitted a
 /// box at a time as the copies there (repeat.rs): exactly, above the cell, in about
 /// the boxes of the copies written out. (A ring of 12 took 31,524 cells before, each
@@ -277,8 +363,16 @@ fn a_cancel_stops_a_cut_above_the_cell() {
     });
     assert!(at.elapsed().as_secs_f64() < 10.0, "stopped after {:?}", at.elapsed());
     let bodies: Vec<BodyIn> = cut(&["(box 6 8 10)"], 0.25, &o, None).into_iter().map(Option::unwrap).collect();
-    let made = stream(1, &|_| 1.0, &|k| Some(bodies[k].clone()), &o, &late, 1.0, 1, &Memo::default(), None);
-    assert!(made.iter().all(Option::is_none));
+    assert!(streamed(&bodies[..1], &o, &late).iter().all(Option::is_none));
+}
+
+/// The bodies through `fit_each`, in order: none where it stopped before it stored one.
+fn streamed(bodies: &[BodyIn], o: &Options, late: &Late) -> Vec<Option<Stored>> {
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let next = || Some(at.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&k| k < bodies.len());
+    let made = std::sync::Mutex::new((0..bodies.len()).map(|_| None).collect::<Vec<_>>());
+    fit_each(bodies.len(), &next, &|k| Some(bodies[k].clone()), o, late, &Memo::default(), &|k, s| made.lock().unwrap()[k] = Some(s));
+    made.into_inner().unwrap()
 }
 
 #[test]
@@ -302,20 +396,19 @@ fn bodies_streamed_are_stored_as_whole() {
             })
             .collect();
         let never = Late::new(None);
-        for (batch, wave) in [(1.0, 1), (1e9, usize::MAX)] {
-            let made = stream(bodies.len(), &|_| 1.0, &|k| Some(bodies[k].clone()), &o, &never, batch, wave, &Memo::default(), None);
+        let waves = |wave| bodies.iter().map(|b| fit_and_store(b.clone(), &o, &never, wave, &Memo::default().tables)).collect();
+        for (how, made) in [("together", streamed(&bodies, &o, &never)), ("a run a wave", waves(1)), ("one wave", waves(usize::MAX))] {
             for (k, m) in made.into_iter().enumerate() {
                 let m = m.expect("fitted");
                 assert_eq!(m.cells, bodies[k].cells.len());
-                assert!(same(&m.store, &whole[k]), "{}: stored otherwise streamed (levels {levels}, batch {batch}, wave {wave})", bodies[k].name);
+                assert!(same(&m.store, &whole[k]), "{}: stored otherwise streamed (levels {levels}, {how})", bodies[k].name);
             }
         }
     }
     let o = Options::default();
     let bodies: Vec<BodyIn> = cut(&["(sphere 10)", "(box 6 8 10)"], 0.25, &o, None).into_iter().map(Option::unwrap).collect();
     let late = Late::new(Some(std::time::Instant::now()));
-    let made = stream(bodies.len(), &|_| 1.0, &|k| Some(bodies[k].clone()), &o, &late, 1.0, 1, &Memo::default(), None);
-    assert!(made.iter().all(Option::is_none));
+    assert!(streamed(&bodies, &o, &late).iter().all(Option::is_none));
 }
 
 #[test]

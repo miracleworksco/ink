@@ -210,7 +210,7 @@ impl Moving {
     /// Whether variant `j` of a part (0 its whole formula) is one a native shader holds well: one
     /// shader holds it, and it is among the variants a part keeps native (`NATIVE_VARIANTS`).
     pub fn native(j: usize, f: &Changing) -> bool {
-        j <= NATIVE_VARIANTS && f.emitted_steps() <= SHADER_STEPS
+        j <= NATIVE_VARIANTS && f.emitted_steps() <= if f.indexed() { UNION_STEPS } else { SHADER_STEPS }
     }
 
     /// The formulas `held` puts in shaders, part by part: each one's id, its formula, and whether
@@ -273,7 +273,8 @@ impl Moving {
                 out.push(std::mem::take(&mut cur));
                 size = 0;
             }
-            if let Some(n) = fs.iter().map(|f| f.1.emitted_steps()).find(|&n| n > most) {
+            let over = |f: &HeldFormula| f.1.emitted_steps() > if held != Held::Ranged && f.1.indexed() { most.max(UNION_STEPS) } else { most };
+            if let Some(n) = fs.iter().find(|f| over(f)).map(|f| f.1.emitted_steps()) {
                 return Err(format!("{}: a formula of {n} steps, over the {most} one shader may hold", p.name));
             }
             // (The proving marches read a part's whole formula past a box,
@@ -475,6 +476,11 @@ pub fn formula_group_wgsl(mines: &[Vec<u32>]) -> Option<String> {
 pub const GROUP_STEPS: usize = 600;
 pub const QUICK_GROUP_STEPS: usize = 3000;
 pub const SHADER_STEPS: usize = 4096;
+/// As much of a union of more pieces than a mask names (`Changing::indexed`): a box runs the few
+/// pieces its set lists. A bundle of five routed cables is 12 000 steps, 10 ms a frame so and 92 ms
+/// interpreted (Radeon 8060S, 1600 x 1000), its shaders made in half a second. Not where a march
+/// proves its boxes: each of its evaluations is several of these.
+pub const UNION_STEPS: usize = 16_384;
 /// A browser bundle's groups (value and slope only, `wgsl_sampled`): each march pass
 /// runs every waiting box, so fewer, larger groups mean fewer dependent dispatches a
 /// round. (A 1,155-body robot: 3 groups at 12000 steps, 10 at 3000, for 10% faster rest frames

@@ -7,8 +7,9 @@ use crate::shapes::{self, Cross};
 pub(super) const PROOF_OVER_BUDGET: &str = "using the sampling march because proving exceeds the native shader budget";
 pub(super) const SCENE_B: [u32; 8] = [0, 1, 2, 4, 5, 7, 20, 21];
 /// What `ground_cast` reads: the scene's walk (no pixels; `left` unused, as it is unbounded, but
-/// named by the pool's code), the map it writes and where it lies.
-pub(super) const GROUND_CAST_B: [u32; 11] = [0, 1, 2, 4, 5, 7, 20, 31, 33, 40, 42];
+/// named by the pool's code), the map it writes, where it lies, and what it keeps of the bodies that
+/// never move.
+pub(super) const GROUND_CAST_B: [u32; 12] = [0, 1, 2, 4, 5, 7, 20, 31, 33, 34, 40, 42];
 
 pub(super) struct LazyPass {
     cell: std::cell::OnceCell<Box<Pass>>,
@@ -65,7 +66,8 @@ impl<T> Slot<T> {
 type Job<'a> = Box<dyn FnOnce() + Send + 'a>;
 
 /// Runs independent shader compilations concurrently across up to 8 threads while forwarding
-/// the caller's thread-local `frame::Keeper` + `PipelineCache` to every worker.
+/// the caller's thread-local `frame::Keeper` + `PipelineCache` to every worker. Where the device
+/// `frame::compiles_in_turn`, the caller's thread compiles them all.
 pub(super) struct Parallel<'a> {
     jobs: Vec<Job<'a>>,
 }
@@ -81,12 +83,12 @@ impl<'a> Parallel<'a> {
 
     pub(super) fn run(self, device: &wgpu::Device) -> Result<(), String> {
         let n = self.jobs.len();
-        let threads = std::thread::available_parallelism().map_or(1, |k| k.get()).min(n).min(8);
+        let threads = if frame::compiles_in_turn(device) { 1 } else { std::thread::available_parallelism().map_or(1, |k| k.get()).min(n).min(8) };
         if threads <= 1 {
-            for f in self.jobs {
-                f();
-            }
-            return Ok(());
+            return crate::readback::gpu_errors(device, || {
+                self.jobs.into_iter().for_each(|f| f());
+                Ok(())
+            });
         }
         let keeping = frame::keeping_here();
         let next = std::sync::atomic::AtomicUsize::new(0);

@@ -229,6 +229,62 @@ fn split_quads_breaks_roundoff_ties_by_grid_coords_and_keeps_creases() {
 }
 
 #[test]
+fn split_quads_avoids_concave_folds_while_preserving_acute_creases() {
+    let ctx = Ctx::new(0.0, vec![]);
+    let run = |g: &Graph, f: ink_core::graph::NodeId, verts: &[V3], cells: &[[i64; 3]], quads: Vec<[u32; 4]>| {
+        let tape = Arc::new(Tape::new(g, f));
+        let local = Local::new(&tape, &ctx, [-3.0; 3], 8.0);
+        split_quads(&local, verts, cells, quads, 0.1, &|| false).unwrap()
+    };
+
+    // Concave quad on x = 2.01 at the roof's (y = -0.8, z = 0) re-entrant corner:
+    // the exterior diagonal 1-3 has smaller |f(mid)| yet inverts triangle (1, 2, 3).
+    let mut g = Graph::new();
+    let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+    let [hx, hy, hz] = [2.01, 1.22, 1.01].map(|c| g.constant(c));
+    let [ax, ay, az] = [x, y, z].map(|v| g.un(UnOp::Abs, v));
+    let [bx, by, bz] = [(ax, hx), (ay, hy), (az, hz)].map(|(a, h)| g.sub(a, h));
+    let bxy = g.max(bx, by);
+    let bx3 = g.max(bxy, bz);
+    let y0 = g.constant(0.8);
+    let yp = g.add(y, y0);
+    let k = g.constant(3.0_f64.sqrt());
+    let kx = g.mul(k, x);
+    let nz = g.neg(z);
+    let zkx = g.sub(z, kx);
+    let wedge = g.max(nz, zkx);
+    let cut = g.neg(wedge);
+    let notch = g.min(yp, cut);
+    let roof = g.max(bx3, notch);
+    let concave = [[2.01, -0.8707, -0.04863], [2.00944, -0.77073, -0.00028], [2.00896, -0.80015, 0.00375], [2.01, -0.8707, 0.05137]];
+    let cells = [[0, 0, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1]];
+    let tris = run(&g, roof, &concave, &cells, vec![[0, 1, 2, 3]]);
+    assert_eq!(tris, vec![[0, 1, 2], [0, 2, 3]]);
+    for t in &tris {
+        let n = ink_core::v3::normal(t.map(|i| concave[i as usize]));
+        assert!(n[0] > 0.0, "expected +x normal, got {n:?}");
+    }
+    // Rotation invariance on the same concave quad.
+    let rot = run(&g, roof, &concave, &cells, vec![[1, 2, 3, 0]]);
+    assert_eq!(rot, vec![[1, 2, 0], [2, 3, 0]]);
+
+    // Acute 15-degree wedge crease: must keep splitting along the crease diagonal 1-3.
+    let a = 15.0_f64.to_radians();
+    let (sa, ca) = a.sin_cos();
+    let mut wg = Graph::new();
+    let [wx, _, wz] = [Var::X, Var::Y, Var::Z].map(|v| wg.var(v));
+    let (csa, cca) = (wg.constant(sa), wg.constant(ca));
+    let (z_ca, x_sa) = (wg.mul(wz, cca), wg.mul(wx, csa));
+    let plane_b = wg.sub(z_ca, x_sa);
+    let neg_z = wg.neg(wz);
+    let air = wg.max(neg_z, plane_b);
+    let wf = wg.neg(air);
+    let wedge_verts = [[0.5, 0.2, 0.0], [0.0, 1.0, 0.0], [0.5 * ca, 0.8, 0.5 * sa], [0.0, 0.0, 0.0]];
+    let wtris = run(&wg, wf, &wedge_verts, &cells, vec![[0, 1, 2, 3]]);
+    assert_eq!(wtris, vec![[0, 1, 3], [1, 2, 3]]);
+}
+
+#[test]
 fn a_seam_that_does_not_need_thickness_skips_centre_evaluation_when_slopes_differ() {
     let mut g = Graph::new();
     let [x, y] = [Var::X, Var::Y].map(|v| g.var(v));

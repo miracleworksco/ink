@@ -90,3 +90,23 @@ fn a_layout_says_where_its_part_buckles_at_its_loads() {
     let light = s.ink(["topology", &s.model("light.ink", &column("0.1N")), "--name", "column"]).ok();
     assert!(num(&light["results"]["part_buckling_factor"][0]) > 1.0 && !any_has(&light["warnings"], "buckle"), "{}", pretty(&light));
 }
+
+#[test]
+fn a_topology_whose_solve_does_not_converge_is_an_error() {
+    let s = Scratch::new("topology-not-converged");
+    let f = s.model(
+        "layout.ink",
+        "(import \"std\")\n(study mbb (shape (move (box 12 1 4) 6 0.5 2)) (elastic (E 1MPa) (nu 0.4999999)) (fix wall (- x 0.25))\n\
+         \x20 (load top (force 0 0 -1N) (region (- 3.75 z))) (res 1))\n\
+         (topology s (study mbb) (volume-fraction 0.5) (iterations 1))\n",
+    );
+    let r = s.ink(["topology", &f]).run();
+    let d = r.json();
+    assert!(r.code == Some(1) && d["ok"] == false && d.get("results").is_none(), "{:?}: {}", r.code, pretty(&d));
+    let says = |key: &str, parts: &[&str]| {
+        let text = d["error"][key].as_str().unwrap_or_default();
+        assert!(parts.iter().all(|p| text.contains(p)), "{key}: {text}");
+    };
+    says("message", &["topology 's' failed on cells of 1", "did not reach its tolerance", "relative residual"]);
+    says("hint", &["ink solve FILE --study mbb", "--res MM"]);
+}

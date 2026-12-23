@@ -2,6 +2,8 @@
 //! Both passes check the actual pieces, including the leads, over their
 //! whole length. No sampling pitch to step over a thin wall.
 mod elastic;
+mod folds;
+mod moving;
 mod slack;
 use super::*;
 use ink_core::v3::{add, cross, direction, dot, mid, norm, scale, sub, unit};
@@ -137,22 +139,48 @@ struct Refusal {
     wire: Option<(usize, usize)>,
 }
 
-static ROUTE_CACHE: std::sync::Mutex<Vec<(u128, Vec<Vec<Piece>>)>> = std::sync::Mutex::new(Vec::new());
-const ROUTE_CACHE_MAX: usize = 64;
-
-fn cached_route(key: u128) -> Option<Vec<Vec<Piece>>> {
-    ROUTE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|k| k.0 == key).map(|k| k.1.clone())
+/// A route as it is kept: a bundle's wires, one folded ribbon, or a bundle followed as its ends move.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum Laid {
+    Wires(Vec<Vec<Piece>>),
+    Folded(Vec<folds::Part>),
+    /// A cable whose ends move (`moving`).
+    Followed(moving::Followed),
 }
 
-fn keep_route(key: u128, paths: &[Vec<Piece>]) {
-    let mut cache = ROUTE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.iter().any(|k| k.0 == key) {
-        return;
+static ROUTE_CACHE: std::sync::Mutex<Vec<(u128, Laid)>> = std::sync::Mutex::new(Vec::new());
+const ROUTE_CACHE_MAX: usize = 64;
+
+/// The route kept for this key, in memory or on disk, or found now and kept.
+fn kept_route<E>(key: Option<u128>, find: impl FnOnce() -> Result<Laid, E>) -> Result<Laid, E> {
+    let Some(key) = key else { return find() };
+    let cache = || ROUTE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache().iter().find(|k| k.0 == key) {
+        return Ok(hit.1.clone());
     }
-    if cache.len() >= ROUTE_CACHE_MAX {
-        cache.remove(0);
+    let disk_key = ink_kernel::cache::enabled().then(|| {
+        let mut fp = graph::Fingerprint::default();
+        fp.key(crate::code()).key(key);
+        fp.value()
+    });
+    let laid = match disk_key.and_then(|k| ink_kernel::cache::load::<Laid>("route-pieces", k)) {
+        Some(laid) => laid,
+        None => {
+            let laid = find()?;
+            if let Some(k) = disk_key {
+                ink_kernel::cache::store("route-pieces", k, &laid);
+            }
+            laid
+        }
+    };
+    let mut cache = cache();
+    if !cache.iter().any(|k| k.0 == key) {
+        if cache.len() >= ROUTE_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((key, laid.clone()));
     }
-    cache.push((key, paths.to_vec()));
+    Ok(laid)
 }
 
 struct Router {
@@ -177,25 +205,23 @@ struct RouteState {
 }
 
 impl Router {
-    fn clear(&self, field: &Tape, p: Piece, depth: u32, slots: &mut Vec<I>) -> bool {
-        let reach = self.radius + self.gap;
+    fn clear(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
         if self.by_solid {
             let (a, b) = (eval_point(field, &self.ctx, p.a), eval_point(field, &self.ctx, p.b));
             // The value's proof holds by the solid too: where its box holds no material, no material is in reach.
-            return a > 0.0 && b > 0.0 && ((a > reach && b > reach && self.clear_rec(field, p, depth, slots)) || self.clear_solid(field, p));
+            return a > 0.0 && b > 0.0 && ((a > reach && b > reach && self.clear_rec(field, p, reach, depth, slots)) || self.clear_solid(field, p, reach));
         }
         if !(eval_point(field, &self.ctx, p.a) > reach && eval_point(field, &self.ctx, p.b) > reach) {
             return false;
         }
-        self.clear_rec(field, p, depth, slots)
+        self.clear_rec(field, p, reach, depth, slots)
     }
 
     /// No material within reach of the piece: its padded box cut into cells of space, the longest side halved,
     /// each dropped where the field shows no material in it or the cell lies farther than reach from the piece.
     /// A cell still open at a sixty-fourth of the reach, or past SOLID_CELLS, is blocked: this can refuse a
     /// clear piece, never pass a blocked one.
-    fn clear_solid(&self, field: &Tape, p: Piece) -> bool {
-        let reach = self.radius + self.gap;
+    fn clear_solid(&self, field: &Tape, p: Piece, reach: f64) -> bool {
         let floor = reach / 64.0;
         // The least distance from x to the piece: a line's, or for an arc the more of its circle's and its
         // chord's less the sagitta, each no more than the arc's.
@@ -251,8 +277,7 @@ impl Router {
         true
     }
 
-    fn clear_rec(&self, field: &Tape, p: Piece, depth: u32, slots: &mut Vec<I>) -> bool {
-        let reach = self.radius + self.gap;
+    fn clear_rec(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
         // Test the field on the centreline and the solid on the expanded
         // box. A user field need not be a Euclidean distance function.
         let expanded = p.bounds(reach);
@@ -270,7 +295,7 @@ impl Router {
             }
         }
         let (l, r) = p.split();
-        depth > 0 && eval_point(field, &self.ctx, l.b) > reach && self.clear_rec(field, l, depth - 1, slots) && self.clear_rec(field, r, depth - 1, slots)
+        depth > 0 && eval_point(field, &self.ctx, l.b) > reach && self.clear_rec(field, l, reach, depth - 1, slots) && self.clear_rec(field, r, reach, depth - 1, slots)
     }
 
     fn separated(&self, path: &[Piece], paths: &[Vec<Piece>]) -> bool {
@@ -346,7 +371,7 @@ impl Router {
             return None;
         }
         let sub = f.simplify(choices);
-        paths.iter().find_map(|path| path.iter().enumerate().find(|&(_, &p)| !self.clear(&sub, p, 13, slots)).map(|(i, p)| (i, *p)))
+        paths.iter().find_map(|path| path.iter().enumerate().find(|&(_, &p)| !self.clear(&sub, p, reach, 13, slots)).map(|(i, p)| (i, *p)))
     }
 
     fn is_blocked_route(&self, state: &mut RouteState, paths: &[Vec<Piece>]) -> bool {
@@ -496,6 +521,17 @@ impl Router {
     }
 }
 
+/// A length a cable needs, rounded up to a tenth.
+fn mm(x: f64) -> String {
+    if x < 1e12 { format!("{:.1} mm", (x * 10.0 - 1e-9).ceil() / 10.0) } else { format!("{x:e} mm") }
+}
+
+/// The length a cable was given, in the fewest decimals that say it to the nanometre and as less than what it needs.
+fn given(x: f64, need: f64) -> String {
+    let says = |s: &String| s.parse().is_ok_and(|v: f64| (v - x).abs() < 1e-6 && v < need);
+    if x < 1e12 { (1..=17).map(|d| format!("{x:.d$}")).find(says).unwrap_or_else(|| x.to_string()) + " mm" } else { format!("{x:e} mm") }
+}
+
 impl Doc {
     fn route_number(&mut self, e: &Sexp, v: &Value) -> R<f64> {
         let f = self.as_field(v.clone(), e)?;
@@ -510,14 +546,13 @@ impl Doc {
         Ok(self.route_live(e, v, false)?.0)
     }
 
-    /// A point or direction, as numbers. Where `live` a coordinate may read t (a port on a moving part): it is
-    /// read where the model loads, and its formula given back too.
-    fn route_live(&mut self, e: &Sexp, v: &Value, live: bool) -> R<(V3, Option<[NodeId; 3]>)> {
+    /// A point or direction, as numbers and as formulas. Where `live` a coordinate may read t (a port on a moving
+    /// part): it is read where the model loads.
+    fn route_live(&mut self, e: &Sexp, v: &Value, live: bool) -> R<(V3, [NodeId; 3])> {
         let Value::Vec(v) = v else { return Err(self.err(e, "expected a 3D point or direction")) };
         let [x, y, z] = v.as_slice() else { return Err(self.err(e, "expected a 3D point or direction")) };
         let mut out = [0.0; 3];
         let mut nodes = [0; 3];
-        let mut moves = false;
         for (i, c) in [x, y, z].into_iter().enumerate() {
             let f = self.as_field(c.clone(), e)?;
             nodes[i] = f;
@@ -526,42 +561,101 @@ impl Doc {
                 let t0 = self.g.constant(t0);
                 let at_load = self.g.subst(f, &[(Var::T, t0)]);
                 out[i] = self.route_number(e, &Value::Field(at_load, None))?;
-                moves = true;
             } else {
                 out[i] = self.route_number(e, c)?;
             }
         }
-        Ok((out, moves.then_some(nodes)))
+        Ok((out, nodes))
     }
 
-    /// A connector's port, and where it reads t (a port on a moving part) its point, exit and row as formulas.
-    fn route_port(&mut self, e: &Sexp, env: &mut Env) -> R<(Port, Option<[[NodeId; 3]; 3]>)> {
+    /// A connector's port where the model loads, and its point, exit and row as formulas. What params it reads are
+    /// noted as a cable's (`by_cable`).
+    fn route_port(&mut self, e: &Sexp, env: &mut Env) -> R<(Port, [[NodeId; 3]; 3])> {
         let port = self.list(e, env)?;
         let [point, exit, lead, row] = port.as_slice() else { return Err(self.err(e, "expected (cable-port point exit lead row)")) };
-        let (point, p_t) = self.route_live(e, point, true)?;
-        let (exit, e_t) = self.route_live(e, exit, true)?;
-        let exit = unit(exit);
         let lead = self.route_number(e, lead)?;
-        let (row, r_t) = self.route_live(e, row, true)?;
-        let row = unit(row);
-        if exit == [0.0; 3] || row == [0.0; 3] || dot(exit, row).abs() > 1e-8 || lead < 0.0 {
-            return Err(self.err(e, "cable-port needs perpendicular exit and row directions and a nonnegative lead"));
-        }
-        let live = (p_t.is_some() || e_t.is_some() || r_t.is_some()).then(|| {
-            let still = |me: &mut Self, v: V3| v.map(|x| me.g.constant(x));
-            let p = p_t.unwrap_or_else(|| still(self, point));
-            let x = e_t.unwrap_or_else(|| still(self, exit));
-            let r = r_t.unwrap_or_else(|| still(self, row));
-            [p, x, r]
-        });
-        Ok((Port { point, exit, lead, row }, live))
+        self.by_cable(|me| {
+            let (point, p) = me.route_live(e, point, true)?;
+            let (exit, x) = me.route_live(e, exit, true)?;
+            let exit = unit(exit);
+            let (row, r) = me.route_live(e, row, true)?;
+            let row = unit(row);
+            if exit == [0.0; 3] || row == [0.0; 3] || dot(exit, row).abs() > 1e-8 || lead < 0.0 {
+                return Err(me.err(e, "cable-port needs perpendicular exit and row directions and a nonnegative lead"));
+            }
+            Ok((Port { point, exit, lead, row }, [p, x, r]))
+        })
     }
 
-    /// A cable is routed once, where the model loads. Where its port at `end` ("from" or "to") reads t, it is
-    /// claimed to stay where the cable was routed to over the motion, its point, its exit and its row: value =
-    /// -(|p - p0| + |exit - exit0| + |row - row0|) >= 0, decided to 1e-6. And the model is told so as it loads.
-    fn route_follows(&mut self, end: &str, port: Port, live: [[NodeId; 3]; 3]) {
-        // Where the model's own file asks for the cable: the innermost call from outside std.
+    fn ports_read_t(&self, end: &[[NodeId; 3]; 3]) -> bool {
+        end.iter().flatten().any(|&n| self.g.depends_on_t(n))
+    }
+
+    /// What moves a cable over a range known here: the param a viewer sweeps, where its ports or obstacles read
+    /// it, or t, where its ports do and the motion is stated. With it the values its ports are read at, and where its
+    /// obstacles are: over all they range over (`load_scope`) but the drive. None: it is laid out once.
+    fn route_drive(&mut self, e: &Sexp, ends: &[[[NodeId; 3]; 3]; 2], obstacles: &[NodeId], over: &Ctx) -> R<Option<(moving::Drive, Ctx, Ctx)>> {
+        let ports: Vec<NodeId> = ends.iter().flatten().flatten().copied().collect();
+        let read = [ports.as_slice(), obstacles].concat();
+        let reads_t = ends.iter().any(|x| self.ports_read_t(x));
+        let (mut still, mut around) = (Ctx::new(0.0, self.load_params()), over.clone());
+        let swept = self.sweeping().cloned();
+        // By its whole name: this runs in std, which sees none of the model's.
+        let param = swept.and_then(|s| Some((self.params.iter().position(|p| p.name == s.name)?, s))).filter(|(k, _)| self.params_read(&read).contains(k));
+        let mut drive = if let Some((k, s)) = param {
+            (still.t, around.t) = (s.t, s.t);
+            // A cable that follows t too is held at the moment, and its obstacles with it.
+            around.t_span = over.t_span.filter(|_| !reads_t).map(|(a, b)| (a.min(s.t), b.max(s.t)));
+            around.p_spans = ink_core::eval::ParamSpans::new(over.p_spans.iter().filter(|x| x.k != k as u32).map(|x| (x.k, x.span)));
+            moving::Drive { var: Var::Param(k as u32), lo: s.lo, hi: s.hi, at: still.params[k], tol: self.params[k].tol.map_or((0.0, 0.0), |(a, b)| (a.min(0.0), b.max(0.0))) }
+        } else {
+            let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
+            let Some((a, b)) = self.span_of(file).filter(|_| reads_t) else { return Ok(None) };
+            around.t_span = None;
+            moving::Drive { var: Var::T, lo: a.min(0.0), hi: b.max(0.0), at: 0.0, tol: (0.0, 0.0) }
+        };
+        let name = self.drive_name(&drive);
+        if !(drive.lo < drive.hi) {
+            return Ok(None);
+        }
+        drive.at = drive.at.clamp(drive.lo, drive.hi);
+        if !(moving::LONG[0]..=moving::LONG[1]).contains(&(drive.hi - drive.lo)) {
+            return Err(self.err(e, format!("a cable does not follow {name} in [{:e}, {:e}]: the range is too narrow or too wide to work out a motion over", drive.lo, drive.hi)));
+        }
+        // Where a solve puts its unknowns is known here for one moment alone (an estimate's is always 0).
+        let moves = |&&i: &&usize| {
+            let s = &self.solves[i];
+            match drive.var {
+                Var::Param(k) => s.reads.contains(&(k as usize)) || s.on_t && still.t != 0.0,
+                _ => s.on_t,
+            }
+        };
+        if self.solves_read(&read).iter().filter(moves).any(|&i| crate::estimate::Estimate::of(&self.ext[self.solves[i].ext]).is_none()) {
+            return Err(self.err_hint(
+                e,
+                format!("a cable does not follow {name} where a solve reads it: what the cable runs to or past is placed by one"),
+                Some("place the ports and obstacles by formulas of it, or leave what the solve moves out of the obstacles".into()),
+            ));
+        }
+        Ok(Some((drive, still, around)))
+    }
+
+    /// A port as formulas of the drive alone, all else at the values the model loads with.
+    fn route_end(&mut self, nodes: [[NodeId; 3]; 3], lead: f64, drive: &moving::Drive, still: &Ctx) -> moving::End {
+        let read = self.params_read(&nodes.concat());
+        let mut held: Vec<(Var, NodeId)> =
+            read.into_iter().map(|k| (Var::Param(k as u32), still.params[k])).filter(|(v, _)| *v != drive.var).map(|(v, x)| (v, self.g.constant(x))).collect();
+        if drive.var != Var::T {
+            let t = self.g.constant(still.t);
+            held.push((Var::T, t));
+        }
+        let nodes = nodes.map(|v| v.map(|n| self.g.subst(n, &held)));
+        moving::End::new(&self.g, nodes, lead)
+    }
+
+    /// Where the model's own file asks for the cable, the innermost call from outside std: its file, line and
+    /// scope, and how it is said.
+    fn route_site(&self) -> (Arc<str>, u32, Scope, String) {
         let (file, line) = match self.calls.iter().rev().find(|c| &*c.1 != "std") {
             Some((_, file, line)) => (file.clone(), *line),
             None => (self.file.clone(), 0),
@@ -569,10 +663,14 @@ impl Doc {
         let scope = self.files.iter().position(|f| *f.name == *file).map_or(self.scope, |i| Scope { file: i as u32 });
         let short = std::path::Path::new(&*file).file_name().map_or(file.to_string(), |n| n.to_string_lossy().into_owned());
         let site = format!("{short}:{line}");
-        let name = format!("cable:{site}/{end}");
-        if self.asserts.iter().any(|x| x.name == name) {
-            return;
-        }
+        (file, line, scope, site)
+    }
+
+    /// A cable is routed once, where the model loads. Where its port at `end` ("from" or "to") reads t, it is
+    /// claimed to stay where the cable was routed to over the motion, its point, its exit and its row: value =
+    /// -(|p - p0| + |exit - exit0| + |row - row0|) >= 0, decided to 1e-6. And the model is told so as it loads.
+    fn route_follows(&mut self, end: &str, port: Port, live: [[NodeId; 3]; 3]) {
+        let (file, line, scope, site) = self.route_site();
         let norm3 = |me: &mut Self, v: [NodeId; 3]| {
             let sq: Vec<NodeId> = v.iter().map(|&c| me.g.un(UnOp::Square, c)).collect();
             let s = me.g.add(sq[0], sq[1]);
@@ -598,6 +696,13 @@ impl Doc {
         let sum = self.g.add(moved, turned);
         let sum = self.g.add(sum, rolled);
         let value = self.g.neg(sum);
+        // One line can make many cables, each at ports of its own. The value holds the port it was routed to: the
+        // same formula is the same claim.
+        let stated = format!("cable:{site}/{end}");
+        if self.asserts.iter().any(|x| x.name.starts_with(&stated) && matches!(x.claim, Claim::Value(v, ..) if v == value)) {
+            return;
+        }
+        let name = self.route_claim(stated);
         let text = "the cable's end stays on its port over the motion: value = -(|point - point0| + |exit - exit0| + |row - row0|) >= 0. \
                     A cable is routed once, where the model loads, and does not follow a port that moves"
             .to_string();
@@ -618,19 +723,177 @@ impl Doc {
         });
         self.warn_once(format!(
             "{site}: the cable's '{end}' port reads t: the cable is routed once, where the model loads, and does not follow it (claim {name} checks it stays). \
-             To wire a moving part, set its pose by a param and route at each pose (--param), or give a bought cable (length MM) and lay it at each pose"
+             State the motion, (t-span A B), before a wire-bundle, ribbon-cable or route-path to have it follow; a (folded RADIUS) ribbon does not"
         ));
+    }
+
+    /// The name, or the first of name-2, name-3 .. no claim has yet.
+    fn route_claim(&self, name: String) -> String {
+        let taken = |n: &String| self.asserts.iter().any(|x| x.name == *n);
+        if taken(&name) { (2..).map(|i| format!("{name}-{i}")).find(|n| !taken(n)).expect("a free name") } else { name }
+    }
+
+    /// The rows of a cable laid out once, as it was laid out: where one reads t, where the model loads. A ribbon
+    /// drawn from the live row would turn, though its path stays.
+    fn route_rows(&mut self, ports: [Port; 2], live: [[[NodeId; 3]; 3]; 2]) -> [Value; 2] {
+        std::array::from_fn(|i| {
+            let row = live[i][2];
+            let still = !row.iter().any(|&n| self.g.depends_on_t(n));
+            Value::list((0..3).map(|k| Value::Field(if still { row[k] } else { self.g.constant(ports[i].row[k]) }, None)).collect())
+        })
+    }
+
+    /// The claims of a cable laid out once (`route_follows`), at each end that reads t.
+    fn route_held(&mut self, ports: [Port; 2], live: [[[NodeId; 3]; 3]; 2]) {
+        for ((end, port), live) in ["from", "to"].into_iter().zip(ports).zip(live) {
+            if self.ports_read_t(&live) {
+                self.route_follows(end, port, live);
+            }
+        }
+    }
+
+    /// A cable followed over all its drive takes: formulas of it.
+    #[allow(clippy::too_many_arguments)]
+    fn route_followed(
+        &mut self,
+        e: &Sexp,
+        drive: moving::Drive,
+        around: Ctx,
+        ends: [moving::End; 2],
+        nodes: &[NodeId],
+        [radius, gap, bend]: [f64; 3],
+        order: moving::Order,
+    ) -> R<Value> {
+        let key = {
+            let mut fp = graph::Fingerprint::default();
+            fp.str("route-followed-v3").f64(around.t).word(order.count as u64).word((drive.var == Var::T) as u64);
+            for (a, b) in [around.t_span.unwrap_or((f64::NAN, f64::NAN)), drive.tol] {
+                fp.f64(a).f64(b);
+            }
+            // A param is known by its value, so one that takes many by which of them it is: two at one value now are
+            // not one later.
+            let mut params = around.params.clone();
+            let mut stands = |k: u32, i: usize| params[k as usize] = f64::from_bits(0x7ff8_5eed_0000_0000 | i as u64);
+            fp.word(around.p_spans.iter().count() as u64);
+            for (i, s) in around.p_spans.iter().enumerate() {
+                fp.f64(s.span.0).f64(s.span.1);
+                stands(s.k, 1 + i);
+            }
+            if let Var::Param(k) = drive.var {
+                stands(k, 0);
+            }
+            for x in [radius, gap, bend, order.pitch, drive.lo, drive.hi, drive.at, ends[0].lead, ends[1].lead].into_iter().chain(order.bias).chain(order.length) {
+                fp.f64(x);
+            }
+            let roots: Vec<NodeId> = ends.iter().flat_map(|x| x.nodes.concat()).chain(nodes.iter().copied()).collect();
+            for x in self.g.fingerprint_roots(&roots, &params, false) {
+                fp.key(x);
+            }
+            fp.value()
+        };
+        let fields = self.route_fields(nodes);
+        let value = Router { fields, ctx: around, radius, gap, bend, by_solid: false };
+        let solid = Router { fields: value.fields.clone(), ctx: value.ctx.clone(), radius, gap, bend, by_solid: true };
+        let ends = [&ends[0], &ends[1]];
+        let found = kept_route(Some(key), || moving::follow([&value, &solid], &drive, ends, order).map(Laid::Followed));
+        let Laid::Followed(cable) = found.map_err(|(lost, need)| self.route_lost(e, &drive, lost, need, order.length, bend))? else {
+            return Err(self.err(e, "a moving cable's route was kept as a still one's"));
+        };
+        if drive.var == Var::T {
+            self.load_t.push(((drive.lo, drive.hi), self.form_at.clone()));
+        }
+        self.route_kept_length(&cable, &drive);
+        Ok(Value::list(cable.values(&mut self.g, &drive, ends, order, radius)))
+    }
+
+    /// How a drive is said: "t", or the param swept.
+    fn drive_name(&self, drive: &moving::Drive) -> String {
+        match drive.var {
+            Var::Param(k) => self.params[k as usize].name.clone(),
+            _ => "t".into(),
+        }
+    }
+
+    /// What was proven of a moving cable as the model loaded, as a claim: how far any conductor strays from its
+    /// length, as it is an arc's joints that are followed and not its length.
+    fn route_kept_length(&mut self, cable: &moving::Followed, drive: &moving::Drive) {
+        let (file, line, scope, site) = self.route_site();
+        let name = self.route_claim(format!("cable:{site}/length"));
+        let text = format!(
+            "every conductor keeps its {} mm for all {} in [{}, {}]: value = the most any is off it, in mm, bounded over the whole range as the model loaded, <= {}",
+            cable.length,
+            self.drive_name(drive),
+            drive.lo,
+            drive.hi,
+            moving::OFF
+        );
+        let (off, bend) = (self.g.constant(cable.off), self.g.constant(cable.bend));
+        self.asserts.push(AssertDef {
+            name,
+            claim: Claim::Value(off, Cmp::Le, moving::OFF),
+            text,
+            bound: None,
+            res: None,
+            accuracy: Some(1e-6),
+            quantity: None,
+            file,
+            scope,
+            line,
+            terms: vec![("tightest-bend-mm".to_string(), bend)],
+            fixed: Vec::new(),
+        });
+    }
+
+    fn route_lost(&self, e: &Sexp, drive: &moving::Drive, lost: moving::Lost, need: Option<(f64, f64)>, length: Option<f64>, bend: f64) -> InkError {
+        use moving::Loss;
+        use slack::Why;
+        let name = self.drive_name(drive);
+        let when = |u: f64| if u.abs() < 1e12 { format!("{name} = {}", (u * 1e4).round() / 1e4) } else { format!("{name} = {u:e}") };
+        let over = format!("over {name} in [{}, {}]", drive.lo, drive.hi);
+        let cable = length.map_or("this cable".to_string(), |l| format!("cable length {}", given(l, need.map_or(f64::INFINITY, |n| n.0))));
+        if let Some((need, at)) = need {
+            return self.err_hint(
+                e,
+                format!("{cable} is too short for its motion, from {}: {over} the shortest clear layout found needs {} (at {})", when(lost.at), mm(need), when(at)),
+                Some(format!("use a cable at least {} long, or bring the ports closer there", mm(need))),
+            );
+        }
+        let (trouble, hint) = match lost.why {
+            Loss::Pose(Why::Short) => ("it is too short to reach the far port".to_string(), "use a longer cable, or bring the ports closer there"),
+            Loss::Pose(Why::Long) => (
+                format!("it is more than this router lays out with a {bend} mm bend radius: {} arcs of at most 2.5 radians", slack::MOST_ARCS),
+                "check the length's units, or route it as shorter cables joined at a connector",
+            ),
+            Loss::Pose(Why::Leads) => (
+                "a straight lead of it meets an obstacle, which no length clears".to_string(),
+                "check port clearance (omit the mating housings), or move the obstacle back from the ports",
+            ),
+            Loss::Pose(Why::Blocked) => {
+                ("it meets an obstacle".to_string(), "check port clearance (omit the mating housings), give the slack more room, or try another routing direction")
+            }
+            Loss::Pose(Why::Bend) => (format!("it would bend tighter than the {bend} mm bend radius"), "try another length or routing direction, or give the slack more room"),
+            Loss::Pose(Why::Crowded) => ("its wires cannot keep their gap".to_string(), "try another length or routing direction, or turn the ports less"),
+            Loss::Pose(Why::Reach) => ("no layout of it meets the far port".to_string(), "try another length, or turn the ports less"),
+            Loss::Leans(i) => (
+                format!("the '{}' port's row is not square to its exit", ["from", "to"][i]),
+                "give the port an exit and a row that stay perpendicular as it moves, such as two axes of one frame (port-at)",
+            ),
+            Loss::Jumps => (
+                "it jumps there from one shape to another, as a cable pressed past an edge or turned too far does".to_string(),
+                "try another length or routing direction, or a gentler motion",
+            ),
+        };
+        self.err_hint(e, format!("{cable} does not follow its ports {over}: at {} {trouble}", when(lost.at)), Some(hint.into()))
     }
 
     fn route_refusal(&self, e: &Sexp, no: Refusal, length: Option<f64>, bend: f64) -> InkError {
         use slack::Why;
         let Refusal { why, near, wire } = no;
-        let mm = |x: f64| if x < 1e12 { format!("{:.1} mm", (x * 10.0).ceil() / 10.0) } else { format!("{x:e} mm") };
         let (msg, hint) = match (why, length) {
             (Some((Why::Short, need)), Some(l)) => (
                 match need {
-                    Some(n) => format!("cable length {} is too short: the shortest clear route found needs {}", mm(l), mm(n)),
-                    None => format!("cable length {} is too short to reach the far port clear of obstacles", mm(l)),
+                    Some(n) => format!("cable length {} is too short: the shortest clear route found needs {}", given(l, n), mm(n)),
+                    None => format!("cable length {} is too short to reach the far port clear of obstacles", given(l, f64::INFINITY)),
                 },
                 match need {
                     Some(n) => format!("use a cable at least {} long, or bring the ports closer", mm(n)),
@@ -640,7 +903,7 @@ impl Doc {
             (Some((Why::Long, _)), Some(l)) => (
                 format!(
                     "cable length {} is more than this router lays out with a {bend} mm bend radius: {} arcs of at most 2.5 radians, about {} of free run",
-                    mm(l),
+                    given(l, f64::INFINITY),
                     slack::MOST_ARCS,
                     mm(slack::MOST_ARCS as f64 * 2.5 * bend)
                 ),
@@ -658,7 +921,10 @@ impl Doc {
                     _ => "no layout of it meets the far port".into(),
                 };
                 let shorter = found.map_or(String::new(), |f| format!(", a shorter cable (the shortest clear route found is {})", mm(f)));
-                (format!("cable length {} does not lay out here: {trouble}", mm(l)), format!("try another routing direction{shorter}, or give the slack more room"))
+                (
+                    format!("cable length {} does not lay out here: {trouble}", given(l, f64::INFINITY)),
+                    format!("try another routing direction{shorter}, or give the slack more room"),
+                )
             }
             _ => match wire {
                 Some((i, n)) => (
@@ -691,9 +957,8 @@ impl Doc {
         };
         let (a, a_live) = self.route_port(from, env)?;
         let (b, b_live) = self.route_port(to, env)?;
-        let f = self.field(obstacles, env)?;
-        self.exact_at_load(obstacles, f)?;
-        let ctx = self.load_scope(obstacles, f, "routing around moving obstacles")?;
+        let obstacles_at = self.field(obstacles, env)?;
+        let (nodes, ctx) = self.by_cable(|me| me.route_obstacles(obstacles, obstacles_at))?;
         let mut number = |s: &Sexp| {
             let v = self.eval(s, env)?;
             self.route_number(s, &v)
@@ -707,79 +972,17 @@ impl Doc {
         if !(1.0..=256.0).contains(&count) || count.fract() != 0.0 || (count > 1.0 && pitch <= 2.0 * radius + gap) {
             return Err(self.err(e, "expected 1 to 256 pins with pitch greater than wire diameter plus clearance"));
         }
-        let length = match bought {
-            Some(s) => {
-                let v = self.eval(s, env)?;
-                let l = self.route_number(s, &v)?;
-                if !(l > 0.0) {
-                    return Err(self.err(s, "a cable's length must be positive"));
-                }
-                Some(l)
-            }
-            None => None,
-        };
-        // Check simple obstacles first. A tight interval near one heat
-        // sink must not re-evaluate every wire at every subdivision.
-        fn split_union_nodes(g: &Graph, f: NodeId, depth: u32, seen: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
-            // A named assembly can hide hundreds of independent parts.
-            if depth > 0
-                && let graph::Node::Tag(_, child) = g.nodes[f as usize]
-            {
-                split_union_nodes(g, child, depth - 1, seen, out);
-            } else if depth > 0
-                && let graph::Node::Bin(BinOp::Min, a, b) = g.nodes[f as usize]
-            {
-                split_union_nodes(g, a, depth - 1, seen, out);
-                split_union_nodes(g, b, depth - 1, seen, out);
-            } else if seen.insert(f) {
-                out.push(f);
+        let length = self.route_length(bought, env)?;
+        if let Some((drive, still, around)) = self.route_drive(e, &[a_live, b_live], &nodes, &ctx)? {
+            let (from, to) = (self.route_end(a_live, a.lead, &drive, &still), self.route_end(b_live, b.lead, &drive, &still));
+            if !moving::holds(&drive, [&from, &to], &still) || drive.var != Var::T {
+                let order = moving::Order { count: count as usize, pitch, bias, length };
+                return self.route_followed(e, drive, around, [from, to], &nodes, [radius, gap, bend], order);
             }
         }
-        let mut nodes = Vec::new();
-        split_union_nodes(&self.g, f, 16, &mut HashSet::new(), &mut nodes);
-        let cacheable = ctx.t_span.is_none() && ctx.p_spans.is_empty();
-        let mem_key = cacheable.then(|| {
-            let mut pfp = graph::Fingerprint::default();
-            pfp.word(ctx.params.len() as u64);
-            for &p in &ctx.params {
-                pfp.f64(p);
-            }
-            let params_key = pfp.value();
-            if self.route_fps.0 != params_key {
-                self.route_fps = (params_key, FxMap::default());
-            }
-            let missing: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_fps.1.contains_key(n)).collect();
-            if !missing.is_empty() {
-                let computed = self.g.fingerprint_roots(&missing, &ctx.params, false);
-                for (&n, fp_val) in missing.iter().zip(computed) {
-                    self.route_fps.1.insert(n, fp_val);
-                }
-            }
-            let mut fp = graph::Fingerprint::default();
-            fp.str("route-pieces-v1").f64(ctx.t).f64(radius).f64(gap).f64(bend).word(count as u64).f64(pitch).f64(a.lead).f64(b.lead);
-            for v in [a.point, a.exit, a.row, b.point, b.exit, b.row, bias] {
-                for x in v {
-                    fp.f64(x);
-                }
-            }
-            for &n in &nodes {
-                fp.key(self.route_fps.1[&n]);
-            }
-            if let Some(l) = length {
-                fp.str("length").f64(l);
-            }
-            fp.value()
-        });
+        let key = self.route_key("route-pieces-v2", &nodes, &ctx, [a, b], bias, length, &[radius, gap, bend, count, pitch]);
         let mut compute = || -> Result<Vec<Vec<Piece>>, Refusal> {
-            use rayon::prelude::*;
-            let missing: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_tapes.contains_key(n)).collect();
-            if !missing.is_empty() {
-                let g = &self.g;
-                let compiled: Vec<(NodeId, Arc<Tape>)> = missing.into_par_iter().map(|n| (n, Arc::new(Tape::new(g, n)))).collect();
-                self.route_tapes.extend(compiled);
-            }
-            let mut fields: Vec<Arc<Tape>> = nodes.iter().map(|n| self.route_tapes[n].clone()).collect();
-            fields.sort_by_key(|t| t.len());
+            let fields = self.route_fields(&nodes);
             let pins = count as usize;
             let value = Router { fields, ctx: ctx.clone(), radius, gap, bend, by_solid: false };
             let solid = Router { fields: value.fields.clone(), ctx: ctx.clone(), radius, gap, bend, by_solid: true };
@@ -826,42 +1029,155 @@ impl Doc {
                 }
             }
         };
-        let paths = match mem_key {
-            Some(key) => {
-                if let Some(hit) = cached_route(key) {
-                    Ok(hit)
-                } else {
-                    let disk_key = ink_kernel::cache::enabled().then(|| {
-                        let mut fp = graph::Fingerprint::default();
-                        fp.key(crate::code()).key(key);
-                        fp.value()
-                    });
-                    let found = match disk_key.and_then(|k| ink_kernel::cache::load::<Vec<Vec<Piece>>>("route-pieces", k)) {
-                        Some(paths) => Ok(paths),
-                        None => {
-                            let res = compute();
-                            if let (Some(k), Ok(paths)) = (disk_key, &res) {
-                                ink_kernel::cache::store("route-pieces", k, paths);
-                            }
-                            res
-                        }
-                    };
-                    if let Ok(ref paths) = found {
-                        keep_route(key, paths);
-                    }
-                    found
-                }
+        let Laid::Wires(paths) = kept_route(key, || compute().map(Laid::Wires)).map_err(|no| self.route_refusal(e, no, length, bend))? else {
+            return Err(self.err(e, "a wire's route was kept as another's"));
+        };
+        self.route_held([a, b], [a_live, b_live]);
+        let [near, far] = self.route_rows([a, b], [a_live, b_live]);
+        Ok(Value::list(paths.into_iter().map(|p| Value::list(vec![near.clone(), far.clone(), Value::list(p.into_iter().map(|s| s.value(&mut self.g)).collect())])).collect()))
+    }
+
+    /// The radius of the one pair among a ribbon's options, which has to be std's (folded RADIUS).
+    pub(crate) fn fold_radius(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
+        let [option] = args else { return Err(self.err(e, "usage: (fold-radius option)")) };
+        match self.list(option, env)?.as_slice() {
+            [Value::Str(tag), radius] if tag == "folded" => Ok(radius.clone()),
+            _ => Err(self.err(e, "a ribbon's options are a routing direction (vec x y z), (length MM) and (folded RADIUS)")),
+        }
+    }
+
+    /// A flat ribbon that bends about its width and folds, never twisting: its rows and its path's pieces.
+    pub(crate) fn route_folds(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
+        let (args, bought) = match args {
+            [rest @ .., length] if rest.len() == 9 => (rest, Some(length)),
+            _ => (args, None),
+        };
+        let [from, to, obstacles, width, thickness, gap, bend, crease, bias] = args else {
+            return Err(self.err(e, "usage: (route-folds from to obstacles width thickness gap bend crease bias [length])"));
+        };
+        let (a, a_live) = self.route_port(from, env)?;
+        let (b, b_live) = self.route_port(to, env)?;
+        let f = self.field(obstacles, env)?;
+        let (nodes, ctx) = self.route_obstacles(obstacles, f)?;
+        // It is folded once, for the params it loads with.
+        let ports: Vec<NodeId> = [a_live, b_live].iter().flatten().flatten().copied().collect();
+        self.pin(&self.params_read(&ports));
+        let mut number = |s: &Sexp| {
+            let v = self.eval(s, env)?;
+            self.route_number(s, &v)
+        };
+        let (width, thickness, gap, bend, crease) = (number(width)?, number(thickness)?, number(gap)?, number(bend)?, number(crease)?);
+        let v = self.eval(bias, env)?;
+        let bias = unit(self.route_vector(bias, &v)?);
+        if width <= 0.0 || thickness <= 0.0 || gap < 0.0 || bias == [0.0; 3] {
+            return Err(self.err(e, "a folded ribbon needs a positive width and thickness, a nonnegative gap and a nonzero bias"));
+        }
+        for (what, r) in [("bend", bend), ("fold", crease)] {
+            if !(r > 0.5 * thickness) {
+                return Err(self.err_hint(
+                    e,
+                    format!("a {what} of {r} mm radius would press a ribbon {thickness} mm thick through itself: its radius must be more than half the thickness"),
+                    Some("give the radius of the ribbon's middle, as its maker rates it: often 3 to 10 times the thickness for a crease made once".into()),
+                ));
             }
-            None => compute(),
         }
-        .map_err(|no| self.route_refusal(e, no, length, bend))?;
-        if let Some(live) = a_live {
-            self.route_follows("from", a, live);
+        let length = self.route_length(bought, env)?;
+        let key = self.route_key("route-folds-v1", &nodes, &ctx, [a, b], bias, length, &[width, thickness, gap, bend, crease]);
+        let mut fold = || folds::Folder { fields: self.route_fields(&nodes), ctx: ctx.clone(), width, thickness, gap, bend, crease, bias }.route(a, b, length);
+        let laid = kept_route(key, || fold().map(Laid::Folded)).map_err(|(msg, hint)| self.err_hint(e, msg, Some(hint)))?;
+        let Laid::Folded(parts) = laid else { return Err(self.err(e, "a ribbon's route was kept as a wire's")) };
+        self.route_held([a, b], [a_live, b_live]);
+        let [near, far] = self.route_rows([a, b], [a_live, b_live]);
+        Ok(Value::list(vec![near, far, Value::list(parts.iter().map(|p| p.value(&mut self.g)).collect())]))
+    }
+
+    /// The obstacles as fields of their own, and where they are read. Check simple obstacles first: a tight
+    /// interval near one heat sink must not re-evaluate every wire at every subdivision.
+    fn route_obstacles(&mut self, e: &Sexp, f: NodeId) -> R<(Vec<NodeId>, Ctx)> {
+        fn split_union_nodes(g: &Graph, f: NodeId, depth: u32, seen: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
+            // A named assembly can hide hundreds of independent parts.
+            if depth > 0
+                && let graph::Node::Tag(_, child) = g.nodes[f as usize]
+            {
+                split_union_nodes(g, child, depth - 1, seen, out);
+            } else if depth > 0
+                && let graph::Node::Bin(BinOp::Min, a, b) = g.nodes[f as usize]
+            {
+                split_union_nodes(g, a, depth - 1, seen, out);
+                split_union_nodes(g, b, depth - 1, seen, out);
+            } else if seen.insert(f) {
+                out.push(f);
+            }
         }
-        if let Some(live) = b_live {
-            self.route_follows("to", b, live);
+        self.exact_at_load(e, f)?;
+        let ctx = self.load_scope(e, f, "routing around moving obstacles")?;
+        let mut nodes = Vec::new();
+        split_union_nodes(&self.g, f, 16, &mut HashSet::new(), &mut nodes);
+        Ok((nodes, ctx))
+    }
+
+    fn route_length(&mut self, bought: Option<&Sexp>, env: &mut Env) -> R<Option<f64>> {
+        let Some(s) = bought else { return Ok(None) };
+        let v = self.eval(s, env)?;
+        let l = self.route_number(s, &v)?;
+        if !(l > 0.0) {
+            return Err(self.err(s, "a cable's length must be positive"));
         }
-        Ok(Value::list(paths.into_iter().map(|p| Value::list(p.into_iter().map(|s| s.value(&mut self.g)).collect())).collect()))
+        Ok(Some(l))
+    }
+
+    /// What a route depends on, as a key to keep it by; none where the obstacles are read over a span.
+    fn route_key(&mut self, kind: &str, nodes: &[NodeId], ctx: &Ctx, ends: [Port; 2], bias: V3, length: Option<f64>, sizes: &[f64]) -> Option<u128> {
+        if ctx.t_span.is_some() || !ctx.p_spans.is_empty() {
+            return None;
+        }
+        let mut pfp = graph::Fingerprint::default();
+        pfp.word(ctx.params.len() as u64);
+        for &p in &ctx.params {
+            pfp.f64(p);
+        }
+        let params_key = pfp.value();
+        if self.route_fps.0 != params_key {
+            self.route_fps = (params_key, FxMap::default());
+        }
+        let missing: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_fps.1.contains_key(n)).collect();
+        if !missing.is_empty() {
+            let computed = self.g.fingerprint_roots(&missing, &ctx.params, false);
+            for (&n, fp_val) in missing.iter().zip(computed) {
+                self.route_fps.1.insert(n, fp_val);
+            }
+        }
+        let mut fp = graph::Fingerprint::default();
+        fp.str(kind).f64(ctx.t);
+        for &x in sizes.iter().chain(&[ends[0].lead, ends[1].lead]) {
+            fp.f64(x);
+        }
+        for v in ends.iter().flat_map(|p| [p.point, p.exit, p.row]).chain([bias]) {
+            for x in v {
+                fp.f64(x);
+            }
+        }
+        for n in nodes {
+            fp.key(self.route_fps.1[n]);
+        }
+        if let Some(l) = length {
+            fp.str("length").f64(l);
+        }
+        Some(fp.value())
+    }
+
+    /// The obstacles' tapes, the shortest first.
+    fn route_fields(&mut self, nodes: &[NodeId]) -> Vec<Arc<Tape>> {
+        use rayon::prelude::*;
+        let missing: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_tapes.contains_key(n)).collect();
+        if !missing.is_empty() {
+            let g = &self.g;
+            let compiled: Vec<(NodeId, Arc<Tape>)> = missing.into_par_iter().map(|n| (n, Arc::new(Tape::new(g, n)))).collect();
+            self.route_tapes.extend(compiled);
+        }
+        let mut fields: Vec<Arc<Tape>> = nodes.iter().map(|n| self.route_tapes[n].clone()).collect();
+        fields.sort_by_key(|t| t.len());
+        fields
     }
 }
 

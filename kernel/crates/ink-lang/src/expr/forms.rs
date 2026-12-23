@@ -41,6 +41,7 @@ impl Doc {
             if let [(_, fx), (_, fy), (_, fz)] = map[..] {
                 self.warps.entry(*w).or_insert((*f, [fx, fy, fz]));
             }
+            self.record_warp(*f, &map, *w);
         }
         Ok(warped)
     }
@@ -64,7 +65,9 @@ impl Doc {
         let v = self.eval(f, env)?;
         let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
         let f = self.as_field(v, f)?;
-        Ok(Value::Field(if opaque { self.g.tag_opaque(&name, f) } else { self.g.tag(&name, f) }, said))
+        let out = if opaque { self.g.tag_opaque(&name, f) } else { self.g.tag(&name, f) };
+        self.record_tag(&name, opaque, f, out);
+        Ok(Value::Field(out, said))
     }
 
     pub(super) fn eval_attr_of(&mut self, e: &Sexp, args: &[Sexp]) -> R<Value> {
@@ -268,10 +271,13 @@ impl Doc {
                 return Err(self.err_hint(p, format!("body '{body}' has no piece built as (tag {part} ...)"), Some(format!("its pieces: {}", names.join(", ")))));
             }
             let f = self.reduce(BinOp::Min, &found);
+            self.record_union_nodes(&found, f);
             let f = match self.g.nodes[local as usize] {
                 crate::graph::Node::Tag(t, _) => {
                     let name = self.g.tag_names[t as usize].clone();
-                    self.g.tag(&name, f)
+                    let tagged = self.g.tag(&name, f);
+                    self.record_transparent(f, tagged);
+                    tagged
                 }
                 _ => f,
             };
@@ -282,6 +288,7 @@ impl Doc {
             shapes.push(world);
         }
         let f = self.reduce(BinOp::Min, &shapes);
+        self.record_union_nodes(&shapes, f);
         if part.is_none() && except.is_none() {
             self.shape_of.insert(key, f);
         }

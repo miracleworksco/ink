@@ -129,22 +129,42 @@ fn simplify_in(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, k
 /// `simplify`, re-run (up to 3 times) keeping input vertices around any output
 /// self-crossings, which volume meshers refuse. The input must not cross itself.
 pub fn simplify_uncrossed(m: &Mesh, tol: f64, field: Option<Field>, along_x: Option<f64>, keep: &[bool], seams: Option<&Seams>) -> Simplified {
+    simplify_uncrossed_checking(m, tol, field, along_x, keep, seams, |_| Vec::new())
+}
+
+/// As `simplify_uncrossed`, also pinning around output triangles flagged by
+/// `extra_bad` (such as world-placed STL float32 folds). If retries still leave
+/// `extra_bad` triangles while the unsimplified input has none, return `m`.
+pub fn simplify_uncrossed_checking(
+    m: &Mesh,
+    tol: f64,
+    field: Option<Field>,
+    along_x: Option<f64>,
+    keep: &[bool],
+    seams: Option<&Seams>,
+    extra_bad: impl Fn(&Mesh) -> Vec<u32>,
+) -> Simplified {
     let mut keep: Vec<bool> = (0..m.verts.len()).map(|v| keep.get(v).copied().unwrap_or(false)).collect();
     let mut cache: Option<blocks::RetryCache> = None;
     let mut out = simplify_in(m, tol, field, along_x, &keep, seams, Some(&mut cache));
+    let mut cleared = false;
     for _ in 0..3 {
         let o = &out.mesh;
         let side = 2.0 * (2.0 * o.area() / o.tris.len().max(1) as f64).sqrt();
         let mut bad = ink_kernel::mesh::crossing(&o.verts, &o.tris, side.max(tol));
+        bad.extend(ink_kernel::mesh::folded_triangles(&o.verts, &o.tris, ink_kernel::mesh::Coordinates::Binary));
         // Paint can put a cut very close to another face. A collapse
-        // clear in f64 can pierce it once STL or GLB stores f32 positions.
+        // clear in f64 can pierce or fold it once STL or GLB stores f32 positions.
         let rounded: Vec<V3> = o.verts.iter().map(|p| p.map(|x| x as f32 as f64)).collect();
         if rounded.iter().flatten().all(|x| x.is_finite()) && rounded != o.verts {
             bad.extend(ink_kernel::mesh::crossing(&rounded, &o.tris, side.max(tol)));
-            bad.sort_unstable();
-            bad.dedup();
+            bad.extend(ink_kernel::mesh::folded_triangles(&o.verts, &o.tris, ink_kernel::mesh::Coordinates::Stl));
         }
+        bad.extend(extra_bad(o));
+        bad.sort_unstable();
+        bad.dedup();
         if bad.is_empty() {
+            cleared = true;
             break;
         }
         let boxes: Vec<(V3, V3)> = bad
@@ -167,6 +187,10 @@ pub fn simplify_uncrossed(m: &Mesh, tol: f64, field: Option<Field>, along_x: Opt
             break;
         }
         out = simplify_in(m, tol, field, along_x, &keep, seams, Some(&mut cache));
+    }
+    if !cleared && !extra_bad(&out.mesh).is_empty() && extra_bad(m).is_empty() {
+        let (verts_from, tris_from) = ((0..m.verts.len() as u32).collect(), (0..m.tris.len() as u32).collect());
+        return Simplified { mesh: m.clone(), moved: vec![0.0; m.verts.len()], verts_from, tris_from };
     }
     out
 }

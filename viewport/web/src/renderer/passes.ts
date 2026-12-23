@@ -2,7 +2,7 @@
 // and the composite, the overlays, presenting, and what a moving frame's counts and time tell the
 // next (its rounds, its scale).
 
-import { NO_TREE, SceneState, getLensScale, poseAxes, towardPose, zoomFactorPose, type Framing } from '../nav';
+import { FAR_RADII, NO_TREE, SceneState, getLensScale, poseAxes, towardPose, zoomAbout, type Framing, type V3 } from '../nav';
 import { STUDIO_PRESETS } from '../studio';
 import { type ArrowView } from '../arrows';
 import { MOVING_OVERFLOW_HOLD, type FrameEncoder } from '../frame';
@@ -224,6 +224,22 @@ export abstract class RendererPasses extends RendererResources {
     this.radius = radius;
   }
 
+  /** The camera zoomed by `k` about `point`, its target with it. */
+  protected zoomBy(point: V3, k: number): void {
+    // (Out as far as shows the whole scene, however small the part last focused.)
+    const m = this.state?.bundle.manifest;
+    const span = m ? Math.hypot(m.hi[0] - m.lo[0], m.hi[1] - m.lo[1], m.hi[2] - m.lo[2]) : NaN;
+    const known = Number.isFinite(span);
+    const middle: V3 = known ? [0.5 * (m!.lo[0] + m!.hi[0]), 0.5 * (m!.lo[1] + m!.hi[1]), 0.5 * (m!.lo[2] + m!.hi[2])] : this.center;
+    const far = FAR_RADII * Math.max(this.radius, known ? 0.5 * span : 0);
+    const to = zoomAbout(this.pose, this.center, point, k, middle, far);
+    this.pose = to.pose;
+    this.center = to.center;
+  }
+
+  /** Looks up the surface under `zoomAt` in the picture drawn (`WebGpuPlayer`). */
+  protected findZoomSurface(): void {}
+
   /** Smooth wheel zoom and view flights, `dtSec` on: whether the camera moved. */
   protected glide(dtSec: number): boolean {
     let gliding = false;
@@ -234,7 +250,8 @@ export abstract class RendererPasses extends RendererResources {
         take = this.zoomLeft;
         rest = 0;
       }
-      this.pose = zoomFactorPose(this.pose, this.center, Math.exp(take), this.radius);
+      this.findZoomSurface();
+      this.zoomBy(this.zoomAt?.point ?? this.center, Math.exp(take));
       this.zoomLeft = rest;
       this.markDirty(true);
       gliding = true;

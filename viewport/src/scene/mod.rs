@@ -7,6 +7,7 @@ mod patch;
 #[cfg(test)]
 mod tests;
 mod tlas;
+pub(crate) use tlas::{refit, tree_cost};
 
 pub use body::build_body;
 pub use ops::{build_ops_reg64, rewrite_ops_blob_reg64};
@@ -123,6 +124,7 @@ pub struct GpuInst {
     pub body: u32,
     pub anchor: [f32; 4],
     pub s: [[f32; 4]; 3],
+    /// Its fourth: 1 where the body ever moves (lit/ground.wgsl keeps what it finds of the rest).
     pub lo: [f32; 4],
     pub unit: [f32; 4],
 }
@@ -158,6 +160,9 @@ pub struct Scene {
     pub refused: usize,
     pub placing: Vec<Placing>,
     pub inst_body: Vec<u32>,
+    /// Which placed bodies ever move, or change shape: none known, all still.
+    pub moves: Vec<bool>,
+    bounds: Vec<Option<([f32; 3], [f32; 3])>>,
     pub shown: Vec<u32>,
     pub moving: Option<std::sync::Arc<crate::shapes::Moving>>,
     pub moment_at: u32,

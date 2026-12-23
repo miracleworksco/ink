@@ -171,6 +171,9 @@ struct Held {
 pub struct TreeBuilder<'a> {
     s: &'a [Step],
     tol: f64,
+    /// What a value worked out in the box may be off by for rounding alone: it is made from
+    /// coordinates' squares at most, as a rule.
+    noise: f64,
     c: [f64; 3],
     h: [f64; 3],
     pt_ei: [f64; 3],
@@ -194,9 +197,11 @@ impl<'a> TreeBuilder<'a> {
             c[k] = 0.5 * (lo[k] as f64 + hi[k] as f64);
             h[k] = 0.5 * (hi[k] as f64 - lo[k] as f64);
         }
+        let far = (0..3).map(|k| c[k].abs() + h[k]).fold(1.0, f64::max);
         TreeBuilder {
             s,
             tol,
+            noise: 1e-12 * far * far,
             c,
             h,
             pt_ei: c,

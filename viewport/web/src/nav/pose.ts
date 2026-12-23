@@ -6,6 +6,10 @@ export type V3 = [number, number, number];
 const STEEPEST = 89.5;
 const TURN_DEG_PER_PX = 0.3;
 const LENS_SCALE = Math.tan((15 * Math.PI) / 180);
+/** The nearest a zoom brings the eye to the point it zooms on, mm (nav.rs `NEAR`). */
+export const NEAR = 2;
+/** The furthest a zoom takes the eye from the scene's middle, in its radii (a fit beside wide insets needs most of it). */
+export const FAR_RADII = 16;
 
 export interface Pose {
   eye: V3;
@@ -122,18 +126,49 @@ export function panPose(p: Pose, depth: number, h: number, dx: number, dy: numbe
   };
 }
 
-export function zoomFactorPose(p: Pose, pivot: V3, k: number, radius: number): Pose {
-  const vx = p.eye[0] - pivot[0];
-  const vy = p.eye[1] - pivot[1];
-  const vz = p.eye[2] - pivot[2];
-  const d = Math.hypot(vx, vy, vz);
-  const minD = Math.max(2.0, radius * 0.02);
-  const maxD = radius * 16.0;
-  const clamped = Math.max(minD / Math.max(d, 1e-6), Math.min(maxD / Math.max(d, 1e-6), k));
-  return {
-    ...p,
-    eye: [pivot[0] + vx * clamped, pivot[1] + vy * clamped, pivot[2] + vz * clamped],
-  };
+/**
+ * How much of a zoom by `k` about `point` is allowed: in, no nearer it than `NEAR`; out, no further
+ * than `far` from `middle` (nav.rs `Pose::zoomed`). An eye already past a bound is left there, never pulled back.
+ */
+function zoomWithin(eye: V3, point: V3, k: number, middle: V3, far: number): number {
+  const v = eye.map((e, i) => e - point[i]);
+  const m = point.map((q, i) => q - middle[i]);
+  const a = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+  if (!(k > 0 && k < Infinity && a > 0 && a < Infinity)) return 1;
+  if (k < 1) return Math.max(k, Math.min(NEAR / Math.sqrt(a), 1));
+  const b = v[0] * m[0] + v[1] * m[1] + v[2] * m[2];
+  const c = m[0] * m[0] + m[1] * m[1] + m[2] * m[2] - far * far;
+  const disc = b * b - a * c;
+  return Math.min(k, Math.max(disc > 0 ? (Math.sqrt(disc) - b) / a : 1, 1));
+}
+
+/**
+ * The eye and its target both scaled by `k` about `point`, which keeps its place in the picture,
+ * in perspective and in parallel, as the target does its own.
+ */
+export function zoomAbout(p: Pose, center: V3, point: V3, k: number, middle: V3, far: number): { pose: Pose; center: V3 } {
+  const s = zoomWithin(p.eye, point, k, middle, far);
+  if (s === 1) return { pose: p, center };
+  const scaled = (q: V3): V3 => [
+    point[0] + (q[0] - point[0]) * s,
+    point[1] + (q[1] - point[1]) * s,
+    point[2] + (q[2] - point[2]) * s,
+  ];
+  return { pose: { ...p, eye: scaled(p.eye) }, center: scaled(center) };
+}
+
+/** How far ahead of the eye `point` is, along the view. */
+export function depthOf(p: Pose, point: V3): number {
+  const f = poseAxes(p)[2];
+  return (point[0] - p.eye[0]) * f[0] + (point[1] - p.eye[1]) * f[1] + (point[2] - p.eye[2]) * f[2];
+}
+
+/** The point `depth` ahead of the eye shown at `u`, `v` of the picture (0..1 from its top left). */
+export function pointAtDepth(p: Pose, u: number, v: number, aspect: number, depth: number, orthoDistance = 0): V3 {
+  if (orthoDistance) return pixelHit(p, u, v, 1, 1, aspect, depth, orthoDistance);
+  const d = pixelRay(p, u, v, 1, 1, aspect);
+  const f = poseAxes(p)[2];
+  return pixelHit(p, u, v, 1, 1, aspect, depth / (d[0] * f[0] + d[1] * f[1] + d[2] * f[2]), 0);
 }
 
 export interface Framing extends Pose {

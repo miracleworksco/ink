@@ -90,6 +90,13 @@ static COMPILING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mu
 
 pub(super) struct Compiling;
 
+/// A background worker's turn at the device, held while it makes one shader where the device
+/// `frame::compiles_in_turn`: whoever else waits for the driver's lock waits for one shader.
+fn turn(in_turn: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    in_turn.then(|| TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
 pub(super) fn compiling(stop: &std::sync::atomic::AtomicBool) -> Option<Compiling> {
     let (n, freed) = &COMPILING;
     let mut n = n.lock().unwrap();
@@ -194,7 +201,7 @@ impl Passes {
         let (device, checked, build) = (device.clone(), self.checked, self.build);
         let made_t = made.clone();
         let interp = texts.interp.then(|| crate::interp::wgsl(texts.text));
-        let threads = prep_threads();
+        let (threads, in_turn) = (prep_threads(), frame::compiles_in_turn(&device));
         let keeping = frame::keeping_here();
         self.workers.reap();
         self.workers.spawn("proof shaders", move |stop_t| {
@@ -224,6 +231,7 @@ impl Passes {
                                 return;
                             }
                             let (st, c, k, g) = jobs[j];
+                            let _turn = turn(in_turn);
                             let Some(_place) = compiling(stop_t) else {
                                 return;
                             };
@@ -269,7 +277,7 @@ impl Passes {
         let texts = f.texts.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let (device, checked, build) = (device.clone(), self.checked, self.build);
-        let threads = prep_threads();
+        let (threads, in_turn) = (prep_threads(), frame::compiles_in_turn(&device));
         let keeping = frame::keeping_here();
         self.workers.reap();
         self.workers.spawn("formula shaders", move |stop_t| {
@@ -292,6 +300,7 @@ impl Passes {
                             if j >= jobs || stop_t.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
                             }
+                            let _turn = turn(in_turn);
                             let Some(_place) = compiling(stop_t) else {
                                 return;
                             };

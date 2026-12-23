@@ -8,6 +8,7 @@ mod banded;
 mod between_moments;
 mod cache;
 mod conformance;
+mod construction;
 mod fine_moments;
 mod geometry;
 mod hooks;

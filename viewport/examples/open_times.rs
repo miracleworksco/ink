@@ -76,7 +76,13 @@ fn fitted_later(vp: &mut Viewport, what: &str, since: Instant, cpu0: f64) {
     }
     loop {
         match vp.poll_watch() {
-            Some(ink_viewport::Event::Refined(i)) => return info(&format!("{what}: shown fitted"), &i, since.elapsed().as_secs_f64(), cpu0),
+            Some(ink_viewport::Event::Refined(i)) => {
+                let done = i.fit_pending == 0;
+                info(&format!("{what}: shown {}", if done { "fitted" } else { "partly fitted" }), &i, since.elapsed().as_secs_f64(), cpu0);
+                if done {
+                    return;
+                }
+            }
             Some(e) => panic!("{e:?}"),
             None if !vp.refining() => return,
             None => std::thread::sleep(std::time::Duration::from_millis(5)),
@@ -109,9 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         a.drain(k..k + 2);
     }
     let model = PathBuf::from(a.get(1).ok_or("open_times MODEL.ink [FIND REPLACE]")?);
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    let gpu = Arc::new(Gpu::new(&wgpu::Instance::new(desc), None)?);
+    let gpu = Arc::new(Gpu::new(&wgpu::Instance::new(ink_viewport::instance_descriptor()), None)?);
     eprintln!("open_times: {}", gpu.name());
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {

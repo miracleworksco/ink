@@ -6,9 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ink_agent::viewer_mcp::{BuildStatus, ViewerBuildingError};
-use ink_app_core::model_mass;
-use ink_app_core::state::MassStatus;
 use ink_viewport::ink_open::{OpenFailure, OpenProgress, OpenStage};
 use ink_viewport::viewer::watch;
 
@@ -16,6 +13,8 @@ use crate::dto::{BuildProgressDto, DroppedParamDto, EvidenceState};
 use crate::engine::Engine;
 use crate::inner::{EngineInner, Write};
 use crate::load::{InputsKey, LoadedGeometry, OpenInputs, load_ink_exact, load_progressive};
+use crate::model_mass::{self, MassStatus};
+use crate::viewer_mcp::{BuildStatus, ViewerBuildingError};
 
 const PREVIEW_SECONDS: f64 = 0.15;
 /// A settling open (`POST /params` with `settle`) fits within this before it draws a preview: the

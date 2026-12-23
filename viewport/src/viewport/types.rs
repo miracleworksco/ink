@@ -2,7 +2,7 @@ use crate::load::{LoadError, ModelInfo};
 use crate::shapes::March;
 use crate::viewer::draw::InstanceMode;
 use crate::viewer::nav::{self as nv, Pose};
-use crate::viewer::view::{self, Look};
+use crate::viewer::view::{self, Look, PASSES};
 use std::collections::HashMap;
 
 /// Places are physical pixels of the target, from its top left.
@@ -77,6 +77,12 @@ pub struct FrameInfo {
     pub unsure: u32,
     pub time: Option<f64>,
     pub march: Option<March>,
+    /// GPU submissions the picture took, and the longest of them, ms: a driver resets the device
+    /// where one runs for seconds.
+    pub submissions: u32,
+    pub longest_ms: f64,
+    /// GPU time of each of `PASSES`, ms.
+    pub passes: [f64; PASSES.len()],
 }
 
 impl FrameInfo {
@@ -95,6 +101,9 @@ impl FrameInfo {
             unsure: f.unsure[0],
             time: f.moment.map(|m| m.1),
             march: f.march,
+            submissions: f.submissions,
+            longest_ms: f.longest_ms,
+            passes: f.passes,
         }
     }
 }
@@ -212,7 +221,7 @@ pub enum Event {
     /// A save was seen; the model shown stays until it is read.
     Reloading,
     Reloaded(ModelInfo),
-    /// The same revision, its background fit done.
+    /// The same revision with more of its bodies fitted: all of them once `ModelInfo::fit_pending` is 0.
     Refined(ModelInfo),
     /// The last model that opened is still shown.
     ReloadFailed(LoadError),

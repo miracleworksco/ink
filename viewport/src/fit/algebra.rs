@@ -265,6 +265,18 @@ pub fn fval(f: &Form, x: f64, y: f64, z: f64) -> f64 {
     v
 }
 
+/// The form's gradient at `at`; of its root none where that has no slope (a cone's tip).
+pub fn gradient(f: &Form, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let of = |p: &Poly| [p[1] + 2.0 * p[4] * x + p[7] * y + p[8] * z, p[2] + 2.0 * p[5] * y + p[7] * x + p[9] * z, p[3] + 2.0 * p[6] * z + p[8] * x + p[9] * y];
+    let mut g = of(&f.p);
+    let q = if f.k != 0.0 { pval(&f.q, x, y, z) } else { 0.0 };
+    if q > 0.0 {
+        let (r, s) = (of(&f.q), 0.5 * f.k / q.sqrt());
+        g = std::array::from_fn(|a| g[a] + s * r[a]);
+    }
+    g
+}
+
 pub fn jlin2(a: &Poly, b: &Poly) -> Poly {
     let mut r = [0.0; 10];
     r[4] = a[1] * b[1];
@@ -596,7 +608,6 @@ pub(crate) fn fill_axes<const N: usize>(ax: u8, out: &mut [f64; N], mut f: impl 
     }
 }
 
-#[cfg(test)]
 pub fn values_at(s: &[Step], pt: &[[f64; 3]; 27]) -> [f64; 27] {
     let mut o = Vec::with_capacity(s.len());
     let mut axes = Vec::with_capacity(s.len());

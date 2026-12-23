@@ -41,7 +41,7 @@ fn fit_version_pins_its_output() {
     }
     let got: String = h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(opened.fit.bodies, 4);
-    assert_eq!(got, "c14dca9039f60b39", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
+    assert_eq!(got, "c5c823c679f05e08", "the fitter's output changed: bump FIT_VERSION, then pin {got} here");
 }
 
 #[test]
@@ -179,12 +179,12 @@ fn a_cancelled_refine_keeps_the_bodies_it_finished() {
     let before = cache.len();
     assert_eq!(before.0, 1);
 
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     CANCEL_AT_CUT.store(2, Ordering::Relaxed);
     let r = open_unless(&file, &o, Some(&cache), FitNow::All, Some(&cancel));
     CANCEL_AT_CUT.store(usize::MAX, Ordering::Relaxed);
     assert_eq!(r.err().as_deref(), Some("cancelled"));
-    assert!(cache.len().0 > before.0 && cache.len().0 < before.0 + 3, "pin kept, bar2 cancelled: before {before:?}, now {:?}", cache.len());
+    assert_eq!(cache.len().0, before.0 + 2, "the two it finished kept, the third not");
     let save = open_unless(&file, &o, Some(&cache), FitNow::For(0.0), None).unwrap();
     assert!(save.fit.bodies >= 1 && save.fit.pending >= 1, "save sees pin fitted and remaining body pending: {:?}", save.fit);
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
@@ -206,8 +206,7 @@ fn bounded_refit_prioritizes_clear_and_heavy_bodies_over_tiny_ones() {
     assert!(opaque_heavy > opaque_tiny, "heavy opaque body should outrank tiny opaque body: {opaque_heavy:?} vs {opaque_tiny:?}");
 
     // End-to-end ordering check: under a cancelled full refit (`FitNow::All`), the clear glass
-    // sheet (batch 0) and large heavy plate (batch 1) are cut and fitted before the tiny simple
-    // opaque pin (batch 2). Each large body exceeds `BATCH_CELLS` so batches stream sequentially.
+    // sheet and the large heavy plate are taken on before the tiny simple opaque pin.
     let _guard = cancel_cut_lock();
     let file = model(
         "refit-priority",
@@ -219,20 +218,16 @@ fn bounded_refit_prioritizes_clear_and_heavy_bodies_over_tiny_ones() {
     );
     let o = Options { fit_grid: 800.0, fit_seconds: 20.0, ..Options::default() };
     let cache = BodyCache::new();
-    let cancel = AtomicBool::new(false);
-    // Cancel as the 3rd body (`pin`, lowest priority) starts cutting: `glass` (batch 0) has
-    // already finished fitting and been kept in `BodyCache`, while `pin` is left pending.
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Stopped once the first two taken on are kept, the third never cut: it is the pin.
     CANCEL_AT_CUT.store(2, Ordering::Relaxed);
     let r = open_unless(&file, &o, Some(&cache), FitNow::All, Some(&cancel));
     CANCEL_AT_CUT.store(usize::MAX, Ordering::Relaxed);
     assert_eq!(r.err().as_deref(), Some("cancelled"));
 
     let check = open_unless(&file, &o, Some(&cache), FitNow::For(0.0), None).unwrap();
-    let by_name = |name: &str| {
-        let idx = check.body_info.iter().position(|b| b.name == name).unwrap();
-        check.store(idx).is_some()
-    };
-    assert!(by_name("glass"), "clear body must be fitted first before cancellation");
+    let by_name = |name: &str| !check.fit.rough.iter().any(|b| b == name);
+    assert!(by_name("glass") && by_name("heavy"), "the clear body and the heavy one are taken on first");
     assert!(!by_name("pin"), "tiny opaque pin must be scheduled last and left pending on cancellation");
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
@@ -909,7 +904,7 @@ fn a_first_picture_waits_on_no_moving_shapes_bounds() {
     SETTLE_LATE.store(true, Ordering::Relaxed);
     let cache = BodyCache::new();
     for seconds in [0.0, 30.0] {
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let mut first = None;
         let opened = open_progressive(&file, &o, &cache, seconds, &cancel, &|_| {}, |f| {
             if let PreviewFrame::First(p) = f {

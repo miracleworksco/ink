@@ -25,6 +25,8 @@ ROOT = Path.cwd()
 PDK = eda.TECH.resolve().parents[1].name
 TOOLS = {
     "image": os.environ["SILICON_IMAGE"],
+    # An OCI index identifies multiple builds. Keep their cached evidence separate.
+    "machine": os.uname().machine,
     "sky130A": PDK,
     "magic": "8.3.715",
     "klayout": "0.30.14",

@@ -99,14 +99,14 @@ pub fn three_mf_vertex(v: [f64; 3]) -> [f64; 3] {
     v.map(|x| format!("{x:.PLACES$}").parse().unwrap())
 }
 
-/// Keep the compact decimal representation unless it could flatten or
-/// reverse a triangle. All placements of a mesh must use the same precision.
+/// Keep the compact decimal representation unless it could flatten, reverse,
+/// or fold a triangle. All placements of a mesh must use the same precision.
 pub fn three_mf_full_precision(mesh: &Mesh) -> bool {
     // Rounding each coordinate moves a point by at most half a grid
     // diagonal. A triangle cannot flatten if its smallest altitude (twice
     // the area over the longest side) exceeds a full diagonal.
     let diagonal2 = 3.0 * 10f64.powi(-2 * PLACES as i32);
-    mesh.tris.iter().any(|t| {
+    let flattens = mesh.tris.iter().any(|t| {
         let p = t.map(|i| mesh.verts[i as usize]);
         let n = normal(p);
         let area2 = dot(n, n);
@@ -115,7 +115,10 @@ pub fn three_mf_full_precision(mesh: &Mesh) -> bool {
             area2 <= diagonal2 * dot(edge, edge)
         });
         thin && dot(n, normal(p.map(three_mf_vertex))) <= 0.0
-    })
+    });
+    flattens
+        || (ink_kernel::mesh::folded_faces(mesh, ink_kernel::mesh::Coordinates::ThreeMf, || false).ok().flatten().is_some()
+            && ink_kernel::mesh::folded_faces(mesh, ink_kernel::mesh::Coordinates::Binary, || false).ok().flatten().is_none())
 }
 
 /// Why a 3MF object is not a printable surface as its file holds it.
@@ -355,7 +358,7 @@ pub fn three_mf_prepared(objects: &[Object], files: &[ThreeMfMesh], items: &[Pla
 <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
     let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
 <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>";
-    zip(&[("[Content_Types].xml", types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", m.as_bytes())])
+    zip_3mf(&[("[Content_Types].xml", types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", m.as_bytes())]).expect("mesh export exceeds ZIP32 limits")
 }
 
 fn deflate_parallel(data: &[u8]) -> Vec<u8> {
@@ -392,13 +395,20 @@ fn deflate_parallel(data: &[u8]) -> Vec<u8> {
     parts.concat()
 }
 
-fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+/// Package named 3MF members with raw DEFLATE. Both mesh and sliced
+/// plates share the same deterministic ZIP32 encoder.
+pub fn zip_3mf(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    let count = u16::try_from(files.len()).map_err(|_| "too many ZIP entries")?;
+    let size = |n: usize| u32::try_from(n).map_err(|_| "3MF exceeds ZIP32 size limit");
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in files {
+        let name_len = u16::try_from(name.len()).map_err(|_| "ZIP entry name too long")?;
+        let data_len = size(data.len())?;
         let comp = deflate_parallel(data);
+        let comp_len = size(comp.len())?;
         let crc = crc32fast::hash(data);
-        let offset = out.len() as u32;
+        let offset = size(out.len())?;
         let header = |sig: u32, central: bool| {
             let mut h = Vec::new();
             h.extend_from_slice(&sig.to_le_bytes());
@@ -411,9 +421,9 @@ fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
             h.extend_from_slice(&0u16.to_le_bytes()); // time
             h.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
             h.extend_from_slice(&crc.to_le_bytes());
-            h.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            h.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&comp_len.to_le_bytes());
+            h.extend_from_slice(&data_len.to_le_bytes());
+            h.extend_from_slice(&name_len.to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes()); // extra
             if central {
                 h.extend_from_slice(&[0; 6]); // comment len, disk start, internal attrs
@@ -427,16 +437,17 @@ fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&comp);
         central.extend(header(0x0201_4b50, true));
     }
-    let cd_offset = out.len() as u32;
+    let cd_offset = size(out.len())?;
+    let cd_size = size(central.len())?;
     out.extend_from_slice(&central);
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out
+    Ok(out)
 }
 
 pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {

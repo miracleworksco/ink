@@ -25,7 +25,7 @@ import { PipelineCache } from '../pipelines';
 import { AUTO_START, AutoQuality, QUALITY, rcasOf, type QualityTier, type ResolvedQualityTier } from '../quality';
 import { allPasses, noPasses, type Pass, type PassJob, type Passes } from '../shader_plan';
 import { GpuTimer } from '../timer';
-import type { SlicePlane } from './types';
+import type { SlicePlane, ZoomAnchor } from './types';
 
 /** The GPU state of the scene a `WebGpuPlayer` holds (`Renderer`, draw.ts, draws each frame from it). */
 export abstract class RendererResources {
@@ -247,6 +247,8 @@ export abstract class RendererResources {
   protected statBuf: GPUBuffer;
   protected statRead: GPUBuffer;
   protected zoomLeft = 0;
+  /** What the zoom under way keeps still; null: the target. */
+  protected zoomAt: ZoomAnchor | null = null;
   protected fly: { from: Framing; to: Framing; t: number } | null = null;
 
   protected constructor(

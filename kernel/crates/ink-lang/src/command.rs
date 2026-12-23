@@ -103,7 +103,7 @@ impl Args {
 
     pub fn f64(&self, k: &str) -> Result<Option<f64>, InkError> {
         let q = match k {
-            "res" | "max-res" | "accuracy" | "at" | "layer-height" | "bead-width" => Some(Quantity::Length),
+            "res" | "max-res" | "accuracy" | "at" | "layer-height" | "bead-width" | "max-bridge" => Some(Quantity::Length),
             "max-overhang" => Some(Quantity::Angle),
             "t" | "timeout" => Some(Quantity::Time),
             _ => None,

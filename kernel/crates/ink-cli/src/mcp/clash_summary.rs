@@ -62,6 +62,7 @@ struct OverlapRow {
     depth_mm: Option<f64>,
     overlap_mm3: Option<f64>,
     witness: Option<J>,
+    parted_by: Option<J>,
     t: Option<f64>,
 }
 
@@ -183,6 +184,9 @@ fn top_overlap_json(row: &OverlapRow) -> J {
     if let Some(w) = &row.witness {
         o["witness"] = w.clone();
     }
+    if let Some(m) = &row.parted_by {
+        o["parted_by"] = m.clone();
+    }
     if let Some(t) = row.t {
         o["t"] = json!(round3(t));
     }
@@ -283,7 +287,7 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
                 let overlap_mm3 = row.get("overlap_volume").and_then(|v| v.get("estimate")).and_then(J::as_f64);
                 let witness = row.get("witness").cloned();
                 let t = row.get("t").and_then(J::as_f64).or_else(|| row.get("one_moment").and_then(J::as_f64));
-                overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, t });
+                overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, parted_by: row.get("parted_by").cloned(), t });
             }
             Some("unknown") => {
                 undecided_count += 1;
@@ -294,6 +298,9 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
                     }
                     if let Some(c) = row.get("undecided_cell") {
                         u["undecided_cell"] = c.clone();
+                    }
+                    if let Some(o) = row.get("overlap") {
+                        u["overlap"] = o.clone();
                     }
                     undecided.push(u);
                 }
@@ -358,7 +365,7 @@ fn format_verify_clash(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
             let overlap_mm3 = row.get("overlap_mm3").and_then(J::as_f64);
             let witness = row.get("witness_a").cloned();
             let t = row.get("worst_time_s").and_then(J::as_f64);
-            overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, t });
+            overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, parted_by: row.get("parted_by").cloned(), t });
         } else {
             passing_pairs += 1;
         }

@@ -7,7 +7,7 @@ use crate::viewer::view::{self, Viewer};
 use crate::viewer::watch::{self, Watch};
 use crate::{OpenOptions, ink_open, lit, viewer};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -36,14 +36,19 @@ struct OpenWorker {
 }
 
 impl Pending {
-    fn spawn(reload: bool, open: impl FnOnce(&AtomicBool, &AtomicBool) -> load::OpenResult + Send + 'static) -> Self {
+    fn spawn(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool) -> load::OpenResult + Send + 'static) -> Self {
+        Self::following(reload, move |stop, in_gpu, _| open(stop, in_gpu))
+    }
+
+    /// `spawn`, `open` sending what it has on the way too.
+    fn following(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool, &mpsc::Sender<load::OpenResult>) -> load::OpenResult + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let in_gpu = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let phase = in_gpu.clone();
         let thread = std::thread::spawn(move || {
-            let _ = tx.send(open(&cancel, &phase));
+            let _ = tx.send(open(&cancel, &phase, &tx));
             phase.store(false, Ordering::Release);
         });
         Self { reload, stop, rx, worker: OpenWorker { thread, in_gpu } }
@@ -71,7 +76,11 @@ pub struct Viewport {
     selection: Vec<u32>,
     pending_colors: Vec<Option<[f32; 3]>>,
     cache: Arc<ink_open::BodyCache>,
+    /// The fits the model shown was drawn without, going on: each model they give is shown in turn.
     refine: Option<(Pending, load::Revision)>,
+    /// How many of those are waiting to be shown.
+    unshown: Arc<AtomicUsize>,
+    eye: Arc<ink_open::Eye>,
     fit_workers: Arc<()>,
     speed_up_ready: bool,
     snapshot: Option<Result<Snapshot, String>>,
@@ -132,6 +141,8 @@ impl Viewport {
             pending_colors: Vec::new(),
             cache: Arc::new(cache),
             refine: None,
+            unshown: Default::default(),
+            eye: Default::default(),
             fit_workers: Arc::new(()),
             speed_up_ready: false,
             snapshot: None,
@@ -163,7 +174,8 @@ impl Viewport {
     /// `load_ink_with` off this thread; `poll_watch` reports `Event::Loaded` or `LoadFailed`.
     pub fn load_ink_in_background(&mut self, path: &Path, options: OpenOptions) {
         self.begin(path, options);
-        self.pending = Some(Pending::spawn(false, self.open_later(path, self.march, self.fit_now(false))));
+        let (job, now) = (self.job(path, self.march), self.fit_now(false));
+        self.pending = Some(Pending::spawn(false, move |stop, in_gpu| job.open(now, stop, in_gpu)));
     }
 
     fn open_now(&self, path: &Path, march: March, save: bool) -> load::OpenResult {
@@ -171,10 +183,10 @@ impl Viewport {
         load::open(&self.v.gpu, path, &self.options, &self.cache, self.fit_now(save), march, fw as u64 * fh as u64)
     }
 
-    fn open_later(&self, path: &Path, march: March, now: ink_open::FitNow) -> impl FnOnce(&AtomicBool, &AtomicBool) -> load::OpenResult + Send + use<> {
+    fn job(&self, path: &Path, march: March) -> load::Job {
         let (fw, fh) = self.v.full();
-        let (gpu, path, options, cache) = (Arc::downgrade(&self.v.gpu), path.to_path_buf(), self.options.clone(), self.cache.clone());
-        move |stop, in_gpu| load::open_unless(stop, in_gpu, &gpu, &path, &options, &cache, now, march, fw as u64 * fh as u64)
+        let options = OpenOptions { eye: Some(self.eye.clone()), ..self.options.clone() };
+        load::Job { gpu: Arc::downgrade(&self.v.gpu), path: path.to_path_buf(), options, cache: self.cache.clone(), march, pixels: fw as u64 * fh as u64 }
     }
 
     fn retire_opens(&mut self) {
@@ -260,10 +272,16 @@ impl Viewport {
         let Some(path) = self.file.clone() else {
             return false;
         };
-        let open = self.open_later(&path, self.v.march().unwrap_or(self.march), ink_open::FitNow::All);
-        let worker = self.fit_workers.clone();
-        let pending = Pending::spawn(true, move |stop, in_gpu| {
-            let result = open(stop, in_gpu);
+        self.look_for_fits();
+        let job = self.job(&path, self.v.march().unwrap_or(self.march));
+        self.unshown = Default::default();
+        let (worker, unshown) = (self.fit_workers.clone(), self.unshown.clone());
+        let pending = Pending::following(true, move |stop, in_gpu, tx| {
+            let show = |model| {
+                unshown.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(Ok(model));
+            };
+            let result = job.refine(stop, in_gpu, &|| unshown.load(Ordering::SeqCst) == 0, &show);
             drop(worker);
             result
         });
@@ -285,6 +303,16 @@ impl Viewport {
         }
     }
 
+    /// The fits are told where the eye is: what is largest from there is fitted first.
+    fn look_for_fits(&self) {
+        if let Some(n) = &self.v.nav {
+            let corner = (n.lens.scale * (1.0 + (n.lens.w / n.lens.h).powi(2)).sqrt()).atan();
+            self.eye.set(n.pose.eye, n.pose.axes().2, corner);
+        }
+    }
+
+    /// Bodies are still being fitted in the background: `Event::Refined` comes with each model that
+    /// shows more of them, the last with `ModelInfo::fit_pending` 0.
     pub fn refining(&self) -> bool {
         self.refine.is_some()
     }
@@ -317,18 +345,16 @@ impl Viewport {
             match p.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Ok(Ok((mut model, mut revision, info))) if revision == *original && original.is_current() => {
-                    let prev_fitted = self.info.as_ref().map_or(0, |i| i.fitted_bodies);
-                    self.retire_refine();
+                    self.unshown.fetch_sub(usize::from(info.fit_pending > 0), Ordering::SeqCst);
+                    if info.fit_pending == 0 {
+                        self.retire_refine();
+                    }
                     self.restore_instance_colors(&mut model, &info);
                     self.v.refined(model);
                     self.say(std::mem::take(&mut revision.notes), false);
                     self.show_opened_model(&info);
-                    if !info.unfit.is_empty() && info.fitted_bodies > prev_fitted && self.start_refine(revision) {
-                        self.speed_up_ready = false;
-                    } else {
-                        self.speed_up_ready = true;
-                        self.start_speed_up_if_ready();
-                    }
+                    self.speed_up_ready = info.fit_pending == 0;
+                    self.start_speed_up_if_ready();
                     return Some(Event::Refined(info));
                 }
                 r => {
@@ -372,9 +398,9 @@ impl Viewport {
             self.start_speed_up_if_ready();
             return None;
         }
-        let open = self.open_later(path, self.v.march().unwrap_or(self.march), self.fit_now(true));
+        let (job, now) = (self.job(path, self.v.march().unwrap_or(self.march)), self.fit_now(true));
         self.retire_refine();
-        self.pending = Some(Pending::spawn(true, open));
+        self.pending = Some(Pending::spawn(true, move |stop, in_gpu| job.open(now, stop, in_gpu)));
         Some(Event::Reloading)
     }
 
@@ -464,6 +490,9 @@ impl Viewport {
 
     pub fn tick(&mut self, dt: f64) {
         self.start_speed_up_if_ready();
+        if self.refine.is_some() {
+            self.look_for_fits();
+        }
         self.v.tick(dt);
         self.v.poll();
     }

@@ -181,6 +181,8 @@ impl Scene {
             refused: 0,
             placing: Vec::with_capacity(sources.len()),
             inst_body: d.instances.iter().map(|i| i.body).collect(),
+            moves: Vec::new(),
+            bounds: Vec::new(),
             shown: (0..d.bodies.len() as u32).collect(),
             moving: None,
             moment_at: 0,

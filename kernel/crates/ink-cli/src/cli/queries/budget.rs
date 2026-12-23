@@ -39,6 +39,7 @@ pub const SEEN: MeshHow = MeshHow {
     paint_color_only: false,
     paint_transmission_only: false,
     first_color_only: false,
+    stl: false,
 };
 
 /// Instructions: 30–70 CPU s of a Zen 5 core, which retires 0.7–1.5e10 a second meshing.

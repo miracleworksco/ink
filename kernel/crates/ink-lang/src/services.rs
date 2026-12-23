@@ -146,9 +146,9 @@ impl Doc {
         let mut from: Vec<Arc<crate::grid::Source>> = Vec::new();
         let (field, stl, what) = if name == "import-stl" {
             let SK::Str(rel) = &src.k else { return Err(self.err(src, "import-stl path must be a string")) };
-            let path = self.dir().join(rel);
+            let path = self.find(src, rel)?;
             let bytes =
-                std::fs::read(&path).inspect_err(|_| self.files_read.push((path.clone(), None))).map_err(|er| self.err(src, format!("cannot read {}: {er}", shown(&path))))?;
+                load::read_file(&path).inspect_err(|_| self.files_read.push((path.clone(), None))).map_err(|er| self.err(src, format!("cannot read {}: {er}", shown(&path))))?;
             self.read(&shown(&path), Some(&path), &bytes);
             let what = match region {
                 Some((lo, hi)) => format!("{rel} in the region ({} {} {}) ({} {} {})", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]),
@@ -215,6 +215,12 @@ impl Doc {
                     f = d.g.max(f, above);
                 }
             }
+            let reason = match name {
+                "import-stl" => "import-stl",
+                "grid-bake" => "grid-bake",
+                _ => "redistance",
+            };
+            d.record_opaque(f, reason);
             Value::Field(f, None)
         };
         if let Some(c) = Snap::kept(key).or_else(|| crate::cache::load::<Snap>("grids", key)) {

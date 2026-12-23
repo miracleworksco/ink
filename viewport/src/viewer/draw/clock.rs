@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 const PASSES: u32 = 512;
+/// The floor's map's passes (lit/ground.rs): a submission before the picture's own.
+pub(super) const GROUND: &str = "floor";
 
 /// Readings are fetched in a later submission: in the same one, Metal (M4, wgpu 30) gives zeros for all passes but the first.
 pub struct Clock {
@@ -16,6 +18,8 @@ pub struct Clock {
     passes: Cell<u32>,
     names: RefCell<Vec<&'static str>>,
     pub each: Vec<(&'static str, f64)>,
+    /// The floor's map's of the last read, ms: 0 where none was made.
+    pub floor_ms: f64,
     pub broken: Option<String>,
     pub(crate) warning: Option<String>,
 }
@@ -30,7 +34,7 @@ impl Clock {
             mapped_at_creation: false,
         });
         let staging = readback::landing(&gpu.device, 16 * PASSES as u64 + LEFT_BYTES);
-        Clock { set, resolve, staging, passes: Cell::new(0), names: Default::default(), each: Vec::new(), broken: None, warning: None }
+        Clock { set, resolve, staging, passes: Cell::new(0), names: Default::default(), each: Vec::new(), floor_ms: 0.0, broken: None, warning: None }
     }
 
     pub fn set(&self) -> Option<&wgpu::QuerySet> {
@@ -43,6 +47,12 @@ impl Clock {
         self.passes.set(n + 1);
         self.names.borrow_mut().push(name);
         Some((2 * n, 2 * n + 1))
+    }
+
+    /// `pass`, as a pass is told where to write.
+    pub(super) fn writes(&self, name: &'static str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let (a, b) = self.pass(name)?;
+        Some(wgpu::ComputePassTimestampWrites { query_set: self.set()?, beginning_of_pass_write_index: Some(a), end_of_pass_write_index: Some(b) })
     }
 
     pub(crate) fn start_read(&self, gpu: &Gpu, p: Option<&Passes>) -> Result<Option<readback::Pending>, String> {
@@ -86,15 +96,18 @@ impl Clock {
         self.passes.set(0);
         let names = std::mem::take(self.names.get_mut());
         self.each.clear();
+        self.floor_ms = 0.0;
         let ts = decode_timestamps(bytes);
         if ts.is_empty() {
             return None;
         }
         let period = gpu.queue.get_timestamp_period() as f64;
-        match believable(&ts, period, wall_ms) {
+        let pairs = ts.as_chunks::<2>().0;
+        let picture: Vec<u64> = names.iter().zip(pairs).filter(|(n, _)| **n != GROUND).flat_map(|(_, p)| *p).collect();
+        match believable(&picture, period, wall_ms) {
             Ok(ms) => {
-                let pairs = ts.as_chunks::<2>().0;
                 self.each = names.iter().zip(pairs).map(|(&n, p)| (n, if p[0] == 0 { 0.0 } else { (p[1] - p[0]) as f64 * period * 1e-6 })).collect();
+                self.floor_ms = self.each.iter().filter(|(n, _)| *n == GROUND).map(|(_, ms)| ms).sum();
                 Some(ms)
             }
             Err(why) => {

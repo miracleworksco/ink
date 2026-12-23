@@ -100,42 +100,67 @@ const LIFT: &str = "(import \"std\")\n(param turn 0)\n(t-span 0 1s)\n(def lift (
     \x20 (instance spinner spinner (at (rot-y 90) (move 13 30 35)) (turn z (* turn (/ t 1s)))))\n\
     (def a (port-at (frame-of machine/post header) 3))\n";
 
-#[test]
-fn a_cable_to_a_moving_part_loads_and_its_end_is_claimed_to_stay_on_its_port() {
-    let s = Scratch::new("wire-moving");
-    let text = format!(
-        "{LIFT}(def flat (ribbon-cable a (port-at (frame-of machine/carriage header) 3) inf 8 .6 .5 6 \"#B8BCC2\"))\n(body cable (shape (cable-shape flat)))\n(assembly root (instance machine machine) (instance cable cable))\n"
-    );
-    let m = s.model("lift.ink", &text);
-    let (to, from) = (site(&text, "lift.ink", "to"), site(&text, "lift.ink", "from"));
-    // It loads (a port that read t was a load error), and says at once what it does not do.
-    let d = s.ink(["check", &m]).ok();
-    let said = d.to_string();
-    assert!(said.contains("is routed once, where the model loads, and does not follow it") && said.contains(&to), "{}", pretty(&d));
-    // The cable's end leaves its connector as the carriage rises: a counterexample, and how far.
-    let d = s.ink(["require", &m]).ok();
-    let end = claim(&d, &to).unwrap_or_else(|| panic!("{}", pretty(&d)));
-    assert!(end["status"] == "fails" && end["t"].as_f64().unwrap() > 0.0 && end["terms"]["moved-mm"].as_f64().unwrap() > 0.0, "{}", pretty(end));
-    assert!(claim(&d, &from).is_none(), "the post does not move");
+/// `LIFT` with a cable to the frame of an instance, `made` as the options say.
+fn wired(instance: &str, options: &str) -> String {
+    format!(
+        "{LIFT}(def flat (ribbon-cable a (port-at (frame-of machine/{instance} header) 3) inf 8 .6 .5 6 \"#B8BCC2\"{options}))\n(body cable (shape (cable-shape flat)))\n(assembly root (instance machine machine) (instance cable cable))\n\
+         (require reaches (value (- (norm (- (path-point (nth (cable-paths flat) 0) (nth (cut-lengths flat) 0)) (get (frame-of machine/{instance} header) \"origin\"))) .05) <= 0))\n"
+    )
 }
 
 #[test]
-fn a_port_that_reads_t_holds_while_still_and_fails_turned_in_place() {
+fn a_cable_to_a_moving_part_follows_it_at_one_length() {
+    let s = Scratch::new("wire-moving");
+    for (file, options, cut) in [("lift.ink", "", None), ("bought.ink", " (length 130)", Some(130.0))] {
+        let text = wired("carriage", options);
+        let m = s.model(file, &text);
+        let d = s.ink(["check", &m, "--name", "flat"]).ok();
+        let length = d["value"][0][0][4].as_f64().unwrap_or_else(|| panic!("{}", pretty(&d)));
+        assert!(cut.map_or(length > 60.0 && length.fract() == 0.0, |l| l == length), "cut to {length} mm");
+        // Proven over the motion: its length as it bends, and its far end on the carriage's header.
+        let d = s.ink(["require", &m]).ok();
+        let kept = claim(&d, &site(&text, file, "length")).unwrap_or_else(|| panic!("{}", pretty(&d)));
+        assert!(kept["status"] == "holds" && kept["terms"]["tightest-bend-mm"].as_f64().unwrap() >= 6.0, "{}", pretty(kept));
+        let reaches = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "reaches").unwrap();
+        assert_eq!(reaches["status"], "holds", "{}", pretty(reaches));
+        assert!(claim(&d, &site(&text, file, "to")).is_none(), "its end is on its port by its making");
+    }
+}
+
+/// A folded ribbon, and a cable asked for before any motion is stated, are laid out once and claimed to stay.
+#[test]
+fn a_cable_that_does_not_follow_a_moving_part_is_claimed_to_stay_on_its_port() {
+    let s = Scratch::new("wire-still");
+    let folded = wired("carriage", " (folded 1mm)").replace("(* 40 (/ t 1s))", "(* 0.5 (/ t 1s))").replace("(rot-y 90) (move 10 0 15)", "(rot-x 180) (move 0 0 -5)");
+    let unstated = wired("carriage", "").replace("(t-span 0 1s)\n", "") + "(t-span 0 1s)\n";
+    for (file, text) in [("folded.ink", folded), ("unstated.ink", unstated)] {
+        let m = s.model(file, &text);
+        let (to, from) = (site(&text, file, "to"), site(&text, file, "from"));
+        // It loads (a port that read t was a load error), and says at once what it does not do.
+        let d = s.ink(["check", &m]).ok();
+        let said = d.to_string();
+        assert!(said.contains("is routed once, where the model loads, and does not follow it") && said.contains(&to), "{}", pretty(&d));
+        // The cable's end leaves its connector as the carriage rises: a counterexample, and how far.
+        let d = s.ink(["require", &m]).ok();
+        let end = claim(&d, &to).unwrap_or_else(|| panic!("{}", pretty(&d)));
+        assert!(end["status"] == "fails" && end["t"].as_f64().unwrap() > 0.0 && end["terms"]["moved-mm"].as_f64().unwrap() > 0.0, "{}", pretty(end));
+        assert!(claim(&d, &from).is_none(), "the post does not move");
+    }
+}
+
+#[test]
+fn a_port_that_reads_t_holds_while_still_and_is_followed_turned_in_place() {
     let s = Scratch::new("wire-turning");
-    let text = format!(
-        "{LIFT}(def flat (ribbon-cable a (port-at (frame-of machine/spinner header) 3) inf 8 .6 .5 6 \"#B8BCC2\"))\n(body cable (shape (cable-shape flat)))\n(assembly root (instance machine machine) (instance cable cable))\n"
-    );
+    let text = wired("spinner", "");
     let m = s.model("spin.ink", &text);
-    let to = site(&text, "spin.ink", "to");
-    let end = |turn: &str| {
+    let end = |turn: &str, end: &str| {
         let d = s.ink(["require", &m, "--param", &format!("turn={turn}")]).ok();
-        claim(&d, &to).cloned().unwrap_or_else(|| panic!("{}", pretty(&d)))
+        claim(&d, &site(&text, "spin.ink", end)).map(|c| c["status"].as_str().unwrap().to_string())
     };
-    // Its frame reads t but stays put: it holds.
-    assert_eq!(end("0")["status"], "holds", "{}", pretty(&end("0")));
-    // Turned about its own exit its point and exit stay, its row does not: direction counts, not only position.
-    let turned = end("90");
-    assert!(turned["status"] == "fails" && turned["terms"]["rolled"].as_f64().unwrap() > 1e-3 && turned["terms"]["moved-mm"].as_f64().unwrap() < 1e-6, "{}", pretty(&turned));
+    // Its frame reads t but stays put: it is laid out once, and its end holds.
+    assert_eq!((end("0", "to"), end("0", "length")), (Some("holds".into()), None));
+    // Turned about its own exit its point and exit stay, its row does not: the cable twists after it.
+    assert_eq!((end("90", "to"), end("90", "length")), (None, Some("holds".into())));
 }
 
 /// A length the router cannot lay out in its dense solve is refused at once, not solved for hours

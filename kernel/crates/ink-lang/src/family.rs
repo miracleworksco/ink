@@ -180,7 +180,7 @@ fn read_kept<T>(all: &Kept<T>, dir: &Path, parse: impl FnOnce(Vec<u8>, &dyn Fn(S
     if let Ok(known) = kept() {
         return Ok(Some(known));
     }
-    let bytes = std::fs::read(&path).map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?;
+    let bytes = crate::load::read_file(&path).map_err(|e| (format!("cannot read {}: {e}", crate::shown(&path)), None))?;
     let key = crate::Doc::content_key(&bytes);
     let parsed = Arc::new(parse(bytes, &|message| (message, Some(key)), &path)?);
     all.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (Some((stamp, key, parsed.clone())), reading.clone()));

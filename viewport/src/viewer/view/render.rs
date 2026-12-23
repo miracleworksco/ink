@@ -26,7 +26,7 @@ impl Viewer {
 
     fn trial(&mut self, model: &mut Model, pose: &Pose, lens: &Lens, w: u32, h: u32, look: Look) -> Result<f64, String> {
         let gpu = self.gpu.clone();
-        model.look(&gpu, pose, lens, (w, h), look, Shift::default());
+        model.look(&gpu, &self.clock, pose, lens, (w, h), look, Shift::default());
         let d = model.draw(&gpu, w, h, look, &mut self.clock, self.work)?;
         Ok(d.gpu_ms.unwrap_or(d.wall_ms))
     }
@@ -35,7 +35,7 @@ impl Viewer {
         // Reserve time for periodic trials even between them. Only steady motion can
         // keep using the previous frame's timing without another trial.
         let trial_ms = if steady && self.sized_by.is_some() { 0.0 } else { look_ms };
-        let budget = (self.moving_ms - trial_ms - BESIDE_MS).max(1.0);
+        let budget = (self.moving_ms - trial_ms - self.beside_ms()).max(1.0);
         self.step = match self.moving_was {
             Some((share, ms, look)) if share == self.step => {
                 // Playback bakes the floor before the timed passes. If the queue missed the
@@ -46,6 +46,12 @@ impl Viewer {
             _ => stepped(self.step, full_ms, budget),
         };
         self.step
+    }
+
+    /// What a frame needs beside its picture's GPU passes, ms: the floor's map is made while the
+    /// picture's passes are written, so the longer of the two.
+    pub(super) fn beside_ms(&self) -> f64 {
+        BESIDE_MS.max(self.cpu_ms.max(self.floor_ms) + 1.0)
     }
 
     pub(super) fn remember_timing(&mut self, f: &Frame, sized_by: Option<f64>, missed: bool) {
@@ -108,7 +114,7 @@ impl Viewer {
             let look = self.look(moving);
             // (Its trial too: a moving picture's cost is that of its own passes.)
             model.passes.set_moving(moving && look != Look::Plain);
-            let moment = model.at_time(&gpu, self.time);
+            let moment = model.at_time(&gpu, self.time, moving);
             let parts_moved = moment.is_some_and(|m| m.2);
             let again = self.samples > 0
                 && self.samples < self.rest_samples
@@ -211,7 +217,7 @@ impl Viewer {
             }
             let shown_jitter = if coarse { shift.jitter } else { (0.0, 0.0) };
             let shown = (axes(&pose), lens.scale, shown_jitter, model.floor_z(), keep);
-            model.look(&gpu, &pose, &lens, (w, h), look, shift);
+            model.look(&gpu, &self.clock, &pose, &lens, (w, h), look, shift);
             let drawn = Drawn { pose, lens, w, h, share, look, moving };
             let mut f = Frame {
                 look_ms,
@@ -233,11 +239,17 @@ impl Viewer {
                 && let Some(ladder) = model.single_round(w, h, look, self.work)
             {
                 let start = Instant::now();
+                let before = (start - began).as_secs_f64() * 1e3;
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
                 self.show_was = (!coarse).then_some((axes(&pose), lens.scale, model.floor_z()));
                 model.encode_single(&gpu, &mut enc, &self.clock, (w, h), look, ladder);
                 self.encode_target(&mut enc, target, Some((f, shown)), queue_only, true);
                 gpu.queue.submit([enc.finish()]);
+                // (A trial of its size, or room made for it, is not what the next takes.)
+                if look_ms.is_none() && !leapt {
+                    let ms = before + start.elapsed().as_secs_f64() * 1e3;
+                    self.cpu_ms += 0.2 * (ms.min(0.5 * self.moving_ms) - self.cpu_ms);
+                }
                 self.reshow = false;
                 let read = self.clock.start_read(&gpu, Some(&model.passes))?.ok_or("GPU frame counters were not requested")?;
                 f.all_ms = began.elapsed().as_secs_f64() * 1e3;
@@ -347,7 +359,7 @@ impl Viewer {
             f.wall_ms = d.wall_ms + wall_ms;
             f.gpu_ms = d.gpu_ms.map(|a| a + show_ms.unwrap_or(0.0));
             f.add_passes(d.passes.iter().chain(&self.clock.each));
-            (f.submissions, f.rounds, f.unfinished, f.unsure) = (d.submissions + 1, d.rounds, d.left, d.unsure);
+            (f.submissions, f.longest_ms, f.rounds, f.unfinished, f.unsure) = (d.submissions + 1, d.longest_ms, d.rounds, d.left, d.unsure);
             (f.deferred, f.march, f.proving) = (d.deferred, model.as_deref().and_then(|m| m.passes.march()), d.proving);
             f.clock_s = (began - self.born).as_secs_f64();
             f.prep = model.as_deref().and_then(|m| m.passes.preparing()).map(|(_, n, of)| (n, of));

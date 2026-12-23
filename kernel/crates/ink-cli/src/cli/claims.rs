@@ -214,9 +214,12 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, check_loose: bool, planned: &
     planned(&out);
     ink::claims::progress(json!({"answer": out.clone()}));
     let related: Vec<(String, String)> = plan.relations.iter().map(|r| (r.a.clone(), r.b.clone())).collect();
+    // Each relation with a zone, and whether it is a plain contact, which says nothing else.
+    let declared: Vec<(usize, bool)> = plan.relations.iter().enumerate().filter(|(_, r)| r.zone.is_some()).map(|(k, r)| (k, r.kind.is_none())).collect();
     let row = |p: &Pair| pair_json(p, &rows);
     let asked_accuracy = plan.accuracy;
     let apart = plan.apart;
+    let began = std::time::Instant::now();
     let mut checked = plan.run(s, res, &|p| Some(row(p)))?;
     let fastened = super::fastener::exempt(s, &items, &mut checked, asked_accuracy);
     let mut pairs: Vec<J> = checked.iter().map(row).collect();
@@ -236,6 +239,15 @@ pub(crate) fn clearance(s: &mut Session, a: &Args, check_loose: bool, planned: &
     let sliced = super::sliced::slice_undecided(s, &checked, &mut pairs, &mut |s, sl, pair| slice_one(s, &items, target.as_ref(), res, accuracy, &names, sl, pair));
     if sliced > 0 {
         out["sliced_pairs"] = json!(sliced);
+    }
+    let used = super::overlap::explain(s, &items, &checked, &mut pairs, asked_accuracy, began.elapsed().as_secs_f64());
+    // A stated fit is idle only where its parts no longer meet.
+    let still = s.motion.is_none() && !ink::stop::reached();
+    let idle: Vec<&J> =
+        declared.iter().filter(|(r, plain)| still && !used.contains(r) && (*plain || !checked.iter().any(|p| p.zones.contains(r)))).map(|(r, _)| &rows.zones[*r]).collect();
+    if !idle.is_empty() {
+        out["contacts_holding_nothing"] = json!(idle);
+        out["contacts_holding_nothing_note"] = json!("At this moment and these values: a contact named here may be needed at others.");
     }
     // Count only proven boxes against the original selection. An omitted body or
     // estimated box leaves a gap even if all the rows we got are proven.
@@ -347,11 +359,14 @@ fn finish_pairs(out: &mut J, mut pairs: Vec<J>) {
     if estimated_holds > 0 {
         out["holding_pairs_estimated"] = json!(estimated_holds);
     }
-    pairs.sort_by_key(|r| match r["status"].as_str() {
+    let rank = |r: &J| match r["status"].as_str() {
         Some("fails") => 0,
         Some("unknown") => 1,
         _ => 2,
-    });
+    };
+    // Of those that hold, the ones a contact holds deepest first.
+    let hidden = |r: &J| r["allowed_overlap"]["depth"].as_f64().unwrap_or(0.0);
+    pairs.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| hidden(b).total_cmp(&hidden(a))));
     out["pairs"] = J::Array(pairs);
 }
 

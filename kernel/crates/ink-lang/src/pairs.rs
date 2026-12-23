@@ -143,6 +143,16 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     if !(tol > 0.0) {
         return None;
     }
+    let ranged = !v.ctx.p_spans.is_empty();
+    ranged.then(|| framed_in(v, a, b, zones, tol, true)).flatten().or_else(|| framed_in(v, a, b, zones, tol, false))
+}
+
+/// `riding`: in the frame of whichever part anchors the pair, moving as a ranged param moves it. The two may
+/// pick the motion up at different depths of the tree (a stage's platform, and a part set on the stage), so no
+/// link they share need carry it. Nothing is assumed of the other part: `frame_delta` bounds, over every value
+/// in scope, how far it strays from standing still in that frame, and that is `error`. Parts that move apart
+/// stray by all they move, and are declined.
+fn framed_in(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol: f64, riding: bool) -> Option<Framed> {
     let mut k = a.links.iter().zip(&b.links).take_while(|(x, y)| x.path == y.path && x.at == y.at).count();
     let mut ends = Vec::with_capacity(zones.len());
     for &(f, end) in zones {
@@ -204,6 +214,26 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
         && !s.motion_sensitive_fractions(&v.doc)
         && fields.iter().all(|&(f, q, w)| !varies(v, &[f]) && !varies(v, &q.entries()) && factors_over(&mut v.doc, f, &q, &s, w, &scope))
         && v.doc.isometry_over(&s, &scope);
+    if riding {
+        let world: Vec<u32> = fields.iter().flat_map(|(_, _, w)| w.entries()).collect();
+        let driven = v.ranged_reads(&fields[0].2.entries());
+        let declined = shared
+            || driven.is_empty()
+            || fields
+                .iter()
+                .any(|(f, _, w)| varies(v, &[*f]) || v.doc.g.motion_sensitive_fractions(&[*f]) || w.motion_sensitive_fractions(&v.doc) || v.ranged_reads(&w.entries()) != driven)
+            || (v.motion.is_some() && crate::claims::reads_t(v, &world))
+            || world.iter().any(|&n| v.doc.g.depends_on_spatial(n))
+            || v.doc.solves_read(&world).iter().any(|&i| v.doc.solves[i].on_t)
+            || v.refusal(&world).is_some();
+        if declined {
+            return None;
+        }
+        s = id;
+        for (_, q, w) in &mut fields {
+            *q = *w;
+        }
+    }
     // Run the usual anchor selection and error accounting inside the carrier
     // so repeated pairs still share a proof. Keep S to map witnesses back.
     let outer = if shared {
@@ -214,7 +244,11 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     } else {
         id
     };
-    if let Some((n, q)) = anchored(v, [a, b], &fields, tol) {
+    let anchor = anchored(v, [a, b], &fields, tol, riding);
+    if riding && !anchor.as_ref().is_some_and(|(n, _)| v.doc.isometry_over(&fields[*n].1, &scope)) {
+        return None;
+    }
+    if let Some((n, q)) = anchor {
         s = v.doc.compose(&fields[n].1, &s);
         for (f, q) in fields.iter_mut().zip(q) {
             f.1 = q;
@@ -259,7 +293,7 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     };
     let (rs, ts) = read(v, &s)?;
     // A carrier moving over a span needs its own bound, beyond this pose.
-    let scope = moving.map(|span| Ctx { t_span: Some(span), ..v.ctx.clone() });
+    let scope = if riding { Some(scope) } else { moving.map(|span| Ctx { t_span: Some(span), ..v.ctx.clone() }) };
     let turn = match &scope {
         Some(over) => ink_kernel::rigid::turn_bounds(&v.doc.g, &s.r, over)?,
         None => v.placement_turn(&s)?,
@@ -314,7 +348,8 @@ pub fn framed(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)], tol:
     Some(Framed { items, zone, region, at, entries, error, stretch, det, exact_turn: turn.skew == 0.0 })
 }
 
-fn anchored(v: &mut ModelView, ends: [&Item; 2], fields: &[(u32, Xf, Xf)], tol: f64) -> Option<(usize, Vec<Xf>)> {
+/// `riding`: the placements move together, so where each stands to the anchor is read at the values given.
+fn anchored(v: &mut ModelView, ends: [&Item; 2], fields: &[(u32, Xf, Xf)], tol: f64, riding: bool) -> Option<(usize, Vec<Xf>)> {
     let mut boxes = [([0.0; 3], [0.0; 3]); 2];
     let mut bodies = [""; 2];
     for (n, it) in ends.into_iter().enumerate() {
@@ -324,8 +359,15 @@ fn anchored(v: &mut ModelView, ends: [&Item; 2], fields: &[(u32, Xf, Xf)], tol: 
     }
     let extent = |(lo, hi): (V3, V3)| query::max_extent(lo, hi);
     let n = usize::from(extent(boxes[1]) < extent(boxes[0]));
-    v.local_at(bodies[n], &fields[n].1)?;
-    let nums: Vec<Rigid> = fields.iter().map(|(_, q, _)| v.placement_numbers(q)).collect::<Option<_>>()?;
+    let nums: Vec<Rigid> = if riding {
+        fields
+            .iter()
+            .map(|(_, q, _)| Some(q.entries().map(|e| v.placement_entry(e).0)).filter(|e| e.iter().all(|x| x.is_finite())).map(Rigid::from_entries))
+            .collect::<Option<_>>()?
+    } else {
+        v.local_at(bodies[n], &fields[n].1)?;
+        fields.iter().map(|(_, q, _)| v.placement_numbers(q)).collect::<Option<_>>()?
+    };
     let anchor = nums[n];
     let (lo, hi) = boxes[n];
     let reach = lo.iter().chain(&hi).fold(tol, |m, x| m.max(x.abs()));

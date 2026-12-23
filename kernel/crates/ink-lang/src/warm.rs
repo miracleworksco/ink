@@ -47,11 +47,14 @@ pub(super) struct Key {
     base: PathBuf,
     dirs: Vec<PathBuf>,
     given_dirs: Vec<PathBuf>,
+    project: Option<Arc<Path>>,
     overrides: String,
     claim_materials: bool,
     drawing: bool,
+    record_construction: bool,
     coordinates_of: Option<String>,
     states: bool,
+    sweep: Option<Sweeping>,
 }
 
 impl Key {
@@ -214,7 +217,7 @@ fn unchanged((path, was_real, key, saved_stamp): &(PathBuf, PathBuf, Option<u128
             {
                 return real(path) == *was_real;
             }
-            std::fs::read(path).ok().map(|b| Doc::content_key(&b)) == *key && real(path) == *was_real
+            load::read_file(path).ok().map(|b| Doc::content_key(&b)) == *key && real(path) == *was_real
         }
         // Absent as `import_path` and `member_of` see it: nothing there, not even a directory.
         None => std::fs::metadata(path).is_err() && real(path) == *was_real,
@@ -253,11 +256,14 @@ impl Doc {
             base: origin.base.clone(),
             dirs: import_dirs(),
             given_dirs: origin.import_dirs.clone(),
+            project: origin.project.clone(),
             overrides: format!("{:?}", self.overrides),
             claim_materials: self.claim_materials,
             drawing: self.drawing.is_some(),
+            record_construction: self.construction.is_some(),
             coordinates_of: self.coordinates_of.clone(),
             states: self.states,
+            sweep: origin.sweep.clone(),
         })
     }
 

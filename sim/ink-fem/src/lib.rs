@@ -10,6 +10,7 @@ mod eigen;
 mod element;
 mod hold;
 mod laminate;
+pub mod magnetostatics;
 mod mechanisms;
 mod memory;
 mod multigrid;

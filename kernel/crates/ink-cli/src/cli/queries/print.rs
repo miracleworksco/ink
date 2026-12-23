@@ -1,9 +1,11 @@
+mod bridge;
+
 use super::mesh::{MeshHow, Meshed, mesh_items};
 use super::mesh_output::{PrintFormat, mesh_warnings, three_digits};
 use crate::{Arc, Args, CliView, HashMap, InkError, Item, J, Mesh, Session, Tape, V3, extend, json, n};
 use ink::hash::MixHash;
 use ink::mesh::find;
-use ink::mesh::printability::{FloatingRing, OverhangCluster, PrintCheckOpts, check, is_overhang_face};
+use ink::mesh::printability::{Bridge, FloatingRing, OverhangCluster, PrintCheckOpts, check, is_overhang_face};
 use ink::v3::{cross, dot, norm, normal, scale, sub};
 
 pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
@@ -11,7 +13,11 @@ pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> 
     let items = s.items(a)?;
     let (meshed, _) = mesh_items(s, a, &items, MeshHow::PRINT)?;
     let mut warnings = mesh_warnings(&meshed);
-    let mut r = advice(s, &items, &meshed, opts, None, &mut warnings);
+    let folds = meshed
+        .iter()
+        .map(|m| ink::mesh::folded_faces(&m.mesh, ink::mesh::Coordinates::Binary, ink::stop::reached).map_err(|_| InkError::time_limit("checking folded triangles")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut r = advice(s, &items, &meshed, opts, None, &mut warnings, &folds);
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
@@ -20,11 +26,19 @@ pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> 
 
 /// Standalone print-check uses the unrounded mesh. Each print file supplies
 /// its own triangles and precision, still checked against the placed field.
-pub(super) fn advice(s: &mut Session, items: &[Item], meshed: &[Meshed], opts: PrintCheckOpts, format: Option<PrintFormat>, warnings: &mut Vec<String>) -> J {
+pub(super) fn advice(
+    s: &mut Session,
+    items: &[Item],
+    meshed: &[Meshed],
+    opts: PrintCheckOpts,
+    format: Option<PrintFormat>,
+    warnings: &mut Vec<String>,
+    folds: &[Option<[usize; 2]>],
+) -> J {
     let mut bottoms = Vec::new();
     let o = counted(opts);
     let mut targets: Vec<J> = Vec::with_capacity(meshed.len());
-    for m in meshed {
+    for (m, &fold) in meshed.iter().zip(folds) {
         let world = format.map_or_else(|| m.world(), |f| f.mesh(m));
         let mut report = check(&world, &o);
         if report.unread.is_none()
@@ -41,8 +55,7 @@ pub(super) fn advice(s: &mut Session, items: &[Item], meshed: &[Meshed], opts: P
                 let f = s.doc.clip(f, lo.map(|x| x - pad), hi.map(|x| x + pad));
                 let tape = Arc::new(Tape::new(&s.doc.g, f));
                 let local = ink::octree::Local::new(&tape, &s.ctx, lo, 8.0 * m.quality.res);
-                let (area, clusters) = field_overhangs(&local, &w, m.quality.res, report.z_min, &o);
-                (report.overhang_area, report.overhang_clusters) = (area, clusters);
+                (report.overhang_area, report.overhang_clusters, report.bridges) = field_overhangs(&local, &w, m.quality.res, report.z_min, &o);
                 if !report.floating_rings.is_empty() {
                     verify_floating_rings(&local, &w, m.quality.res, &o, &mut report.floating_rings);
                 }
@@ -67,7 +80,7 @@ pub(super) fn advice(s: &mut Session, items: &[Item], meshed: &[Meshed], opts: P
             };
             let status = if report.unread.is_some() || report.shells.is_none() {
                 "unchecked"
-            } else if report.has_issues() {
+            } else if report.has_issues() || fold.is_some() {
                 "issues"
             } else if review {
                 "review"
@@ -78,9 +91,14 @@ pub(super) fn advice(s: &mut Session, items: &[Item], meshed: &[Meshed], opts: P
             j["detail"] = json!(detail);
             j["status"] = json!(status);
         } else {
-            j["printable"] = json!(!report.has_issues());
+            j["printable"] = json!(!report.has_issues() && fold.is_none());
         }
-        j["issues"] = json!(report.summary_warnings());
+        let mut issues = report.summary_warnings();
+        if let Some(pair) = fold {
+            j["folded_faces"] = json!(pair);
+            issues.push(super::mesh_output::fold_warning(pair));
+        }
+        j["issues"] = json!(issues);
         extend(&mut j, serde_json::to_value(&report).unwrap_or_default());
         targets.push(j);
     }
@@ -98,6 +116,7 @@ pub(super) fn advice(s: &mut Session, items: &[Item], meshed: &[Meshed], opts: P
     r["layer_height"] = n(opts.layer_h);
     r["max_overhang"] = n(opts.max_angle_deg);
     r["bead_width"] = n(opts.nozzle_w);
+    r["max_bridge"] = n(opts.max_bridge);
     r["targets"] = J::Array(targets);
     r
 }
@@ -122,6 +141,7 @@ pub(super) fn print_opts(a: &Args) -> Result<PrintCheckOpts, InkError> {
         layer_h: a.f64("layer-height")?.unwrap_or(d.layer_h),
         max_angle_deg: a.f64("max-overhang")?.unwrap_or(d.max_angle_deg),
         nozzle_w: a.f64("bead-width")?.unwrap_or(d.nozzle_w),
+        max_bridge: a.f64("max-bridge")?.unwrap_or(d.max_bridge),
     };
     match o.invalid() {
         Some(why) => Err(InkError::msg(why)),
@@ -148,11 +168,12 @@ const ONTO_SURFACE: f64 = 0.5;
 /// normal is taken even facing against the facet's: such a facet is folded at a crease (two on the webcam
 /// cap's rim faced down on a face that faces up). Where the field gives no normal (no surface in reach, a
 /// gradient zero or not finite) the facet's own is read. None where the mesh has no facet to read.
-fn field_overhangs(local: &ink::octree::Local, w: &Welded, res: f64, z_min: f64, o: &PrintCheckOpts) -> (f64, Vec<OverhangCluster>) {
+/// A cluster that bridges from wall to wall (`bridge::span`) is given apart, and its area left out: it leans, and prints.
+fn field_overhangs(local: &ink::octree::Local, w: &Welded, res: f64, z_min: f64, o: &PrintCheckOpts) -> (f64, Vec<OverhangCluster>, Vec<Bridge>) {
     let bed = z_min + 0.5 * o.layer_h;
     let facets: Vec<usize> = (0..w.tris.len()).filter(|&i| norm(w.normal(i)) > 0.0 && w.z_max(i) > bed).collect();
     if facets.is_empty() {
-        return (0.0, Vec::new());
+        return (0.0, Vec::new(), Vec::new());
     }
     let reach = ONTO_SURFACE * res;
     let start: Vec<V3> = facets.iter().map(|&i| w.centroid(i)).collect();
@@ -193,24 +214,30 @@ fn field_overhangs(local: &ink::octree::Local, w: &Welded, res: f64, z_min: f64,
             leaning.push(i);
         }
     }
-    let area = leaning.iter().fold(0.0, |a, &i| a + w.area(i));
-    let mut clusters: Vec<OverhangCluster> = w
-        .clusters(&leaning)
-        .into_iter()
-        .map(|c| {
-            let area: f64 = c.iter().map(|&i| w.area(i)).sum();
-            let moment = c.iter().fold([0.0; 3], |acc, &i| std::array::from_fn(|k| acc[k] + w.area(i) * w.centroid(i)[k]));
-            OverhangCluster {
-                area,
-                centroid: moment.map(|x| x / area.max(f64::MIN_POSITIVE)),
-                steepest_deg: c.iter().map(|&i| (-lean[i][2]).clamp(-1.0, 1.0).asin().to_degrees()).fold(0.0, f64::max),
+    let mut needs = leaning.iter().fold(0.0, |a, &i| a + w.area(i));
+    let (mut clusters, mut bridges, mut bridged) = (Vec::new(), Vec::new(), 0);
+    for c in w.clusters(&leaning) {
+        let area: f64 = c.iter().map(|&i| w.area(i)).sum();
+        if area < o.nozzle_w * o.nozzle_w {
+            continue;
+        }
+        let moment = c.iter().fold([0.0; 3], |acc, &i| std::array::from_fn(|k| acc[k] + w.area(i) * w.centroid(i)[k]));
+        let centroid = moment.map(|x| x / area.max(f64::MIN_POSITIVE));
+        match bridge::span(local, w, &c, &lean, res, z_min, o) {
+            Some(span) => {
+                needs -= area;
+                bridged += c.len();
+                bridges.push(Bridge { span, area, centroid });
             }
-        })
-        .filter(|c| c.area >= o.nozzle_w * o.nozzle_w)
-        .collect();
+            None => clusters.push(OverhangCluster { area, centroid, steepest_deg: c.iter().map(|&i| (-lean[i][2]).clamp(-1.0, 1.0).asin().to_degrees()).fold(0.0, f64::max) }),
+        }
+    }
     clusters.sort_by(|a, b| b.area.total_cmp(&a.area));
     clusters.truncate(5);
-    (area, clusters)
+    bridges.sort_by(|a, b| b.span.total_cmp(&a.span).then(b.area.total_cmp(&a.area)));
+    bridges.truncate(5);
+    // Nothing leaning is left where every cluster bridges, but for the rounding of the sums.
+    (if bridged == leaning.len() { 0.0 } else { needs.max(0.0) }, clusters, bridges)
 }
 
 /// Same rim-unsupported threshold as `ink::mesh::printability::layers::RING_FREE`.

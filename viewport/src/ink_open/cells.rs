@@ -162,18 +162,35 @@ impl Whole {
         (w, all_finite)
     }
 
+    /// What each step that reads no space takes over the times `t`. A long formula of t (a routed
+    /// cable's) loses more the wider the times: it is bounded over sixteenths of them, and hulled, or
+    /// every box's mask keeps nearly every piece (two wires in one body: 125 ms a frame).
     pub(super) fn base_ranges(&self, t: I) -> Vec<I> {
-        let mut v = vec![I::point(0.0); self.p.code.len()];
         let mut is_space = vec![false; self.p.code.len()];
         for &i in &self.space_ops {
             is_space[i] = true;
         }
-        for (i, x) in self.p.code.iter().enumerate() {
-            if !is_space[i] {
-                v[i] = node_interval(x, &self.grids, [0.0; 3], [0.0; 3], t, &v);
+        let over = |t: I| {
+            let mut v = vec![I::point(0.0); self.p.code.len()];
+            for (i, x) in self.p.code.iter().enumerate() {
+                if !is_space[i] {
+                    v[i] = node_interval(x, &self.grids, [0.0; 3], [0.0; 3], t, &v);
+                }
+            }
+            v
+        };
+        if self.p.code.len() - self.space_ops.len() <= LONG_IN_TIME / 4 || t.lo >= t.hi {
+            return over(t);
+        }
+        const PARTS: usize = 16;
+        let at = |k: usize| if k == PARTS { t.hi } else { t.lo + (t.hi - t.lo) * k as f64 / PARTS as f64 };
+        let mut all = over(I::new(at(0), at(1)));
+        for k in 1..PARTS {
+            for (a, b) in all.iter_mut().zip(over(I::new(at(k), at(k + 1)))) {
+                *a = interval::hull(*a, b);
             }
         }
-        v
+        all
     }
 
     pub(super) fn kept(&self, limit: usize) -> Vec<(u64, Program, usize)> {
@@ -266,7 +283,7 @@ pub(super) fn window_specialize_tape(t: &Tape, ctx: &Ctx) -> Option<Arc<Tape>> {
     if !has_t || n_space * 5 >= n * 4 {
         return None;
     }
-    let v = eval_interval_every(t, ctx, [I::point(0.0); 3]);
+    let v = time_values(t, ctx, n - n_space);
     if v.iter().zip(&sp).any(|(iv, &spatial)| !spatial && !iv.is_finite()) {
         return None;
     }
@@ -360,6 +377,16 @@ pub(super) fn window_specialize_tape(t: &Tape, ctx: &Ctx) -> Option<Arc<Tape>> {
     Some(Arc::new(Tape::new(&g, root)))
 }
 
+/// Steps past which a timed body's tape is mostly its own motion: a routed cable's.
+pub(super) const LONG_IN_TIME: usize = 4000;
+
+/// Every value of `t` over a window, those that read space aside (they are read at the origin). A
+/// routed cable's thousands of steps in time take near joints from each other: by their rates, or
+/// a window that moves them their own spacing leaves nothing bounded.
+fn time_values(t: &Tape, ctx: &Ctx, steps: usize) -> Vec<I> {
+    if steps > LONG_IN_TIME / 4 { ink::eval::eval_interval_by_rates(t, ctx, [I::point(0.0); 3]) } else { eval_interval_every(t, ctx, [I::point(0.0); 3]) }
+}
+
 /// Optional per-phase timing counters for `INK_OPEN_TIMING` during cell finalization.
 #[derive(Default)]
 pub(super) struct FinalizeTiming {
@@ -380,33 +407,26 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
     let long = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
     let s_probe = (long / 24.0).max(target * 4.0);
     let memo = TapeMemo::new();
-    let count_one = |ctx: &Ctx| -> usize {
+    let count_one = |ctx: &Ctx| -> (usize, bool) {
         let wr = window_specialize_tape(root, ctx);
         let r = wr.as_ref().unwrap_or(root);
         let local = wr.is_some().then(TapeMemo::new_local);
-        count_cells(r, FrontierCell { lo, hi, tape: None, depth: 0 }, ctx, s_probe, 0, local.as_ref().unwrap_or(&memo))
+        (count_cells(r, FrontierCell { lo, hi, tape: None, depth: 0 }, ctx, s_probe, 0, local.as_ref().unwrap_or(&memo)), wr.is_some())
     };
     let max_ends = window_ends(t0, t1, max_w);
     let max_actual = max_ends.len() - 1;
     let samples = 8usize.min(max_actual);
-    // Count full-span occupancy (`c1`) concurrently with the finest-window samples (`c_max`),
-    // avoiding `Vec<FrontierCell>` allocations when only the cell count is needed.
-    let (c1, max_sum) = rayon::join(
-        || count_cells(root, FrontierCell { lo, hi, tape: None, depth: 0 }, all, s_probe, 4, &memo),
-        || {
-            (0..samples)
-                .into_par_iter()
-                .map(|i| {
-                    let wi = (i * max_actual) / samples;
-                    let ctx = with_span(ctx0, max_ends[wi], max_ends[wi + 1]);
-                    count_one(&ctx)
-                })
-                .sum::<usize>()
-        },
-    );
-    if c1 == 0 {
-        return 1;
-    }
+    let (max_sum, own): (usize, bool) = (0..samples)
+        .into_par_iter()
+        .map(|i| {
+            let wi = (i * max_actual) / samples;
+            let ctx = with_span(ctx0, max_ends[wi], max_ends[wi + 1]);
+            count_one(&ctx)
+        })
+        .reduce(|| (0, true), |a, b| (a.0 + b.0, a.1 && b.1));
+    // The finest windows have tapes of their own, of a long formula of t. A wider one that has
+    // none moves it too far to bound: it is no fewer cells, and each reads all of the formula.
+    let long_t = own && root.len() > LONG_IN_TIME;
     let c_max = max_sum as f64 / samples as f64;
     if c_max <= 0.0 {
         return 1;
@@ -414,7 +434,11 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
     // Stationary-envelope deforming body (e.g. circulating timing belt on fixed pulleys):
     // full-span occupancy matches finest-window occupancy, so 1 spatial tree suffices and
     // per-leaf time-bisected Lipschitz evaluation recovers exact finite slope bounds.
-    if (c1 as f64) <= c_max * 1.15 {
+    // Counted no further than that asks: over the full span a shape that travels fills the box,
+    // each cell reading all its formulas of t.
+    let most = (c_max * 1.15) as usize;
+    let full = std::sync::atomic::AtomicUsize::new(0);
+    if !(long_t && window_specialize_tape(root, all).is_none()) && count_cells_to(root, FrontierCell { lo, hi, tape: None, depth: 0 }, all, s_probe, 4, &memo, &full, most) {
         return 1;
     }
     let mut cands = Vec::new();
@@ -433,15 +457,15 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
         let ends = window_ends(t0, t1, cands[mid]);
         let actual = ends.len() - 1;
         let k_samples = actual.min(6);
-        let sum: usize = (0..k_samples)
+        let sum: Option<usize> = (0..k_samples)
             .into_par_iter()
             .map(|j| {
                 let wi = (j * actual) / k_samples;
                 let ctx = with_span(ctx0, ends[wi], ends[wi + 1]);
-                count_one(&ctx)
+                if long_t && window_specialize_tape(root, &ctx).is_none() { None } else { Some(count_one(&ctx).0) }
             })
             .sum();
-        let avg = sum as f64 / k_samples as f64;
+        let avg = sum.map_or(f64::INFINITY, |s| s as f64 / k_samples as f64);
         if avg <= c_max * 1.05 {
             best = actual;
             hi_i = mid;
@@ -450,6 +474,29 @@ pub(super) fn choose_windows(root: &Arc<Tape>, ctx0: &Ctx, all: &Ctx, lo: V, hi:
         }
     }
     best
+}
+
+/// Whether `subdivide_cell` would make at most `most` leaf cells: stops once it is over.
+#[allow(clippy::too_many_arguments)]
+fn count_cells_to(root: &Arc<Tape>, cell: FrontierCell, ctx: &Ctx, s: f64, par_depth: u8, memo: &TapeMemo, found: &std::sync::atomic::AtomicUsize, most: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if found.load(Relaxed) > most {
+        return false;
+    }
+    let cur = cell.tape.as_ref().unwrap_or(root);
+    let Some(sub) = narrowed_memo(cur, ctx, cell.lo, cell.hi, memo) else {
+        return true;
+    };
+    let next_tape = sub.or(cell.tape);
+    let to = |c: FrontierCell, d: u8| count_cells_to(root, c, ctx, s, d, memo, found, most);
+    match split_box(FrontierCell { lo: cell.lo, hi: cell.hi, tape: next_tape, depth: cell.depth }, s) {
+        Ok((c0, c1)) if par_depth > 0 => {
+            let (a, b) = rayon::join(|| to(c0, par_depth - 1), || to(c1, par_depth - 1));
+            a && b
+        }
+        Ok((c0, c1)) => to(c0, 0) && to(c1, 0),
+        Err(_) => found.fetch_add(1, Relaxed) < most,
+    }
 }
 
 /// The leaf cells `subdivide_cell` would make, counted without keeping them: the top `par_depth`

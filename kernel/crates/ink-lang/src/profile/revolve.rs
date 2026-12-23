@@ -231,11 +231,13 @@ impl Doc {
                 Some("usage: (revolve-z g): the 2D profile g(x, y) turned about the z axis, x the radius and y the height".into()),
             ));
         };
-        let g = self.field(g, env)?;
-        let g = OffAxis { allowances: &self.allowances, ..Default::default() }.rewrite(&mut self.g, g);
+        let g_orig = self.field(g, env)?;
+        let g = OffAxis { allowances: &self.allowances, ..Default::default() }.rewrite(&mut self.g, g_orig);
         let (x, y, z) = (self.g.var(Var::X), self.g.var(Var::Y), self.g.var(Var::Z));
         let r = self.hypot(x, y);
         let zero = self.g.constant(0.0);
-        Ok(Value::Field(self.g.subst(g, &[(Var::X, r), (Var::Y, z), (Var::Z, zero)]), None))
+        let out = self.g.subst(g, &[(Var::X, r), (Var::Y, z), (Var::Z, zero)]);
+        self.record_revolve(g_orig, out);
+        Ok(Value::Field(out, None))
     }
 }

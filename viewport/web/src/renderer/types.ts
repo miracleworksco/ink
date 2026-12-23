@@ -14,6 +14,20 @@ export interface SlicePlane {
   normal: V3;
 }
 
+/** The point of the scene a zoom at the pointer keeps under it, for as long as its gesture lasts. */
+export interface ZoomAnchor {
+  /** Where the pointer was as it began (CSS pixels), and when its last event came. */
+  readonly clientX: number;
+  readonly clientY: number;
+  lastAt: number;
+  /** The same place in the picture, 0..1 from its top left. */
+  readonly u: number;
+  readonly v: number;
+  point: V3;
+  /** The surface there is still to be looked up in the picture. */
+  unread: boolean;
+}
+
 export interface FrameStats {
   ms: number;
   width: number;

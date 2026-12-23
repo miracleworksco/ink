@@ -286,7 +286,9 @@ impl Doc {
         if let Some((at, f)) = density {
             self.guard_magnitude(at, f, Some(shape), materials::DENSITY)?;
         }
-        let shape = self.g.tag(&n, shape);
+        let tagged = self.g.tag(&n, shape);
+        self.record_transparent(shape, tagged);
+        let shape = tagged;
         self.published_mass(at, &n, of.as_deref(), shape, &mut attrs)?;
         let NativeSheet { value: sheet, folded } = native.unwrap_or_default();
         let flat_bends = sheet.as_ref().filter(|s| !folded && self.marks_sheet(clauses, s)).and_then(|s| Self::flat_bends(s)).unwrap_or_default();

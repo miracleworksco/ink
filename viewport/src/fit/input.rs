@@ -561,6 +561,10 @@ impl<'a> Late<'a> {
         Late { cancel, ..self }
     }
 
+    pub fn stop(&self) {
+        self.stopped.store(true, Relaxed);
+    }
+
     pub fn is_late(&self) -> bool {
         if self.stopped.load(Relaxed) {
             return true;

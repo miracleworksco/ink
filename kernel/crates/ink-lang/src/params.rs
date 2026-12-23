@@ -153,6 +153,7 @@ impl Doc {
             all.1.extend(drives);
         }
         if self.bodies.is_empty() && self.assemblies.is_empty() {
+            all.0.extend(self.cabled.borrow().iter());
             all.0.extend(self.param_reads(&self.defs.iter().filter_map(|(_, v)| if let Value::Field(f, _) = v { Some(*f) } else { None }).collect::<Vec<_>>()));
         }
         self.live_over(&all)
@@ -202,9 +203,24 @@ impl Doc {
             }
         }
         placed.0.extend(self.param_reads(&drawn));
+        // A cable laid out as the model loads holds numbers, not the params that move it.
+        if !self.cabled.borrow().is_empty() && self.draws_cable(&drawn) {
+            placed.0.extend(self.cabled.borrow().iter());
+        }
         placed.1.extend(self.param_reads(&drives));
         done.insert(name.to_string(), placed.clone());
         Some(placed)
+    }
+
+    fn draws_cable(&self, roots: &[NodeId]) -> bool {
+        !roots.is_empty()
+            && self.g.reachable(roots).into_iter().any(|n| matches!(self.g.nodes[n as usize], crate::graph::Node::Tag(t, _) if self.g.tag_names[t as usize] == "routed-cable"))
+    }
+
+    /// Whether a viewer that sweeps this param needs a load that knows it (`Doc::load_drawing_swept`): it moves a
+    /// routed cable, laid out here for the one value.
+    pub fn moves_cable(&self, k: usize) -> bool {
+        self.cabled.borrow().contains(&k)
     }
 
     fn param_reads(&self, roots: &[NodeId]) -> HashSet<usize> {
@@ -221,7 +237,7 @@ impl Doc {
     }
 
     fn live_over(&self, (drawn, drives): &Drawing) -> Vec<(Live, Option<String>)> {
-        let providers = self.providers();
+        let (providers, cabled) = (self.providers(), self.cabled.borrow());
         (0..self.params.len())
             .map(|k| {
                 // What ink works out is no one's to set, whatever else reads it: a value given it is refused.
@@ -233,7 +249,7 @@ impl Doc {
                     let s = self.solves.iter().find(|s| s.reads.contains(&k))?;
                     Some(self.ext.get(s.ext).map_or_else(|| "a solve reads it".to_string(), |e| format!("{}:{} ({} '{}')", e.file, e.line, e.head, e.name)))
                 };
-                let why = (self.materialized(k))
+                let why = (self.materialized(k).filter(|_| !cabled.contains(&k)))
                     .or_else(|| self.covered(k).map(|(_, site)| site.to_string()))
                     .or_else(solve)
                     .or_else(|| self.set_at.get(&k).map(|(_, at)| format!("given by the import at {at}")))

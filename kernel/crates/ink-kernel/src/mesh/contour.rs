@@ -341,14 +341,28 @@ pub(super) fn qef(pts: &[V3], grads: &[[f64; 4]], cmin: V3, h: f64) -> (V3, V3) 
 }
 
 /// Ties within evaluation error break by grid coordinates, so one-bit roundoff cannot flip triangles.
+/// When the midpoint-preferred diagonal folds a concave quad back onto itself while the other diagonal
+/// stays unfolded, confirm against the field gradient at the triangle centroids so sharp creases stay intact.
 pub(super) fn split_quads(local: &Local, verts: &[V3], cells: &[[i64; 3]], quads: Vec<[u32; 4]>, h: f64, stopped: &dyn Fn() -> bool) -> Option<Vec<[u32; 3]>> {
+    use ink_core::v3::{dot, norm, normal};
     let mid = |a: u32, b: u32| {
         let (p, q) = (verts[a as usize], verts[b as usize]);
         [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, (p[2] + q[2]) / 2.0]
     };
+    let cent = |p: [V3; 3]| std::array::from_fn(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
     let pair = |a: u32, b: u32| {
         let (ca, cb) = (cells[a as usize], cells[b as usize]);
         if ca <= cb { (ca, cb) } else { (cb, ca) }
+    };
+    let dihedral_cos = |na: V3, nb: V3| -> Option<f64> {
+        let (la2, lb2) = (dot(na, na), dot(nb, nb));
+        (la2 > 0.0 && lb2 > 0.0).then(|| dot(na, nb) / (la2 * lb2).sqrt())
+    };
+    let align = |n: V3, g: [f64; 4]| -> Option<f64> {
+        let nl = norm(n);
+        let gv = [g[1], g[2], g[3]];
+        let gl = norm(gv);
+        (nl > 0.0 && gl > 0.0 && gl.is_finite()).then(|| dot(n, gv) / (nl * gl))
     };
     let mut out = Vec::with_capacity(quads.len() * 2);
     for run in quads.chunks(1 << 15) {
@@ -357,11 +371,49 @@ pub(super) fn split_quads(local: &Local, verts: &[V3], cells: &[[i64; 3]], quads
         }
         let pts: Vec<V3> = run.iter().flat_map(|q| [mid(q[0], q[2]), mid(q[1], q[3])]).collect();
         let f = local.eval(&pts);
+        let mut choices = Vec::with_capacity(run.len());
+        let mut suspect: Vec<(usize, bool, [V3; 4])> = Vec::new();
+        let mut grad_pts: Vec<V3> = Vec::new();
         for (k, q) in run.iter().enumerate() {
             let (a, b) = (f[2 * k].abs(), f[2 * k + 1].abs());
             let reach = pts[2 * k].iter().chain(&pts[2 * k + 1]).fold(h, |m, v| m.max(v.abs()));
             let tol = 1e-12 * a.max(b).max(reach);
-            let first = if (a - b).abs() <= tol { pair(q[0], q[2]) <= pair(q[1], q[3]) } else { a < b };
+            let mut first = if (a - b).abs() <= tol { pair(q[0], q[2]) <= pair(q[1], q[3]) } else { a < b };
+            let p = q.map(|i| verts[i as usize]);
+            let (n0a, n0b) = (normal([p[0], p[1], p[2]]), normal([p[0], p[2], p[3]]));
+            let (n1a, n1b) = (normal([p[0], p[1], p[3]]), normal([p[1], p[2], p[3]]));
+            let (c0, c1) = (dihedral_cos(n0a, n0b), dihedral_cos(n1a, n1b));
+            let (chosen_c, other_c) = if first { (c0, c1) } else { (c1, c0) };
+            match (chosen_c, other_c) {
+                (None, Some(co)) if co > 0.0 => first = !first,
+                (Some(cc), Some(co)) if cc <= 0.0 && co > 0.0 => {
+                    let fold_pts = if first { [p[0], p[2], p[1], p[3]] } else { [p[1], p[3], p[0], p[2]] };
+                    if super::fold::Coordinates::Binary.overlaps(fold_pts) {
+                        first = !first;
+                    } else if cc < -0.8 && co > 0.8 {
+                        grad_pts.extend([cent([p[0], p[1], p[2]]), cent([p[0], p[2], p[3]]), cent([p[0], p[1], p[3]]), cent([p[1], p[2], p[3]])]);
+                        suspect.push((k, first, [n0a, n0b, n1a, n1b]));
+                    }
+                }
+                _ => {}
+            }
+            choices.push(first);
+        }
+        if !suspect.is_empty() {
+            let grads = local.grads(&grad_pts);
+            for (s, &(k, first, [n0a, n0b, n1a, n1b])) in suspect.iter().enumerate() {
+                let g = &grads[4 * s..4 * s + 4];
+                let a0 = align(n0a, g[0]).zip(align(n0b, g[1])).map(|(x, y)| x.min(y));
+                let a1 = align(n1a, g[2]).zip(align(n1b, g[3])).map(|(x, y)| x.min(y));
+                let (min_chosen, min_other) = if first { (a0, a1) } else { (a1, a0) };
+                if let (Some(mc), Some(mo)) = (min_chosen, min_other)
+                    && ((mc <= 0.0 && mo > 0.0) || (mo > 0.5 && mc < 0.25))
+                {
+                    choices[k] = !first;
+                }
+            }
+        }
+        for (q, first) in run.iter().zip(choices) {
             if first {
                 out.push([q[0], q[1], q[2]]);
                 out.push([q[0], q[2], q[3]]);

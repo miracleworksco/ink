@@ -652,6 +652,10 @@ fn render_is_clean_by_default_however_many_regions_and_boxes_them_only_when_aske
     let c = s.ink(["render", &model, "--out", &clean_png, "--size", "256", "--view", "top", "--clean"]).ok();
     assert!(c["left_out"] == d["left_out"] && c["warnings"] == d["warnings"], "{}", pretty(&c));
     assert_eq!(png_rows(&clean_png).2, png_rows(&default_png).2, "--clean draws the default picture");
+    let bare_png = s.path("bare.png");
+    s.ink(["render", &model, "--out", &bare_png, "--size", "256", "--view", "top", "--no-labels"]).ok();
+    let ink = |png: &String| png_rows(png).2.iter().flat_map(|r| r[1..].chunks(3)).filter(|p| *p == [70; 3]).count();
+    assert!(ink(&default_png) > 0 && ink(&bare_png) == 0, "--no-labels leaves the view's name off");
 
     for flag in ["--show-unresolved", "--diagnostics"] {
         let boxed_png = s.path(&format!("boxed{flag}.png"));

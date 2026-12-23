@@ -6,7 +6,7 @@ use crate::ink_open::{FitNow, Leaf, Made, Opened, Options, open_cached, open_unl
 fn older_opens_cannot_undo_a_newer_open_or_a_clear() {
     let c = BodyCache::new();
     let key = [1; 32];
-    let fit = || Arc::new(Fitted::Unfit(String::new()));
+    let fit = || Arc::new(Fitted { store: Default::default(), boxes: 0, refused: 0, formulas: None });
     let formula = || Arc::new(Made { s: 1.0, whole: program::Program { code: vec![] }, grids: vec![], own: vec![], paint: None, leaves: vec![], sets: vec![] });
     let older = c.begin();
     let newer = c.begin();
@@ -48,7 +48,7 @@ fn older_opens_cannot_undo_a_newer_open_or_a_clear() {
 #[test]
 fn a_body_a_cancelled_refine_finished_outlives_the_open_that_cancelled_it() {
     let c = BodyCache::new();
-    let fit = || Arc::new(Fitted::Unfit(String::new()));
+    let fit = || Arc::new(Fitted { store: Default::default(), boxes: 0, refused: 0, formulas: None });
     let (finished, plain) = ([1; 32], [2; 32]);
     let refine = c.begin();
     let save = c.begin();
@@ -78,7 +78,8 @@ fn a_fit_timeout_can_be_retried_with_a_larger_budget() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
     let mut o = Options { grid: 50.0, fit_grid: 50.0, fit_seconds: 1e-9, ..Options::default() };
     let fast = open_cached(&file, &o, Some(&c)).unwrap();
-    assert_eq!((fast.fit.bodies, fast.fit.unfit.len(), c.len()), (0, 1, (0, 1)));
+    // (Drawn by a stand-in: no formula's boxes are made for it, and nothing of it is kept as a fit.)
+    assert_eq!((fast.fit.bodies, fast.fit.unfit.len(), fast.fit.rough.len(), c.len()), (0, 1, 1, (0, 0)));
     o.fit_seconds = 0.0;
     let retried = open_cached(&file, &o, Some(&c)).unwrap();
     assert_eq!((retried.fit.bodies, retried.fit.unfit.len(), c.len()), (1, 0, (1, 0)));
@@ -87,7 +88,7 @@ fn a_fit_timeout_can_be_retried_with_a_larger_budget() {
 #[test]
 fn a_cancelled_open_leaves_the_cache_alone() {
     let c = BodyCache::new();
-    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let path = Path::new("absent.ink");
     let result = open_unless(path, &Default::default(), Some(&c), FitNow::All, Some(&cancelled));
     assert_eq!(result.err().as_deref(), Some("cancelled"));
@@ -141,7 +142,7 @@ fn an_undrawable_cached_surface_is_refitted_and_replaced() {
     let (key, _) = first.keys.bodies[0].unwrap();
     let raw = read_disk_raw(&dir, &key, FIT, true).unwrap();
     let mut fit = decode_fitted_disk(FIT.body(&raw)).unwrap();
-    let Fitted::Fitted { store, .. } = &mut fit else { unreachable!() };
+    let store = &mut fit.store;
     // p + sqrt(q) with p = q = x² + y². All indices and numbers are valid,
     // but p isn't a plane and q isn't a squared plane.
     let i = store.quads.len() as i32;
@@ -787,7 +788,7 @@ fn sound_store() -> (crate::scene::Dump, Option<Refused>) {
 }
 
 fn fit_bytes(store: crate::scene::Dump, formulas: Option<Refused>, boxes: usize, refused: usize) -> Vec<u8> {
-    encode_fitted(&Fitted::Fitted { store: Box::new(store), boxes, refused, formulas }).unwrap()
+    encode_fitted(&Fitted { store: Box::new(store), boxes, refused, formulas }).unwrap()
 }
 
 /// A fit kept in a project's `.ink/cache` or a catalog's pack is anyone's: one that decodes but
@@ -803,7 +804,7 @@ fn unsound_fits_on_disk_are_misses() {
     };
     let (store, formulas) = sound_store();
     let good = fit_bytes(store, formulas, 4, 1);
-    let Some(Fitted::Fitted { store, .. }) = decode_fitted_disk(&good) else { panic!("a sound fit reads back") };
+    let Some(Fitted { store, .. }) = decode_fitted_disk(&good) else { panic!("a sound fit reads back") };
     let built = crate::scene::build_body(&store, &store.bodies[0], Anchor::Block(3)).expect("and builds");
     assert_eq!((built.boxes, built.marched), (4, 1));
     for n in 0..good.len() {
@@ -885,11 +886,11 @@ fn fits_of_real_shapes_read_back() {
     .unwrap();
     let opened = crate::ink_open::open(&file, &Options { grid: 60.0, fit_grid: 60.0, fit_seconds: 0.0, ..Options::default() }).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let fits: Vec<_> = opened.fitted.iter().flatten().filter(|f| matches!(f.as_ref(), Fitted::Fitted { .. })).collect();
+    let fits: Vec<_> = opened.fitted.iter().flatten().collect();
     assert_eq!(fits.len(), 3);
     for f in fits {
-        let Fitted::Fitted { store, .. } = f.as_ref() else { unreachable!() };
-        let Some(Fitted::Fitted { store: back, .. }) = decode_fitted_disk(&encode_fitted(f.as_ref()).unwrap()) else { panic!("a real fit of {} boxes refused", store.cells.len()) };
+        let store = &f.store;
+        let Some(Fitted { store: back, .. }) = decode_fitted_disk(&encode_fitted(f.as_ref()).unwrap()) else { panic!("a real fit of {} boxes refused", store.cells.len()) };
         assert_eq!(back.geometry_key(0..back.cells.len()), store.geometry_key(0..store.cells.len()));
     }
 }

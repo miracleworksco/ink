@@ -255,7 +255,13 @@ pub(super) fn untangle(verts: &mut [V3], safe: &[V3], tris: &[[u32; 3]], h: f64)
     let s = 1.25 * h;
     let mut moved_verts: Vec<u32> = Vec::new();
     for iter in 0..4 {
-        let bad = if iter == 0 { crossing(verts, tris, s) } else { crossing_near(verts, tris, s, &moved_verts) };
+        let mut bad = if iter == 0 { crossing(verts, tris, s) } else { crossing_near(verts, tris, s, &moved_verts) };
+        let folds = super::fold::folded_triangles(verts, tris, super::fold::Coordinates::Binary);
+        if !folds.is_empty() {
+            bad.extend(folds);
+            bad.sort_unstable();
+            bad.dedup();
+        }
         moved_verts.clear();
         for t in bad {
             for v in tris[t as usize] {

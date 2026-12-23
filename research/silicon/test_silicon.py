@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -136,6 +137,99 @@ def sar_rows(code=0b101010, done_rise_s=600e-9, t_end=1620e-9):
     grid = [(i * 2e-9, 1.8 * (i * 2e-9 > done_rise_s)) for i in range(round(t_end / 2e-9) + 1)]
     grid = [(t, done) for t, done in grid if abs(t - done_rise_s) > 1e-9]
     return [" ".join(f"{x:.12e}" for x in (t, done, *bits)) for t, done in sorted(grid + edge)]
+
+
+class Launcher(unittest.TestCase):
+    root = Path(__file__).resolve().parent
+    image = "hpretl/iic-osic-tools@sha256:2a21dd4f866df8b10a2ec1754348306339087e0315be6b7915a699a2aa869c19"
+
+    def launch(self, system, machine, response, expected=2):
+        uid, gid = (501, 20) if system == "darwin" else (1001, 1002)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, SILICON_CACHE=tmp, SILICON_WORKERS="3"),
+            patch.object(sys, "argv", ["ink-silicon", "check"]),
+            patch.object(sys, "platform", system),
+            patch("platform.machine", return_value=machine),
+            patch("os.getuid", return_value=uid),
+            patch("os.getgid", return_value=gid),
+            patch("subprocess.run", side_effect=[response]) as docker,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            runpy.run_path(str(self.root / "ink-silicon"), run_name="__main__")
+        self.assertEqual(exit_status.exception.code, expected, output.getvalue())
+        docker.assert_called_once()
+        command = docker.call_args.args[0]
+        report = json.loads(output.getvalue())
+        if expected == 2:
+            self.assertEqual((report["schema"], report["status"]), ("silicon.v1", "error"))
+        return command, report
+
+    def test_native_docker_run(self):
+        success = subprocess.CompletedProcess([], 0, '{"status":"pass","files":{}}', "")
+        for system, machine, arch, user in (
+            ("linux", "x86_64", "amd64", "1001:1002"),
+            ("linux", "amd64", "amd64", "1001:1002"),
+            ("linux", "aarch64", "arm64", "1001:1002"),
+            ("linux", "arm64", "arm64", "1001:1002"),
+            ("darwin", "arm64", "arm64", "501:20"),
+        ):
+            with self.subTest(system=system, machine=machine):
+                cmd, report = self.launch(system, machine, success, expected=0)
+                self.assertEqual(cmd[:2], ["docker", "run"])
+                self.assertEqual(cmd[-3:-1], [self.image, "-c"])
+                self.assertEqual(cmd[cmd.index("--user") + 1], user)
+                self.assertIn(f"--platform=linux/{arch}", cmd)
+                self.assertIn("--network=none", cmd)
+                self.assertIn("--pull=never", cmd)
+                self.assertIn(f"{self.root}:/src:ro", cmd)
+                self.assertIn(f"{report['cache']}:/work", cmd)
+                env = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"]
+                self.assertCountEqual(env, [
+                    "HOME=/work", "TMPDIR=/work/tmp", "PDK=sky130A", "SILICON_WORKERS=3", "SILICON_IMAGE=" + self.image,
+                ])
+
+    def test_shared_cache_separates_native_builds(self):
+        config = tomllib.loads((self.root / "mirror.toml").read_text())
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.chdir(tmp),
+            patch.dict(os.environ, SILICON_IMAGE=self.image),
+            patch.object(eda, "simulate", return_value={}),
+            patch("os.uname") as uname,
+        ):
+            for machine, cached in (("x86_64", False), ("aarch64", False), ("x86_64", True)):
+                uname.return_value.machine = machine
+                execute = runpy.run_path(str(self.root / "loop.py"))["execute"]
+                report = execute("sim", config, "none", False, False)
+                self.assertEqual(report["stages"]["schematic"]["cached"], cached)
+
+    def test_docker_setup_errors(self):
+        for system, machine, runtime in (("linux", "x86_64", "Docker Engine"), ("darwin", "arm64", "OrbStack")):
+            with self.subTest(system=system):
+                _, report = self.launch(system, machine, FileNotFoundError())
+                self.assertIn("Docker CLI", report["error"])
+                self.assertIn(runtime, report["error"])
+                for message in ("Cannot connect to the Docker daemon", "failed to connect to the docker API"):
+                    _, report = self.launch(system, machine, subprocess.CompletedProcess([], 125, "", message))
+                    self.assertIn(runtime, report["error"])
+                    self.assertIn("docker info", report["error"])
+                for message in ("No such image", "Unable to find image", "does not provide the specified platform"):
+                    _, report = self.launch(system, machine, subprocess.CompletedProcess([], 125, "", message))
+                    self.assertIn(f"docker pull {self.image}", report["error"])
+        _, report = self.launch("linux", "x86_64", subprocess.CompletedProcess([], 1, "", "EDA tool failed"))
+        self.assertEqual(report["error"], "EDA tool failed")
+
+    def test_public_quickstart(self):
+        lines = (self.root / "README.md").read_text().splitlines()
+        banner = " ".join(line[2:] for line in lines[:15] if line.startswith("> "))
+        for phrase in (
+            "Public alpha", "experimental", "not available on Ink Cloud",
+            "not bundled in the default `ink` binary", "Linux", "arm64", "macOS (Apple Silicon)",
+        ):
+            self.assertIn(phrase, banner)
+        self.assertEqual([line for line in lines if line.startswith("docker pull ")], [f"docker pull {self.image}"])
 
 
 class Reports(unittest.TestCase):

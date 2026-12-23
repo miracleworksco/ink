@@ -24,6 +24,35 @@ fn inverse(xf: &[f32; 12]) -> Option<[f64; 12]> {
     inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
+type Bounds = ([f32; 3], [f32; 3]);
+
+/// A tree's boxes made again from its leaves', each placed body's in `bounds`: false where one of
+/// them has none. (Every node's children are after it.)
+pub(crate) fn refit(nodes: &mut [TNode], bounds: &[Option<Bounds>]) -> bool {
+    for k in (0..nodes.len()).rev() {
+        let n = nodes[k];
+        let (lo, hi) = if n.b == u32::MAX {
+            let Some(b) = bounds.get(n.a as usize).copied().flatten() else { return false };
+            b
+        } else {
+            let (x, y) = (nodes[n.a as usize], nodes[n.a as usize + 1]);
+            (std::array::from_fn(|a| x.lo[a].min(y.lo[a])), std::array::from_fn(|a| x.hi[a].max(y.hi[a])))
+        };
+        (nodes[k].lo, nodes[k].hi) = (lo, hi);
+    }
+    true
+}
+
+/// What a ray costs a tree, about: its inner boxes' faces, all together, over the largest's.
+pub(crate) fn tree_cost(nodes: &[TNode]) -> f64 {
+    let area = |n: &TNode| {
+        let e: [f64; 3] = std::array::from_fn(|a| f64::from(n.hi[a] - n.lo[a]).max(0.0));
+        e[0] * e[1] + e[1] * e[2] + e[2] * e[0]
+    };
+    let (sum, most) = nodes.iter().filter(|n| n.b != u32::MAX).map(area).fold((0.0, 0.0f64), |(s, m), a| (s + a, m.max(a)));
+    sum / most.max(1e-30)
+}
+
 pub(super) fn tlas(boxes: &[([f32; 3], [f32; 3])]) -> Vec<TNode> {
     type B = ([f32; 3], [f32; 3]);
     const BINS: usize = 16;
@@ -196,7 +225,28 @@ impl Scene {
         self.place_current();
     }
 
-    pub(super) fn place_current(&mut self) {
+    /// `place`, the top tree's boxes grown to where the bodies are now and nothing else of it made
+    /// again: false, and the tree left, where it no longer holds the same bodies.
+    pub(crate) fn place_loosely(&mut self, xf: &[[f32; 12]]) -> bool {
+        assert_eq!(xf.len(), self.inst_body.len(), "a placement for every placed body");
+        self.xf.clear();
+        self.xf.extend_from_slice(xf);
+        self.bounds.clear();
+        self.bounds.resize(xf.len(), None);
+        let world = self.place_bodies();
+        for &(i, lo, hi) in &world {
+            self.bounds[i as usize] = Some((lo, hi));
+        }
+        self.tlas.len() + 1 == 2 * world.len() && refit(&mut self.tlas, &self.bounds)
+    }
+
+    /// Where each placed body is in the world, as `place_loosely` last had it.
+    pub(crate) fn world_bounds(&self) -> &[Option<Bounds>] {
+        &self.bounds
+    }
+
+    /// Each body's record for where it is, and its box in the world (none for one of no boxes).
+    fn place_bodies(&mut self) -> Vec<(u32, [f32; 3], [f32; 3])> {
         const IDENTITY: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let count = self.xf.len();
         self.inst.clear();
@@ -222,7 +272,7 @@ impl Scene {
                 s,
                 n: b.n,
                 anchor: b.anchor,
-                lo: [b.lo[0] as f32, b.lo[1] as f32, b.lo[2] as f32, 0.0],
+                lo: [b.lo[0] as f32, b.lo[1] as f32, b.lo[2] as f32, f32::from(self.moves.get(i).copied().unwrap_or(false))],
                 unit: [b.unit[0] as f32, b.unit[1] as f32, b.unit[2] as f32, f32::from(self.placing[body as usize].deforming)],
                 root: b.root,
                 depth: b.depth,
@@ -247,6 +297,11 @@ impl Scene {
                 world.push((i as u32, lo, hi));
             }
         }
+        world
+    }
+
+    pub(super) fn place_current(&mut self) {
+        let world = self.place_bodies();
         let boxes: Vec<_> = world.iter().map(|w| (w.1, w.2)).collect();
         self.tlas = tlas(&boxes);
         if !world.is_empty() {

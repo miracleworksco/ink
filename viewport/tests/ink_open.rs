@@ -357,7 +357,7 @@ fn a_fitted_bodys_refused_boxes_are_marched_with_its_formula() {
         (import "std")
         (t-span 0 1s)
         (body bar (shape (max (box 30 30 30)
-                              (min (twist-z (box 4 4 16) 60)
+                              (min (twist-z (box 4 4 16) 150)
                                    (move (sphere 2)  12  0  0)
                                    (move (sphere 2) -12  0  0)
                                    (move (sphere 2)   0 12  0)
@@ -457,11 +457,22 @@ fn the_cache_takes_unchanged_bodies_again() {
 }
 
 #[test]
-fn a_fit_past_its_budget_falls_back_to_formulas() {
+fn a_fit_past_its_budget_falls_back_to_stand_ins() {
     let o = open(&fixture("assembly.ink"), &Options { fit_seconds: 1e-9, seconds: 0.0, boxes: 0, grid: 200.0, ..Default::default() }).unwrap();
-    assert_eq!((o.fit.bodies, o.fit.unfit.len(), o.shapes.parts.len()), (0, 3, 3), "{:?}", o.fit);
+    assert_eq!((o.fit.bodies, o.fit.unfit.len(), o.fit.rough.len()), (0, 3, 3), "{:?}", o.fit);
     assert!(o.fit.unfit[0].contains("budget"), "{:?}", o.fit.unfit);
-    o.scene().unwrap();
+    let drawn = o.boxes();
+    let (scene, ..) = o.scene().unwrap();
+    assert!(drawn >= 3 && scene.boxes >= 3 && scene.marched == 0, "no formula is marched for a body yet to be fitted: {} boxes, {} marched", scene.boxes, scene.marched);
+}
+
+/// What is sent on past its budget (`ink share`) is drawn exactly, from its formulas, not by stand-ins.
+#[test]
+fn a_fit_past_its_budget_is_exact_where_stand_ins_are_off() {
+    let o = open(&fixture("assembly.ink"), &Options { fit_seconds: 1e-9, stand_ins: false, seconds: 0.0, boxes: 0, grid: 200.0, ..Default::default() }).unwrap();
+    assert_eq!((o.fit.bodies, o.fit.unfit.len(), o.fit.rough.len(), o.shapes.parts.len()), (0, 3, 0, 3), "{:?}", o.fit);
+    let (scene, ..) = o.scene().unwrap();
+    assert!(scene.marched > 0 && scene.marched == scene.boxes, "{} of {} boxes marched", scene.marched, scene.boxes);
 }
 
 #[test]

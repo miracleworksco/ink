@@ -83,7 +83,7 @@ jobs:
         working-directory: kernel
       - run: cargo +1.95 test --locked -p ink-cli --lib windows
         working-directory: kernel
-      - run: cargo +1.95 test --locked -p ink-agent --test acp_client is_inside
+      - run: cargo +1.95 test --locked -p ink-engine --lib is_inside
         working-directory: engine
       - run: cargo +1.95 run --locked --release -p ink-bin -- check ../kernel/examples/phone-stand.ink
         working-directory: engine

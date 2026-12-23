@@ -20,6 +20,8 @@ pub struct Switches {
     pub parked: bool,
     pub geo_hi: bool,
     pub unbounded: bool,
+    /// The floor's map keeps what its rays met of the bodies that never move (lit/ground.wgsl).
+    pub ground_cache: bool,
     pub no_normal: bool,
     /// The eye's passes (`fn eye(`): a box's hit notes where its normal is to be had, and the walk's
     /// end gives the one hit that stands it (shader.wgsl `finish_normal`), not each box hit on the way.
@@ -92,12 +94,22 @@ fn walk_text(s: &Switches, ground: bool) -> String {
         if s.group_size == 0 { 64 } else { s.group_size },
         shared,
     );
-    let on: Vec<&str> =
-        [(s.stats, "//S:"), (s.entry, "//E:"), (s.fused, "//F:"), (!s.fused, "//D:"), (s.geo_hi, "//H:"), (s.changing, "//K:"), (s.parked, "//Q:"), (ground, "//GROUND:")]
-            .into_iter()
-            .filter(|w| w.0)
-            .map(|w| w.1)
-            .collect();
+    let on: Vec<&str> = [
+        (s.stats, "//S:"),
+        (s.entry, "//E:"),
+        (s.fused, "//F:"),
+        (!s.fused, "//D:"),
+        (s.geo_hi, "//H:"),
+        (s.changing, "//K:"),
+        (s.parked, "//Q:"),
+        (ground, "//GROUND:"),
+        (s.ground_cache, "//CACHE:"),
+        (s.ground_cache, "//COARSE:"),
+    ]
+    .into_iter()
+    .filter(|w| w.0)
+    .map(|w| w.1)
+    .collect();
     src += &cut(include_str!("shader.wgsl"), &on);
     src
 }
@@ -324,9 +336,10 @@ pub fn ground_text(b: Build) -> String {
         no_normal: true,
         no_cap: true,
         no_lod: true,
+        ground_cache: true,
         ..Default::default()
     };
-    walk_text(&walk, true) + LIT_COMMON + &cut(include_str!("lit/ground.wgsl"), &["//N:"])
+    walk_text(&walk, true) + LIT_COMMON + &cut(include_str!("lit/ground.wgsl"), &["//N:", "//CACHE:"])
 }
 
 pub fn lit_passes_hi(fused: bool, geo_hi: bool) -> Vec<(&'static str, String)> {
@@ -531,6 +544,13 @@ pub struct Seen {
     pub look: u32,
     pub flags: u32,
     pub sun: u32,
+}
+
+/// Whether `device` makes its shaders one at a time: on OpenGL, every call goes through one
+/// context behind one lock, and wgpu panics where a thread waits 6 s for it (1 s under WGL),
+/// which shaders compiling side by side queue past on a slow machine.
+pub(crate) fn compiles_in_turn(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend == wgpu::Backend::Gl
 }
 
 fn module(device: &wgpu::Device, label: &str, text: &str, checked: bool) -> wgpu::ShaderModule {

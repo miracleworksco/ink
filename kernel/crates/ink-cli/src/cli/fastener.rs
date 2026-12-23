@@ -32,7 +32,7 @@ fn spec_of(s: &mut Session, it: &Item) -> Option<FastenerSpec> {
 }
 
 /// The placement of an instance at `at` (a moment, the params at their values), if a proper rigid one.
-fn pose_of(s: &Session, it: &Item, at: &Ctx) -> Option<Rigid> {
+pub(super) fn pose_of(s: &Session, it: &Item, at: &Ctx) -> Option<Rigid> {
     let Some((_, xf)) = &it.instance else { return Some(Rigid::IDENTITY) };
     let v: Vec<f64> = xf.r.iter().flatten().chain(&xf.t).map(|&n| s.doc.scalar(n, at)).collect();
     let r = Rigid::from_entries(v.try_into().ok()?);

@@ -9,7 +9,7 @@ use crate::{builtin, builtin_tool, builtins, cli, plugin, registry};
 pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "check",
-        "Load the model: its own params, defs, fns (replaces_std: those taking a std name), bodies, assemblies with frames, claims and warnings, and each import in brief.",
+        "With --stage proof: is it sound, and what is left to ask? Without: load the model, its own params, defs, fns (replaces_std: those taking a std name), bodies, assemblies with frames, claims and warnings, and each import in brief.",
         &[
             Opt::reads("load"),
             Opt::reads("imports"),
@@ -29,7 +29,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "inspect",
         "Inspect bodies and placed instances at one pose. A bare body is in its own coordinates. Use root/part for its placement.",
-        &[Opt::reads("targets"), Opt::reads("frames"), Opt::reads("bounds"), Opt::reads("world"), Opt::reads("pose")],
+        &[Opt::reads("targets"), Opt::reads("frames"), Opt::reads("bounds"), Opt::reads("world"), Opt::reads("pose"), Opt::reads("construction")],
     ),
     (
         "eval",
@@ -63,6 +63,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("strict"),
             Opt::reads("print-check"),
             Opt::reads("max-overhang"),
+            Opt::reads("max-bridge"),
             Opt::reads("layer-height"),
             Opt::reads("bead-width"),
         ],
@@ -92,6 +93,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("only"),
             Opt::reads("verbose"),
             Opt::reads("clean"),
+            Opt::reads("no-labels"),
             Opt::reads("show-unresolved"),
             Opt::reads("diagnostics"),
             Opt::reads("at-time"),
@@ -103,8 +105,8 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     ),
     (
         "print-check",
-        "FDM advice for each target, +z up, bed at its lowest point. Checks bed contact, overhangs past max-overhang, floating islands and rings.",
-        &[Opt::reads("target"), Opt::reads("max-overhang"), Opt::reads("layer-height"), Opt::reads("bead-width"), Opt::reads("res")],
+        "FDM advice for each target, +z up, bed at its lowest point. Checks bed contact, overhangs past max-overhang (flat ceilings held at both ends pass up to max-bridge), floating islands and rings.",
+        &[Opt::reads("target"), Opt::reads("max-overhang"), Opt::reads("max-bridge"), Opt::reads("layer-height"), Opt::reads("bead-width"), Opt::reads("res")],
     ),
     ("spec", "The language reference: its headings, a section, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
     ("std", "The standard library: sections and signatures, a section or named definitions, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
@@ -131,6 +133,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("frames", "true", "Include named local frames."),
     ("world", "true", "Include world frames alongside local frames."),
     ("bounds", "true", "Include placed outer bounds in mm, as for ink bounds."),
+    ("construction", "true", "inspect: include structured shape construction IR (primitives, profiles, transforms, booleans, cables, threads, materials)."),
     ("t", "1.5", "The moment, s (default 0)."),
     ("nominal", "true", "require, interfere: ignore declared tolerances."),
     ("compact", "true", "No whitespace (the MCP tool's default)."),
@@ -187,6 +190,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "true",
         "render: the default, kept for older callers: no magenta boxes or unresolved-region banner on the PNG; left_out and warnings still report them. Not with --show-unresolved or --diagnostics.",
     ),
+    ("no-labels", "true", "render: leave the views' names off the picture, for a preview or a cover image."),
     (
         "show-unresolved",
         "true",
@@ -194,10 +198,11 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ),
     ("diagnostics", "true", "render: the same as --show-unresolved."),
     ("at-time", "1.5", "render: moment to render, s (alias for --t; cannot be combined with --t)."),
-    ("highlight-overhangs", "true", "render: faces leaning past --max-overhang, above the first layer, in red: what print-check counts."),
+    ("highlight-overhangs", "true", "render: faces leaning past --max-overhang, above the first layer, in red: print-check's overhangs and bridges."),
     ("strict", "true", "Reject the export if a mesh omits known material or has boundary or nonmanifold edges. Other warnings remain advisory."),
     ("print-check", "true", "FDM advice per exported STL/3MF part, +z up, each on its own bed. See print_check.targets for issues and detail."),
     ("max-overhang", "45", "The steepest overhang printed unsupported, deg from vertical (default 45). render: highlights overhangs."),
+    ("max-bridge", "15", "The longest flat ceiling printed from wall to wall unsupported, mm (default 15; 0 for none)."),
     ("layer-height", "0.2", "FDM layer height, mm (default 0.2)."),
     ("bead-width", "0.4", "FDM bead width, mm (default 0.4)."),
     ("size", "1024", "The image's side, px, 64 to 4096. Above 1024, automatic meshing allows more detail within the view budget. --res sets it explicitly."),
@@ -264,7 +269,9 @@ pub(super) fn usage_of(cmd: &str) -> Result<String, InkError> {
         let about = if t.summary.is_empty() { String::new() } else { format!("\n{}", t.summary) };
         let also = if t.aliases.is_empty() { String::new() } else { format!("\nAlso: ink {}", t.aliases.join(", ink ")) };
         let guide = t.spec_section.map_or(String::new(), |s| format!("\nFull guide: ink spec --section {s}"));
-        return Ok(format!("ink {}: {}\nBuilt in{about}{also}{guide}\n", t.name, t.help));
+        let actions = actions(t.name);
+        let help = if actions.is_empty() { t.help } else { "one question to an action" };
+        return Ok(format!("ink {}: {help}\nBuilt in{about}{also}{guide}\n{actions}", t.name));
     }
     if let Some((p, c)) = plugin::command(cmd) {
         let about = if p.summary.is_empty() { String::new() } else { format!(": {}", p.summary) };
@@ -290,41 +297,51 @@ pub(super) fn usage_of(cmd: &str) -> Result<String, InkError> {
     Ok(s)
 }
 
+/// What each action of a tool answers, where its operations say so one by one.
+fn actions(tool: &str) -> String {
+    let ops: Vec<(&str, &str)> = crate::mcp::registry::all().iter().filter_map(|o| Some((o.id.strip_prefix(tool)?.strip_prefix('.')?, o.summary()))).collect();
+    let own = |said: &str| ops.iter().filter(|o| o.1 == said).count() == 1;
+    let lines: String = ops.iter().filter(|o| o.0 != "help" && own(o.1)).map(|(action, said)| format!("  {action:<16} {said}\n")).collect();
+    if lines.is_empty() { lines } else { format!("\n{lines}") }
+}
+
+/// A package's or plugin's own words up to the first full stop, on one line. `ink help NAME` says the rest.
+fn gist(help: &str) -> String {
+    let line = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.split_once(". ").map_or(line.as_str(), |(first, _)| first.trim_end_matches('.')).to_string()
+}
+
 pub(super) fn usage() -> String {
     let mut s = String::from(
-        "ink - an implicit geometry kernel for AI agents\n\nusage: ink <command> <file.ink> [options]; ink help <command>: one command and its options; ink --version.\nAnswers are JSON; help, spec and std print text.\n\ncommands:\n",
+        "ink - an implicit geometry kernel for AI agents\n\nusage: ink <command> <file.ink> [options]\nink help <command> says its options and what each does. Answers are JSON; help, spec and std print text.\n\nask of a design:\n",
     );
-    let line = |name: &str, help: &str, opts: &[Opt]| {
-        let opts: String = opts.iter().map(|o| format!(" --{}", o.name)).collect();
-        format!("  {name:<11} {help}\n{}", if opts.is_empty() { String::new() } else { format!("              {}\n", opts.trim_start()) })
-    };
-    s += "  capabilities --json  Installed commands, operations and MCP profiles.\n";
-    for (name, help, opts) in COMMANDS {
-        s += &line(name, help, opts);
+    for q in &cli::stage::readiness::QUESTIONS {
+        s += &format!("  {}\n      {}\n", q.ask, q.answer().map_or_else(|why| why, str::to_string));
+    }
+    s += "\ncommands:\n  capabilities --json  Installed commands, operations and MCP profiles.\n";
+    let line = |name: &str, help: &str| format!("  {name:<11} {help}\n");
+    for (name, help, _) in COMMANDS {
+        s += &line(name, help);
     }
     for (i, c) in registry().commands().enumerate() {
         if i == 0 {
             s += "\npackage commands:\n";
         }
-        s += &format!("  {:<11} {}\n", c.name, c.help);
+        s += &line(c.name, &gist(c.help));
     }
     if !builtins().is_empty() {
-        s += "\nbuilt-in tools (ink help COMMAND: its guide):\n";
+        s += "\nbuilt-in tools (ink help COMMAND: what each does):\n";
         for t in builtins() {
-            s += &format!("  {:<11} {}\n", t.name, t.help);
+            s += &line(t.name, &gist(t.help));
         }
     }
     if plugin::external().next().is_some() {
         s += "\nplugins (ink help COMMAND: where each comes from):\n";
         for (_, c) in plugin::external() {
-            s += &format!("  {:<11} {}\n", c.name, c.help);
+            s += &line(&c.name, &gist(&c.help));
         }
     }
-    s += "\noptions (every command on a file takes --param and --t, every JSON answer --compact and --timeout; others only where listed):\n";
-    for (k, _, help) in OPTION_HELP {
-        s += &format!("  --{k:<W$} {help}\n", W = OPTION_W);
-    }
-    s += "\nUnits in options and answers: mm, g, N, MPa, N mm, degC, s, deg (ink spec --section Units).\nAn option may give its own: --res 0.01in, --param wall=0.25in.\n\nNew to ink? Run ink spec --section Tour\n";
+    s += "\nEvery command on a file takes --param NAME=VALUE and --t SECONDS; every JSON answer --compact and --timeout.\nUnits are mm, g, N, MPa, N mm, degC, s, deg, or as given: --res 0.01in (ink spec --section Units).\n\nNew to ink? Run ink spec --section Tour\n";
     s
 }
 
@@ -357,6 +374,14 @@ const MEANS: &[(&[&str], &[(&str, &str)])] = &[
     (&["cad"], &[("step", "STEP"), ("drawing", "an SVG and DXF drawing")]),
     (&["drawings", "blueprint"], &[("drawing", "an SVG and DXF drawing")]),
 ];
+
+/// Why `cmd` does not run here, and where it does. None where it runs.
+pub(crate) fn lacking(cmd: &str) -> Option<String> {
+    if COMMANDS.iter().any(|c| c.0 == cmd) || registry().command(cmd).is_some() || plugin::runs(cmd) {
+        return None;
+    }
+    Some(pointer(cmd, &[]).unwrap_or_else(|| format!("`ink {cmd}` is not in this ink")))
+}
 
 /// Suggest available commands first and respect distribution-specific plugin instructions.
 fn pointer(cmd: &str, names: &[&str]) -> Option<String> {

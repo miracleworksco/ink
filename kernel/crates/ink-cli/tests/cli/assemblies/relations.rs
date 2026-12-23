@@ -465,3 +465,29 @@ fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_o
     let e = refused(&s, &["check", &s.model("mesh-moving.ink", &moving)]);
     assert!(msg(&e).contains("KIND read a box of a part that moves"), "{}", pretty(&e));
 }
+
+/// std's heat-set fit allows the knurl's bite and no more: an undrilled boss, a hole under the one stated and an insert off
+/// its axis still overlap, and a hole the insert cannot enter or would drop through fails its claim.
+#[test]
+fn a_heat_set_insert_is_allowed_its_knurls_bite_and_no_more() {
+    let s = sc("heat-set");
+    let m = |hole: &str, fit: &str| {
+        s.model(
+            "insert.ink",
+            &format!(
+                "(import \"std\")\n(def spec (data geometry (data outer-d 4.6 length 5) installation (data hole-diameter 4)))\n\
+                 (body boss (shape (subtract (box-bounds -8 8 -8 8 -8 5) {hole})))\n(body insert (shape (extrude-z (ring-2d 1.5 2.3) 0 5)))\n\
+                 (assembly root (instance boss boss) (instance ins insert) (relate ins boss (heat-set spec{fit})))\n"
+            ),
+        )
+    };
+    let clear = |hole: &str, fit: &str| run(&s, &["interfere", &m(hole, fit), "--accuracy", "0.02"])["all_pairs_proven_clear"] == true;
+    let hole = |r: f64, x: f64| format!("(move (extrude-z (circle-2d {r}) -7 6) {x} 0 0)");
+    assert!(clear(&hole(2.0, 0.0), "") && clear(&hole(2.1, 0.0), " 4.2"));
+    assert!(!clear("(sphere 0.1)", ""), "no hole at all");
+    assert!(!clear(&hole(1.9, 0.0), "") && !clear(&hole(2.0, 0.0), " 4.2"), "a hole under the one stated");
+    assert!(!clear(&hole(2.0, 0.2), ""), "off its axis");
+    let fails = |r: f64, fit: &str| failed(&s, &[&m(&hole(r, 0.0), fit)]).iter().map(|k| k.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(fails(2.0, "").is_empty() && fails(2.25, " 4.5").is_empty(), "{:?} {:?}", fails(2.0, ""), fails(2.25, " 4.5"));
+    assert_eq!((fails(1.9, " 3.8"), fails(2.35, " 4.7")), (vec!["hole".into()], vec!["hole".into()]), "a hole this insert does not take");
+}

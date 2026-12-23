@@ -35,7 +35,7 @@ fn run_in_docs() -> Vec<String> {
 #[test]
 fn every_command_has_help_and_its_examples_run() {
     let names = commands();
-    let packages = ["solve", "effort", "topology"];
+    let packages = ["solve", "effort", "topology", "magnetics"];
     assert!(names.len() > 15 && packages.iter().all(|p| names.iter().any(|n| n == p)), "ink help lists {names:?}");
     let mut problems = vec![];
     let mut examples = vec![];

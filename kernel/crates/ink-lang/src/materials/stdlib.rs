@@ -60,16 +60,24 @@ pub fn names() -> Vec<&'static str> {
     library().entries.iter().filter(|(_, v)| v.get("E").is_some()).map(|(n, _)| n.as_str()).collect()
 }
 
-/// Which std materials `name` may mean, those sharing the most words with it (a typo's too), not all of them.
+/// Which std materials `name` may mean, those sharing the most words with it (a typo's too), not all of them. One is
+/// given by its canonical name, or by the alias that shares more: 'nylon' is in nylon-pa12, not in pa12-tecamid12-stock.
 pub fn which(name: &str) -> String {
     let all = names();
     let words: Vec<String> = name.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() > 1).map(String::from).collect();
     // A short word only whole: 'not' is no typo of 'hot'.
     let shared = |n: &str| n.split('-').filter(|s| words.iter().any(|w| w == s || (w.len() > 3 && !crate::words::near(w, [*s].into_iter()).is_empty()))).count();
-    let mut like: Vec<(usize, &str)> = all.iter().map(|n| (shared(n), *n)).filter(|&(k, _)| k > 0).collect();
+    let mut like: Vec<(usize, &str)> = all
+        .iter()
+        .map(|n| {
+            let known = library().aliases.iter().filter(|(_, to)| to == n).map(|(a, _)| a.as_str());
+            known.fold((shared(n), *n), |best, a| if shared(a) > best.0 { (shared(a), a) } else { best })
+        })
+        .filter(|&(k, _)| k > 0)
+        .collect();
     like.sort_by_key(|&(k, n)| (std::cmp::Reverse(k), n));
     let listed = format!("`ink std --section materials` lists all {}", all.len());
-    match like.iter().take(3).map(|(_, n)| format!("'{n}'")).collect::<Vec<_>>().as_slice() {
+    match like.iter().take(4).map(|(_, n)| format!("'{n}'")).collect::<Vec<_>>().as_slice() {
         [] => listed,
         [one] => format!("did you mean {one}? {listed}"),
         some => format!("did you mean one of {}? {listed}", some.join(", ")),

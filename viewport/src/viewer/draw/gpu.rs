@@ -111,6 +111,23 @@ pub struct SharedGpu {
     pub pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
+/// The wgpu instance a host that has none makes for the viewer: any of the platform's own backends,
+/// and, but on Windows, wgpu's checks of an indirect dispatch's size off. The viewer's own shaders
+/// write those, each at most 65,535 groups a side (lit/formula_walk.wgsl `f_args`,
+/// lit/plan_sheets.wgsl); checked, each is a dispatch more with a barrier either side, 4 ms of a
+/// moving picture of a printer's 16. On Windows the instance may draw through D3D12, where wgpu's
+/// check is also what gives a shader `num_workgroups`: without it that reads 0, and what a dispatch
+/// was sized for is left to later rounds (lit/common.wgsl `group_stride`). A host's own instance
+/// draws the same.
+pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    let mut d = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    d.backends = wgpu::Backends::PRIMARY;
+    if cfg!(not(windows)) && std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+        d.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    d
+}
+
 impl Gpu {
     pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>) -> Result<Gpu, String> {
         let wanted = std::env::var("WGPU_ADAPTER_NAME").ok().map(|n| n.to_lowercase());

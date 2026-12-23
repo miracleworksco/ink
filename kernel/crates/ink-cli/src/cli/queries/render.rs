@@ -95,6 +95,7 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     // `--show-unresolved` / `--diagnostics` (magenta boxes and caption where a mesh may miss
     // material) contradict each other. JSON left_out and warnings report the regions either way.
     let clean = a.flag("clean")?;
+    let unlabeled = a.flag("no-labels")?;
     let asked = [("show-unresolved", a.flag("show-unresolved")?), ("diagnostics", a.flag("diagnostics")?)];
     let show_unresolved = asked.iter().any(|(_, on)| *on);
     if let Some((flag, _)) = asked.iter().find(|(_, on)| clean && *on) {
@@ -266,8 +267,12 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             );
         }
     }
-    let (mut img, w, hh, views) =
-        render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean: !show_unresolved });
+    let (mut img, w, hh, views) = render::render_with(
+        &objs,
+        &cameras,
+        size,
+        render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean: !show_unresolved, unlabeled },
+    );
     if show_unresolved {
         let reports = meshed.iter().map(|m| &m.quality.unresolved);
         let seams = reports.clone().map(|u| u.seams).sum();

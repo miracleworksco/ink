@@ -135,28 +135,59 @@ pub(crate) fn open(gpu: &Arc<Gpu>, path: &Path, options: &ink_open::Options, cac
     open_with(None, || Some(gpu.clone()), path, options, cache, now, march, pixels)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn open_unless(
-    cancel: &AtomicBool,
-    in_gpu: &AtomicBool,
-    gpu: &Weak<Gpu>,
-    path: &Path,
-    options: &ink_open::Options,
-    cache: &ink_open::BodyCache,
-    now: ink_open::FitNow,
-    march: March,
-    pixels: u64,
-) -> OpenResult {
-    let enter_gpu = || {
+/// An open off the caller's thread. Each says, in `in_gpu`, while it is on the GPU: a host waits
+/// for that before it lets the device go.
+pub(crate) struct Job {
+    pub gpu: Weak<Gpu>,
+    pub path: PathBuf,
+    pub options: ink_open::Options,
+    pub cache: Arc<ink_open::BodyCache>,
+    pub march: March,
+    pub pixels: u64,
+}
+
+impl Job {
+    fn enter_gpu(&self, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool) -> Option<Arc<Gpu>> {
         in_gpu.store(true, Ordering::SeqCst);
-        if cancel.load(Ordering::SeqCst) { None } else { gpu.upgrade() }
-    };
-    open_with(Some(cancel), enter_gpu, path, options, cache, now, march, pixels)
+        if cancel.load(Ordering::SeqCst) { None } else { self.gpu.upgrade() }
+    }
+
+    pub fn open(&self, now: ink_open::FitNow, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool) -> OpenResult {
+        open_with(Some(cancel), || self.enter_gpu(cancel, in_gpu), &self.path, &self.options, &self.cache, now, self.march, self.pixels)
+    }
+
+    /// Fits what the picture shown was drawn without, for as long as it takes. `show` is given the
+    /// model with what is fitted so far, unless the last one given has not been `taken`.
+    pub fn refine(&self, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool, taken: &(dyn Fn() -> bool + Sync), show: &(dyn Fn(Loaded) + Sync)) -> OpenResult {
+        let t = Instant::now();
+        let entry_target = self.path.canonicalize().ok();
+        let model = |opened, read_files: &mut Vec<watch::Entry>| {
+            let made = loaded(opened, || self.enter_gpu(cancel, in_gpu), &self.path, entry_target.as_deref(), self.march, self.pixels, t, read_files);
+            in_gpu.store(false, Ordering::SeqCst);
+            release_freed();
+            made
+        };
+        let mut files = Vec::new();
+        let opened = ink_open::open_refining(&self.path, &self.options, &self.cache, cancel, |opened| {
+            if taken() {
+                show(model(opened, &mut Vec::new()).map_err(|e| e.message)?);
+            }
+            Ok(())
+        });
+        let made = match opened {
+            Ok(o) => model(o, &mut files),
+            Err(e) => {
+                files = e.files;
+                Err(LoadError { path: self.path.clone(), stage: Stage::Open, message: e.message })
+            }
+        };
+        made.map_err(|error| Failed { error, files })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn open_with(
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&Arc<AtomicBool>>,
     enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
     path: &Path,
     options: &ink_open::Options,
@@ -169,6 +200,38 @@ fn open_with(
     let opened = open_model(cancel, enter_gpu, path, options, cache, now, march, pixels, &mut files);
     release_freed();
     opened.map_err(|error| Failed { error, files })
+}
+
+/// Runs the calling thread behind whatever else wants a core, in this program or another, for as
+/// long as it lasts.
+pub(crate) fn give_way() {
+    // SAFETY: each only sets the scheduling of the thread it is called on.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn setpriority(which: std::ffi::c_int, who: std::ffi::c_uint, nice: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // (PRIO_PROCESS of 0: on Linux the thread alone.)
+        setpriority(0, 0, 19);
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: std::ffi::c_uint, relative: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // (QOS_CLASS_UTILITY: work seen to go on, behind what the user waits on.)
+        pthread_set_qos_class_self_np(0x11, 0);
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        // (THREAD_PRIORITY_LOWEST. Under idle's, a busy machine would never fit.)
+        SetThreadPriority(GetCurrentThread(), -2);
+    }
 }
 
 /// Gives the pages freed so far back to the system, one trim at a time.
@@ -266,7 +329,7 @@ fn trims_run_one_at_a_time_and_a_call_during_one_gets_another() {
 
 #[allow(clippy::too_many_arguments)]
 fn open_model(
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&Arc<AtomicBool>>,
     enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
     path: &Path,
     options: &ink_open::Options,
@@ -276,17 +339,32 @@ fn open_model(
     pixels: u64,
     read_files: &mut Vec<watch::Entry>,
 ) -> Result<Loaded, LoadError> {
-    let err = |stage, message: String| LoadError { path: path.to_path_buf(), stage, message };
     let t = Instant::now();
     let entry_target = path.canonicalize().ok();
-    let mut opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
+    let opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
         *read_files = e.files;
-        err(Stage::Open, e.message)
+        LoadError { path: path.to_path_buf(), stage: Stage::Open, message: e.message }
     })?;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(err(Stage::Open, "cancelled".into()));
+        return Err(LoadError { path: path.to_path_buf(), stage: Stage::Open, message: "cancelled".into() });
     }
-    *read_files = watch::of(path, std::mem::take(&mut opened.files), &opened.file_keys, entry_target.as_deref());
+    loaded(opened, enter_gpu, path, entry_target.as_deref(), march, pixels, t, read_files)
+}
+
+/// What was opened (since `t`), on the GPU.
+#[allow(clippy::too_many_arguments)]
+fn loaded(
+    mut opened: ink_open::Opened,
+    enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
+    path: &Path,
+    entry_target: Option<&Path>,
+    march: March,
+    pixels: u64,
+    t: Instant,
+    read_files: &mut Vec<watch::Entry>,
+) -> Result<Loaded, LoadError> {
+    let err = |stage, message: String| LoadError { path: path.to_path_buf(), stage, message };
+    *read_files = watch::of(path, std::mem::take(&mut opened.files), &opened.file_keys, entry_target);
     read_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let sources = opened.sources;
     let studies = std::mem::take(&mut opened.studies);
@@ -318,7 +396,7 @@ fn open_model(
     let short = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let model = Model::new(&gpu, scene, tables, pixels, motion, march).map(|mut model| {
         if let Some((t0, ..)) = model.span() {
-            model.at_time(&gpu, t0);
+            model.at_time(&gpu, t0, false);
         }
         model
     });

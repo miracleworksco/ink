@@ -386,7 +386,8 @@ impl Doc {
         }
     }
 
-    fn literal(&self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
+    fn literal(&mut self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
+        self.spend(1, at)?;
         let mk = |k: SK| Sexp { k, line: at.line, col: at.col };
         Ok(match v {
             Value::Field(f, said) => {
@@ -481,8 +482,10 @@ impl Doc {
             }
             "flatten" => {
                 let [l] = args else { return Err(self.err(e, "usage: (flatten list-of-lists)")) };
+                let items = self.list(l, env)?;
+                self.room(items.iter().map(|i| if let Value::Vec(v) = i { v.len() } else { 1 }).sum(), name, e)?;
                 let mut out = Vec::new();
-                for item in self.list(l, env)? {
+                for item in items {
                     match item {
                         Value::Vec(v) => out.extend(v.iter().cloned()),
                         other => out.push(other),
@@ -520,6 +523,7 @@ impl Doc {
                 if count > 1e6 {
                     return Err(self.err(e, format!("{name} would produce {} elements (limit 1e6)", if count < 1e12 { count.to_string() } else { format!("{count:e}") })));
                 }
+                self.spend(count as usize, e)?;
                 let vals: Vec<f64> = (0..count as usize).map(|i| start + step * i as f64).collect();
                 return Ok(Value::list(vals.into_iter().map(|v| Value::Field(self.g.constant(v), None)).collect()));
             }
@@ -531,8 +535,10 @@ impl Doc {
             "concat" => {
                 let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
                 if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
+                    self.room(vals.iter().map(|v| if let Value::Str(s) = v { s.len() } else { 0 }).sum(), name, e)?;
                     return Ok(Value::Str(vals.iter().map(|v| if let Value::Str(s) = v { s.as_str() } else { "" }).collect()));
                 }
+                self.room(vals.iter().map(|v| if let Value::Vec(v) = v { v.len() } else { 0 }).sum(), name, e)?;
                 let mut out = Vec::new();
                 for (v, a) in vals.into_iter().zip(args) {
                     match v {
@@ -582,7 +588,7 @@ impl Doc {
             "read-json" => {
                 let [p] = args else { return Err(self.err(e, "usage: (read-json \"file.json\")")) };
                 let SK::Str(rel) = &p.k else { return Err(self.err(p, "read-json path must be a string")) };
-                let path = self.dir().join(rel);
+                let path = self.find(p, rel)?;
                 let key = canonical(&path);
                 let data = match self.json.get(&key).cloned() {
                     Some(d) => {
@@ -788,13 +794,6 @@ fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data, u128, u128),
     static KEPT: Mutex<Option<HashMap<Id, Entry>>> = Mutex::new(None);
 
     let meta = std::fs::metadata(path).map_err(JsonReadErr::Io)?;
-    if !meta.is_file() {
-        let bytes = std::fs::read(path).map_err(JsonReadErr::Io)?;
-        let (ck, sf) = json_hashes(path, &bytes);
-        let bytes: Arc<[u8]> = Arc::from(bytes);
-        let data = crate::Data::from_json_bytes(bytes.clone()).map_err(|e| JsonReadErr::Parse(bytes.to_vec(), e))?;
-        return Ok((bytes, data, ck, sf));
-    }
     #[cfg(unix)]
     let (id, stamp): (Id, Stamp) = {
         use std::os::unix::fs::MetadataExt;
@@ -816,7 +815,7 @@ fn read_json_cached(path: &Path) -> Result<(Arc<[u8]>, crate::Data, u128, u128),
             return Ok((bytes.clone(), data.clone(), *ck, sf));
         }
     }
-    let raw = std::fs::read(path).map_err(JsonReadErr::Io)?;
+    let raw = load::read_file(path).map_err(JsonReadErr::Io)?;
     let bytes: Arc<[u8]> = Arc::from(raw);
     let data = crate::Data::from_json_bytes(bytes.clone()).map_err(|e| JsonReadErr::Parse(bytes.to_vec(), e))?;
     let (ck, sf) = json_hashes(path, &bytes);

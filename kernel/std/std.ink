@@ -901,6 +901,9 @@
 ;                                n pitch / 2 pi per radian, though its pins
 ;                                sit on the larger pitch circle
 ;                                (roller-chain-path)
+;   (path-helix c u r f sweep climb)  the same circle, climbing climb mm
+;                                along u per radian: a flat ribbon's middle
+;                                round a fold (routed cables)
 ;   (path pieces up)             an open path; (path-loop pieces up) a closed
 ;                                one, its stations wrapping round its length
 ;   (path-length P)              mm
@@ -918,7 +921,8 @@
 ; known when the model loads. ink check reports pieces that do not join end
 ; to end and tangent; round a corner with an arc. The frame moves without
 ; jumps as s changes; a loop's wrap jumps in s, not in the frame.
-; A piece is (vec kind length ...): 0 line (a b), 1 arc (c u r f sweep rho).
+; A piece is (vec kind length ...): 0 line (a b), 1 arc (c u r f sweep rho),
+; 2 helix (c u r f sweep climb).
 (fn path-line (a b)
   (let ((z0 (* 0 (+ (nth a 0) (nth a 1) (nth a 2) (nth b 0) (nth b 1) (nth b 2))))
         (zv (vec z0 z0 z0)) (pa (+ a zv)) (pb (+ b zv)))
@@ -926,19 +930,22 @@
 (fn path-arc (c u r f sweep rest ...)
   (let ((rho (if (== (len rest) 0) r (nth rest 0))))
     (vec 1 (* rho (abs sweep)) c u r f sweep rho)))
+(fn path-helix (c u r f sweep climb) (vec 2 (* (len2 r climb) (abs sweep)) c u r f sweep climb))
 ; The angle an arc has turned u mm along it, signed as its sweep.
 (fn path-arc-angle (p u) (/ (* u (nth p 6)) (nth p 1)))
 ; A piece's displacement from its start u mm along it, and its tangent there.
 (fn path-piece-move (p u)
   (if (== (nth p 0) 0)
     (* (/ (- (nth p 3) (nth p 2)) (nth p 1)) u)
-    (let ((r (nth p 4)) (f (nth p 5)) (th (path-arc-angle p u)))
-      (* (+ (* f (- (cos th) 1)) (* (cross (nth p 3) f) (sin th))) r))))
+    (let ((r (nth p 4)) (f (nth p 5)) (th (path-arc-angle p u))
+          (round (* (+ (* f (- (cos th) 1)) (* (cross (nth p 3) f) (sin th))) r)))
+      (if (== (nth p 0) 1) round (+ round (* (nth p 3) (* (nth p 7) th)))))))
 (fn path-piece-tangent (p u)
   (if (== (nth p 0) 0)
     (/ (- (nth p 3) (nth p 2)) (nth p 1))
-    (let ((f (nth p 5)) (th (path-arc-angle p u)) (sense (/ (nth p 6) (abs (nth p 6)))))
-      (* (- (* (cross (nth p 3) f) (cos th)) (* f (sin th))) sense))))
+    (let ((f (nth p 5)) (th (path-arc-angle p u)) (sense (/ (nth p 6) (abs (nth p 6))))
+          (round (* (- (* (cross (nth p 3) f) (cos th)) (* f (sin th))) sense)))
+      (if (== (nth p 0) 1) round (unit (+ (* round (nth p 4)) (* (nth p 3) (* sense (nth p 7)))))))))
 (fn path-piece-start (p) (if (== (nth p 0) 0) (nth p 2) (+ (nth p 2) (* (nth p 5) (nth p 4)))))
 (fn path-of (pieces up closed)
   (let ((n (len pieces))
@@ -2002,34 +2009,129 @@
 ; crosses its wires (pin rows turned or facing) routes each wire on its own,
 ; bridging those before it. Failure to find a clear corridor is an error
 ; naming where the straight run meets material, or the wire that finds no
-; way. Use inf for empty space, min to add earlier cables. A port that
-; reads t is read where the model loads, and claimed to stay put over the
-; motion (cable:FILE:LINE/from or /to): a cable does not follow a part.
+; way. Use inf for empty space, min to add earlier cables. Where a port
+; reads t after a (t-span A B), the cable follows it (moving-path below).
+; A port that reads t but stays, or with no motion stated, is read where the
+; model loads and claimed to stay put (cable:FILE:LINE/from or /to, then
+; /to-2 .. for more cables from one line).
 ; Given a length (mm, pin centre to pin centre), every wire is cut to it:
 ; too short is an error naming the least length that lays out, and the
 ; slack bows toward bias, then around the span, clear and within bend.
+; Each conductor's path, and its row at b.
 (fn routed-paths (a b obstacles radius gap bend count pitch bias more ...)
-  (map (lambda (ps) (cable-path ps (nth a 3) 0))
+  (map (lambda (ps) (vec (routed-path ps a) (if (== (len ps) 3) (nth ps 1) (nth b 3))))
        (if (== (len more) 0) (route-pieces a b obstacles radius gap bend count pitch bias)
          (if (== (len more) 1) (route-pieces a b obstacles radius gap bend count pitch bias (nth more 0))
            (error "expected one optional cable length")))))
-; Options, in any order: a routing direction (vec x y z), and a bought
-; cable's (length MM), which is a list of one.
+; The path of a cable as the router gives it, from port a. One laid out once
+; is (vec NEAR FAR PIECES), NEAR and FAR its rows at its ends as it was laid
+; out: a port that turns after does not turn it. For one that moves see
+; moving-path.
+(fn routed-path (ps a)
+  (if (== (len ps) 3) (cable-path (nth ps 2) (nth ps 0) 0) (moving-path ps (nth a 3))))
+; Options, in any order: a routing direction (vec x y z), a bought cable's
+; (length MM), which is a list of one, and a ribbon's (folded RADIUS), a
+; list of two.
 (fn length (mm) (vec mm))
-(fn routing-length? (o) (== (len o) 1))
+(fn folded (radius) (vec "folded" radius))
+(fn routing-options (opts n) (fold (lambda (acc o) (if (== (len o) n) (concat acc (vec o)) acc)) (vec) opts))
 (fn routing-bias (opts)
-  (let ((dirs (fold (lambda (acc o) (if (routing-length? o) acc (concat acc (vec o)))) (vec) opts)))
+  (let ((dirs (routing-options opts 3)))
     (if (== (len dirs) 0) (vec 0 0 1)
       (if (== (len dirs) 1) (nth dirs 0) (error "expected one optional routing direction")))))
 (fn routing-length (opts)
-  (let ((ls (fold (lambda (acc o) (if (routing-length? o) (concat acc o) acc)) (vec) opts)))
-    (if (<= (len ls) 1) ls (error "expected one cable length"))))
+  (let ((ls (routing-options opts 1)))
+    (if (== (len ls) 0) ls (if (== (len ls) 1) (nth ls 0) (error "expected one cable length")))))
+; The options that are none of these, or a fold where nothing folds.
+(fn routing-known (opts folds)
+  (if (< (+ (len (routing-options opts 1)) (len (routing-options opts 3)) (* folds (len (routing-options opts 2)))) (len opts))
+    (error (if folds "a ribbon's options are a routing direction (vec x y z), (length MM) and (folded RADIUS)"
+                     "a wire's options are a routing direction (vec x y z) and (length MM): only a ribbon-cable takes (folded RADIUS)"))
+    opts))
 (fn routing (a b obstacles radius gap bend count pitch opts)
-  (let ((l (routing-length opts)))
+  (let ((opts (routing-known opts 0)) (l (routing-length opts)))
     (if (== (len l) 0) (routed-paths a b obstacles radius gap bend count pitch (routing-bias opts))
       (routed-paths a b obstacles radius gap bend count pitch (routing-bias opts) (nth l 0)))))
 (fn route-path (a b obstacles radius gap bend opts ...)
-  (nth (routing a b obstacles radius gap bend 1 0 opts) 0))
+  (nth (nth (routing a b obstacles radius gap bend 1 0 opts) 0) 0))
+
+; A cable between ports that move is one cable of one length (that given,
+; else 3% or more over its longest route), bowing one way throughout. The
+; router gives each conductor as (vec (vec LENGTH ROLL) PIECES BOWS FACTS), all
+; formulas of t: PIECES lines and arcs as in any path, and BOWS the arcs
+; again as (vec a t k b u [w0 w1]), from a along the unit t, curving by k
+; (1 / radius long, toward the centre), to b along u, a ribbon's row turning
+; from w0 to w1. A bow is drawn from k, never a centre, as an arc passes
+; through straight on its way from one side to the other. ROLL is how far
+; its row turns in all (radians), FACTS its tightest bend and the most its
+; row turns per mm, both proven over the motion. Its moving path keeps BOWS,
+; ROLL and FACTS after a path's own entries.
+(fn moving-path (ps up)
+  (concat (slice (cable-path (nth ps 1) up 0) 0 4) (nth ps 0) (vec (nth ps 2) (nth ps 3))))
+(fn moving? (P) (> (len P) 5))
+; Where here is by a bow: from its start, (vec on c w) with on along t, c how
+; far toward its centre is left (1 at the arc, 0 at the centre), w its
+; distance from the axis, both by the radius; off, square to the arc from
+; the point of its circle beside here; past, positive beyond its ends; and
+; how far here is from it at least: from its chord, less its bulge, which is
+; under 0.14 k chord^2, and 0.17 chord, for a turn up to 1.3 radians. That
+; one says so plainly near the axis, where the circle's distance is lost to
+; 0 / 0, and where a span of t leaves k loose.
+(fn bow-near (b)
+  (let ((q (- here (nth b 0))) (tn (nth b 1)) (k (nth b 2)) (on (dot q tn)) (turn (dot q k)) (chord (- (nth b 3) (nth b 0)))
+        (c (max (- 1 turn) 1e-6)) (w (sqrt (+ (* (dot k k) on on) (* c c)))))
+    (vec on c w (- q (+ (* (/ on w) tn) (* (/ (* on on) (* w (+ w c))) k)))
+         (max (neg on) (dot (- here (nth b 3)) (nth b 4))) (- turn 1)
+         (- (segment-distance-at here (nth b 0) (nth b 3)) (min (* 0.14 (norm k) (dot chord chord)) (* 0.17 (norm chord)))))))
+; Runs overlap this much, mm, where they meet: one there leaves the arc it
+; runs into by a hundredth of a micron.
+(def bow-lap 0.02)
+; 0 or less wherever a section round a bow is, and cap or more once past the
+; plane through its axis: there the circle's distance says nothing.
+(fn bow-axis (n bend cap) (+ (* bend (nth n 5)) cap))
+; A round wire. Beside a bow it is the distance to the bow's circle, no more
+; than cap out from it, and past that the planes' through the bow's ends and
+; axis and the chord's: it falls no faster than space. (No select: a proof
+; over t asks where its sides meet, at every bow.) The whole's promise bounds
+; a wide box at once; a bow's own, kept by the 1e-12 as a viewer prunes the
+; union's faces, bounds what is left.
+(fn moving-wire (P radius)
+  (let ((head (nth (nth P 0) 0)) (tail (nth (nth P 0) -1)) (bend (nth (nth P 7) 0)) (cap (* 0.25 (- bend radius))))
+    (lipschitz 1 (reduce min (concat
+      (vec (max (cable-piece head radius) (dot (- (nth head 2) here) (path-piece-tangent head 0)))
+           (max (cable-piece tail radius) (dot (- here (nth tail 3)) (path-piece-tangent tail 0))))
+      (map (lambda (b)
+        (let ((n (bow-near b)))
+          (lipschitz 1 (- (max (min cap (- (norm (nth n 3)) radius)) (- (nth n 4) bow-lap) (bow-axis n bend cap)
+                                (- (nth n 6) radius bow-lap)) 1e-12))))
+        (nth P 6)))))))
+; A ribbon. Its row and the direction off its face turn evenly along each
+; bow, square to it at its ends and within a part in a thousand between. Its
+; field is bounded as a wire's, its slope by what the section's is within
+; cap: there the row turning by TURN per mm moves a point out at reach by
+; reach TURN, and the bend brings it closer to the axis by 1 - reach / BEND.
+; (A row blended between its ends leans off square a little: 0.2 / BEND per
+; mm more.)
+(fn moving-ribbon (P end-row width thickness)
+  (let ((hw (* 0.5 width)) (ht (* 0.5 thickness)) (lap bow-lap) (bend (nth (nth P 7) 0)) (turn (nth (nth P 7) 1))
+        (cap (min 0.5 (* 0.25 (- bend (len2 hw ht))))) (reach (len2 (+ hw cap) (+ ht cap)))
+        (steep (len2 1 (/ (* reach (+ (/ 0.2 bend) (* 1.2 turn))) (max (- 1 (/ (+ reach cap) bend)) 0.05))))
+        (flat (lambda (s row in out)
+          (let ((tn (path-piece-tangent s 0)) (q (- here (nth s 2))))
+            (max (- (abs (dot q row)) hw) (- (abs (dot q (cross tn row))) ht)
+                 (- (neg (dot q tn)) in) (- (dot q tn) (nth s 1) out))))))
+    (lipschitz steep (reduce min (concat
+      (vec (flat (nth (nth P 0) 0) (nth P 1) 0 lap) (flat (nth (nth P 0) -1) end-row lap 0))
+      (map (lambda (b)
+        (let ((n (bow-near b)) (off (nth n 3)) (w0 (nth b 5)) (w1 (nth b 6))
+              (f0 (cross (nth b 1) w0)) (f1 (cross (nth b 4) w1))
+              (part (clamp (/ (nth n 0) (* (nth n 2) (dot (- (nth b 3) (nth b 0)) (nth b 1)))) 0 1))
+              (across (lambda (from to half)
+                (let ((v (+ from (* part (- to from))))) (- (/ (abs (dot off v)) (max (norm v) 0.5)) half)))))
+          (lipschitz steep (- (max (min cap (max (across w0 w1 hw) (across f0 f1 ht)))
+                                   (- (nth n 4) lap) (bow-axis n bend cap)
+                                   (- (nth n 6) (len2 hw ht) lap)) 1e-12))))
+        (nth P 6)))))))
 
 ; A shallow arc can have a kilometre-wide supporting circle. Bound its
 ; tube by the chord box plus the sagitta and the section radius. This
@@ -2066,8 +2168,8 @@
 (fn cut-lengths (cable) (map path-length (cable-paths cable)))
 ; One colour per pin, pitch centre-to-centre. Gap also applies between wires.
 (fn wire-bundle (a b obstacles pitch radius gap bend colors opts ...)
-  (let ((paths (routing a b obstacles radius gap bend (len colors) pitch opts)))
-    (vec paths (map (lambda (p) (tag routed-cable (routed-wire p radius))) paths) colors (vec radius))))
+  (let ((paths (map (lambda (p) (nth p 0)) (routing a b obstacles radius gap bend (len colors) pitch opts))))
+    (vec paths (map (lambda (p) (tag routed-cable (if (moving? p) (moving-wire p radius) (routed-wire p radius)))) paths) colors (vec radius))))
 
 ; A connector holds its lead flat. Give each lead its own first and last
 ; piece, a port's lead long, so the twist can run only between them.
@@ -2114,12 +2216,74 @@
             (high (+ (* (sin angle) (nth c 2)) (* (cos angle) (nth c 1)))))
         (max (- (abs across) (* 0.5 width)) (- (abs high) (* 0.5 thickness)) (nth c 3))))
       pieces (range (len pieces)))))))
+; Given (folded R) a ribbon never twists. It bends only about its width, at
+; bend or gentler, and turns in its own plane by folding flat over a crease
+; at 45 degrees, rolled at radius R: a quarter turn to the side, 2 R up, its
+; other face out. Rows in one plane take no fold, square rows one, parallel
+; rows set apart across the ribbon two. The pieces are lines, arcs and, for
+; a fold, helices: half a turn along the crease, climbing R per radian.
+(fn folded-path (a b obstacles width thickness gap bend crease bias more ...)
+  (routed-path (if (== (len more) 0) (route-folds a b obstacles width thickness gap bend crease bias)
+                 (route-folds a b obstacles width thickness gap bend crease bias (nth more 0)))
+               a))
+; A fold's crease: a point on it and the direction square to it, in the
+; ribbon's plane, that the fold lies beyond. The flats either side end on it.
+(fn fold-crease (p) (vec (path-piece-start p) (cross (nth p 3) (nth p 5))))
+; The pin row past a piece: a bend turns about it, a fold half round its crease.
+(fn fold-row (p w) (if (== (nth p 0) 2) (- (* (* 2 (dot w (nth p 3))) (nth p 3)) w) w))
+; The strip round a fold, hw and ht half its width and thickness: a wall
+; about the crease, cut where the ribbon's edges wind along it. Unrolled at
+; its middle that cut is straight and its distance true; nearer the crease
+; it is steeper by at most hypot(1, R / rho) / sqrt 2, so it is divided by
+; its slope at rho = rin and, inside that, held under the wall's own
+; distance: the whole falls no faster than space, and so is never more than
+; the distance to the ribbon.
+(fn fold-strip (p hw ht)
+  (let ((c (nth p 2)) (u (nth p 3)) (r (nth p 4)) (f (nth p 5)) (climb (nth p 7))
+        (q (- here c)) (s (dot q u)) (beyond (dot q (cross u f))) (up (dot q f)) (rho (len2 beyond up))
+        (rin (* 0.75 (- r ht))) (slope (* (sqrt 0.5) (len2 1 (/ r rin))))
+        (edge (* (sqrt 0.5) (- (abs (- s (* climb (atan2 (max beyond 0) up)))) (* (sqrt 2) hw))))
+        (mid (* 0.5 pi climb)))
+    (max (- (abs (- rho r)) ht)
+         (min (/ edge slope) (+ rho (- r ht (* 2 rin))))
+         (- (abs (- s mid)) (abs mid) (* (sqrt 2) hw))
+         (- (neg beyond) fold-lap))))
+; Runs overlap this much where they meet, so no zero shows inside the ribbon:
+; a flat leaves the bend or fold it runs into by its square over 2 R.
+(def fold-lap 1e-6)
+(fn folded-sweep (P width thickness)
+  (let ((pieces (nth P 0)) (last (- (len pieces) 1)) (hw (* 0.5 width)) (ht (* 0.5 thickness))
+        (rows (fold (lambda (acc p) (concat acc (vec (fold-row p (nth acc -1))))) (vec (nth P 1)) pieces))
+        (fold? (lambda (i) (if (< i 0) 0 (if (> i last) 0 (== (nth (nth pieces i) 0) 2))))))
+    (lipschitz 1 (reduce min (map (lambda (p i)
+      (let ((w (nth rows i)))
+        (if (== (nth p 0) 2) (fold-strip p hw ht)
+          (if (== (nth p 0) 1)
+            (let ((q (- here (nth p 2))) (c (path-piece-coords (vec pieces (nth p 3) 1 (nth P 3)) i)))
+              (routed-arc p (len2 hw ht)
+                (max (- (abs (dot q w)) hw) (- (abs (nth c 1)) ht) (- (nth c 3) fold-lap))))
+            (let ((along (path-piece-tangent p 0)) (q (- here (nth p 2)))
+                  (end (lambda (j k at out)
+                         (if (fold? j) (let ((e (fold-crease (nth pieces j)))) (- (dot (- here (nth e 0)) (nth e 1)) fold-lap))
+                           (- (dot (- here at) out) (if (== i k) 0 fold-lap))))))
+              (max (- (abs (dot q w)) hw) (- (abs (dot q (cross along w))) ht)
+                   (end (- i 1) 0 (nth p 2) (neg along)) (end (+ i 1) last (nth p 3) along)))))))
+      pieces (range (len pieces)))))))
 ; The half diagonal bounds all orientations, including during a twist.
 (fn ribbon-cable (a b obstacles width thickness gap bend color opts ...)
   (if (<= (min width thickness) 0) (error "ribbon width and thickness must be positive")
-    (let ((p (ribbon-leads (nth (routing a b obstacles (* 0.5 (len2 width thickness)) gap bend 1 0 opts) 0) (nth a 2) (nth b 2)))
-          (sweep (ribbon-sweep p (nth b 3) width thickness)))
-      (vec (vec p) (vec (tag routed-cable (nth sweep 1))) (vec color) (vec width thickness (nth sweep 0))))))
+    (let ((opts (routing-known opts 1)) (creases (routing-options opts 2)))
+      (if (> (len creases) 1) (error "expected one optional (folded RADIUS)")
+        (if (== (len creases) 1)
+          (let ((l (routing-length opts)) (bias (routing-bias opts)) (r (fold-radius (nth creases 0)))
+                (p (if (== (len l) 0) (folded-path a b obstacles width thickness gap bend r bias)
+                     (folded-path a b obstacles width thickness gap bend r bias (nth l 0)))))
+            (vec (vec p) (vec (tag routed-cable (folded-sweep p width thickness))) (vec color) (vec width thickness 0)))
+          (let ((run (nth (routing a b obstacles (* 0.5 (len2 width thickness)) gap bend 1 0 opts) 0)) (r (nth run 0)) (end (nth run 1))
+                (p (if (moving? r) r (ribbon-leads r (nth a 2) (nth b 2))))
+                (sweep (if (moving? r) (vec (nth r 5) (moving-ribbon r end width thickness))
+                         (ribbon-sweep p end width thickness))))
+            (vec (vec p) (vec (tag routed-cable (nth sweep 1))) (vec color) (vec width thickness (nth sweep 0)))))))))
 
 ;; ---------------------------------------------------------------- patterns
 
@@ -3940,6 +4104,35 @@
         (claim on-rail (min (- lo r0) (- r1 hi)) 0 (- r1 r0) (accuracy 1e-6))
         (claim along-rail (norm (cross (get fa "x") xb)) 0 0 (accuracy 1e-9))
         (data rail-length (- r1 r0) carriage-length (- (nth (nth ca 1) 0) (nth (nth ca 0) 0)))))))
+
+; Fits: two parts meant to share space, each with a zone no wider than the
+; fit: pressed further in or off its axis they still overlap in interfere.
+; A's z is its axis, along which its own length ends the zone.
+; heat-set: an insert A melted into a plastic part B. spec is A's catalog
+; record (rx.spec of its import), hole (mm) its hole's diameter, the
+; record's if not given. Its knurl may bite from the hole out to the
+; insert's outer diameter; in a smaller hole it still overlaps. Claims
+; hole: that one takes the insert's lead-in, 0.1 mm under the record's, and
+; is bitten by its knurl. That B's own hole is no wider than the knurl,
+; `ink verify fastener-fit` measures.
+(fn heat-set (spec more ...)
+  (let ((od (get (get spec "geometry") "outer-d")) (wants (get (get spec "installation") "hole-diameter"))
+        (hole (if (len more) (nth more 0) wants)))
+    (lambda (fa fb sa sb)
+      (relation heat-set
+        (zone "the knurl, melted in from the hole out" (extrude-z (ring-2d (- (/ hole 2) 0.02) (+ (/ od 2) 0.05)) -100 100))
+        (claim hole hole (- wants 0.1) od)
+        (data hole-diameter hole)))))
+; self-tapped: a screw A, major diameter d, seat at z = 0 and shank below,
+; that cuts its own thread in B's plain hole. engaged is the length of
+; thread it is to have there, 2 d if not given. `ink verify fastener-fit`
+; measures the hole and that length, says what it found, and takes no
+; statement of a hole over 0.88 d + 0.2 mm or of less than a diameter.
+(fn self-tapped (d hole more ...)
+  (lambda (fa fb sa sb)
+    (relation self-tapped
+      (zone "the thread the screw cuts, from the hole out" (extrude-z (ring-2d (- (/ hole 2) 0.02) (+ (/ d 2) 0.02)) -500 0.05))
+      (data thread-hole hole thread-engaged (if (len more) (nth more 0) (* 2 d))))))
 
 ; Couplings by a belt, a chain or a screw: relations (relate A B KIND), A
 ; the input (the motor's side), giving what A and B exert on each other

@@ -210,14 +210,19 @@ export function formulaScratch(alloc: number, maxBind: number, lut: { groups: nu
 
 /**
  * What a pixel's `gbuf` and `veil` entries (read back together) say was hit: the nearest instance
- * and its distance, the solid's or the veil's nearer; null where the pixel is unfinished.
+ * and its distance, the solid's or the veil's nearer; null where the pixel is unfinished. A part
+ * faded to a ghost (`ghosted`) is seen through to the solid behind it, and hit only before none; one
+ * whose own material is clear is hit as any other.
  */
-export function readHit(raw: ArrayBuffer): { inst: number; t: number } | null {
-  return hitAt(new DataView(raw), 0, GBUF_BYTES);
+export function readHit(raw: ArrayBuffer, ghosted: Ghosted): { inst: number; t: number } | null {
+  return hitAt(new DataView(raw), 0, GBUF_BYTES, ghosted);
 }
 
+/** Whether an instance is shown as a ghost by an override. */
+export type Ghosted = (inst: number) => boolean;
+
 /** `readHit` of the pixel whose `gbuf` entry is at byte `g` of `dv`, its `veil` entry at `v`. */
-function hitAt(dv: DataView, g: number, v: number): { inst: number; t: number } | null {
+function hitAt(dv: DataView, g: number, v: number, ghosted: Ghosted): { inst: number; t: number } | null {
   const flags = dv.getUint32(g + 24, true);
   // Reject unfinished pixels (UNFINISHED = 4u in common.wgsl) so a pending closer
   // formula box never yields a provisional/wrong hit.
@@ -227,7 +232,7 @@ function hitAt(dv: DataView, g: number, v: number): { inst: number; t: number } 
   if ((flags & 1) !== 0) {
     const veilT = dv.getFloat32(v + 12, true);
     const veilInst = dv.getInt32(v + 28, true) & ~((1 << 30) | (1 << 29)); // UNSURE_HIT and VEIL_EXIT
-    if (veilInst >= 0 && (inst < 0 || veilT < t)) {
+    if (veilInst >= 0 && (inst < 0 || (veilT < t && !ghosted(veilInst)))) {
       inst = veilInst;
       t = veilT;
     }
@@ -245,6 +250,7 @@ export function rowRuns(
   w: number,
   rows: number,
   instance: number,
+  ghosted: Ghosted,
 ): Array<{ runs: Array<[number, number]>; scene: [number, number] | null; complete: boolean }> {
   const dv = new DataView(raw);
   const stride = w * (GBUF_BYTES + VEIL_BYTES);
@@ -255,7 +261,7 @@ export function rowRuns(
     let start = -1;
     let complete = true;
     for (let c = 0; c <= w; c++) {
-      const hit = c < w ? hitAt(dv, row * stride + c * GBUF_BYTES, row * stride + w * GBUF_BYTES + c * VEIL_BYTES) : null;
+      const hit = c < w ? hitAt(dv, row * stride + c * GBUF_BYTES, row * stride + w * GBUF_BYTES + c * VEIL_BYTES, ghosted) : null;
       if (c < w && !hit) complete = false;
       if (hit && hit.inst >= 0) {
         if (scene) scene[1] = c;

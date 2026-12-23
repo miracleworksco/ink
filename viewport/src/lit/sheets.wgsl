@@ -101,7 +101,7 @@ fn unfold(p: vec2f) -> vec3f {
 //X:   let tx = (cam.width + 7u) >> 3u;
 //X:   let blocks = select(tx * ((round.rows + 7u) >> 3u), (round.listed + 63u) >> 6u, listed);
 //X:   let total = blocks * 4u;
-//X:   let step_block = nw.x * nw.y * 4u - 3u;
+//X:   let step_block = group_stride(4u, nw) - 3u;
 //X:   var s = wg_idx * 4u;
 //X:   while s < total {
 //X:     let g = s >> 2u;
@@ -162,7 +162,7 @@ fn unfold(p: vec2f) -> vec3f {
 //X:   begin_group(lane, wg_idx);
 //X:   f_spill_tid = wg_idx * 16u + lane;
 //X:   let total = atomicLoad(&left[9]) * 4u;
-//X:   let step_tile = nw.x * nw.y * 4u - 3u;
+//X:   let step_tile = group_stride(4u, nw) - 3u;
 //X:   var s = wg_idx * 4u;
 //X:   while s < total {
 //X:     let k = s >> 2u;

@@ -4,7 +4,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 fn mcp_a_call_never_ending_is_cancelled_and_one_crashing_is_an_error() {
     let s = Scratch::new("mcp-cancel");
-    let never = fifo(&s);
+    let never = never_ending(&s);
     // Each call in a process of its own, found by its command line (the worker's: worker.rs).
     let mut srv = Server::start(ROOT, &s, &[("INK_MCP_COLD", "1")]);
     let check = json!({"name": "ink", "arguments": {"command": "check", "file": never}});
@@ -62,7 +62,7 @@ const FIRST_LIMIT: u64 = 4;
 #[cfg(target_os = "linux")]
 fn mcp_a_call_stopped_at_its_limit_gives_what_finished() {
     let s = Scratch::new("mcp-limit");
-    let never = fifo(&s);
+    let never = never_ending(&s);
     let claims =
         s.model("slow-claims.ink", &format!("(import \"std\")\n(require small (within (sphere 4) (-5 -5 -5) (5 5 5)) (accuracy 0.1))\n{}", SLOW_CLAIM.replace("NAME", "inside")));
     let call = |args: Value| json!({"name": "ink", "arguments": args});
@@ -175,7 +175,7 @@ fn mcp_a_call_stopped_keeps_what_was_asked_at_one_moment() {
 #[cfg(target_os = "linux")]
 fn mcp_ended_while_calls_start_leaves_none_of_their_processes() {
     let s = Scratch::new("mcp-term");
-    let never = fifo(&s);
+    let never = never_ending(&s);
     let mut srv = Server::unread(ROOT, &s);
     let lines: String = (0..30)
         .map(|i| format!("{}\n", json!({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "ink", "arguments": {"command": "check", "file": never}}})))
@@ -191,7 +191,7 @@ fn mcp_ended_while_calls_start_leaves_none_of_their_processes() {
     let alive = |p: &u32| std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|st| !st.contains(") Z "));
     let running = || running_with(&never).into_iter().chain(workers.iter().copied().filter(alive)).collect::<Vec<u32>>();
     // A process killed as the server ends may still be exiting a moment after it (a loaded
-    // machine's teardown); one left running waits on the fifo forever, so it is still here.
+    // machine's teardown); one left running loads its model for ever, so it is still here.
     let gone = until_by(Instant::now() + Duration::from_secs(20), || running().is_empty().then_some(()));
     let left = if gone.is_some() { Vec::new() } else { running() };
     for &p in &left {

@@ -42,6 +42,32 @@ fn snapping_rejects_inverted_collinear_sliver() {
     assert_eq!(state.pos[1], inverted[1]);
 }
 
+#[test]
+fn snapping_refuses_to_flatten_an_inverted_triangle_into_a_coplanar_fold() {
+    // Vertices 0..=4 form a flat patch on z = 0 (strict interior vertex 0, normal +z).
+    // Collar triangle (1, 5, 6) has normal nearly +z (> COS_COLLAR), so z = 0 floods
+    // to vertex 5. Triangle (2, 1, 5) lies on the same side of edge (1, 2) as (0, 1, 2)
+    // with normal -z, so snapping vertex 5 onto z = 0 would fold (2, 1, 5) 180 degrees
+    // onto (0, 1, 2).
+    let pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.2, 0.2, 0.002], [0.2, -0.2, 0.002]];
+    let tris = vec![
+        [0, 1, 2],
+        [0, 2, 3],
+        [0, 3, 4],
+        [0, 4, 1],
+        // Inverted cap triangle sharing edge (1, 2) with (0, 1, 2), and collar triangle (1, 5, 6).
+        [2, 1, 5],
+        [1, 5, 6],
+    ];
+    let mut state = State::new(&pos, pos.to_vec(), tris);
+    state.fixed = vec![false, true, true, true, true, false, true];
+    state.snap_planar_rims(0.01, None);
+    assert!(
+        ink_kernel::mesh::folded_faces(&Mesh { verts: state.pos.clone(), tris: state.tris.clone() }, ink_kernel::mesh::Coordinates::Binary, || false).unwrap().is_none(),
+        "snap_planar_rims must not create a coplanar fold"
+    );
+}
+
 fn subdivided_box(wx: f64, wy: f64, h: f64, nx: usize, ny: usize, nz: usize, rim_dz: impl Fn(usize, usize) -> f64) -> Mesh {
     let mut idx: HashMap<(usize, usize, usize), u32> = HashMap::new();
     let mut verts: Vec<V3> = Vec::new();

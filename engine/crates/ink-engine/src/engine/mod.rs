@@ -5,15 +5,15 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use ink_agent::viewer_mcp::CameraPose;
-use ink_app_core::state::MassStatus;
-use ink_app_core::{catalog, model_checks, model_mass};
 use ink_viewport::ink_open::BodyCache;
 use ink_viewport::viewer::watch;
 use tokio::sync::{Notify, broadcast};
 
 use crate::dto::{EngineEvent, EvidenceState};
 use crate::inner::EngineInner;
+use crate::model_mass::MassStatus;
+use crate::viewer_mcp::CameraPose;
+use crate::{catalog, model_checks, model_mass};
 
 mod loader;
 mod viewer;
@@ -172,7 +172,7 @@ impl Engine {
     /// Returns true while deferred checks/mass or active CLI evidence jobs need periodic polling.
     pub(crate) fn has_active_evidence(&self) -> bool {
         let g = self.inner.lock().unwrap();
-        !g.loading && (g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing | MassStatus::Moving))
+        !g.loading && (g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing))
     }
 
     /// Refreshes the project model catalog off the engine mutex.
@@ -341,7 +341,7 @@ impl Engine {
             }
             // An answer lands only on a scene it may describe: the file's own values, asked and shown.
             if !g.evidence_eligible() {
-                if g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing | MassStatus::Moving) {
+                if g.deferred_evidence.is_some() || g.checks_state == EvidenceState::Pending || matches!(g.mass_status, MassStatus::Weighing) {
                     g.withhold_evidence();
                     changed = true;
                 }

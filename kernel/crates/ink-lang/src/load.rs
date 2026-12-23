@@ -1,7 +1,11 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+mod files;
 mod paths;
-pub(crate) use paths::{ImportDirs, canonical, index_read, not_read, real_dir, sibling, source_name};
+pub use files::read_file;
+pub(crate) use files::{allowed, read_source};
+pub(crate) use paths::{ImportDirs, canonical, in_import_dirs, index_read, not_read, real_dir, sibling, source_name};
 pub use paths::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, shown, strip_verbatim_str};
 
 /// Each source parsed in this process, by its content key (`Doc::content_key`): what parsing
@@ -45,7 +49,7 @@ fn the_first_parse_kept_of_a_source_is_the_one_every_load_gets() {
 /// The source at `path` read and parsed ahead of a load that will (`profile::prefetch`):
 /// the load reads it again, and finds what its bytes parse to.
 pub(crate) fn parse_ahead(path: &Path) {
-    let Ok(src) = std::fs::read_to_string(path) else { return };
+    let Some(src) = read_source(path) else { return };
     let content = Doc::content_key(src.as_bytes());
     if parsed(content).is_none()
         && let Ok(forms) = parse(&src)
@@ -74,7 +78,7 @@ fn top_names(forms: &[Sexp], registry: &Registry) -> HashSet<String> {
 /// Remember even invalid bytes. A repair may already be on disk by the
 /// time the viewer starts watching a failed file.
 fn read_text(path: &Path, reads: &mut Vec<(PathBuf, Option<u128>)>) -> std::io::Result<String> {
-    let bytes = std::fs::read(path).inspect_err(|_| reads.push((path.to_path_buf(), None)))?;
+    let bytes = read_file(path).inspect_err(|_| reads.push((path.to_path_buf(), None)))?;
     String::from_utf8(bytes).map_err(|e| {
         reads.push((path.to_path_buf(), Some(Doc::content_key(e.as_bytes()))));
         std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error())
@@ -86,12 +90,20 @@ impl Doc {
         Self::load_file_reads(registry, path, overrides).map_err(|(e, _)| e)
     }
 
+    pub fn load_file_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> R<Doc> {
+        Self::read_mode(registry, path, overrides, false, &[], false, None, None, true).map_err(|(e, _)| e)
+    }
+
     pub fn load_file_reads(registry: &'static Registry, path: &Path, overrides: &[(String, Given)]) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         Self::read_file(registry, path, overrides, false, &[])
     }
 
     pub fn load_file_importing(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], dirs: &[PathBuf]) -> R<Doc> {
         Self::read_file(registry, path, overrides, false, dirs).map_err(|(e, _)| e)
+    }
+
+    pub fn load_file_importing_with_construction(registry: &'static Registry, path: &Path, overrides: &[(String, Given)], dirs: &[PathBuf]) -> R<Doc> {
+        Self::read_mode(registry, path, overrides, false, dirs, false, None, None, true).map_err(|(e, _)| e)
     }
 
     pub fn given_import_dirs(&self) -> &[PathBuf] {
@@ -105,7 +117,17 @@ impl Doc {
         claim_materials: bool,
         dirs: &[PathBuf],
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
-        Self::read_mode(registry, path, overrides, claim_materials, dirs, false)
+        Self::read_mode(registry, path, overrides, claim_materials, dirs, false, None, None, false)
+    }
+
+    pub(super) fn read_file_with_construction(
+        registry: &'static Registry,
+        path: &Path,
+        overrides: &[(String, Given)],
+        claim_materials: bool,
+        dirs: &[PathBuf],
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::read_mode(registry, path, overrides, claim_materials, dirs, false, None, None, true)
     }
 
     /// A drawing only. No command or package querying claims may use this document.
@@ -138,9 +160,22 @@ impl Doc {
         default_target: bool,
         overrides: &[(String, Given)],
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
+        Self::load_drawing_swept(registry, path, dirs, default_target, overrides, None, None)
+    }
+
+    /// As `load_drawing_reads_given`, knowing the param it is drawn swept by, until `cancel` is set.
+    pub fn load_drawing_swept(
+        registry: &'static Registry,
+        path: &Path,
+        dirs: &[PathBuf],
+        default_target: bool,
+        overrides: &[(String, Given)],
+        sweep: Option<&Sweeping>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
         let mut drawing_reads = Vec::new();
         if default_target {
-            match Self::read_mode(registry, path, overrides, false, dirs, true) {
+            match Self::read_mode(registry, path, overrides, false, dirs, true, sweep, cancel, false) {
                 Ok(doc) if (!doc.drawing.as_ref().is_some_and(|draw| draw.deferred) || doc.assembly("root").is_some() || doc.body("root").is_some()) && !doc.needs_full_eval() => {
                     return Ok(doc);
                 }
@@ -149,12 +184,13 @@ impl Doc {
             }
         }
         // The fallback can fail earlier, for example on a claim the drawing skipped.
-        Self::read_file(registry, path, overrides, false, dirs).map_err(|(e, mut files)| {
+        Self::read_mode(registry, path, overrides, false, dirs, false, sweep, cancel, false).map_err(|(e, mut files)| {
             files.extend(drawing_reads);
             (e, files)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_mode(
         registry: &'static Registry,
         path: &Path,
@@ -162,14 +198,22 @@ impl Doc {
         claim_materials: bool,
         dirs: &[PathBuf],
         drawing: bool,
+        sweep: Option<&Sweeping>,
+        cancel: Option<&Arc<AtomicBool>>,
+        record_construction: bool,
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
-        let _dirs = ImportDirs::set(dirs);
+        let base = path.parent().unwrap_or(Path::new("."));
+        let project = files::published(base);
+        let _dirs = ImportDirs::set(dirs, project.as_ref());
         let mut hints = graph::Fingerprint::default();
         hints.str("load hints").str(&canonical(path).to_string_lossy());
         dirs.iter().for_each(|d| _ = hints.str(&d.to_string_lossy()));
+        if let (Some(_), Some(name)) = (&project, path.file_name()) {
+            hints.str("published");
+            allowed(base, &name.to_string_lossy()).map_err(|e| (InkError::msg(e), Vec::new()))?;
+        }
         let (hints, polygons) = (hints.value(), Arc::<profile::Solved>::default());
         let read = profile::prefetch(hints);
-        let base = path.parent().unwrap_or(Path::new("."));
         let mut probes = Vec::new();
         let member = match family::lookup(path, Some(&mut probes)) {
             Ok(member) => member,
@@ -194,9 +238,13 @@ impl Doc {
             base: base.to_path_buf(),
             member,
             import_dirs: dirs.to_vec(),
+            project,
             polygons: polygons.clone(),
             from_file: true,
             drawing,
+            record_construction,
+            sweep: sweep.cloned(),
+            cancel: cancel.cloned(),
         };
         let mut r = Self::load_origin(registry, origin, overrides, None, claim_materials);
         let reads: Vec<_> = match &mut r {
@@ -260,9 +308,18 @@ impl Doc {
         read_text(path, &mut self.files_read)
     }
 
+    /// Where the file a form at `at` writes as `name` is read: any file is found as an import is
+    /// (`import_path`). Each place tried before is watched for it.
+    pub(super) fn find(&mut self, at: &Sexp, name: &str) -> R<PathBuf> {
+        allowed(self.dir(), name).map_err(|e| self.err(at, e))?;
+        let (path, absent) = import_path(self.dir(), name);
+        self.files_read.extend(absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
+        Ok(path)
+    }
+
     pub(crate) fn read_again(&mut self, path: &Path) {
         if !self.files_read.iter().any(|(f, _)| f == path) {
-            match std::fs::read(path) {
+            match read_file(path) {
                 Ok(bytes) => self.read("", Some(path), &bytes),
                 Err(_) => self.files_read.push((path.to_path_buf(), None)),
             }
@@ -304,6 +361,14 @@ impl Doc {
     }
 
     pub fn load_str_in(registry: &'static Registry, src: &str, name: &str, base: &Path, overrides: &[(String, Given)]) -> R<Doc> {
+        Self::load_str_mode(registry, src, name, base, overrides, false)
+    }
+
+    pub fn load_str_with_construction(registry: &'static Registry, src: &str, name: &str, base: &Path, overrides: &[(String, Given)]) -> R<Doc> {
+        Self::load_str_mode(registry, src, name, base, overrides, true)
+    }
+
+    fn load_str_mode(registry: &'static Registry, src: &str, name: &str, base: &Path, overrides: &[(String, Given)], record_construction: bool) -> R<Doc> {
         let origin = Origin {
             src: src.to_string(),
             name: name.to_string(),
@@ -311,15 +376,23 @@ impl Doc {
             base: base.to_path_buf(),
             member: None,
             import_dirs: Vec::new(),
+            project: files::published(base),
             polygons: Default::default(),
             from_file: false,
             drawing: false,
+            record_construction,
+            sweep: None,
+            cancel: None,
         };
         Self::load_origin(registry, origin, overrides, None, false).map_err(|(e, _)| e)
     }
 
     pub fn with_coordinates(&self, target: &str) -> R<Doc> {
         self.reloader().ok_or_else(|| InkError::msg("only a document loaded from a source can be loaded again"))?.with_coordinates(target)
+    }
+
+    pub(super) fn sweeping(&self) -> Option<&Sweeping> {
+        self.source.as_ref()?.sweep.as_ref()
     }
 
     pub fn states(&self) -> bool {
@@ -337,13 +410,16 @@ impl Doc {
         coordinates_of: Option<(String, bool)>,
         claim_materials: bool,
     ) -> Result<Doc, (InkError, Vec<(PathBuf, Option<u128>)>)> {
-        let _dirs = ImportDirs::set(&origin.import_dirs);
+        let _dirs = ImportDirs::set(&origin.import_dirs, origin.project.as_ref());
         let mut d = Doc::empty(registry);
         if coordinates_of.is_none() {
             d.par = Some(par_import::ParState::root());
             if origin.drawing {
                 d.drawing = Some(Default::default());
             }
+        }
+        if origin.record_construction {
+            d.construction = Some(Box::new(construction::Recorder::default()));
         }
         d.claim_materials = claim_materials;
         d.overrides = overrides.to_vec();
@@ -569,6 +645,35 @@ impl Doc {
 
     pub(super) fn err_hint(&self, at: &Sexp, msg: impl Into<String>, hint: Option<String>) -> InkError {
         InkError { hint: comment_hint(at).or(hint), ..self.err(at, msg) }
+    }
+
+    /// `n` steps of evaluation, or values made. Every so many it asks whether its caller still
+    /// waits: a model can ask for more than any machine will finish, and only the load itself can
+    /// stop it. (Not whether the call's time limit passed: a call past it still answers what the
+    /// loaded model shows.)
+    #[inline]
+    pub(super) fn spend(&mut self, n: usize, at: &Sexp) -> R<()> {
+        const ASK_EVERY: usize = 4096;
+        if n < self.until_asked {
+            self.until_asked -= n;
+            return Ok(());
+        }
+        // Left at 0 where it stops: what reads past an error (`let_made`) stops again at once.
+        self.until_asked = 0;
+        if self.source.as_ref().and_then(|from| from.cancel.as_ref()).is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(self.err(at, "cancelled"));
+        }
+        self.until_asked = ASK_EVERY;
+        Ok(())
+    }
+
+    /// Room for a list of `n` values, or a string of `n` bytes: as many as a range has at most.
+    /// Without it, a few lines that double a list take all of a machine's memory in seconds.
+    pub(super) fn room(&mut self, n: usize, what: &str, at: &Sexp) -> R<()> {
+        if n > 1_000_000 {
+            return Err(self.err(at, format!("{what} would produce {n} elements (limit 1e6)")));
+        }
+        self.spend(n, at)
     }
 
     pub(super) fn stopped(&self, at: &Sexp) -> InkError {

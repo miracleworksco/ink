@@ -1,4 +1,5 @@
 use super::catalog::{CatalogPart, Product};
+use super::cells::{LONG_IN_TIME, window_specialize_tape};
 use super::motion::{Unsolved, solved_on_t, with_span};
 use super::{BodyInfo, OpenCtx, V, corner};
 use crate::lit::looks;
@@ -36,6 +37,8 @@ pub(super) struct ExtractedBodies {
     pub(super) finish_notes: Vec<String>,
     pub(super) unsolved: Unsolved,
     pub(super) settling: Settling,
+    /// Still bodies taken to end within the kernel's window while that is proved (`proved_soon`).
+    pub(super) unproven: Vec<Unproven>,
 }
 
 /// Bodies whose shapes read `t`, bounded where the span starts for a still first picture while
@@ -265,8 +268,7 @@ pub(super) fn window_ends(t0: f64, t1: f64, mut windows: usize) -> Vec<f64> {
 /// dependency blow-up (e.g. `trapezoid-position` or piecewise `select` over a multi-second span).
 fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> Result<Option<(V, V, bool)>, String> {
     if !spans(timed, cx) {
-        let reach = ink::lang::reach_of(tape, domain, &cx.all);
-        return Ok(ink::query::bounds_quick(tape, &cx.all, reach.lo, reach.hi).map(|(lo, hi, _)| (lo, hi, reach.whole)));
+        return Ok(bounds_within(tape, domain, ink::lang::reach_of(tape, domain, &cx.all), &cx.all));
     }
     // Stationary-envelope deforming bodies (e.g. circulating chains and belts on fixed pulleys)
     // have no full-span interval blow-up: check whether full-span `bounds_quick` stays within 5%
@@ -290,6 +292,11 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
     let slab_size = (nw / 8).max(1);
     let n_slabs = nw.div_ceil(slab_size);
     let slab_of = |w: usize| w / slab_size;
+    // A window's own tape, its formulas of t worked out once: a routed cable following a slider
+    // is five times as much t as space, asked again at every box (34 s of a 36 s open).
+    let in_window = |sub: &Ctx| window_specialize_tape(tape, sub);
+    let long = tape.len() > LONG_IN_TIME;
+    let diag = |lo: V, hi: V| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
     let prove_slab = |s: usize| -> Result<SlabReach, String> {
         cx.check()?;
         let a = s * slab_size;
@@ -298,7 +305,12 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
             return Ok(SlabReach::Fallback);
         }
         let sub = with_span(&cx.ctx0, ends[a], ends[b]);
-        Ok(match ink::query::extent(tape, &sub, domain) {
+        // None of a long formula: a slab moves it too far to bound, where a window does not.
+        let own = in_window(&sub);
+        if own.is_none() && long {
+            return Ok(SlabReach::Fallback);
+        }
+        Ok(match ink::query::extent(own.as_ref().unwrap_or(tape), &sub, domain) {
             ink::query::Extent::Empty => SlabReach::Empty,
             ink::query::Extent::Bounded(rlo, rhi) => {
                 let (wlo, whi) = domain;
@@ -321,6 +333,8 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
     let eval_window_with = |w: usize, slab: SlabReach| -> Result<WindowEval, String> {
         cx.check()?;
         let sub = with_span(&cx.ctx0, ends[w], ends[w + 1]);
+        let own = if matches!(slab, SlabReach::Empty) { None } else { in_window(&sub) };
+        let tape = own.as_ref().unwrap_or(tape);
         match slab {
             SlabReach::Empty => Ok((true, domain, None)),
             SlabReach::Within(rlo, rhi) => {
@@ -328,8 +342,21 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
                 Ok((true, (rlo, rhi), b))
             }
             SlabReach::Fallback => {
+                // As wide as the search began, to one of its cells: a long formula skips the slab
+                // that would have narrowed it, so it is found again within what was found.
+                let narrower = |mut b: (V, V)| {
+                    for _ in 0..if long { 4 } else { 0 } {
+                        let was = diag(b.0, b.1);
+                        let Some((lo, hi, _)) = ink::query::bounds_quick(tape, &sub, b.0, b.1) else { break };
+                        b = (lo, hi);
+                        if diag(lo, hi) > 0.8 * was {
+                            break;
+                        }
+                    }
+                    b
+                };
                 let reach = ink::lang::reach_of(tape, domain, &sub);
-                let b = ink::query::bounds_quick(tape, &sub, reach.lo, reach.hi).map(|(lo, hi, _)| (lo, hi));
+                let b = ink::query::bounds_quick(tape, &sub, reach.lo, reach.hi).map(|(lo, hi, _)| narrower((lo, hi)));
                 Ok((reach.whole, (reach.lo, reach.hi), b))
             }
         }
@@ -358,7 +385,6 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
             .all(|(_, _, bm)| bm.is_some_and(|(lom, him)| (0..3).all(|k| (hi0[k].max(him[k]) - lo0[k].min(lom[k])) <= (hi0[k] - lo0[k]) * 1.05 + 1.0))),
         None => [&p_mid, &p_q].into_iter().flatten().all(|(_, _, bm)| bm.is_none()),
     };
-    let diag = |lo: V, hi: V| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
     // Quick 6-slab exterior test over `[t0, t1]` (<0.1 ms): if interval arithmetic over the full
     // time span blows up outside the probed AABB (e.g. CoreXY belts sweeping inside fixed frame
     // pulleys), skip full-span `extent` (which otherwise burns 75+ CPU-s failing up to 8192 boxes)
@@ -454,12 +480,75 @@ fn body_bounds(tape: &Arc<Tape>, domain: (V, V), timed: bool, cx: &OpenCtx) -> R
     Ok(any.then_some((lo, hi, whole)))
 }
 
+/// A still body's bounds, given how far it may reach: found in the kernel's window where nothing of
+/// it lies past that, however far its proof had to allow for, so they are the same before the proof
+/// (`Unproven`) and after.
+fn bounds_within(tape: &Arc<Tape>, (wlo, whi): (V, V), reach: ink::lang::Reach, ctx: &Ctx) -> Bounded {
+    let within = |lo: V, hi: V| ink::query::bounds_quick(tape, ctx, lo, hi).map(|(lo, hi, _)| (lo, hi, reach.whole));
+    let far = within(reach.lo, reach.hi)?;
+    let past = (0..3).any(|a| far.0[a] < wlo[a] || far.1[a] > whi[a]);
+    if past || (reach.lo, reach.hi) == (wlo, whi) { Some(far) } else { within(wlo, whi).or(Some(far)) }
+}
+
+/// A body, by its index, taken to end within the kernel's window; and the proof on its way.
+pub(super) struct Unproven {
+    pub(super) k: usize,
+    tape: Arc<Tape>,
+    window: (V, V),
+    proof: std::sync::mpsc::Receiver<ink::lang::Reach>,
+}
+
+impl Unproven {
+    /// Waits for the proof: whether the body is whole in the box it was given, or none where it goes
+    /// past that and is to be opened again (the proof is kept).
+    pub(super) fn settle(&self, b: &Source, cx: &OpenCtx) -> Result<Option<bool>, String> {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        let reach = loop {
+            match self.proof.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(r) => break r,
+                Err(Timeout) => cx.check()?,
+                Err(Disconnected) => return Ok(Some(false)),
+            }
+        };
+        let found = bounds_within(&self.tape, self.window, reach, &cx.all).map(|(lo, hi, whole)| (padded(lo, hi), whole));
+        Ok(found.filter(|(at, _)| *at == (b.lo, b.hi)).map(|(_, whole)| whole))
+    }
+}
+
+/// How long a first picture waits for its still bodies' proofs that they are bounded.
+const PROOF: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Proves how far a still body reaches, by `by`; else gives the proof as it goes on, on a thread of
+/// its own (none: it is done, and the kernel keeps it). A formula of 4,000 steps took 14 s to prove,
+/// and 0.03 s to bound in the kernel's window.
+fn proved_soon(tape: &Arc<Tape>, domain: (V, V), ctx: &Ctx, by: std::time::Instant) -> Option<std::sync::mpsc::Receiver<ink::lang::Reach>> {
+    if tape.len() < 500 {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (tape, ctx) = (tape.clone(), ctx.clone());
+    std::thread::Builder::new()
+        .name("ink-open-reach".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            crate::load::give_way();
+            tx.send(ink::lang::reach_of(&tape, domain, &ctx))
+        })
+        .ok()?;
+    match rx.recv_timeout(by.saturating_duration_since(std::time::Instant::now())) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(rx),
+        _ => None,
+    }
+}
+
 fn spans(timed: bool, cx: &OpenCtx) -> bool {
     timed && cx.t1 > cx.t0 && cx.t0.is_finite() && cx.t1.is_finite()
 }
 
 /// `defer`: bound the bodies whose shapes read `t` where the span starts, and leave their bounds
-/// over it to `Settling`.
+/// over it to `Settling`. `soon`: take a still body to end within the kernel's window where proving
+/// it takes long (`ExtractedBodies::unproven`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_bodies(
     doc: &mut ink::lang::Doc,
     path: &Path,
@@ -467,8 +556,10 @@ pub(super) fn extract_bodies(
     mut item_products: Vec<Option<Product>>,
     window_ends: &[f64],
     defer: bool,
+    soon: bool,
     cx: &OpenCtx,
 ) -> Result<ExtractedBodies, String> {
+    let by = std::time::Instant::now() + PROOF;
     let mut moments: Option<Vec<(f64, Ctx)>> = None;
     let mut unsolved = Unsolved::given(&cx.o.params);
     // Each body once, in the order the items first name it: its shape solved on t (the doc's to
@@ -504,10 +595,17 @@ pub(super) fn extract_bodies(
                 && spans(is_timed, cx)
                 && let Some((lo, hi, _)) = ink::query::bounds_quick(&tape, &cx.ctx0, domain.0, domain.1)
             {
-                return Ok((tape, Some((lo, hi, true)), true));
+                return Ok((tape, Some((lo, hi, true)), true, None));
+            }
+            if soon
+                && !spans(is_timed, cx)
+                && let Some(proof) = proved_soon(&tape, domain, &cx.all, by)
+                && let Some((lo, hi, _)) = ink::query::bounds_quick(&tape, &cx.all, domain.0, domain.1)
+            {
+                return Ok((tape, Some((lo, hi, true)), false, Some(proof)));
             }
             let b = body_bounds(&tape, domain, is_timed, cx)?;
-            Ok((tape, b, false))
+            Ok((tape, b, false, None))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut finish_notes: Vec<String> = Vec::new();
@@ -518,7 +616,8 @@ pub(super) fn extract_bodies(
     let mut left_out = Vec::new();
     let mut whole_of = Vec::new();
     let mut settling = Settling { domain, bodies: Vec::new() };
-    for ((&(n, _), (tape, b, deferred)), timed) in named.iter().zip(bounded).zip(timed) {
+    let mut unproven = Vec::new();
+    for ((&(n, _), (tape, b, deferred, proof)), timed) in named.iter().zip(bounded).zip(timed) {
         let it = &items[n];
         let key = it.instance.as_ref().map_or_else(|| format!("item:{}", it.label), |(n, _)| n.clone());
         let Some((lo, hi, whole)) = b else {
@@ -553,6 +652,7 @@ pub(super) fn extract_bodies(
             };
             settling.bodies.push(Unsettled { k: bodies.len(), tape: tape.clone(), grain, clear: look[5] });
         }
+        unproven.extend(proof.map(|proof| Unproven { k: bodies.len(), tape: tape.clone(), window: domain, proof }));
         body_of.push(Some(bodies.len() as u32));
         painted.push(paint);
         bodies.push(Source { name: key, tape, timed, lo, hi, look, finish, paint: Vec::new(), info });
@@ -595,7 +695,7 @@ pub(super) fn extract_bodies(
         return Err(format!("{}: nothing bounded to draw ({})", path.display(), left_out.join("; ")));
     }
     cx.phase.mark("bodies");
-    Ok(ExtractedBodies { bodies, placed, labels, placed_on, products, undrawn, left_out, whole: whole_of, finish_notes, unsolved, settling })
+    Ok(ExtractedBodies { bodies, placed, labels, placed_on, products, undrawn, left_out, whole: whole_of, finish_notes, unsolved, settling, unproven })
 }
 
 pub(super) fn scene_bounds(instances: &[Instance], bodies: &[Source]) -> (V, V) {

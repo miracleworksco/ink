@@ -245,6 +245,7 @@ struct Reports {
 }
 
 struct Report {
+    folded: Option<[usize; 2]>,
     vertices_count: usize,
     triangles: usize,
     /// Why the file's triangles are no surface, and where: in the world for an STL, which holds
@@ -298,11 +299,7 @@ impl PrintFormat {
     /// The triangles a reader of the file gets, placed.
     pub(super) fn mesh(self, m: &Meshed) -> mesh::Mesh {
         match self {
-            Self::Stl => {
-                let mut mesh = print::weld(&m.mapped(|p| self.placed(m.world_point(p))));
-                split_flat_stl_faces(&mut mesh);
-                mesh
-            }
+            Self::Stl => stl_placed_mesh(&m.mesh, m.place),
             Self::ThreeMf => {
                 let file = export::three_mf_mesh(&m.mesh, &m.paint);
                 let local = self.local(Some(&file));
@@ -310,6 +307,18 @@ impl PrintFormat {
             }
         }
     }
+}
+
+/// The welded, repaired, world-placed f32 mesh written to STL for `mesh` at `place`.
+pub(super) fn stl_placed_mesh(mesh: &mesh::Mesh, place: Option<Rigid>) -> mesh::Mesh {
+    let mapped = mesh::Mesh {
+        verts: mesh.verts.iter().copied().map(|p| place.map_or(p, |r| r.apply(p)).map(|x| x as f32 as f64)).collect(),
+        tris: if place.is_some_and(|r| r.det() < 0.0) { mesh.tris.iter().map(|&[a, b, c]| [a, c, b]).collect() } else { mesh.tris.clone() },
+    };
+    let mut out = print::weld(&mapped);
+    split_flat_stl_faces(&mut out);
+    unfold_stl_faces(&mut out);
+    out
 }
 
 /// At STL precision a distinct corner C can land on edge AB. Split the
@@ -357,6 +366,92 @@ fn split_flat_stl_faces(mesh: &mut mesh::Mesh) {
                     faces.insert(edge, index);
                 }
             }
+            break;
+        }
+    }
+}
+
+/// At placed STL precision a slight near-coplanar bevel or corner can round
+/// onto a neighbour's plane and double back across shared edge AB. When
+/// flipping AB to CD replaces the folded pair with two consistently wound
+/// positive-area triangles without doubling an edge or folding a boundary
+/// neighbour, apply the flip.
+fn unfold_stl_faces(mesh: &mut mesh::Mesh) {
+    if !matches!(mesh::folded_faces(mesh, mesh::Coordinates::Binary, || false), Ok(Some(_))) {
+        return;
+    }
+    let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
+    let mut faces = HashMap::with_capacity(3 * mesh.tris.len());
+    for (i, &t) in mesh.tris.iter().enumerate() {
+        for edge in edges(t) {
+            if faces.insert(edge, i).is_some() {
+                return;
+            }
+        }
+    }
+    if faces.keys().any(|&(a, b)| !faces.contains_key(&(b, a))) {
+        return;
+    }
+    let limit = mesh.tris.len().min(256);
+    for _ in 0..limit {
+        let bad = mesh::folded_triangles(&mesh.verts, &mesh.tris, mesh::Coordinates::Binary);
+        if bad.is_empty() {
+            return;
+        }
+        let mut flipped = false;
+        'pairs: for i in bad.into_iter().map(|i| i as usize) {
+            let mut t = mesh.tris[i];
+            for _ in 0..3 {
+                let [a, b, c] = t;
+                t.rotate_left(1);
+                let j = faces[&(b, a)];
+                if j <= i {
+                    continue;
+                }
+                let Some(d) = mesh.tris[j].into_iter().find(|&v| v != a && v != b) else {
+                    continue;
+                };
+                if !mesh::Coordinates::Binary.overlaps([a, b, c, d].map(|v| mesh.verts[v as usize])) {
+                    continue;
+                }
+                if faces.contains_key(&(c, d)) || faces.contains_key(&(d, c)) {
+                    continue;
+                }
+                let (left, right) = ([a, d, c], [c, d, b]);
+                let tri_n = |f: [u32; 3]| ink::v3::normal(f.map(|v| mesh.verts[v as usize]));
+                let (ni, nj) = (tri_n(mesh.tris[i]), tri_n(mesh.tris[j]));
+                let n_big = if ink::v3::dot(ni, ni) >= ink::v3::dot(nj, nj) { ni } else { nj };
+                let (nl, nr) = (tri_n(left), tri_n(right));
+                if nl == [0.0; 3] || nr == [0.0; 3] || ink::v3::dot(nl, n_big) <= 0.0 || ink::v3::dot(nr, n_big) <= 0.0 {
+                    continue;
+                }
+                let boundary_folds = [(nl, a, d, c), (nl, c, a, d), (nr, d, b, c), (nr, b, c, d)].iter().any(|&(nf, u, v, w)| {
+                    let nb = faces[&(v, u)];
+                    if nb == i || nb == j {
+                        return false;
+                    }
+                    let nbt = mesh.tris[nb];
+                    let Some(o) = nbt.into_iter().find(|&x| x != u && x != v) else {
+                        return false;
+                    };
+                    ink::v3::dot(nf, tri_n(nbt)) < 0.0 && mesh::Coordinates::Binary.overlaps([u, v, w, o].map(|x| mesh.verts[x as usize]))
+                });
+                if boundary_folds {
+                    continue;
+                }
+                faces.remove(&(a, b));
+                faces.remove(&(b, a));
+                for (index, face) in [(i, left), (j, right)] {
+                    mesh.tris[index] = face;
+                    for edge in edges(face) {
+                        faces.insert(edge, index);
+                    }
+                }
+                flipped = true;
+                break 'pairs;
+            }
+        }
+        if !flipped {
             break;
         }
     }
@@ -424,7 +519,7 @@ impl Report {
             .then(|| odd_edge(&mesh.tris))
             .flatten()
             .map(|([a, b], _)| mid(mesh.verts[a as usize], mesh.verts[b as usize]));
-        Self { analysis, edge_at, placed: false, vertices: None, file: None, vertices_count: mesh.verts.len(), triangles: mesh.tris.len(), collapsed: None }
+        Self { folded: None, analysis, edge_at, placed: false, vertices: None, file: None, vertices_count: mesh.verts.len(), triangles: mesh.tris.len(), collapsed: None }
     }
 
     /// What the 3MF holds for `m`, after the repair it can prove.
@@ -435,6 +530,8 @@ impl Report {
             export::Defect::NotFinite { vertex } => (format!("3MF vertex {vertex} is not a finite point"), m.mesh.verts[vertex].map(|x| if x.is_finite() { x } else { 0.0 })),
             export::Defect::ZeroArea { triangle, at } => (format!("3MF triangle {triangle} has zero area"), at),
         });
+        let coords = if file.full_precision { mesh::Coordinates::Binary } else { mesh::Coordinates::ThreeMf };
+        report.folded = mesh::folded_faces(written(m, Some(&file)), coords, ink::stop::reached).unwrap_or_default();
         report.file = Some(file);
         report
     }
@@ -476,6 +573,8 @@ fn stl_bytes(meshed: &[Meshed], _total: usize, header: &str, reports: &mut Repor
         .map(|m| {
             let mesh = PrintFormat::Stl.mesh(m);
             let mut report = Report::new(&mesh);
+            // Already welded and rounded by PrintFormat::Stl, including any split faces.
+            report.folded = mesh::folded_faces(&mesh, mesh::Coordinates::Binary, ink::stop::reached).unwrap_or_default();
             report.placed = true;
             report.collapsed = stl_collapse(m, &mesh);
             let facets = export::stl_facets(&mesh);
@@ -661,6 +760,9 @@ fn mesh_report(m: &Meshed, cache: &mut Reports, format: Option<PrintFormat>) -> 
             "beyond": d.beyond, "beyond_at": d.first_beyond.map(place), "reach": n(2.0 * q.res)});
     }
     r["unresolved"] = unresolved_json(m);
+    if let Some(pair) = report.folded {
+        r["folded_faces"] = json!(pair);
+    }
     if let Some(removed) = report.file.as_ref().map(|f| f.removed).filter(|n| *n > 0) {
         r["collapsed_triangles_removed"] = json!(removed);
     }
@@ -802,7 +904,7 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         }
         Some(print::print_opts(a)?)
     } else {
-        if let Some(k) = ["max-overhang", "layer-height", "bead-width"].into_iter().find(|k| a.get(k).is_some()) {
+        if let Some(k) = ["max-overhang", "max-bridge", "layer-height", "bead-width"].into_iter().find(|k| a.get(k).is_some()) {
             return Err(InkError::msg(format!("--{k} needs --print-check on mesh")));
         }
         None
@@ -810,7 +912,8 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let t0 = Instant::now();
     let items = s.items(a)?;
     let paint = pair || !out.ends_with(".stl");
-    let how = if out.ends_with(".glb") { SEEN } else { MeshHow { measure: true, paint, paint_color_only: paint, ..MeshHow::PRINT } };
+    let stl = pair || out.ends_with(".stl");
+    let how = if out.ends_with(".glb") { SEEN } else { MeshHow { measure: true, paint, paint_color_only: paint, stl, ..MeshHow::PRINT } };
     let mut plan = plan_meshes(s, a, &items, &how)?;
     let playback = std::mem::take(&mut plan.playback);
     let n_targets = plan.targets.len();
@@ -830,13 +933,20 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         if strict && path.ends_with(".stl") {
             check_strict(path, meshes, &mut cache)?;
         }
+        if ink::stop::reached() {
+            return Err(InkError::time_limit("checking exported triangles"));
+        }
         let len = bytes.len();
         match staged {
             Some(mut file) => file.write_all(&bytes).map_err(|e| InkError::msg(format!("cannot stage {path}: {e}")))?,
             None => export::write(path, &bytes).map_err(|e| InkError::msg(format!("cannot write {path}: {e}")))?,
         }
         drop(bytes);
-        let advice = check.map(|opts| print::advice(s, &items, meshes, opts, PrintFormat::of(path), &mut warnings));
+        let advice = check.map(|opts| {
+            let format = PrintFormat::of(path);
+            let folds: Vec<_> = meshes.iter().map(|m| report_for(m, &mut cache, format).folded).collect();
+            print::advice(s, &items, meshes, opts, format, &mut warnings, &folds)
+        });
         let mut r = file_report(&items, a, path, len, (!pair).then_some(mesh_ms), meshes, warnings, &mut cache)?;
         if let Some(advice) = advice {
             r["print_check"] = advice;
@@ -929,6 +1039,10 @@ fn encode(s: &mut Session, items: &[Item], playback: &Playback, out: &str, meshe
     Ok(bytes)
 }
 
+pub(super) fn fold_warning([i, j]: [usize; 2]) -> String {
+    format!("Folded mesh. Triangles {i} and {j} overlap on the same side of a shared edge. Inspect before printing.")
+}
+
 fn file_report(items: &[Item], a: &Args, out: &str, bytes: usize, mesh_ms: Option<f64>, meshed: &[Meshed], first: Vec<String>, cache: &mut Reports) -> Result<J, InkError> {
     let format = PrintFormat::of(out);
     let objects: Vec<J> = meshed.iter().map(|m| mesh_report(m, cache, format)).collect();
@@ -964,6 +1078,11 @@ fn file_report(items: &[Item], a: &Args, out: &str, bytes: usize, mesh_ms: Optio
         use std::sync::atomic::Ordering::Relaxed;
         r["meshes_cached"] = json!(ink::seen::HITS.load(Relaxed));
         r["meshes_made"] = json!(ink::seen::MADE.load(Relaxed));
+    }
+    for m in meshed {
+        if let Some(pair) = report_for(m, cache, format).folded {
+            warnings.push(format!("'{}': {}", m.label, fold_warning(pair)));
+        }
     }
     warnings.extend(first);
     warnings.extend(mesh_warnings(meshed));
@@ -1249,5 +1368,70 @@ mod tests {
         let refused = mesh::Unresolved { refused: 0.1, ..Default::default() };
         let w = left_out(&refused, 1.0, pt);
         assert!(w.contains("sampling budget") && !w.contains("use a smaller --res") && !w.contains("a smaller --res searches finer"), "{w}");
+    }
+
+    #[test]
+    fn folded_faces_warn_only_for_the_affected_target() {
+        // Synthetic folded pair (open 2-triangle overlap) beside a clean closed unit cube.
+        let folded = Arc::new(Mesh { verts: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 2.0, 0.0], [1.0, 1.0, 0.0]], tris: vec![[0, 1, 2], [1, 0, 3]] });
+        let clean = Arc::new(Mesh {
+            verts: vec![[6.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 2.0, 0.0], [6.0, 2.0, 0.0], [6.0, 0.0, 2.0], [8.0, 0.0, 2.0], [8.0, 2.0, 2.0], [6.0, 2.0, 2.0]],
+            tris: vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7]],
+        });
+        let meshed = [record("folded", &folded, Default::default()), record("clean", &clean, Default::default())];
+        let args = Args::parse(&["mesh".into()]);
+        for out in ["multi.stl", "multi.3mf"] {
+            let mut cache = Reports::default();
+            if out.ends_with(".stl") {
+                stl_bytes(&meshed, 14, "test", &mut cache).unwrap();
+            }
+            let r = file_report(&[], &args, out, 0, None, &meshed, vec![], &mut cache).unwrap();
+            let objects = r["objects"].as_array().unwrap();
+            let object = |name: &str| objects.iter().find(|o| o["target"] == name).unwrap();
+            assert_eq!(object("folded")["folded_faces"].as_array().map(Vec::len), Some(2), "{out}: {r}");
+            assert!(object("clean").get("folded_faces").is_none(), "{out}: {r}");
+            let warnings = r["warnings"].as_array().unwrap();
+            assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("'folded': Folded mesh"))), "{out}: {r}");
+            assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("'clean': Folded mesh"))), "{out}: {r}");
+        }
+    }
+
+    #[test]
+    fn unfold_stl_faces_untangles_placed_coplanar_fold() {
+        // Closed non-convex dart prism whose top face (z = 1) is folded along AB
+        // instead of the interior diagonal CD.
+        let mut mesh = Mesh {
+            verts: vec![
+                [0.0, 0.0, 1.0], // 0: a
+                [2.0, 0.0, 1.0], // 1: b
+                [1.0, 2.0, 1.0], // 2: c
+                [1.0, 0.5, 1.0], // 3: d (inside abc)
+                [0.0, 0.0, 0.0], // 4: a'
+                [2.0, 0.0, 0.0], // 5: b'
+                [1.0, 2.0, 0.0], // 6: c'
+                [1.0, 0.5, 0.0], // 7: d'
+            ],
+            tris: vec![
+                [0, 1, 2], // folded top pair across (0, 1)
+                [1, 0, 3],
+                [0, 4, 7], // walls around perimeter 0 -> 3 -> 1 -> 2 -> 0
+                [0, 7, 3],
+                [3, 7, 5],
+                [3, 5, 1],
+                [1, 5, 6],
+                [1, 6, 2],
+                [2, 6, 4],
+                [2, 4, 0],
+                [4, 6, 7], // bottom face (z = 0)
+                [6, 5, 7],
+            ],
+        };
+        let vol_before = mesh::analyze(&mesh).volume;
+        assert!(matches!(mesh::folded_faces(&mesh, mesh::Coordinates::Binary, || false), Ok(Some(_))));
+        unfold_stl_faces(&mut mesh);
+        assert_eq!(mesh::folded_faces(&mesh, mesh::Coordinates::Binary, || false), Ok(None));
+        let a = mesh::analyze(&mesh);
+        assert_eq!((a.boundary_edges, a.nonmanifold_edges, a.shells.len()), (0, 0, 1));
+        assert!((a.volume - vol_before).abs() < 1e-12, "volume changed: {vol_before} -> {}", a.volume);
     }
 }

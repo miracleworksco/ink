@@ -979,6 +979,17 @@ fn try_box(ii: u32, word: u32, bmin: vec3i, o1: vec3f, t0: f32, came_in: f32, dg
   let D = dg * span;
   thin = THIN / max(span, 1e-20);
   let prog = word & 0xfffffffu;
+//COARSE:   // The floor's map (lit/ground.wgsl) in the desktop viewer: a box smaller than
+//COARSE:   // a texel holds the surface as near as the map can say, where nothing cuts it.
+//COARSE:   // A ray straight up a lead screw's thread solved every box of it, and the map
+//COARSE:   // waited 7 ms for a dozen such rays.
+//COARSE:   let side = f32(bsz.x) * I.unit.xyz;
+//COARSE:   let texel = ground_map.half / 128.0;
+//COARSE:   if I.unit.w == 0.0 && dot(side, side) < texel * texel && all(lit.slice.xyz == vec3f(0.0)) {
+//COARSE:     best = t0 + te;
+//COARSE:     res = Hit(best, 0.0, 0.0, 1.0, i32(prog), i32(ii));
+//COARSE:     return true;
+//COARSE:   }
   let w0 = geo_word(prog);
   // A thread can be fitted (a Boolean sweep over several surfaces), or
   // marched inline or in a separate pass. Never fill an unowned/refused

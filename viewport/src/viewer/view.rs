@@ -57,6 +57,7 @@ pub struct Frame {
     pub passes: [f64; PASSES.len()],
     pub moment: Option<(usize, f64)>,
     pub submissions: u32,
+    pub longest_ms: f64,
     pub rounds: u32,
     pub unfinished: u32,
     pub unsure: [u32; 2],
@@ -66,7 +67,8 @@ pub struct Frame {
     pub clock_s: f64,
     pub prep: Option<(u32, u32)>,
 }
-pub const PASSES: [&str; 6] = ["eye", "sheets", "lamp", "ao", "shade", "show"];
+/// (The floor is its own submission, before the picture's, and not in the picture's time.)
+pub const PASSES: [&str; 8] = ["eye", "formulas", "sheets", "lamp", "ao", "shade", "show", "floor"];
 impl Frame {
     pub fn ms(&self) -> f64 {
         self.gpu_ms.unwrap_or(self.wall_ms)
@@ -75,7 +77,11 @@ impl Frame {
     fn add_passes<'a>(&mut self, each: impl IntoIterator<Item = &'a (&'static str, f64)>) {
         for (name, ms) in each {
             // (The moving-frame guesses made for the eye's pass: lit/pre.rs, counted as its.)
-            let name = if *name == "seed" { "eye" } else { name };
+            let name = match *name {
+                "seed" => "eye",
+                n if n.contains("formula") => "formulas",
+                n => n,
+            };
             if let Some(k) = PASSES.iter().position(|p| *p == name) {
                 self.passes[k] += ms;
             }
@@ -179,6 +185,10 @@ pub struct Viewer {
     per_look: Option<f64>,
     moving_was: Option<(f64, f64, f64)>,
     moving_missed: bool,
+    /// What a moving picture takes before the GPU has it, ms: placing a thousand bodies, mostly.
+    cpu_ms: f64,
+    /// And what the floor's map takes the GPU before them, where parts move.
+    floor_ms: f64,
     ceiling: Ceiling,
     leapt: bool,
     sought: bool,
@@ -269,6 +279,8 @@ impl Viewer {
             per_look: None,
             moving_was: None,
             moving_missed: false,
+            cpu_ms: 0.0,
+            floor_ms: 0.0,
             ceiling: None,
             leapt: true,
             sought: false,
@@ -519,7 +531,7 @@ impl Viewer {
     pub fn place_now(&mut self) {
         let gpu = self.gpu.clone();
         if let Some(m) = self.model.as_mut()
-            && m.at_time(&gpu, self.time).is_some_and(|k| k.2)
+            && m.at_time(&gpu, self.time, true).is_some_and(|k| k.2)
         {
             (self.dirty, self.leapt) = (true, true);
         }

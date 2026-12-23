@@ -1,8 +1,8 @@
 use super::bodies::{Source, window_ends};
 use super::cache::{self, Fitted, Keyed};
 use super::cells::{
-    FinalizeTiming, FrontierCell, GradPlanState, Leaf, LocalSets, Made, TapeMemo, Whole, bounded_lipschitz, cells_frontier, choose_windows, finalize_cell, finalize_cell_with,
-    formula_tape_axes, is_heavy_cell, marks_fast, split_checked, subdivide_cell, subdivide_cell_par, subdivide_with_mask, window_specialize_tape,
+    FinalizeTiming, FrontierCell, GradPlanState, LONG_IN_TIME, Leaf, LocalSets, Made, TapeMemo, Whole, bounded_lipschitz, cells_frontier, choose_windows, finalize_cell,
+    finalize_cell_with, formula_tape_axes, is_heavy_cell, marks_fast, split_checked, subdivide_cell, subdivide_cell_par, subdivide_with_mask, window_specialize_tape,
 };
 use super::fit_pass::{kept_all, proxy_fitted};
 use super::motion::with_span;
@@ -199,12 +199,17 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
     let stop_open = || cx.stopped();
     let t_probe = Instant::now();
     type ProbeWin = (usize, Option<Arc<Tape>>, Vec<FrontierCell>);
+    // A window's cells each keep their own tape. Of a long formula of t (a routed cable) sixteen
+    // windows' held 11 GB: four say as much, and `finalize` streams the rest.
+    let long_t = work.iter().any(|w| bodies[w.k].tape.len() > LONG_IN_TIME);
+    let most = if long_t { 4 } else { 16 };
+    let scale = 256.0 / most as f64;
     let mut probe_fronts: Vec<Vec<ProbeWin>> = work
         .par_iter()
         .map(|w| {
             let b = &bodies[w.k];
             let nw = w.ctxs.len();
-            let take = 16usize.min(nw);
+            let take = most.min(nw);
             let can_spec = b.timed && nw >= cx.windows;
             let memo = TapeMemo::new();
             let s0 = target * (level as f64).exp2();
@@ -235,7 +240,7 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
     };
     let mut p_level = level;
     let mut p_boxes = proj_boxes(&probe_fronts);
-    let mut p_levels = vec![(p_boxes as f64, t_probe.elapsed().as_secs_f64() * 16.0)];
+    let mut p_levels = vec![(p_boxes as f64, t_probe.elapsed().as_secs_f64() * scale)];
     let probe_fin_per_box = |pf: &[Vec<ProbeWin>]| -> f64 {
         let mut probes: Vec<(&Source, &Ctx, &FrontierCell, f64)> = Vec::new();
         for (ws, w) in pf.iter().zip(work.iter()) {
@@ -270,7 +275,7 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
         }
         cx.check()?;
         p_boxes = proj_boxes(&probe_fronts);
-        p_levels.push((p_boxes as f64, t_step.elapsed().as_secs_f64() * 16.0));
+        p_levels.push((p_boxes as f64, t_step.elapsed().as_secs_f64() * scale));
     }
     let mut body_s: Vec<f64> = vec![target * (p_level as f64).exp2(); work.len()];
     if p_level > 0 {
@@ -279,6 +284,10 @@ fn streamed_multi_window_probe(work: &mut [BodyWork], bodies: &[Source], target:
         let box_cap = cx.o.boxes;
         let mut cur_est = p_boxes;
         while s_sel > s_heavy && cur_est < box_cap {
+            // Every cell of a long formula of t is heavy, however small: past the budget, coarser ones do.
+            if long_t && began_boxes.elapsed().as_secs_f64() > cx.o.seconds {
+                break;
+            }
             let next_s = (s_sel * 0.5).max(s_heavy);
             let eligible: Vec<bool> = probe_fronts
                 .iter()
@@ -607,9 +616,19 @@ fn finalize_one_body(mut w: BodyWork, bodies: &[Source], min_dt: f64, timing: Op
                 let mut local_sets = LocalSets::default();
                 let mut tape_cache: HashMap<usize, TapeWinCache, ink_core::hash::MixHash> = HashMap::default();
                 let mut slope_memo: HashMap<(usize, [u64; 3], [u64; 3]), f64, ink_core::hash::MixHash> = HashMap::default();
+                let mut kept_steps = 0usize;
                 let mut fin_cell = |c: FrontierCell, active_mask: Option<u32>, scratch: &mut [I]| -> Leaf {
                     let t = c.tape.as_deref().unwrap_or(win_root);
                     let ptr = t as *const Tape as usize;
+                    // What is kept here is kept for every window at once: a routed cable's cells, each
+                    // with a tape of its own, held 21 GB. Both maps go by the tapes' addresses, so
+                    // both start again.
+                    if kept_steps > 1 << 19 {
+                        (tape_cache, slope_memo, kept_steps) = Default::default();
+                    }
+                    if !tape_cache.contains_key(&ptr) {
+                        kept_steps += t.len();
+                    }
                     let entry = tape_cache.entry(ptr).or_insert_with(|| TapeWinCache {
                         _keep: c.tape.clone(),
                         axes: formula_tape_axes(t),
@@ -730,7 +749,7 @@ pub(super) fn build_formula_boxes(
     cx: &OpenCtx,
 ) -> Result<FormulaBoxes, String> {
     let total_bodies = bodies.len();
-    let drawn: Vec<usize> = (0..bodies.len()).filter(|&k| !matches!(fitted[k].as_deref(), Some(Fitted::Fitted { .. }))).collect();
+    let drawn: Vec<usize> = (0..bodies.len()).filter(|&k| fitted[k].is_none()).collect();
     let fkeys: Vec<Option<cache::Key>> = if cx.cache.is_some() {
         drawn
             .par_iter()

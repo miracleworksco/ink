@@ -41,10 +41,10 @@ pub(super) fn lower_parts(
         let Some(m) = m else {
             let b = &bodies[k];
             let refused = match fitted[k].as_deref() {
-                Some(f @ Fitted::Fitted { formulas: Some(r), .. }) => seen_fitted_refused.insert(f as *const Fitted).then_some(r),
+                Some(f @ Fitted { formulas: Some(r), .. }) => seen_fitted_refused.insert(f as *const Fitted).then_some(r),
                 _ => None,
             };
-            if matches!(fitted[k].as_deref(), Some(Fitted::Fitted { .. })) && (refused.is_some() || !b.paint.is_empty()) {
+            if fitted[k].is_some() && (refused.is_some() || !b.paint.is_empty()) {
                 let paint_maps = b.paint.iter().map(|(_, t)| file_grids(&t.grids, &mut grids)).collect();
                 pending.push(Pending::Fitted { k, refused, paint_maps });
             }
@@ -147,7 +147,7 @@ pub(super) fn lower_parts(
         b.paint.shrink_to_fit();
     }
     crate::load::release_freed();
-    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation));
+    let (painted, paint_keys) = crate::paint::paints_kept(paints, cx.cache.zip(cx.generation), cx.o.web_share);
     for (p, q) in parts.iter_mut().zip(painted) {
         p.paint = q;
     }
@@ -156,7 +156,7 @@ pub(super) fn lower_parts(
     cx.phase.mark("variants");
     let paint_key: HashMap<u32, Option<cache::Key>> = parts.iter().zip(paint_keys).filter(|(p, _)| p.paint.is_some()).map(|(p, k)| (p.body, k)).collect();
     for (k, &painted_body) in has_paint.iter().enumerate() {
-        let (Some(Fitted::Fitted { refused, .. }), Some(key)) = (fitted[k].as_deref(), fit_keys[k]) else {
+        let (Some(Fitted { refused, .. }), Some(key)) = (fitted[k].as_deref(), fit_keys[k]) else {
             continue;
         };
         body_keys[k] = match (!painted_body, paint_key.get(&(k as u32))) {

@@ -91,6 +91,7 @@ CLI_SIDE = {
     "studies::thermal::": None,
     "studies::queries::": None,
     "topology::": FEM,
+    "magnetics::": FEM,
     "benchmarks::": FEM,
     "receipt::": FEM,
     "cache::": FEM,

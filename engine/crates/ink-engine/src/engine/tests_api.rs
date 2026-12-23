@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use base64::Engine as _;
-use ink_agent::viewer_mcp::{BuildStatus, CameraRequest, SnapshotRequest, ViewerBuildingError, ViewerController};
 use ink_viewport::ink_open::BodyCache;
 use ink_viewport::{FocusTarget, SimOverlay, WitnessGeometry, WitnessOverlay, WitnessSeverity};
 use serde_json::json;
 
 use crate::dto::{EngineEvent, EvidenceState};
 use crate::engine::Engine;
+use crate::viewer_mcp::{BuildStatus, CameraRequest, SnapshotRequest, ViewerBuildingError, ViewerController};
 
 fn witness_overlay() -> SimOverlay {
     SimOverlay {
@@ -58,7 +58,7 @@ async fn next_event(stream: &mut axum::body::BodyDataStream) -> serde_json::Valu
 
 #[tokio::test]
 async fn viewer_commands_fail_fast_only_when_no_tab_can_display_the_thread() {
-    use ink_agent::viewer_mcp::PlaybackAction::Play;
+    use crate::viewer_mcp::PlaybackAction::Play;
     let (engine, dir, file) = moving_slider();
     engine.open_sync(file, None);
     let camera = || engine.camera(CameraRequest { focus: Some("slider/carriage".into()), origin: Some("worker".into()), ..Default::default() });
@@ -122,7 +122,7 @@ async fn viewer_commands_fail_fast_only_when_no_tab_can_display_the_thread() {
 
 #[tokio::test]
 async fn viewer_declines_use_the_original_audience_and_keep_the_playhead_fallback() {
-    use ink_agent::viewer_mcp::PlaybackAction::Play;
+    use crate::viewer_mcp::PlaybackAction::Play;
     let (engine, dir, file) = moving_slider();
     engine.open_sync(file, None);
     let pick = json!({"part":"slider/carriage", "point":[-32,0,4], "normal":[0,0,1]});
@@ -179,10 +179,10 @@ async fn camera_reply_never_substitutes_a_previous_pose() {
     engine.open_sync(file, None);
     assert!(engine.camera(focus.clone()).await.unwrap_err().to_string().contains("connected"));
     let mut events = engine.events.subscribe();
-    let requested = ink_agent::viewer_mcp::CameraPose { eye: [0.0, -50.0, 0.0], target: [0.0; 3], up: [0.0, 0.0, 1.0], projection: Default::default(), fov_deg: None };
+    let requested = crate::viewer_mcp::CameraPose { eye: [0.0, -50.0, 0.0], target: [0.0; 3], up: [0.0, 0.0, 1.0], projection: Default::default(), fov_deg: None };
     let mut observed = requested.clone();
     observed.eye[1] = -51.0;
-    let view = CameraRequest { view: Some(ink_agent::viewer_mcp::ViewPreset::Top), ..Default::default() };
+    let view = CameraRequest { view: Some(crate::viewer_mcp::ViewPreset::Top), ..Default::default() };
     let exact = CameraRequest { pose: Some(requested), ..Default::default() };
     for (req, origin) in [(exact, Some("first")), (focus.clone(), Some("second")), (view, None)] {
         let mut call = engine.camera(CameraRequest { origin: origin.map(String::from), ..req.clone() });
@@ -221,7 +221,7 @@ async fn live_playhead_reads_are_scoped_and_never_commit_a_seek_or_replace_a_com
     assert_eq!(offline.playing, None);
     assert!(offline.notes.iter().any(|note| note.contains("last committed")));
     let mut events = engine.events.subscribe();
-    let mut play = engine.playback(ink_agent::viewer_mcp::PlaybackAction::Play, None);
+    let mut play = engine.playback(crate::viewer_mcp::PlaybackAction::Play, None);
     assert!(futures::poll!(&mut play).is_pending());
     let command = serde_json::to_value(events.try_recv().unwrap()).unwrap();
     let mut read = engine.live_state(Some("thread-b".into()));
@@ -249,7 +249,7 @@ async fn live_playhead_reads_are_scoped_and_never_commit_a_seek_or_replace_a_com
 
 #[tokio::test]
 async fn late_commands_cannot_confirm_a_replacement_or_a_new_scene() {
-    use ink_agent::viewer_mcp::PlaybackAction::{Pause, Play};
+    use crate::viewer_mcp::PlaybackAction::{Pause, Play};
     let (engine, dir, file) = moving_slider();
     engine.open_sync(file.clone(), None);
     let mut events = engine.events.subscribe();
@@ -589,7 +589,7 @@ async fn a_picked_part_follows_live_edits_but_its_old_surface_hit_does_not() {
     assert_eq!(selected.material.as_deref(), Some("brass"));
     assert_eq!(selected.density_kg_m3, Some(8530.0));
     assert_eq!(state_json(&engine).await["selection"], json!(selected));
-    let mass = ink_app_core::state::PartMass { mass_g: 4.4, center_mm: None, rough: false };
+    let mass = crate::model_mass::PartMass { mass_g: 4.4, center_mm: None, rough: false };
     engine.inner.lock().unwrap().part_masses.insert(selected.part, mass);
     assert_eq!(state_json(&engine).await["selection"]["mass_g"], 4.4);
 
@@ -635,7 +635,7 @@ fn moving_slider() -> (Engine, PathBuf, PathBuf) {
 
 #[tokio::test]
 async fn playback_dispatches_only_to_a_connected_motion_view_and_preserves_the_last_reported_time() {
-    use ink_agent::viewer_mcp::PlaybackAction::{Pause, Play, Restart};
+    use crate::viewer_mcp::PlaybackAction::{Pause, Play, Restart};
     let (engine, dir, file) = moving_slider();
     assert!(engine.playback(Play, None).await.unwrap_err().to_string().contains("no model"));
     engine.open_sync(file, None);
@@ -686,7 +686,7 @@ async fn playback_dispatches_only_to_a_connected_motion_view_and_preserves_the_l
 
 #[tokio::test]
 async fn pending_playback_cannot_be_redirected_to_another_motion_study() {
-    use ink_agent::viewer_mcp::PlaybackAction;
+    use crate::viewer_mcp::PlaybackAction;
     let (engine, dir, file) = moving_slider();
     let other = dir.join("other.ink");
     std::fs::copy(&file, &other).unwrap();
@@ -721,7 +721,7 @@ async fn motion_keeps_the_part_but_only_the_same_time_keeps_its_surface_hit() {
     assert!(crate::http::handle_select(State(engine.clone()), pick.to_string().into()).await.status().is_success());
     let inspect = |args| engine.inspect(serde_json::from_value(args).unwrap());
     let mut events = engine.events.subscribe();
-    let mut seek = ink_agent::viewer_mcp::InspectRequest { t: Some(0.0), ..Default::default() };
+    let mut seek = crate::viewer_mcp::InspectRequest { t: Some(0.0), ..Default::default() };
     seek.origin = Some("thread-b".into());
     let same = engine.inspect(seek).await.unwrap().selection.unwrap();
     let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
@@ -920,13 +920,13 @@ fn mock_analysis(engine: &Engine, fingerprint: Option<&str>) {
 }
 
 fn mock_report(engine: &Engine, mut report: serde_json::Value) {
-    use ink_app_core::{model_checks::ModelChecks, model_mass::ModelMass};
+    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
 
     let mut g = engine.inner.lock().unwrap();
     report["targets"] = json!([{"target": g.assembly.parts[0].path, "mass": 42.0}]);
     let output = report.to_string();
-    let checks = ink_agent::checks::parse_ink_check_output(&output, "", true);
-    let mass = ink_agent::mass::parse_ink_mass_output(&output, "", true).unwrap();
+    let checks = crate::checks::parse_ink_check_output(&output, "", true);
+    let mass = crate::mass::parse_ink_mass_output(&output, "", true).unwrap();
     g.model_checks = ModelChecks::with_job("test-checks", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(checks.clone()))))));
     g.model_mass = ModelMass::with_job("test-mass", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(mass.clone()))))));
 }
@@ -949,7 +949,7 @@ fn settle_analysis(engine: &Engine, expected: EvidenceState) {
 
 #[tokio::test]
 async fn a_process_timeout_does_not_start_a_second_full_deadline() {
-    use ink_app_core::{model_checks::ModelChecks, model_mass::ModelMass};
+    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
 
     let (engine, dir, file) = moving_slider();
     {
@@ -967,11 +967,11 @@ async fn a_process_timeout_does_not_start_a_second_full_deadline() {
 
 #[tokio::test]
 async fn an_ink_error_shows_its_reason_instead_of_asking_for_an_update() {
-    use ink_app_core::{model_checks::ModelChecks, model_mass::ModelMass};
+    use crate::{model_checks::ModelChecks, model_mass::ModelMass};
 
     let (engine, dir, file) = moving_slider();
     let report = r#"{"ok": false, "error": {"message": "case 'heavy' sets an unknown parameter 'load'"}}"#;
-    let rejected = ink_agent::checks::parse_ink_check_output(report, "", false);
+    let rejected = crate::checks::parse_ink_check_output(report, "", false);
     {
         let mut g = engine.inner.lock().unwrap();
         g.model_checks = ModelChecks::with_job("test-check", Some(Arc::new(move |_| Box::pin(std::future::ready(Ok(rejected.clone()))))));
@@ -1005,7 +1005,7 @@ async fn rigid_seeks_keep_the_measurement_and_move_its_center() {
     settle_analysis(&engine, EvidenceState::Ready);
     let measured = {
         let mut g = engine.inner.lock().unwrap();
-        assert_eq!(g.mass_status, ink_app_core::state::MassStatus::Done(Some(0.0)));
+        assert_eq!(g.mass_status, crate::model_mass::MassStatus::Done(Some(0.0)));
         g.part_masses.get_mut("slider/carriage").unwrap().center_mm = Some([-26.0, 0.0, 0.0]);
         g.part_masses.clone()
     };
@@ -1030,8 +1030,8 @@ async fn rigid_seeks_keep_the_measurement_and_move_its_center() {
 
 #[tokio::test]
 async fn changing_shapes_refresh_the_display_without_giving_queries_stale_mass() {
-    use ink_agent::mass::{MassRun, TargetMass};
-    use ink_app_core::model_mass::ModelMass;
+    use crate::mass::{MassRun, TargetMass};
+    use crate::model_mass::ModelMass;
 
     let (engine, dir, file) = moving_slider();
     std::fs::write(
@@ -1045,7 +1045,7 @@ async fn changing_shapes_refresh_the_display_without_giving_queries_stale_mass()
     let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
     mock_analysis(&engine, fingerprint.as_str());
     let sources = engine.inner.lock().unwrap().assembly.sources;
-    let weigh = move |asked: ink_app_core::model_mass::MassAsk| -> ink_app_core::runs::Running<MassRun> {
+    let weigh = move |asked: crate::model_mass::MassAsk| -> crate::runs::Running<MassRun> {
         let center_mm = Some([64.0 * asked.time.unwrap() - 32.0, 0.0, 0.0]);
         let target = TargetMass { target: "slider/carriage".into(), mass_g: Some(4.36736 * (1.0 + asked.time.unwrap() / 8.0)), center_mm, rough: false, unbounded: false };
         Box::pin(std::future::ready(Ok(MassRun { targets: vec![target], sources })))
@@ -1053,7 +1053,7 @@ async fn changing_shapes_refresh_the_display_without_giving_queries_stale_mass()
     engine.inner.lock().unwrap().model_mass = ModelMass::with_job("test-mass", Some(Arc::new(weigh)));
     engine.open_sync(file, None);
     settle_analysis(&engine, EvidenceState::Ready);
-    let inspect = |t| engine.inspect(ink_agent::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() });
+    let inspect = |t| engine.inspect(crate::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() });
     let loaded = inspect(0.0).await.unwrap().mass.unwrap();
     assert_eq!(loaded.status, "done");
     assert_eq!(loaded.center_of_mass_mm, Some([-32.0, 0.0, 0.0]));
@@ -1080,12 +1080,12 @@ async fn changing_shapes_refresh_the_display_without_giving_queries_stale_mass()
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The engine weighs as the desktop does: a body weighed without a centre leaves the centre
+/// A body weighed without a centre leaves the centre
 /// of mass unknown, and a product with a body the view does not draw has no whole mass.
 #[tokio::test]
-async fn the_engine_weighs_products_and_centre_of_mass_as_the_desktop_does() {
-    use ink_agent::mass::{MassRun, TargetMass};
-    use ink_app_core::{model_mass::ModelMass, state::AppState, state::MassStatus};
+async fn a_product_or_centre_of_mass_is_known_whole_or_not_at_all() {
+    use crate::mass::{MassRun, TargetMass};
+    use crate::model_mass::ModelMass;
 
     let dir = std::env::temp_dir().join(format!("ink-engine-weigh-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
@@ -1110,7 +1110,7 @@ async fn the_engine_weighs_products_and_centre_of_mass_as_the_desktop_does() {
         let fingerprint = state_json(&engine).await["sourceFingerprint"].clone();
         mock_analysis(&engine, fingerprint.as_str());
         let sources = engine.inner.lock().unwrap().assembly.sources;
-        let weigh = move |_| -> ink_app_core::runs::Running<MassRun> {
+        let weigh = move |_| -> crate::runs::Running<MassRun> {
             let t = |target: &str, mass_g, center_mm| TargetMass { target: target.into(), mass_g: Some(mass_g), center_mm, rough: false, unbounded: false };
             let targets = vec![t("root/housing", 2.0, Some([0.0; 3])), t("root/rotor", 1.0, None), t("root/block", 1.0, Some([100.0, 0.0, 0.0]))];
             Box::pin(std::future::ready(Ok(MassRun { targets, sources })))
@@ -1120,24 +1120,20 @@ async fn the_engine_weighs_products_and_centre_of_mass_as_the_desktop_does() {
         settle_analysis(&engine, EvidenceState::Ready);
         let st = engine.state().await.unwrap();
         let mass = st.mass.clone().unwrap();
-        let mut desktop = AppState::new((*engine.inner.lock().unwrap().assembly).clone());
-        desktop.set_masses(MassStatus::Done(None), engine.inner.lock().unwrap().part_masses.clone(), Default::default());
-        let sum = desktop.mass_summary();
-        assert_eq!((mass.parts, mass.weighed_parts, mass.total_g, mass.center_of_mass_mm), (sum.parts, sum.weighed, sum.total_g(), sum.center_mm), "{design}");
-        assert_eq!((mass.parts, mass.total_g, mass.center_of_mass_mm), (3, total_g, None), "{design}");
-        let products: Vec<_> = st.products.iter().map(|p| (p.parts.join(" "), p.undrawn.clone(), p.mass_g, desktop.mass_of(&p.parts))).collect();
-        assert_eq!(products, [("root/housing root/rotor".into(), undrawn.iter().map(|u| u.to_string()).collect(), motor_g, motor_g)], "{design}");
+        assert_eq!((mass.parts, mass.weighed_parts, mass.total_g, mass.center_of_mass_mm), (3, 3 - undrawn.len(), total_g, None), "{design}");
+        let products: Vec<_> = st.products.iter().map(|p| (p.parts.join(" "), p.undrawn.clone(), p.mass_g)).collect();
+        assert_eq!(products, [("root/housing root/rotor".into(), undrawn.iter().map(|u| u.to_string()).collect(), motor_g)], "{design}");
         assert_eq!(st.notes.last().map(String::as_str), Some(note), "{design}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A focus weighs each product in it whole, as the desktop does: BOX-1's cover sits outside
+/// A focus weighs each product in it whole: BOX-1's cover sits outside
 /// `internals` but is a body of the same product. The engine once counted 4 bodies and 10 g.
 #[tokio::test]
 async fn a_focus_weighs_each_product_in_it_whole() {
-    use ink_agent::mass::{MassRun, TargetMass};
-    use ink_app_core::model_mass::ModelMass;
+    use crate::mass::{MassRun, TargetMass};
+    use crate::model_mass::ModelMass;
 
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../viewport/tests/ink/products/BOX-1.ink");
     let engine = Engine::with_cache(file.parent().unwrap().to_path_buf(), None, Arc::new(BodyCache::new()));
@@ -1149,7 +1145,7 @@ async fn a_focus_weighs_each_product_in_it_whole() {
             let g = engine.inner.lock().unwrap();
             (g.assembly.sources, g.assembly.parts.iter().map(|p| p.path.clone()).collect::<Vec<_>>())
         };
-        let weigh = move |_| -> ink_app_core::runs::Running<MassRun> {
+        let weigh = move |_| -> crate::runs::Running<MassRun> {
             let mass = |p: &String| if p == "root/cover" { cover_g } else { Some(2.5) };
             let targets = paths.iter().map(|p| TargetMass { target: p.clone(), mass_g: mass(p), center_mm: Some([0.0; 3]), rough: false, unbounded: false }).collect();
             Box::pin(std::future::ready(Ok(MassRun { targets, sources })))
@@ -1199,7 +1195,7 @@ async fn full_check_distinguishes_a_broken_cli_report_from_a_stale_scene() {
 #[cfg(unix)]
 #[tokio::test]
 async fn checks_publish_the_kernel_failure_between_poses_and_discard_a_late_revision() {
-    use ink_app_core::model_checks::Requirements;
+    use crate::model_checks::Requirements;
 
     let (engine, dir, file) = moving_slider();
     let model = r#"(import "std") (t-span 0 1s)
@@ -1438,7 +1434,7 @@ async fn edits_to_model_import_and_record_retire_evidence_and_cancel_delayed_sol
         let g = engine.inner.lock().unwrap();
         assert_eq!((g.model_checks.finished(), g.model_mass.finished()), (2, 2));
         assert!(g.part_masses.is_empty());
-        assert!(g.checks.iter().all(|c| c.status == ink_app_core::state::CheckStatus::Warn));
+        assert!(g.checks.iter().all(|c| c.status == crate::model_checks::CheckStatus::Warn));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1600,7 +1596,7 @@ async fn snapshot_waits_for_in_flight_build_and_returns_building_status_on_budge
         g.build_wait_budget = Duration::from_secs(30);
     }
     let snap_engine = engine.clone();
-    let snap_task = tokio::spawn(async move { snap_engine.snapshot(SnapshotRequest { view: Some(ink_agent::viewer_mcp::ViewPreset::Iso), ..Default::default() }).await });
+    let snap_task = tokio::spawn(async move { snap_engine.snapshot(SnapshotRequest { view: Some(crate::viewer_mcp::ViewPreset::Iso), ..Default::default() }).await });
 
     // Drain any state events and confirm SnapshotRequest has NOT fired yet while building.
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1681,7 +1677,7 @@ async fn snapshot_target_and_isolation_serve_target_bundle_without_disturbing_ma
                 target: Some("stowed".into()),
                 only: Some(vec!["carriage".into(), "bracket".into()]),
                 hide: Some(vec!["base".into()]),
-                view: Some(ink_agent::viewer_mcp::ViewPreset::Front),
+                view: Some(crate::viewer_mcp::ViewPreset::Front),
                 ..Default::default()
             })
             .await
@@ -1801,7 +1797,7 @@ async fn health_and_diagnostics_report_version_paths_catalog_and_build_error() {
 
 #[test]
 fn deferred_mass_starts_at_the_latest_playhead() {
-    use ink_app_core::model_mass::ModelMass;
+    use crate::model_mass::ModelMass;
 
     let (engine, dir, file) = moving_slider();
     let src = std::fs::read_to_string(&file).unwrap().replace("(box 8 8 8)", "(box (+ 8 (/ t 1s)) 8 8)");
@@ -1821,7 +1817,7 @@ fn deferred_mass_starts_at_the_latest_playhead() {
     }
     engine.open_sync(file, None);
     for t in [0.25, 0.75] {
-        engine.report_inspection(ink_agent::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() }).unwrap();
+        engine.report_inspection(crate::viewer_mcp::InspectRequest { t: Some(t), ..Default::default() }).unwrap();
     }
     engine.inner.lock().unwrap().deferred_evidence.as_mut().unwrap().1 = Instant::now();
     engine.poll_background();

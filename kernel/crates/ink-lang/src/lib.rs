@@ -26,6 +26,7 @@ mod carried;
 pub mod check;
 pub mod claims;
 pub mod command;
+pub mod construction;
 pub mod cost;
 mod estimate;
 mod expr;
@@ -75,11 +76,15 @@ pub use units::Given;
 pub use warm::forget_warm;
 
 pub use self::build::FoldedSheet;
+pub use self::construction::{
+    AssemblyConstruction, Axis, BlendBoolean, BodyConstruction, CablePiece, CableSection, DocConstruction, ExtrudeEndTreatment, FrameConstruction, InstanceConstruction, Mat4,
+    MaterialInfo, MetricThreadInfo, PlacedFrameConstruction, PolygonDraft, PolygonVertex, Profile2D, ShapeNode, SweepKind, ThreadAnnotation,
+};
 pub use self::ext::*;
 pub use self::follow::Follow;
 pub use self::inexact::*;
 use self::load::{canonical, index_read, not_read, sibling};
-pub use self::load::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, shown, strip_verbatim_str};
+pub use self::load::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, read_file, shown, strip_verbatim_str};
 pub use self::model::{
     Accuracy, ArgDef, Assembly, AssemblyMass, AssertDef, Attrs, Body, Claim, Cmp, FlatBend, Formula, Instance, Item, Joint, Kind, Link, OwnedClause, Placed, PlacedClause,
     PlacedRelation, Relation, Require, Stated, Target, Xf, Zone,
@@ -249,11 +254,16 @@ define_doc! {
     running: Vec<u32>,
     origin: FxMap<String, (u32, u32)>,
     depth: usize,
+    /// Steps of evaluation until it next asks whether to stop (`spend`).
+    until_asked: usize,
     inputs: Vec<usize>,
     import_depth: usize,
     overrides: Vec<(String, Given)>,
     baked: std::cell::RefCell<HashSet<usize>>,
     materialized: std::cell::RefCell<HashMap<usize, String>>,
+    /// Of the params `materialized`, those only a routed cable's ports and obstacles read: a viewer may sweep one,
+    /// as a load that knows it is swept (`Origin::sweep`) has the cable follow it.
+    cabled: std::cell::RefCell<HashSet<usize>>,
     covered: Vec<(usize, (f64, f64), String)>,
     load_t: Vec<((f64, f64), String)>,
     undefined_at_load: std::cell::RefCell<Vec<&'static str>>,
@@ -293,6 +303,8 @@ define_doc! {
     /// of one of them (`coordinates_of`) takes otherwise, so a copy kept before it fits that
     /// load too (`warm`).
     defined: Vec<String>,
+    /// Opt-in structured shape construction recorder (`None` during ordinary loads for zero overhead).
+    pub(crate) construction: Option<Box<construction::Recorder>>,
 }
 
 // A large graph is copied on a thread of its own, beside the rest (about half of a large document's copy).
@@ -357,10 +369,48 @@ struct Origin {
     base: PathBuf,
     member: Option<family::Member>,
     import_dirs: Vec<PathBuf>,
+    /// The published project it is in, whose files reach only that and the import directories (`load::files`).
+    project: Option<Arc<Path>>,
     polygons: Arc<profile::Solved>,
     /// Read from a file (not a string): its loads keep and start from a copy (`warm`).
     from_file: bool,
     drawing: bool,
+    record_construction: bool,
+    /// The param a viewer sweeps with this load.
+    sweep: Option<Sweeping>,
+    /// Set once nobody waits for this load any more: it stops (`Doc::spend`).
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Origin {
+    /// A file this load imports, read by a document of its own (`par_import`).
+    fn importing(&self, name: &str, path: &Path, base: &Path) -> Origin {
+        Origin {
+            src: String::new(),
+            name: name.into(),
+            path: path.into(),
+            base: base.into(),
+            member: None,
+            import_dirs: self.import_dirs.clone(),
+            project: self.project.clone(),
+            polygons: self.polygons.clone(),
+            from_file: false,
+            drawing: self.drawing,
+            record_construction: self.record_construction,
+            sweep: None,
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+/// A param swept over a range with t held: a load that knows of it has the routed cables the param moves follow
+/// it, as they do t, so their shapes read it. They hold over the range alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sweeping {
+    pub name: String,
+    pub lo: f64,
+    pub hi: f64,
+    pub t: f64,
 }
 
 #[derive(Clone)]
@@ -373,6 +423,17 @@ pub struct Reload {
 impl Reload {
     pub fn with_coordinates(&self, target: &str) -> R<Doc> {
         Doc::load_origin(self.registry, self.origin.clone(), &self.overrides, Some((target.to_string(), false)), false).map_err(|(e, _)| e)
+    }
+
+    /// The param swept that it was loaded knowing of.
+    pub fn sweep(&self) -> Option<&Sweeping> {
+        self.origin.sweep.as_ref()
+    }
+
+    /// The same source given `overrides`, knowing the param a viewer sweeps if any.
+    pub fn given(&self, overrides: &[(String, Given)], sweep: Option<&Sweeping>) -> R<Doc> {
+        let origin = Origin { sweep: sweep.cloned(), drawing: false, ..self.origin.clone() };
+        Doc::load_origin(self.registry, origin, overrides, None, false).map_err(|(e, _)| e)
     }
 
     pub fn with_states(&self, target: &str) -> R<Doc> {

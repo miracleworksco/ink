@@ -6,13 +6,13 @@
 //! pushed clear of obstacles. The pieces are then checked as any route's.
 use super::*;
 
-type Frame = [V3; 3];
+pub(super) type Frame = [V3; 3];
 
 // Coordinates inside a span are in units of its free length, from the
 // end of the first lead, and curvatures are times that length.
 
 /// Samples per arc for the load, obstacles and a bundle's formation.
-const SUB: usize = 3;
+pub(super) const SUB: usize = 3;
 /// The load toward the bias, w L^3 / EI: many times a light ribbon's own
 /// weight, so the slack keeps to the bias side as the ports move, short
 /// of pressing it onto the bend limit.
@@ -32,7 +32,7 @@ const FORMATION: [f64; 3] = [1e8, 1e2, 1e2];
 /// the half turn either way of which a shape is a toss-up.
 const TWIST: f64 = 10.;
 /// The share of each piece of a lone path run straight after its arc.
-const STRAIGHT: f64 = 0.25;
+pub(super) const STRAIGHT: f64 = 0.25;
 /// The most arcs a span is laid out in: at 2.5 radians each at the bend
 /// limit, a free length of 240 bend radii. A dense Newton solve over twice as
 /// many curvatures is cubic in them: thousands would not finish, and past
@@ -85,16 +85,16 @@ fn arc_step(f: Frame, a: f64, b: f64, h: f64) -> (V3, Frame) {
 }
 
 /// Every sample of the rod, SUB to a piece, with its frame.
-struct Walk {
-    points: Vec<V3>,
-    frames: Vec<Frame>,
+pub(super) struct Walk {
+    pub(super) points: Vec<V3>,
+    pub(super) frames: Vec<Frame>,
 }
 
 /// A rod's frame where its free span starts, and the share of each
 /// piece run straight after its arc: room for a ribbon to twist, as a
 /// ribbon's section turns only along straights.
 #[derive(Clone, Copy)]
-struct Rod {
+pub(super) struct Rod {
     f0: Frame,
     straight: f64,
 }
@@ -111,7 +111,7 @@ impl Rod {
         (add(d, scale(g[0], s - bent)), g)
     }
 
-    fn walk(&self, k: &[f64]) -> Walk {
+    pub(super) fn walk(&self, k: &[f64]) -> Walk {
         let n = k.len() / 2;
         let h = 1. / n as f64;
         let mut points = Vec::with_capacity(n * SUB + 1);
@@ -130,24 +130,30 @@ impl Rod {
         Walk { points, frames }
     }
 
-    /// The samples after piece p's start, given where it starts: a change
-    /// to piece p's curvature leaves the walk before it as it was.
-    fn tail(&self, k: &[f64], p: usize, (mut x, mut f): (V3, Frame), out: &mut Vec<V3>) -> Frame {
+    /// How the walk moves with each curvature: a piece's own samples by
+    /// differences of its one arc, and all after it turned with its end.
+    fn vary(&self, k: &[f64]) -> Vary {
         let h = 2. / k.len() as f64;
-        out.clear();
-        for c in k[2 * p..].chunks(2) {
-            let mut last = (x, f);
-            for j in 1..=SUB {
-                let (d, g) = self.step(f, c[0], c[1], h, h * j as f64 / SUB as f64);
-                last = (add(x, d), g);
-                out.push(last.0);
-            }
-            (x, f) = last;
-        }
-        f
+        let walk = self.walk(k);
+        let ways = (0..k.len())
+            .map(|i| {
+                let f = walk.frames[i / 2 * SUB];
+                let c = [k[i & !1], k[i | 1]];
+                let at = |by: f64, j: usize| {
+                    let c = if i % 2 == 0 { [c[0] + by, c[1]] } else { [c[0], c[1] + by] };
+                    self.step(f, c[0], c[1], h, h * j as f64 / SUB as f64)
+                };
+                let own = std::array::from_fn(|j| scale(sub(at(EPS, j + 1).0, at(-EPS, j + 1).0), 0.5 / EPS));
+                let (p, q) = (at(EPS, SUB).1, at(-EPS, SUB).1);
+                let g = walk.frames[(i / 2 + 1) * SUB];
+                let turn = (0..3).fold([0.; 3], |w, a| add(w, scale(cross(g[a], sub(p[a], q[a])), 0.25 / EPS)));
+                Way { own, turn }
+            })
+            .collect();
+        Vary { walk, ways }
     }
 
-    fn end(&self, k: &[f64]) -> (V3, Frame) {
+    pub(super) fn end(&self, k: &[f64]) -> (V3, Frame) {
         let h = 2. / k.len() as f64;
         k.chunks(2).fold(([0.; 3], self.f0), |(x, f), c| {
             let (d, g) = self.step(f, c[0], c[1], h, h);
@@ -156,10 +162,53 @@ impl Rod {
     }
 }
 
+/// What one curvature moves: its own piece's samples, and the rate its
+/// piece's end turns, all after it with it.
+struct Way {
+    own: [V3; SUB],
+    turn: V3,
+}
+
+struct Vary {
+    walk: Walk,
+    ways: Vec<Way>,
+}
+
+impl Vary {
+    /// How sample j moves with curvature i.
+    fn moves(&self, i: usize, j: usize) -> V3 {
+        let end = (i / 2 + 1) * SUB;
+        let way = &self.ways[i];
+        if j <= end - SUB {
+            [0.; 3]
+        } else if j <= end {
+            way.own[j + SUB - end - 1]
+        } else {
+            add(way.own[SUB - 1], cross(way.turn, sub(self.walk.points[j], self.walk.points[end])))
+        }
+    }
+
+    fn end(&self) -> (V3, Frame) {
+        (self.walk.points[self.walk.points.len() - 1], self.walk.frames[self.walk.frames.len() - 1])
+    }
+
+    /// The goal's five misses, one row per curvature.
+    fn jacobian(&self, goal: &Goal) -> Vec<[f64; 5]> {
+        let t = self.end().1[0];
+        (0..self.ways.len())
+            .map(|i| {
+                let d = self.moves(i, self.walk.points.len() - 1);
+                let dt = cross(self.ways[i].turn, t);
+                [d[0], d[1], d[2], dot(dt, goal.across[0]), dot(dt, goal.across[1])]
+            })
+            .collect()
+    }
+}
+
 /// Where the rod must end and the tangent it must end on.
 #[derive(Clone, Copy)]
-struct Goal {
-    at: V3,
+pub(super) struct Goal {
+    pub(super) at: V3,
     tangent: V3,
     across: [V3; 2],
 }
@@ -177,26 +226,10 @@ impl Goal {
         [d[0], d[1], d[2], dot(f[0], self.across[0]), dot(f[0], self.across[1])]
     }
 
-    fn met(&self, k: &[f64], rod: Rod) -> bool {
+    pub(super) fn met(&self, k: &[f64], rod: Rod) -> bool {
         let e = rod.end(k);
         self.miss(e).iter().all(|m| m.abs() < 1e-12) && dot(e.1[0], self.tangent) > 0.
     }
-}
-
-/// Central differences of the goal's five misses, one row per curvature.
-fn jacobian(rod: Rod, k: &[f64], goal: &Goal) -> Vec<[f64; 5]> {
-    let mut k = k.to_vec();
-    (0..k.len())
-        .map(|m| {
-            let x = k[m];
-            k[m] = x + EPS;
-            let p = goal.miss(rod.end(&k));
-            k[m] = x - EPS;
-            let q = goal.miss(rod.end(&k));
-            k[m] = x;
-            std::array::from_fn(|i| (p[i] - q[i]) / (2. * EPS))
-        })
-        .collect()
 }
 
 /// Gaussian elimination with partial pivoting, row-major n x n.
@@ -240,7 +273,7 @@ fn restore(rod: Rod, mut k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
         if goal.met(&k, rod) {
             return Some(k);
         }
-        let j = jacobian(rod, &k, goal);
+        let j = rod.vary(&k).jacobian(goal);
         let mut jj = vec![0.; 25];
         for col in &j {
             for p in 0..5 {
@@ -269,7 +302,7 @@ fn restore(rod: Rod, mut k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
 }
 
 /// Carry the rod's end from where the guess leaves it to the goal.
-fn reach(rod: Rod, k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
+pub(super) fn reach(rod: Rod, k: Vec<f64>, goal: &Goal) -> Option<Vec<f64>> {
     let (x0, g0) = rod.end(&k);
     let t0 = g0[0];
     let turn = cross(t0, goal.tangent);
@@ -303,13 +336,14 @@ struct Shape<'a> {
     margin: f64,
     weight: f64,
     formation: Option<&'a [Place]>,
-    /// The far socket's row, for a centreline: its roll costs TWIST.
-    row: Option<V3>,
+    /// The far socket's row, for a centreline, and the roll its own is
+    /// counted near: its roll costs TWIST.
+    row: Option<(V3, f64)>,
 }
 
 /// Where a bundle's wire belongs at a sample, and the row, depth and
 /// tangent directions there.
-struct Place {
+pub(super) struct Place {
     at: V3,
     axes: [V3; 3],
 }
@@ -321,13 +355,33 @@ impl Place {
     }
 }
 
+/// How far a row is turned from a frame's own about its tangent: of the
+/// turns that end alike, the nearest to `near`.
+pub(super) fn rolled([t, u, _]: Frame, row: V3, near: f64) -> f64 {
+    let r = dot(cross(u, row), t).atan2(dot(u, row));
+    r + std::f64::consts::TAU * ((near - r) / std::f64::consts::TAU).round()
+}
+
 impl Shape<'_> {
-    /// Free distance at a sample, in units of the free length, and the
-    /// nearest obstacle.
-    fn clearance(&self, x: V3) -> Option<(f64, &Tape)> {
-        let p = add(self.origin, scale(x, self.length));
-        let (d, f) = self.fields.iter().map(|f| (eval_point(f, &self.router.ctx, p), *f)).min_by(|a, b| a.0.total_cmp(&b.0))?;
-        Some(((d - self.reach) / self.length, f))
+    /// The samples nearer an obstacle than the margin: which, how free in
+    /// units of the free length, and of which obstacle.
+    fn clearances(&self, points: &[V3]) -> Vec<(usize, f64, &Tape)> {
+        if self.fields.is_empty() {
+            return Vec::new();
+        }
+        let at: Vec<V3> = points.iter().map(|&x| add(self.origin, scale(x, self.length))).collect();
+        let mut least = vec![(f64::INFINITY, 0); at.len()];
+        let mut values = Vec::with_capacity(at.len());
+        for (k, f) in self.fields.iter().enumerate() {
+            values.clear();
+            eval::eval_points(f, &self.router.ctx, &at, &mut values);
+            for (l, &v) in least.iter_mut().zip(&values) {
+                if v < l.0 {
+                    *l = (v, k);
+                }
+            }
+        }
+        (least.into_iter().enumerate()).map(|(j, (d, k))| (j, (d - self.reach) / self.length, self.fields[k])).filter(|x| x.1 < self.margin).collect()
     }
 
     fn weights(n: usize) -> impl Fn(usize) -> f64 {
@@ -344,13 +398,12 @@ impl Shape<'_> {
             let kap = c[0].hypot(c[1]);
             e += h * (kap * kap + OVER * self.limit * self.limit * (kap / self.limit - SNUG).max(0.).powi(3));
         }
-        for (j, &x) in self.rod.walk(k).points.iter().enumerate() {
+        let points = self.rod.walk(k).points;
+        for (j, d, _) in self.clearances(&points) {
+            e += self.weight / self.margin * w(j) * (self.margin - d).powi(3);
+        }
+        for (j, &x) in points.iter().enumerate() {
             e -= LOAD * w(j) * dot(self.load, x);
-            if let Some((d, _)) = self.clearance(x)
-                && d < self.margin
-            {
-                e += self.weight / self.margin * w(j) * (self.margin - d).powi(3);
-            }
             if let Some(f) = self.formation {
                 let d = f[j].misses(x);
                 e += w(j) * (0..3).map(|i| FORMATION[i] * d[i] * d[i]).sum::<f64>();
@@ -361,35 +414,18 @@ impl Shape<'_> {
 
     /// How far the far row is turned from the carried frame, about the tangent.
     fn roll(&self, k: &[f64]) -> Option<f64> {
-        let row = self.row?;
-        let [t, u, _] = self.rod.end(k).1;
-        Some(dot(cross(u, row), t).atan2(dot(u, row)))
+        let (row, near) = self.row?;
+        Some(rolled(self.rod.end(k).1, row, near))
     }
 
     /// The gradient and Gauss-Newton Hessian of the energy.
-    fn model(&self, k: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    fn model(&self, k: &[f64], vary: &Vary) -> (Vec<f64>, Vec<f64>) {
         let m = k.len();
         let n = m / 2;
         let h = 1. / n as f64;
         let w = Self::weights(n);
-        let base = self.rod.walk(k);
-        let mut kk = k.to_vec();
-        let (mut p, mut q) = (Vec::new(), Vec::new());
-        let dp: Vec<Vec<V3>> = (0..m)
-            .map(|i| {
-                let at = i / 2 * SUB;
-                let start = (base.points[at], base.frames[at]);
-                let x = kk[i];
-                kk[i] = x + EPS;
-                self.rod.tail(&kk, i / 2, start, &mut p);
-                kk[i] = x - EPS;
-                self.rod.tail(&kk, i / 2, start, &mut q);
-                kk[i] = x;
-                let mut d = vec![[0.; 3]; at + 1];
-                d.extend(p.iter().zip(&q).map(|(p, q)| scale(sub(*p, *q), 0.5 / EPS)));
-                d
-            })
-            .collect();
+        let base = &vary.walk;
+        let dp: Vec<Vec<V3>> = (0..m).map(|i| (0..base.points.len()).map(|j| vary.moves(i, j)).collect()).collect();
         let mut g = vec![0.; m];
         let mut hm = vec![0.; m * m];
         let rank = |g: &mut [f64], hm: &mut [f64], row: &[f64], r: f64| {
@@ -427,20 +463,18 @@ impl Shape<'_> {
                 }
             }
         }
+        for (j, d, f) in self.clearances(&base.points) {
+            let [_, gx, gy, gz] = eval::eval_grad(f, &self.router.ctx, add(self.origin, scale(base.points[j], self.length)));
+            let s = (self.weight / self.margin * w(j)).sqrt();
+            let deep = self.margin - d;
+            for i in 0..m {
+                row[i] = -1.5 * s * deep.sqrt() * dot([gx, gy, gz], dp[i][j]);
+            }
+            rank(&mut g, &mut hm, &row, s * deep.powf(1.5));
+        }
         for (j, &x) in base.points.iter().enumerate() {
             for i in 0..m {
                 g[i] -= LOAD * w(j) * dot(self.load, dp[i][j]);
-            }
-            if let Some((d, f)) = self.clearance(x)
-                && d < self.margin
-            {
-                let [_, gx, gy, gz] = eval::eval_grad(f, &self.router.ctx, add(self.origin, scale(x, self.length)));
-                let s = (self.weight / self.margin * w(j)).sqrt();
-                let deep = self.margin - d;
-                for i in 0..m {
-                    row[i] = -1.5 * s * deep.sqrt() * dot([gx, gy, gz], dp[i][j]);
-                }
-                rank(&mut g, &mut hm, &row, s * deep.powf(1.5));
             }
             if let Some(f) = self.formation {
                 let d = f[j].misses(x);
@@ -453,67 +487,75 @@ impl Shape<'_> {
                 }
             }
         }
-        if let Some(r) = self.roll(k) {
-            let mut kk = k.to_vec();
-            let s = TWIST.sqrt();
+        if let Some((to, near)) = self.row {
+            let [t, u, _] = vary.end().1;
+            let (over, along) = (dot(cross(u, to), t), dot(u, to));
+            let s = TWIST.sqrt() / (over * over + along * along);
             for i in 0..m {
-                let x = kk[i];
-                kk[i] = x + EPS;
-                let p = self.roll(&kk).unwrap_or(r);
-                kk[i] = x - EPS;
-                let q = self.roll(&kk).unwrap_or(r);
-                kk[i] = x;
-                // Across half a turn the roll wraps: difference it the short way.
-                let d = p - q;
-                row[i] = s * (d - std::f64::consts::TAU * (d / std::f64::consts::TAU).round()) / (2. * EPS);
+                let w = vary.ways[i].turn;
+                let (du, dt) = (cross(w, u), cross(w, t));
+                row[i] = s * (along * (dot(cross(du, to), t) + dot(cross(u, to), dt)) - over * dot(du, to));
             }
-            rank(&mut g, &mut hm, &row, s * r);
+            rank(&mut g, &mut hm, &row, TWIST.sqrt() * rolled([t, u, u], to, near));
         }
         (g, hm)
     }
 
     /// The second derivatives Gauss-Newton leaves out: of the load, and
-    /// of the goal under its multipliers, which grow with the tension.
-    /// Central differences of S = mu . miss - load . sum of samples.
-    fn curvature(&self, k: &[f64], mu: &[f64], goal: &Goal) -> Vec<f64> {
+    /// of the goal under its multipliers, which grow with the tension: of
+    /// S = mu . miss - load . sum of samples. A curvature turns all after
+    /// its piece as one, a later curvature's effects with it, so only a
+    /// piece's own pair needs differences, of its one arc.
+    fn curvature(&self, k: &[f64], mu: &[f64], goal: &Goal, vary: &Vary) -> Vec<f64> {
         const E2: f64 = 1e-4;
         let m = k.len();
+        let step = 2. / m as f64;
         let w = Self::weights(m / 2);
-        let base = self.rod.walk(k);
-        // The pull of the samples up to each sample, which a change from
-        // the piece starting there leaves as it was.
-        let before: Vec<f64> = base
-            .points
-            .iter()
-            .enumerate()
-            .scan(0., |sum, (j, &x)| {
-                *sum += w(j) * dot(self.load, x);
-                Some(*sum)
-            })
-            .collect();
-        let mut tail = Vec::new();
-        let mut s = |k: &[f64], p: usize| {
-            let at = p * SUB;
-            let f = self.rod.tail(k, p, (base.points[at], base.frames[at]), &mut tail);
-            let miss = goal.miss((tail[tail.len() - 1], f));
-            let pull: f64 = before[at] + tail.iter().enumerate().map(|(j, &x)| w(at + 1 + j) * dot(self.load, x)).sum::<f64>();
-            (0..5).map(|p| mu[p] * miss[p]).sum::<f64>() - LOAD * pull
-        };
+        let (points, frames) = (&vary.walk.points, &vary.walk.frames);
+        let (x_end, [t_end, ..]) = vary.end();
+        let pull = [mu[0], mu[1], mu[2]];
+        let bias = add(scale(goal.across[0], mu[3]), scale(goal.across[1], mu[4]));
+        let load = scale(self.load, LOAD);
         let mut h = vec![0.; m * m];
-        let mut kk = k.to_vec();
-        for i in 0..m {
-            for j in i..m {
-                let mut at = |di: f64, dj: f64| {
-                    kk[i] += di;
-                    kk[j] += dj;
-                    let v = s(&kk, i / 2);
-                    kk[i] -= di;
-                    kk[j] -= dj;
-                    v
-                };
-                let v = (at(E2, E2) - at(E2, -E2) - at(-E2, E2) + at(-E2, -E2)) / (4. * E2 * E2);
-                h[i * m + j] = v;
-                h[j * m + i] = v;
+        // The samples past the piece: their weight, and it times where they are.
+        let (mut mass, mut moment) = (0., [0.; 3]);
+        for p in (0..m / 2).rev() {
+            let (at, end) = (p * SUB, (p + 1) * SUB);
+            let arm = sub(moment, scale(points[end], mass));
+            for j in 2 * p..2 * p + 2 {
+                let way = &vary.ways[j];
+                let last = way.own[SUB - 1];
+                let own = (0..SUB).fold([0.; 3], |v, s| add(v, scale(way.own[s], w(at + 1 + s))));
+                let sum = add(own, add(scale(last, mass), cross(way.turn, arm)));
+                let tip = add(last, cross(way.turn, sub(x_end, points[end])));
+                // u . (w_i x v) = w_i . (v x u)
+                let couple = sub(add(cross(tip, pull), cross(cross(way.turn, t_end), bias)), cross(sum, load));
+                for i in 0..2 * p {
+                    let v = dot(vary.ways[i].turn, couple);
+                    h[i * m + j] = v;
+                    h[j * m + i] = v;
+                }
+            }
+            let g = frames[end];
+            let within = |v: V3| g.map(|a| dot(a, v));
+            let (tip, tangent, arm) = (within(sub(x_end, points[end])), within(t_end), within(arm));
+            let s = |da: f64, db: f64| {
+                let to = |j: usize| self.rod.step(frames[at], k[2 * p] + da, k[2 * p + 1] + db, step, step * j as f64 / SUB as f64);
+                let (d, g) = to(SUB);
+                let out = |v: V3| add(scale(g[0], v[0]), add(scale(g[1], v[1]), scale(g[2], v[2])));
+                let own: f64 = (1..=SUB).map(|j| w(at + j) * dot(load, to(j).0)).sum();
+                dot(pull, add(d, out(tip))) + dot(bias, out(tangent)) - own - dot(load, add(scale(d, mass), out(arm)))
+            };
+            let here = s(0., 0.);
+            let twice = |a: f64, b: f64| (s(a, b) - 2. * here + s(-a, -b)) / (E2 * E2);
+            h[2 * p * m + 2 * p] = twice(E2, 0.);
+            h[(2 * p + 1) * m + 2 * p + 1] = twice(0., E2);
+            let v = (s(E2, E2) - s(E2, -E2) - s(-E2, E2) + s(-E2, -E2)) / (4. * E2 * E2);
+            h[2 * p * m + 2 * p + 1] = v;
+            h[(2 * p + 1) * m + 2 * p] = v;
+            for j in at + 1..=end {
+                mass += w(j);
+                moment = add(moment, scale(points[j], w(j)));
             }
         }
         h
@@ -529,12 +571,13 @@ impl Shape<'_> {
         let mut damping = 1e-8;
         let mut mu = vec![0.; 5];
         'outer: for _ in 0..100 {
-            let (g, mut hm) = self.model(&k);
-            for (h, c) in hm.iter_mut().zip(self.curvature(&k, &mu, goal)) {
+            let vary = self.rod.vary(&k);
+            let (g, mut hm) = self.model(&k, &vary);
+            for (h, c) in hm.iter_mut().zip(self.curvature(&k, &mu, goal, &vary)) {
                 *h += c;
             }
-            let jc = jacobian(self.rod, &k, goal);
-            let c = goal.miss(self.rod.end(&k));
+            let jc = vary.jacobian(goal);
+            let c = goal.miss(vary.end());
             loop {
                 let mut a = vec![0.; size * size];
                 let mut r = vec![0.; size];
@@ -591,17 +634,17 @@ impl Shape<'_> {
 }
 
 /// One conductor's span between the ends of its leads.
-struct Span {
+pub(super) struct Span {
     start: V3,
     origin: V3,
-    rod: Rod,
-    length: f64,
-    goal: Goal,
+    pub(super) rod: Rod,
+    pub(super) length: f64,
+    pub(super) goal: Goal,
     finish: V3,
 }
 
 impl Span {
-    fn new(a: Port, b: Port, offset: f64, lead: (f64, f64), length: f64, straight: f64) -> Self {
+    pub(super) fn new(a: Port, b: Port, offset: f64, lead: (f64, f64), length: f64, straight: f64) -> Self {
         let start = add(a.point, scale(a.row, offset));
         let finish = add(b.point, scale(b.row, offset));
         let origin = add(start, scale(a.exit, lead.0));
@@ -611,17 +654,17 @@ impl Span {
         Self { start, origin, rod, length: free, goal: Goal::new(at, scale(b.exit, -1.)), finish }
     }
 
-    fn world(&self, x: V3) -> V3 {
+    pub(super) fn world(&self, x: V3) -> V3 {
         add(self.origin, scale(x, self.length))
     }
 
     /// The largest mean curvature a piece may take within the bend radius.
-    fn limit(&self, bend: f64) -> f64 {
+    pub(super) fn limit(&self, bend: f64) -> f64 {
         (1. - self.rod.straight) * self.length / bend
     }
 
     /// The lead, each piece's arc and straight, the lead: exact lines and arcs.
-    fn pieces(&self, k: &[f64]) -> Vec<Piece> {
+    pub(super) fn pieces(&self, k: &[f64]) -> Vec<Piece> {
         let h = 2. / k.len() as f64;
         let bent = (1. - self.rod.straight) * h;
         let mut path = vec![Piece { a: self.start, b: self.origin, arc: None }];
@@ -693,28 +736,7 @@ fn guess(guide: &[Piece], lead: (f64, f64), f0: Frame, n: usize, load: V3, slack
 /// along the row is as long as the centreline, to first order, and every
 /// wire can keep its place in the row at one length.
 fn twist(k: &[f64], roll: f64) -> Vec<f64> {
-    let n = k.len() / 2;
-    let total = n * SUB;
-    let ease = |c: f64| -> Vec<f64> {
-        let w = 2. * c.min(1. - c);
-        (0..=total)
-            .map(|j| {
-                let u = ((j as f64 / total as f64 - c) / w + 0.5).clamp(0., 1.);
-                roll * u * u * (3. - 2. * u)
-            })
-            .collect()
-    };
-    let across = |c: f64| -> f64 {
-        let weight = Shape::weights(n);
-        ease(c)
-            .iter()
-            .enumerate()
-            .map(|(j, &t)| {
-                let i = (j.max(1) - 1) / SUB;
-                weight(j) * (k[2 * i] * t.cos() + k[2 * i + 1] * t.sin())
-            })
-            .sum()
-    };
+    let across = |c: f64| across(k, &ease(k.len() / 2, roll, c, 2. * c.min(1. - c)));
     let grid: Vec<f64> = (0..=28).map(|i| 0.15 + 0.7 * i as f64 / 28.).collect();
     let values: Vec<f64> = grid.iter().map(|&c| across(c)).collect();
     // Where nothing turns across the row, centre the twist.
@@ -731,14 +753,110 @@ fn twist(k: &[f64], roll: f64) -> Vec<f64> {
         }
     }
     let c = roots.into_iter().min_by(|x, y| (x - 0.5).abs().total_cmp(&(y - 0.5).abs())).unwrap_or(best);
-    ease(c)
+    ease(k.len() / 2, roll, c, 2. * c.min(1. - c))
 }
 
-fn path_length(path: &[Piece]) -> f64 {
+/// The roll at each sample, eased in over a window `w` wide about c.
+fn ease(n: usize, roll: f64, c: f64, w: f64) -> Vec<f64> {
+    let total = n * SUB;
+    (0..=total)
+        .map(|j| {
+            let u = ((j as f64 / total as f64 - c) / w + 0.5).clamp(0., 1.);
+            roll * u * u * (3. - 2. * u)
+        })
+        .collect()
+}
+
+/// The curvature across the row, summed along the run.
+fn across(k: &[f64], turn: &[f64]) -> f64 {
+    let weight = Shape::weights(k.len() / 2);
+    (turn.iter().enumerate())
+        .map(|(j, &t)| {
+            let i = (j.max(1) - 1) / SUB;
+            weight(j) * (k[2 * i] * t.cos() + k[2 * i + 1] * t.sin())
+        })
+        .sum()
+}
+
+/// `twist` for a cable followed as it moves: its window's centre slides
+/// from where it was at the pose before to the nearest that trades the
+/// curvature across the row against keeping to the middle. A root of that
+/// curvature comes and goes as the shape changes; this least does not jump.
+pub(super) fn twist_from(k: &[f64], roll: f64, from: f64) -> (Vec<f64>, f64) {
+    // As wide as fits in the run, without the corner a least has at 1/2.
+    let window = |c: f64| 2. * (c.powi(-4) + (1. - c).powi(-4)).powf(-0.25);
+    let turned = |c: f64| ease(k.len() / 2, roll, c, window(c));
+    let cost = |c: f64| across(k, &turned(c)).powi(2) + 0.1 * (c - 0.5).powi(2);
+    let golden = 0.5 * (5f64.sqrt() - 1.);
+    let mut c = from;
+    for _ in 0..12 {
+        let (mut lo, mut hi) = ((c - 0.06).max(0.15), (c + 0.06).min(0.85));
+        let span = (lo, hi);
+        for _ in 0..36 {
+            let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+            if cost(x) < cost(y) { hi = y } else { lo = x }
+        }
+        c = 0.5 * (lo + hi);
+        if (c - span.0).abs() > 1e-6 && (c - span.1).abs() > 1e-6 {
+            break;
+        }
+    }
+    (turned(c), c)
+}
+
+pub(super) fn path_length(path: &[Piece]) -> f64 {
     path.iter().map(|p| p.length()).sum()
 }
 
+/// A cable laid out: its pieces, and the curvatures of the centreline and
+/// of each wire they were made of, bowing toward `load` and settled at a
+/// `round`'s margin.
+pub(super) struct Rods {
+    pub(super) paths: Vec<Vec<Piece>>,
+    pub(super) centre: Vec<f64>,
+    pub(super) wires: Vec<Vec<f64>>,
+    pub(super) roll: f64,
+    pub(super) round: i32,
+}
+
+/// The rounds a layout settles in, each pushed further off the obstacles.
+pub(super) const ROUNDS: i32 = 3;
+
 impl Router {
+    /// Settle one rod: k at its least energy that meets its goal.
+    pub(super) fn settle(&self, s: &Span, k: &[f64], round: i32, load: V3, reach: f64, formation: Option<&[Place]>, row: Option<(V3, f64)>) -> Vec<f64> {
+        let margin = (0.5 * (self.radius + self.gap)).max(0.05) * 3f64.powi(round);
+        let points = s.rod.walk(k).points;
+        Shape {
+            router: self,
+            fields: self.near(s, &points, reach + margin),
+            rod: s.rod,
+            origin: s.origin,
+            length: s.length,
+            load,
+            limit: s.limit(self.bend),
+            reach,
+            margin: margin / s.length,
+            weight: 1e6 * 10f64.powi(round),
+            formation,
+            row,
+        }
+        .settle(k.to_vec(), &s.goal)
+    }
+
+    /// Each sample's place for the wire `offset` along the row: the
+    /// centreline's, carried round the bends and turned by `turn`.
+    pub(super) fn places(centre: &Span, w: &Walk, turn: &[f64], s: &Span, offset: f64) -> Vec<Place> {
+        (w.points.iter().zip(&w.frames).zip(turn))
+            .map(|((&p, f), t)| {
+                let (sin, cos) = t.sin_cos();
+                let row = add(scale(f[1], cos), scale(f[2], sin));
+                let at = scale(sub(add(centre.world(p), scale(row, offset)), s.origin), 1. / s.length);
+                Place { at, axes: [row, cross(f[0], row), f[0]] }
+            })
+            .collect()
+    }
+
     /// Nearby obstacles for the penalties: those the interval bound cannot
     /// put beyond the margin of a generous box about the rod.
     fn near(&self, span: &Span, points: &[V3], pad: f64) -> Vec<&Tape> {
@@ -764,18 +882,19 @@ impl Router {
     /// Pieces enough that none turns a radian at the bend limit, up to 48,
     /// past which a piece may turn up to 2.5 radians (its bounds need under pi).
     /// None past MOST_ARCS: each is a curvature of a dense solve, cubic in them.
-    fn arcs(&self, free: f64, straight: f64) -> Option<usize> {
+    /// Never fewer than `least`.
+    fn arcs(&self, free: f64, straight: f64, least: usize) -> Option<usize> {
         let turn = free * (1. - straight) / self.bend;
         let most = (turn / 2.5).ceil();
         if !(most <= MOST_ARCS as f64) {
             return None;
         }
-        Some((turn.ceil().min(48.) as usize).clamp(if straight > 0. { 16 } else { 24 }, 48).max(most as usize))
+        Some((turn.ceil().min(48.) as usize).clamp(least, 48).max(most as usize))
     }
 
     /// The directions the slack may bow, preferred first: the bias across
     /// the span, then around it, as the detours are tried.
-    fn loads(&self, a: Port, b: Port, bias: V3) -> Vec<V3> {
+    pub(super) fn loads(&self, a: Port, b: Port, bias: V3) -> Vec<V3> {
         let along = unit(sub(b.point, a.point));
         let side = cross(along, bias);
         let side = if norm(side) > 1e-9 { unit(side) } else { unit(cross(along, a.row)) };
@@ -785,48 +904,27 @@ impl Router {
     }
 
     /// Lay every conductor at this length, bowing toward load.
-    pub(super) fn lay(&self, a: Port, b: Port, guide: &[Piece], count: usize, pitch: f64, length: f64, load: V3) -> Result<Vec<Vec<Piece>>, Why> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lay(&self, a: Port, b: Port, guide: &[Piece], count: usize, pitch: f64, length: f64, load: V3, straight: f64, least: usize) -> Result<Rods, Why> {
         let lead = (a.lead.max(self.radius), b.lead.max(self.radius));
         let offset = |i: usize| pitch * (i as f64 - (count - 1) as f64 / 2.);
-        // A lone path may be a ribbon: give it straights to twist along.
-        let straight = if count == 1 { STRAIGHT } else { 0. };
         let spans: Vec<Span> = (0..count).map(|i| Span::new(a, b, offset(i), lead, length, straight)).collect();
         let centre = Span::new(a, b, 0., lead, length, straight);
         if spans.iter().chain([&centre]).any(|s| !(s.length > 0.) || !(norm(s.goal.at) < 1. - 1e-9)) {
             return Err(Why::Short);
         }
-        let n = self.arcs(centre.length, straight).ok_or(Why::Long)?;
+        let n = self.arcs(centre.length, straight, least).ok_or(Why::Long)?;
         let slack = (length - path_length(guide)) / centre.length;
         let mut kc = reach(centre.rod, guess(guide, lead, centre.rod.f0, n, load, slack), &centre.goal).ok_or(Why::Reach)?;
         let half = if count > 1 { offset(count - 1) } else { 0. };
         let mut ks: Vec<Vec<f64>> = Vec::new();
-        for round in 0..3 {
-            let margin = (0.5 * (self.radius + self.gap)).max(0.05) * 3f64.powi(round);
-            let weight = 1e6 * 10f64.powi(round);
-            let shape = |s: &Span, k: &[f64], reach: f64, formation: Option<&[Place]>, row: Option<V3>| -> Vec<f64> {
-                let points = s.rod.walk(k).points;
-                Shape {
-                    router: self,
-                    fields: self.near(s, &points, reach + margin),
-                    rod: s.rod,
-                    origin: s.origin,
-                    length: s.length,
-                    load,
-                    limit: s.limit(self.bend),
-                    reach,
-                    margin: margin / s.length,
-                    weight,
-                    formation,
-                    row,
-                }
-                .settle(k.to_vec(), &s.goal)
-            };
-            kc = shape(&centre, &kc, self.radius + self.gap + half, None, Some(b.row));
+        for round in 0..ROUNDS {
+            kc = self.settle(&centre, &kc, round, load, self.radius + self.gap + half, None, Some((b.row, 0.)));
             // Each wire's place: the centreline offset along its row, carried
             // round the bends. Near half a turn the row may roll either way.
             let w = centre.rod.walk(&kc);
             let last = w.frames[w.frames.len() - 1];
-            let roll = dot(cross(last[1], b.row), last[0]).atan2(dot(last[1], b.row));
+            let roll = rolled(last, b.row, 0.);
             let rolls = match count {
                 1 => vec![0.],
                 _ if roll.abs() > std::f64::consts::FRAC_PI_2 => vec![roll, roll - std::f64::consts::TAU.copysign(roll)],
@@ -844,20 +942,9 @@ impl Router {
                         .into_par_iter()
                         .map(|i| {
                             let s = &spans[i];
-                            let place: Vec<Place> = w
-                                .points
-                                .iter()
-                                .zip(&w.frames)
-                                .enumerate()
-                                .map(|(j, (&p, f))| {
-                                    let (sin, cos) = turn[j].sin_cos();
-                                    let row = add(scale(f[1], cos), scale(f[2], sin));
-                                    let at = scale(sub(add(centre.world(p), scale(row, offset(i))), s.origin), 1. / s.length);
-                                    Place { at, axes: [row, cross(f[0], row), f[0]] }
-                                })
-                                .collect();
+                            let place = Self::places(&centre, &w, &turn, s, offset(i));
                             let k = reach(s.rod, previous.get(i).cloned().unwrap_or_else(|| kc.clone()), &s.goal)?;
-                            Some(shape(s, &k, self.radius + self.gap, Some(&place), None))
+                            Some(self.settle(s, &k, round, load, self.radius + self.gap, Some(&place), None))
                         })
                         .collect();
                     solved.ok_or(Why::Reach)?
@@ -882,7 +969,7 @@ impl Router {
                 }
                 let (mut slots, mut choices) = (Vec::new(), Vec::new());
                 if self.blocked_in(&paths, &mut slots, &mut choices).is_none() {
-                    return Ok(paths);
+                    return Ok(Rods { paths, centre: kc, wires: ks, roll, round });
                 }
                 blocked = true;
                 break;
@@ -902,32 +989,10 @@ impl Router {
         rounded(&[a.point, p, q, b.point], a, b, self.bend).unwrap_or_else(|| vec![Piece { a: a.point, b: b.point, arc: None }])
     }
 
-    /// A bought length, laid out, or why not: too short, with the least
-    /// length found to lay out, or the slack's trouble and the shortest
-    /// clear route found.
-    pub(super) fn fixed(&self, a: Port, b: Port, corridor: Option<&[Vec<Piece>]>, count: usize, pitch: f64, bias: V3, length: f64) -> Result<Vec<Vec<Piece>>, (Why, Option<f64>)> {
-        let lead = (a.lead.max(self.radius), b.lead.max(self.radius));
-        let offset = |i: usize| pitch * (i as f64 - (count - 1) as f64 / 2.);
-        let leads: Vec<Vec<Piece>> = (0..count)
-            .map(|i| {
-                let s = Span::new(a, b, offset(i), lead, 1., 0.);
-                vec![Piece { a: s.start, b: s.origin, arc: None }, Piece { a: add(s.finish, scale(b.exit, lead.1)), b: s.finish, arc: None }]
-            })
-            .collect();
-        if self.arcs(length - lead.0 - lead.1, if count == 1 { STRAIGHT } else { 0. }).is_none() {
-            return Err((Why::Long, None));
-        }
-        if self.blocked_in(&leads, &mut Vec::new(), &mut Vec::new()).is_some() {
-            return Err((Why::Leads, None));
-        }
-        // A clear route already this long is the cable pulled taut.
-        if let Some(c) = corridor
-            && c.iter().all(|p| (path_length(p) - length).abs() < 1e-9 * length)
-        {
-            return Ok(c.to_vec());
-        }
-        // Guide a bundle by one wire as wide as its row: straight wherever
-        // that is clear, as the wires' own corridor need not be.
+    /// What guides a cable: its clear corridor. A bundle by one wire as wide
+    /// as its row: straight wherever that is clear, as the wires' own
+    /// corridor need not be.
+    pub(super) fn guided(&self, a: Port, b: Port, corridor: Option<&[Vec<Piece>]>, count: usize, pitch: f64, bias: V3) -> Vec<Piece> {
         let centre = if count == 1 {
             corridor.map(|c| c[0].clone())
         } else {
@@ -942,12 +1007,48 @@ impl Router {
             };
             wide.route(a, b, 1, 0., bias).map(|c| c[0].clone())
         };
-        let guide = centre.unwrap_or_else(|| self.guide(a, b));
+        centre.unwrap_or_else(|| self.guide(a, b))
+    }
+
+    /// Whether a conductor's straight lead meets an obstacle, which no length or slack can help.
+    pub(super) fn leads_blocked(&self, a: Port, b: Port, count: usize, pitch: f64) -> bool {
+        let lead = (a.lead.max(self.radius), b.lead.max(self.radius));
+        let leads: Vec<Vec<Piece>> = (0..count)
+            .map(|i| {
+                let s = Span::new(a, b, pitch * (i as f64 - (count - 1) as f64 / 2.), lead, 1., 0.);
+                vec![Piece { a: s.start, b: s.origin, arc: None }, Piece { a: add(s.finish, scale(b.exit, lead.1)), b: s.finish, arc: None }]
+            })
+            .collect();
+        self.blocked_in(&leads, &mut Vec::new(), &mut Vec::new()).is_some()
+    }
+
+    /// A bought length, laid out, or why not: too short, with the least
+    /// length found to lay out, or the slack's trouble and the shortest
+    /// clear route found.
+    pub(super) fn fixed(&self, a: Port, b: Port, corridor: Option<&[Vec<Piece>]>, count: usize, pitch: f64, bias: V3, length: f64) -> Result<Vec<Vec<Piece>>, (Why, Option<f64>)> {
+        let lead = (a.lead.max(self.radius), b.lead.max(self.radius));
+        let offset = |i: usize| pitch * (i as f64 - (count - 1) as f64 / 2.);
+        if self.arcs(length - lead.0 - lead.1, if count == 1 { STRAIGHT } else { 0. }, 16).is_none() {
+            return Err((Why::Long, None));
+        }
+        if self.leads_blocked(a, b, count, pitch) {
+            return Err((Why::Leads, None));
+        }
+        // A clear route already this long is the cable pulled taut.
+        if let Some(c) = corridor
+            && c.iter().all(|p| (path_length(p) - length).abs() < 1e-9 * length)
+        {
+            return Ok(c.to_vec());
+        }
+        let guide = self.guided(a, b, corridor, count, pitch, bias);
+        // A lone path may be a ribbon: give it straights to twist along.
+        let (straight, least) = if count == 1 { (STRAIGHT, 16) } else { (0., 24) };
+        let lay = |l: f64, load: V3| self.lay(a, b, &guide, count, pitch, l, load, straight, least);
         let loads = self.loads(a, b, bias);
         let mut first = None;
         for &load in &loads {
-            match self.lay(a, b, &guide, count, pitch, length, load) {
-                Ok(paths) => return Ok(paths),
+            match lay(length, load) {
+                Ok(rods) => return Ok(rods.paths),
                 Err(why) => {
                     first.get_or_insert(why);
                     if why == Why::Short {
@@ -962,15 +1063,15 @@ impl Router {
         // route, or with none, the slack's own trouble is likelier: try
         // only the preferred bow, from just past this length.
         let short = why == Why::Short || found.is_some_and(|f| length < f);
-        let straight = (0..count)
+        let taut = (0..count)
             .map(|i| {
                 let s = Span::new(a, b, offset(i), lead, 1., 0.);
                 lead.0 + lead.1 + norm(sub(add(s.finish, scale(b.exit, lead.1)), s.origin))
             })
             .fold(0., f64::max);
         let tried = if short { &loads[..] } else { &loads[..1] };
-        let fits = |l: f64| tried.iter().copied().find(|&d| self.lay(a, b, &guide, count, pitch, l, d).is_ok());
-        let mut hi = if short { found.unwrap_or(0.).max(straight).max(length) } else { length };
+        let fits = |l: f64| tried.iter().copied().find(|&d| lay(l, d).is_ok());
+        let mut hi = if short { found.unwrap_or(0.).max(taut).max(length) } else { length };
         let mut load = None;
         for _ in 0..10 {
             hi = hi * 1.02 + 0.2;
@@ -988,7 +1089,7 @@ impl Router {
             if !(hi - lo > 0.01) || mid <= lo || mid >= hi {
                 break;
             }
-            if self.lay(a, b, &guide, count, pitch, mid, load).is_ok() {
+            if lay(mid, load).is_ok() {
                 hi = mid;
             } else {
                 lo = mid;
@@ -1072,7 +1173,7 @@ mod tests {
             assert!(matches!(lay(&r, a, b, 2, 1.25, l), Err((Why::Long, None))), "{l}");
             assert!(begun.elapsed().as_secs_f64() < 5., "{l}: {:?}", begun.elapsed());
         }
-        assert_eq!(r.arcs(1e308, 0.), None);
+        assert_eq!(r.arcs(1e308, 0., 24), None);
         let paths = lay(&r, a, b, 2, 1.25, 150.).unwrap();
         check(&r, a, b, &paths, 150., 1.25);
     }

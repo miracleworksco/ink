@@ -1103,6 +1103,33 @@ fn staged_inspect_batches_placed_frames_and_bounds_and_isolates_bad_paths() {
 }
 
 #[test]
+fn inspect_construction_emits_structured_json() {
+    let sc = Scratch::new("inspect-construction");
+    let file = sc.model(
+        "bracket.ink",
+        r#"(import "std")
+(param w 40)
+(body plate
+  (shape (subtract (box w 20 6) (move (cylinder-z 3 10) 10 0 0)))
+  (frame hole (at (move 10 0 3)))
+  (attr threads "hole=M6x1-6H ↧6")
+  (attr material "aluminum-6061"))
+(assembly root (instance p plate (at (move 5 0 0))))
+"#,
+    );
+    let out = sc.ink(["inspect", &file, "--construction", "--param", "w=50"]).ok();
+    let c = &out["targets"][0]["construction"];
+    assert_eq!(c["bodies"][0]["name"], "plate");
+    assert_eq!(c["bodies"][0]["shape"]["op"], "subtract");
+    assert_eq!(c["bodies"][0]["shape"]["base"]["op"], "box");
+    assert_eq!(c["bodies"][0]["shape"]["base"]["size"], json!([50.0, 20.0, 6.0]));
+    assert_eq!(c["bodies"][0]["threads"][0]["frame"], "hole");
+    assert_eq!(c["bodies"][0]["material"]["name"], "aluminum-6061");
+    assert_eq!(c["instances"][0]["path"], "root/p");
+    assert_eq!(c["instances"][0]["transform"][0][3], json!(5.0));
+}
+
+#[test]
 fn staged_clearance_requires_a_complete_unscoped_sweep() {
     let sc = Scratch::new("stage-proof");
     let file = sc.model("pair.ink", MOVING_PAIR);

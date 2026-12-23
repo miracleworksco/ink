@@ -1,7 +1,7 @@
 //! The tree's nodes, hash-consed (`mk`), and where a piece is below zero (`neg_of`): an atom, or
 //! a node of the decisions it was made under.
 
-use super::super::algebra::{Form, constant, smax, times, times_deg};
+use super::super::algebra::{Form, constant, gradient, smax, smin, times, times_deg};
 use super::*;
 use std::cell::Cell;
 
@@ -112,6 +112,16 @@ impl TreeBuilder<'_> {
         }
         self.mk(2, j as i32, 0)
     }
+    /// A piece's slope where its jet is made, or at the box's middle where it has a form of its own.
+    fn slope(&self, p: &Piece) -> f64 {
+        let g = if p.j_idx != u32::MAX {
+            let j = self.l.jet_of(p);
+            [j[1], j[2], j[3]]
+        } else {
+            gradient(&self.l.form_of(&p.f), self.c)
+        };
+        (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
+    }
     pub(super) fn neg_of(&mut self, pp: &Pp, p: &Piece, less: f64) -> i32 {
         if self.failed {
             return 0;
@@ -160,8 +170,19 @@ impl TreeBuilder<'_> {
         if lo - 2.0 * off > 0.0 {
             return 0;
         }
-        let pj = self.l.jet_of(p);
-        let slope = (pj[1] * pj[1] + pj[2] * pj[2] + pj[3] * pj[3]).sqrt();
+        // (Zero all over the box but for rounding, as the difference of one surface worked out two
+        // ways is: neither side of it is anything.)
+        if lo - off >= -self.noise && hi + off <= self.noise {
+            return 0;
+        }
+        let mut slope = self.slope(p);
+        if p.step_idx == STEP_SUB {
+            // Which of two values is the less (`less`): where the form's sign is wrong, the value
+            // taken is no further from the right one than the form is from their difference. So it
+            // moves a surface by that over the values' own slopes, not over the difference's, which
+            // is nothing where a rounding runs into its wall.
+            slope = smax(slope, smin(self.slope(pp.get(p.ea)), self.slope(pp.get(p.eb))));
+        }
         if !(off <= self.tol * smax(slope, 1e-12)) {
             if !p.own && less == 0.0 {
                 return self.parity(pp, p);

@@ -394,22 +394,35 @@ pub fn simplified(g: &mut Graph, nodes: &[NodeId], ctx: &Ctx) -> Option<Vec<Node
 /// real numbers and 0 in floats where A + 4 rounds to A: within a few roundings of
 /// 2 A + 4, so neither is taken for it.
 pub fn cancelled(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Var) -> bool) -> HashMap<NodeId, NodeId> {
+    let limit = crate::stop::Limit::current();
+    cancelled_until(g, roots, ctx, reads, || limit.reached())
+}
+
+fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Var) -> bool, stopped: impl Fn() -> bool + Copy) -> HashMap<NodeId, NodeId> {
     let nodes = g.reachable(roots);
     let mut moving: HashSet<NodeId> = HashSet::new();
     let mut map: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut reader = Reading::new(g, ctx);
+    let mut values = HashMap::new();
     for &n in &nodes {
+        if stopped() {
+            break;
+        }
         let node = g.nodes[n as usize];
         let (ch, k) = node.children();
-        if !(matches!(node, Node::Var(v) if reads(v)) || ch[..k].iter().any(|c| moving.contains(c))) {
+        let moves = matches!(node, Node::Var(v) if reads(v)) || ch[..k].iter().any(|c| moving.contains(c));
+        let [a, b] = reader.probe(n, moves, &values);
+        values.insert(n, [a, b]);
+        if !moves {
             continue;
         }
         moving.insert(n);
-        if !matches!(g.construction(n), Node::Bin(BinOp::Add | BinOp::Sub, ..)) {
+        if a.hi < b.lo || b.hi < a.lo || !matches!(g.construction(n), Node::Bin(BinOp::Add | BinOp::Sub, ..)) {
             continue;
         }
         let (p, met) = {
             let mut read = Reading::new(g, ctx);
-            let Some(p) = read.poly(n) else { continue };
+            let Some(p) = read.poly_until(n, stopped) else { continue };
             (p, read.atoms)
         };
         if !p.0.iter().all(|(m, c)| {
@@ -420,6 +433,9 @@ pub fn cancelled(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Var)
         }
         let left: BTreeSet<Atom> = p.0.keys().flat_map(|m| m.iter().map(|&(a, _)| a)).collect();
         let finite = |a: &Atom| {
+            if stopped() {
+                return false;
+            }
             let b = atom_bounds(*a, &ink_core::tape::Tape::new(g, a.node()), ctx);
             b.lo.is_finite() && b.hi.is_finite()
         };
@@ -429,10 +445,11 @@ pub fn cancelled(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Var)
         // Read again with its rounding bounded: only a sum that is written needs it.
         let round = {
             let mut read = Reading::rounded(g, ctx);
-            read.poly(n).and_then(|_| read.rounding(n))
+            read.poly_until(n, stopped).and_then(|_| read.rounding(n))
         };
         let Some(round) = round else { continue };
-        let Some(new) = p.emit(g, |g, i, c| {
+        drop(reader);
+        let new = p.emit(g, |g, i, c| {
             let c = c.to_interval();
             if !(c.lo.is_finite() && c.hi.is_finite()) {
                 return None;
@@ -445,13 +462,13 @@ pub fn cancelled(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Var)
                 ("cancelled", n, i).hash(&mut h);
                 g.within(c.lo, c.hi, c.mid().clamp(c.lo, c.hi), h.finish())
             })
-        }) else {
-            continue;
-        };
-        let Some(new) = round.beside(g, new, n) else { continue };
-        moving.remove(&n);
-        let new = if map.is_empty() { new } else { g.replace_equal(new, &map) };
-        map.insert(n, new);
+        });
+        if let Some(new) = new.and_then(|new| round.beside(g, new, n)) {
+            moving.remove(&n);
+            let new = if map.is_empty() { new } else { g.replace_equal(new, &map) };
+            map.insert(n, new);
+        }
+        reader = Reading::new(g, ctx);
     }
     map
 }

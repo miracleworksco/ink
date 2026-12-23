@@ -246,8 +246,15 @@ impl Poly {
     }
 
     pub(super) fn mul(&self, o: &Poly) -> Option<Poly> {
+        self.mul_until(o, || false)
+    }
+
+    fn mul_until(&self, o: &Poly, stopped: impl Fn() -> bool + Copy) -> Option<Poly> {
         let mut p = Poly::default();
         for (m, c) in &self.0 {
+            if stopped() {
+                return None;
+            }
             for (n, d) in &o.0 {
                 if !p.term(mono_mul(m, n)?, c.mul(d)?) || p.0.len() > POLY_TERMS {
                     return None;
@@ -823,13 +830,44 @@ impl<'a> Reading<'a> {
         self.fixed[&root]
     }
 
-    /// Iterative post-order traversal, so deep DAGs never overflow a 2 MiB thread stack.
+    /// A cheap rejection test before expanding every moving sum in a field. Evaluate
+    /// the formal polynomial twice, setting moving atoms to zero then one, and other
+    /// atoms to one both times. A sum independent of the moving atoms must agree.
+    /// Agreement proves nothing (e.g. t² - t): only the full expansion, finiteness
+    /// and rounding checks may rewrite a sum. A missing construction stays open.
+    pub(super) fn probe(&mut self, n: NodeId, moves: bool, values: &HashMap<NodeId, [I; 2]>) -> [I; 2] {
+        if let Some(c) = self.fixed(n) {
+            return [I::point(c); 2];
+        }
+        let get = |x| values.get(&x).copied().unwrap_or([I::ENTIRE; 2]);
+        match self.g.construction(n) {
+            Node::Tag(_, a) | Node::Real(a) => get(a),
+            Node::Un(UnOp::Neg, a) => get(a).map(|x| -x),
+            Node::Un(UnOp::Square, a) => get(a).map(|x| mul_o(x, x)),
+            Node::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => {
+                let (a, b) = (get(a), get(b));
+                std::array::from_fn(|i| interval::bin(op, a[i], b[i]).0)
+            }
+            Node::Bin(BinOp::Div, a, b) if let Some(inv) = self.const_reciprocal(b) => get(a).map(|x| mul_o(x, inv.to_interval())),
+            _ if moves => [I::point(0.), I::point(1.)],
+            _ => [I::point(1.); 2],
+        }
+    }
+
     pub(super) fn poly(&mut self, root: NodeId) -> Option<Poly> {
+        self.poly_until(root, || false)
+    }
+
+    /// Iterative post-order traversal, so deep DAGs never overflow a 2 MiB thread stack.
+    pub(super) fn poly_until(&mut self, root: NodeId, stopped: impl Fn() -> bool + Copy) -> Option<Poly> {
         if let Some(p) = self.memo.get(&root) {
             return Some(p.clone());
         }
         let mut stack = vec![(root, false)];
         while let Some((n, done)) = stack.pop() {
+            if stopped() {
+                return None;
+            }
             if self.memo.contains_key(&n) {
                 continue;
             }
@@ -906,14 +944,14 @@ impl<'a> Reading<'a> {
                     Node::Un(UnOp::Neg, a) => Poly::default().add(&self.memo[&a], -1.0)?,
                     Node::Un(UnOp::Square, a) => {
                         let a = &self.memo[&a];
-                        a.mul(a)?
+                        a.mul_until(a, stopped)?
                     }
                     Node::Bin(BinOp::Add, a, b) => self.memo[&a].add(&self.memo[&b], 1.0)?,
                     Node::Bin(BinOp::Sub, a, b) => self.memo[&a].add(&self.memo[&b], -1.0)?,
-                    Node::Bin(BinOp::Mul, a, b) => self.memo[&a].mul(&self.memo[&b])?,
+                    Node::Bin(BinOp::Mul, a, b) => self.memo[&a].mul_until(&self.memo[&b], stopped)?,
                     Node::Bin(BinOp::Div, a, b) => {
                         let inv = self.const_reciprocal(b)?;
-                        self.memo[&a].mul(&Poly::from_coeff(inv))?
+                        self.memo[&a].mul_until(&Poly::from_coeff(inv), stopped)?
                     }
                     Node::Tag(_, a) | Node::Real(a) => self.memo[&a].clone(),
                     _ => unreachable!("only compound nodes are pushed with done=true"),

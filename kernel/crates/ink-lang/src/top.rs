@@ -38,8 +38,7 @@ impl Doc {
                     }
                 } else {
                     let given = self.import_values(values, usage)?;
-                    let (path, absent) = import_path(base, p);
-                    self.files_read.extend(absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
+                    let path = self.find(target, p)?;
                     let member = family::lookup(&path, Some(&mut self.lookups)).map_err(|e| self.err(target, e))?;
                     let canon = canonical(&path);
                     let source = member.as_ref().map_or(path.as_path(), |m| m.family.as_path());
@@ -79,7 +78,7 @@ impl Doc {
                             }
                             let dirs = import_dirs();
                             let std = (!p.contains(['/', '.']) && crate::words::near(p, ["std"].into_iter()).len() == 1).then(|| "did you mean \"std\"?".to_string());
-                            let hint = std::iter::once(path.clone()).chain(dirs.iter().map(|d| d.join(p))).find_map(|f| sibling(&f, p)).or(std).or_else(|| {
+                            let hint = std::iter::once(path.clone()).chain(load::in_import_dirs(p)).find_map(|f| sibling(&f, p)).or(std).or_else(|| {
                                 let dirs_empty = dirs.is_empty();
                                 let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
                                 let dirs = if dirs_empty { "none: INK_PATH is unset".into() } else { dirs.join(", ") };
@@ -327,7 +326,10 @@ impl Doc {
                     if let Some(sheet) = self.native_sheet(e) {
                         self.sheet_defs.insert(self.defs.len(), sheet);
                     }
-                    v = Value::Field(self.g.tag(&n, *f), said.clone());
+                    let orig = *f;
+                    let tagged = self.g.tag(&n, orig);
+                    self.record_transparent(orig, tagged);
+                    v = Value::Field(tagged, said.clone());
                 }
                 self.defined(&w, name.line, BoundName::Def(self.defs.len()));
                 self.defs.push((n, v));

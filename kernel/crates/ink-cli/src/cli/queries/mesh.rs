@@ -70,6 +70,9 @@ pub struct MeshHow {
     pub paint_transmission_only: bool,
     /// Only read the first vertex's colour (legend / uniform base when the renderer samples per pixel).
     pub first_color_only: bool,
+    /// Exporting STL: verify placed float32 triangles and re-simplify any placement whose
+    /// world-placed float32 rounding folds triangles.
+    pub stl: bool,
 }
 
 impl MeshHow {
@@ -85,6 +88,7 @@ impl MeshHow {
         paint_color_only: false,
         paint_transmission_only: false,
         first_color_only: false,
+        stl: false,
     };
 
     // `cap`: the most triangles a mesh the rescue pays for may sample (Refine::cap); else INFINITY.
@@ -599,11 +603,83 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
         .collect();
     let palette = |k: usize| ink::lang::look::PALETTE[k % ink::lang::look::PALETTE.len()];
     let unpainted: Vec<bool> = jobs.iter().map(|(it, _)| ink::lang::look::Look::of(&it.attrs).color.is_none()).collect();
+    // When exporting STL, check whether world-placed f32 rounding introduces a fold
+    // that single-flip repair did not resolve; re-simplify only those placements.
+    type PlaceKey = (usize, Option<([[u64; 3]; 3], [u64; 3])>);
+    let place_key = |j: usize, place: Option<Rigid>| -> PlaceKey { (j, place.map(|r| (r.r.map(|row| row.map(f64::to_bits)), r.t.map(f64::to_bits)))) };
+    let mut placed_fixes: HashMap<PlaceKey, Shared> = HashMap::default();
+    if how.stl {
+        let mut unique_places: Vec<(PlaceKey, usize, Option<Rigid>)> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        for &(_, j, place, _) in &plan {
+            let key = place_key(j, place);
+            if made[j].5.tol > 0.0 && seen_keys.insert(key) {
+                unique_places.push((key, j, place));
+            }
+        }
+        let folded_places: Vec<(PlaceKey, usize, Option<Rigid>)> = unique_places
+            .into_par_iter()
+            .filter(|&(_, j, place)| {
+                let stl_mesh = super::mesh_output::stl_placed_mesh(&made[j].0, place);
+                matches!(mesh::folded_faces(&stl_mesh, mesh::Coordinates::Binary, || false), Ok(Some(_)))
+            })
+            .collect();
+        if !folded_places.is_empty() {
+            let rebuilt: Vec<(PlaceKey, usize, Made)> = folded_places
+                .into_par_iter()
+                .map(|(key, j, place)| {
+                    let (lo, hi, _, _) = boxes[j];
+                    let h = made[j].5.res;
+                    let options = seen_how(j, h, f64::INFINITY);
+                    let want_normals = how.seen;
+                    let want_paint_at = how.seen || !paints[j].is_empty();
+                    let check = |o: &Mesh| -> Vec<u32> {
+                        let placed: Vec<V3> = o.verts.iter().map(|&p| place.map_or(p, |r| r.apply(p)).map(|x| (x as f32 + 0.0) as f64)).collect();
+                        if placed.iter().flatten().all(|x| x.is_finite()) { mesh::folded_triangles(&placed, &o.tris, mesh::Coordinates::Stl) } else { Vec::new() }
+                    };
+                    let (v, dev) = ink::seen::mesh_with_check(&tapes[j], &paints[j], ctx, lo, hi, options, want_normals, want_paint_at, how.measure, &check);
+                    let mut m = viewed(v, (lo, hi));
+                    if how.measure {
+                        m.2.deviation = dev;
+                    }
+                    // If local-pinning retries still leave a placed STL fold after single-flip
+                    // repair, check whether the unsimplified uniform mesh exports unfolded.
+                    let stl_mesh = super::mesh_output::stl_placed_mesh(&m.0, place);
+                    if matches!(mesh::folded_faces(&stl_mesh, mesh::Coordinates::Binary, || false), Ok(Some(_))) {
+                        let unsimp = ink::seen::How { tol: Some(0.0), ..options };
+                        let (vu, devu) = ink::seen::mesh_with(&tapes[j], &paints[j], ctx, lo, hi, unsimp, want_normals, want_paint_at, how.measure);
+                        let mut mu = viewed(vu, (lo, hi));
+                        if how.measure {
+                            mu.2.deviation = devu;
+                        }
+                        let u_stl = super::mesh_output::stl_placed_mesh(&mu.0, place);
+                        if matches!(mesh::folded_faces(&u_stl, mesh::Coordinates::Binary, || false), Ok(None)) {
+                            m = mu;
+                        }
+                    }
+                    if !paints[j].is_empty() {
+                        m.3 = inward(&tapes[j], ctx, boxes[j].0, boxes[j].2, &m.3, &m.0, &m.4, &m.1);
+                    }
+                    (key, j, m)
+                })
+                .collect();
+            for (key, j, (m, normals, q, at, paint)) in rebuilt {
+                let (it, k) = &jobs[j];
+                let colors = if !want_colors {
+                    Vec::new()
+                } else {
+                    let sample_at = if first_only { &at[..at.len().min(1)] } else { &at[..] };
+                    s.colors(it, sample_at, *k)
+                };
+                placed_fixes.insert(key, (Arc::new(m), Arc::new(colors), Arc::new(normals), Arc::new(at), Arc::new(paint), Arc::new(q)));
+            }
+        }
+    }
     Ok((
         plan.into_iter()
             .enumerate()
             .map(|(k, (label, j, place, off))| {
-                let (mesh, mut colors, normals, paint_at, paint, quality) = made[j].clone();
+                let (mesh, mut colors, normals, paint_at, paint, quality) = placed_fixes.get(&place_key(j, place)).unwrap_or(&made[j]).clone();
                 if unpainted[j] {
                     colors = Arc::new(vec![palette(k); colors.len()]);
                 }

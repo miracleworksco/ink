@@ -56,7 +56,7 @@ fn write_program(out: &mut Vec<u8>, p: &program::Program) {
 }
 
 pub(super) fn encode_fitted(f: &Fitted) -> Option<Vec<u8>> {
-    let Fitted::Fitted { store, boxes, refused, formulas } = f else { return None };
+    let Fitted { store, boxes, refused, formulas } = f;
     let mut buf = Vec::with_capacity(65536);
     write_u64(&mut buf, *boxes as u64);
     write_u64(&mut buf, *refused as u64);
@@ -450,7 +450,7 @@ pub(super) fn decode_fitted_disk(raw: &[u8]) -> Option<Fitted> {
     };
     // Each refused box marched by the body's formula (0) or one of its own (`cells::refused_formulas`).
     let marched = store.compiled.values().all(|&(j, _)| formulas.as_ref().is_some_and(|f| j as usize <= f.own.len()));
-    (r.0.is_empty() && refused <= boxes && boxes <= store.cells.len() && marched && store.sound()).then_some(Fitted::Fitted { store, boxes, refused, formulas })
+    (r.0.is_empty() && refused <= boxes && boxes <= store.cells.len() && marched && store.sound()).then_some(Fitted { store, boxes, refused, formulas })
 }
 
 /// Packed geometry and interpreter code are local derivatives. Never consume

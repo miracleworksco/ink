@@ -97,6 +97,66 @@ test('a second finger neither steals the drag nor jumps the camera', async () =>
   vp.destroy();
 });
 
+/** A wheel or gesture event at (40, 12), as cancelable as the browser's. */
+const at = (type: string, fields: Record<string, unknown>) =>
+  Object.assign(new Event(type, { cancelable: true }), { clientX: 40, clientY: 12, deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false }, fields);
+
+test('a wheel, a trackpad and a pinch each zoom at the pointer, by what they mean, and never scroll or zoom the page', async () => {
+  const { vp, canvas } = await viewport();
+  const zoomed = (type: string, fields: Record<string, unknown>) => {
+    const from = calls.length;
+    const e = at(type, fields);
+    canvas.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(true);
+    return calls.slice(from).filter((c) => c.startsWith('zoom')).map((c) => {
+      const [n, x, y] = c.slice(5, -1).split(',').map(Number);
+      expect([x, y]).toEqual([40, 12]);
+      return n;
+    });
+  };
+  expect(zoomed('wheel', { deltaY: -100 })).toEqual([1]);
+  expect(zoomed('wheel', { deltaY: 3, deltaMode: 1 })).toEqual([-1]);
+  expect(zoomed('wheel', { deltaY: -7 })[0]).toBeCloseTo(0.07, 12);
+  // (A pinch magnifies as the fingers do: 100 ln(1.1) pixels, or a gesture's scale, is 1.1x.)
+  const tenth = Math.log(1.1) / -Math.log(0.8);
+  expect(zoomed('wheel', { deltaY: -100 * Math.log(1.1), ctrlKey: true })[0]).toBeCloseTo(tenth, 12);
+  expect(zoomed('gesturestart', { scale: 1 })).toEqual([]);
+  expect(zoomed('gesturechange', { scale: 1.1 })[0]).toBeCloseTo(tenth, 12);
+  expect(zoomed('gesturechange', { scale: 1 })[0]).toBeCloseTo(-tenth, 12);
+  // (A pinch told both ways zooms once.)
+  expect(zoomed('wheel', { deltaY: -5, ctrlKey: true })).toEqual([]);
+  expect(zoomed('gestureend', { scale: 1 })).toEqual([]);
+  // (Pent-up scroll is no leap.)
+  expect(zoomed('wheel', { deltaY: -1e6 })).toEqual([4]);
+  expect(zoomed('wheel', { deltaY: 9, deltaMode: 2 })).toEqual([-4]);
+  expect(zoomed('wheel', { deltaY: -1e6, ctrlKey: true })).toEqual([1.5]);
+  vp.destroy();
+});
+
+test('Shift and a wheel pan as a page scrolls, across or down', async () => {
+  const { vp, canvas, moves } = await viewport();
+  for (const e of [{ deltaX: 100 }, { deltaY: -3, deltaMode: 1 }, { deltaX: -8, deltaY: 6 }, { deltaY: 1e6 }]) {
+    canvas.dispatchEvent(at('wheel', { shiftKey: true, ...e }));
+  }
+  expect(moves().map((c) => c.slice(4, -1).split(',').map((n) => Number(n) + 0))).toEqual([[-100, 0], [0, 100], [8, -6], [0, -400]]);
+  expect(calls.filter((c) => c.startsWith('zoom'))).toEqual([]);
+  // (With Ctrl it is still a pinch.)
+  canvas.dispatchEvent(at('wheel', { shiftKey: true, ctrlKey: true, deltaY: -5 }));
+  expect(calls.filter((c) => c.startsWith('zoom')).length).toBe(1);
+  vp.destroy();
+});
+
+test('two fingers pinching take over from the first one\'s drag, which then turns nothing', async () => {
+  const { vp, canvas, moves } = await viewport();
+  canvas.dispatchEvent(pointer('pointerdown', 1, 0, 0));
+  canvas.dispatchEvent(at('gesturestart', { scale: 1 }));
+  canvas.dispatchEvent(pointer('pointermove', 1, 20, 0));
+  canvas.dispatchEvent(pointer('pointerup', 1, 20, 0));
+  expect(moves()).toEqual([]);
+  expect(calls.filter((c) => c.startsWith('endDrag') || c.startsWith('pick'))).toEqual(['endDrag()']);
+  vp.destroy();
+});
+
 test("shortcuts leave chords (Ctrl+S, Cmd+F) and what is typed into a field to the browser and host", async () => {
   const { vp } = await viewport();
   const studio = () => calls.filter((c) => c.startsWith('cycleStudio')).length;

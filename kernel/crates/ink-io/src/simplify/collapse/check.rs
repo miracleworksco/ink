@@ -231,6 +231,61 @@ impl State<'_> {
             }
             p.rewrite.push((t, new));
         }
+        // Reject collapses that fold any rewritten triangle coplanar onto an edge-adjacent neighbour.
+        for (idx, &(t, new)) in p.rewrite.iter().enumerate() {
+            if new == DEAD {
+                continue;
+            }
+            let nn = normal(self.tri(new));
+            for k in 0..3 {
+                let (ea, eb, ec) = (new[k], new[(k + 1) % 3], new[(k + 2) % 3]);
+                let folds = |ed: u32, nb_tri: [u32; 3]| {
+                    let nb_n = normal(self.tri(nb_tri));
+                    dot(nn, nb_n) < 0.0
+                        && ink_kernel::mesh::Coordinates::Binary.overlaps([self.pos[ea as usize], self.pos[eb as usize], self.pos[ec as usize], self.pos[ed as usize]])
+                };
+                if ea == v || eb == v {
+                    let other = if ea == v { eb } else { ea };
+                    for &(_, new2) in &p.rewrite[idx + 1..] {
+                        if new2 != DEAD
+                            && new2.contains(&other)
+                            && let Some(ed) = new2.into_iter().find(|&w| w != v && w != other)
+                            && folds(ed, new2)
+                        {
+                            return false;
+                        }
+                    }
+                    if other == a || other == b {
+                        for &nb in tv {
+                            let nbt = self.tris[nb as usize];
+                            if nbt != DEAD
+                                && !nbt.contains(&u)
+                                && nbt.contains(&other)
+                                && let Some(ed) = nbt.into_iter().find(|&w| w != v && w != other)
+                                && folds(ed, nbt)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    for &nb in &self.vt[ea as usize] {
+                        if nb == t {
+                            continue;
+                        }
+                        let nbt = self.tris[nb as usize];
+                        if nbt != DEAD
+                            && !nbt.contains(&u)
+                            && nbt.contains(&eb)
+                            && let Some(ed) = nbt.into_iter().find(|&w| w != ea && w != eb)
+                            && folds(ed, nbt)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         true
     }
 

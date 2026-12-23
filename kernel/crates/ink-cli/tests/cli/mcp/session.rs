@@ -28,12 +28,12 @@ fn mcp_initializes_lists_its_tool_and_ends_with_its_input() {
         instr.len(),
         pretty(init)
     );
-    let (err, c) = srv.call(20, json!({"command": "help"}));
+    let (err, c) = srv.call(20, json!({"command": "help", "file": "eval"}));
     let desc = tools[0]["description"].as_str().unwrap_or("");
     assert!(
         !err && text(&c).contains("--keys")
             && !desc.contains("\"keys\": ")
-            && desc.ends_with("\nhelp: what each option does.")
+            && desc.ends_with("\nhelp: file COMMAND gives its options.")
             && !desc.contains("keep only these keys")
             && desc.len() < 120 * desc.matches('\n').count(),
         "the generic ink description ({} characters, {} lines: within 120 a line) omits duplicated option blobs; help explains options: {}",
@@ -356,7 +356,7 @@ fn mcp_tasks_extension_runs_polls_completes_and_cancels() {
     // tasks/cancel cancels an in-flight blocking task and reaps its child process.
     #[cfg(target_os = "linux")]
     {
-        let blocked = fifo(&s);
+        let blocked = never_ending(&s);
         let launched = srv.rpc(700, "tools/call", json!({"name": "ink_require", "arguments": {"file": blocked}, "_meta": task_meta}));
         let tid = launched["result"]["taskId"].as_str().unwrap().to_string();
         assert_eq!(launched["result"]["status"], "working");

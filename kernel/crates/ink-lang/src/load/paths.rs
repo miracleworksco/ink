@@ -13,6 +13,12 @@ struct Loading {
     canonical: HashMap<PathBuf, PathBuf>,
     /// `real_dir` of each directory asked: none where it has no real path.
     real: HashMap<PathBuf, Option<PathBuf>>,
+    project: Option<Arc<Path>>,
+}
+
+/// The published project this load's model is in (`files::published`).
+pub(super) fn project() -> Option<Arc<Path>> {
+    LOADING.with_borrow(|l| l.as_ref()?.project.clone())
 }
 
 /// Strips Windows extended-length verbatim prefixes (`\\?\C:\...`, `\\?\UNC\server\share`,
@@ -155,10 +161,10 @@ fn read_import_dirs() -> Vec<PathBuf> {
 pub(crate) struct ImportDirs(Vec<PathBuf>, Option<Loading>);
 
 impl ImportDirs {
-    pub(crate) fn set(dirs: &[PathBuf]) -> Self {
+    pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>) -> Self {
         let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
         let given = GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs));
-        let loading = Loading { dirs: read_import_dirs().into(), canonical: HashMap::new(), real: HashMap::new() };
+        let loading = Loading { dirs: read_import_dirs().into(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
         Self(given, LOADING.with_borrow_mut(|l| l.replace(loading)))
     }
 }
@@ -195,14 +201,17 @@ pub(crate) fn real_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Where a file of `base` reads the file a model writes as `p`: beside it, else in the first import
+/// directory holding it, a part of a family or its record too; and each place tried before.
 pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
-    let there = |f: &Path| f.exists() || !matches!(family::has_member(f), Ok(false));
+    let member = |f: &Path| if f.extension().is_some_and(|x| x == "json") { family::has_member(&f.with_extension("ink")) } else { family::has_member(f) };
+    let there = |f: &Path| f.exists() || !matches!(member(f), Ok(false));
     let beside = base.join(p);
     if there(&beside) || Path::new(p).is_absolute() {
         return (beside, vec![]);
     }
     let mut tried = vec![beside.clone()];
-    for f in with_import_dirs(|d| d.iter().map(|d| d.join(p)).collect::<Vec<_>>()) {
+    for f in in_import_dirs(p) {
         if there(&f) {
             return (f, tried);
         }
@@ -210,6 +219,11 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
     }
     tried.remove(0);
     (beside, tried)
+}
+
+/// `p` in each import directory the load may read it from.
+pub(crate) fn in_import_dirs(p: &str) -> Vec<PathBuf> {
+    with_import_dirs(|d| d.iter().filter(|d| files::reachable(d, Path::new(p)).is_ok()).map(|d| d.join(p)).collect())
 }
 
 /// `path` below an import directory, the first holding it, written with `/`.
@@ -254,7 +268,7 @@ pub(crate) fn not_read(path: &Path, e: &std::io::Error) -> String {
 }
 
 pub(crate) fn index_read(index: &Path) -> (PathBuf, Option<u128>) {
-    (index.to_path_buf(), std::fs::read(index).ok().map(|b| Doc::content_key(&b)))
+    (index.to_path_buf(), read_file(index).ok().map(|b| Doc::content_key(&b)))
 }
 
 pub(crate) fn sibling(path: &Path, written: &str) -> Option<String> {

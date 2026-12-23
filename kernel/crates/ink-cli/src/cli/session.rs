@@ -22,8 +22,15 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
         }
     }
     reg.check_command(a)?;
-    let load = if a.cmd == "require" { ModelView::load_for_claims } else { ModelView::load_in };
-    let mut s = load(reg, Path::new(&file), &params.values, parse_moment(a)?)?;
+    let record_construction = a.cmd == "inspect" && a.flag("construction")?;
+    let t = parse_moment(a)?;
+    let mut s = if a.cmd == "require" {
+        ModelView::load_for_claims(reg, Path::new(&file), &params.values, t)?
+    } else if record_construction {
+        ModelView::load_with_construction(reg, Path::new(&file), &params.values, t)?
+    } else {
+        ModelView::load_in(reg, Path::new(&file), &params.values, t)?
+    };
     if over_ranges && let Some((k, (lo, hi))) = params.values.iter().find_map(|(k, _)| s.doc.ranged_named(k).map(|r| (k, r.1))) {
         return Err(InkError {
             hint: Some(format!("look at one value with ink eval, ink check (its conditions), ink render --param {k}=V")),

@@ -3,13 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ink_agent::viewer_mcp::{BuildStatus, CameraPose, CameraRequest, InspectRequest, OpenRequest, PlaybackAction, Snapshot, SnapshotRequest, ViewerController, ViewerState};
-use ink_app_core::answers::inspect_colors;
 use tokio::sync::oneshot;
 
+use crate::answers::inspect_colors;
 use crate::dto::{EngineEvent, PlaybackIntent};
 use crate::engine::Engine;
 use crate::inner::{EngineInner, NO_VIEWER, PendingCommand};
+use crate::viewer_mcp::{BuildStatus, CameraPose, CameraRequest, InspectRequest, OpenRequest, PlaybackAction, Snapshot, SnapshotRequest, ViewerController, ViewerState};
 
 /// Why a seek waits: a geometry slider holds the timeline.
 pub(crate) const SWEEP_HOLDS_TIMELINE: &str = "a geometry slider holds the timeline: seek once it is let go";

@@ -1,11 +1,14 @@
 use super::*;
 
+mod folded;
 mod forms;
 mod geometry;
 mod hardening;
 mod imports;
+mod moving;
 mod providers;
 mod quantities;
+mod strangers;
 mod warm;
 
 struct Scratch(std::path::PathBuf);

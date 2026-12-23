@@ -788,3 +788,12 @@ fn slice_walk(o: vec3f, d: vec3f, caps: bool) -> f32 {
   cap_n = -lit.slice.xyz;
   return s.y;
 }
+
+// How far on a thread's next item is where each group has `each` of a list
+// longer than the dispatch. A dispatch that is not told its size (D3D12's
+// indirect ones read 0) ends after a thread's first: the rest is left for
+// the next round, where a step of 0 would never end and hang the GPU.
+fn group_stride(each: u32, groups: vec3u) -> u32 {
+  let n = each * groups.x * groups.y;
+  return select(n, 0x7fffffffu, n == 0u);
+}

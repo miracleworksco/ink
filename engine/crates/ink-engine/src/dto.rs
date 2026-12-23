@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use ink_agent::viewer_mcp::{BuildStatus, CameraPose, MassSummary, PlaybackAction, Selection, SlicePlane, ViewPreset};
-use ink_app_core::state::MassStatus;
 use ink_viewport::OverlaySummary;
 use serde::Serialize;
+
+use crate::model_mass::MassStatus;
+use crate::viewer_mcp::{BuildStatus, CameraPose, MassSummary, PlaybackAction, Selection, SlicePlane, ViewPreset};
 
 pub(crate) const ENGINE_PROTOCOL_VERSION: u32 = 1;
 
@@ -145,7 +146,7 @@ impl From<&MassStatus> for EvidenceState {
     fn from(status: &MassStatus) -> Self {
         match status {
             MassStatus::Nothing | MassStatus::NoCli => Self::Unavailable,
-            MassStatus::Moving | MassStatus::Weighing => Self::Pending,
+            MassStatus::Weighing => Self::Pending,
             MassStatus::Done(_) => Self::Ready,
             MassStatus::Failed(_) => Self::Failed,
         }

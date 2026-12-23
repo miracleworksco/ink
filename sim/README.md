@@ -2,13 +2,14 @@
 
 <img src="../kernel/docs/media/bracket-stress.webp" alt="Von Mises stress under a 1,500 N pin load, deflection magnified 30×" width="49%"> <img src="../kernel/docs/media/manifold-flow.webp" alt="Water speed through a four-outlet manifold" width="49%">
 
-[FEA](docs/SIM.md) · [fluid flow](docs/FLOW.md) · [topology](docs/TOPOLOGY.md) · [dynamics](docs/DYNAMICS.md)
+[FEA](docs/SIM.md) · [fluid flow](docs/FLOW.md) · [topology](docs/TOPOLOGY.md) · [dynamics](docs/DYNAMICS.md) · [magnetics](docs/MAGNETICS.md)
 
 ## Packages
 
 | Crate | What it adds | Reference |
 |---|---|---|
 | ink-sim, on ink-fem | `(study ...)`: strength, stiffness, buckling, vibration and heat by the finite cell method on the field, no mesh; `ink solve`; study claims | [SIM.md](docs/SIM.md) |
+| ink-sim, on ink-fem | `(magnetics ...)`: the field of permanent magnets and coils, how even it is over a sensor, and the forces between them, in closed form; `ink magnetics` | [MAGNETICS.md](docs/MAGNETICS.md) |
 | ink-topology | `(topology ...)`: a stiff layout within a volume budget; `ink topology` | [TOPOLOGY.md](docs/TOPOLOGY.md) |
 | ink-flow, on ink-lbm | `(flow ...)`: incompressible flow and conjugate heat by lattice Boltzmann on the GPU (or CPU via lavapipe); `ink flow` | [FLOW.md](docs/FLOW.md) |
 | ink-dynamics, with ink-carried | Gravity, actuator effort along a motion, reactions, modes, forward simulation; `ink effort` | [DYNAMICS.md](docs/DYNAMICS.md), [validation](docs/DYNAMICS-VALIDATION.md) |
@@ -67,6 +68,8 @@ displacement, reactions and buckling factor.
 - **Heat:** a heat sink under a fan, its film coefficient given
   ([heatsink.ink](examples/heatsink.ink)); heat over time
   ([transient.ink](examples/transient.ink)).
+- **Magnetics:** the field on a diamond sensor between two magnets and a
+  coil pair ([bias-stage.ink](examples/bias-stage.ink)).
 - **A hard case:** a lattice shelf ([shelf.ink](examples/shelf.ink)). On a
   part this intricate its claims are `unknown`, and say why.
 

@@ -5,6 +5,7 @@ pub(crate) fn run(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let world = a.flag("world")?;
     let frames = a.flag("frames")? || world;
     let bounds = a.flag("bounds")?;
+    let construction = a.flag("construction")?;
     if !a.extra.is_empty() && a.opts.get("targets").is_some_and(|t| t.len() > 1) {
         return Err(InkError::msg("use one space-separated --targets list or repeat --targets once per target"));
     }
@@ -32,13 +33,13 @@ pub(crate) fn run(s: &mut Session, a: &Args) -> Result<J, InkError> {
         if ink::stop::reached() {
             break;
         }
-        let row = inspect(s, &path, frames, world, bounds).unwrap_or_else(|e| json!({"target": path, "ok": false, "error": e.to_json()}));
+        let row = inspect(s, &path, frames, world, bounds, construction).unwrap_or_else(|e| json!({"target": path, "ok": false, "error": e.to_json()}));
         rows.push(row);
     }
     Ok(json!({"revision": format!("{:032x}", s.doc.sources()), "pose": s.ctx.t, "targets": rows}))
 }
 
-fn inspect(s: &mut Session, path: &str, frames: bool, world: bool, bounds: bool) -> Result<J, InkError> {
+fn inspect(s: &mut Session, path: &str, frames: bool, world: bool, bounds: bool, construction: bool) -> Result<J, InkError> {
     let items = s.doc.items(path)?;
     let mut row = json!({"target": path, "ok": true});
     if let Some(target) = s.doc.target(path)
@@ -69,6 +70,12 @@ fn inspect(s: &mut Session, path: &str, frames: bool, world: bool, bounds: bool)
         ink::lang::command::inexact_reads(s, &mut row, &fields);
     }
     row["instances"] = J::Array(parts);
+    if construction {
+        let fields = s.doc.placed_reads(&items);
+        s.want(&fields)?;
+        let c = s.doc.construction_for(path, &s.ctx).map_err(InkError::msg)?;
+        row["construction"] = c.to_json();
+    }
     Ok(row)
 }
 

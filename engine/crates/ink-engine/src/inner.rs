@@ -7,24 +7,24 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::clean_path;
 use axum::body::Bytes;
-use ink_agent::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
-use ink_app_core::answers;
-use ink_app_core::assembly::Assembly;
-use ink_app_core::catalog::{self, CatalogModel};
-use ink_app_core::model_checks::{ModelChecks, Requirements};
-use ink_app_core::model_mass::ModelMass;
-use ink_app_core::state::{CheckRun, CheckStatus, CheckTarget, MassStatus, PartMass, mass_summary};
 use ink_viewport::SimOverlay;
 use ink_viewport::viewer::watch;
 use tokio::sync::{broadcast, oneshot};
 
+use crate::answers;
+use crate::assembly::Assembly;
+use crate::catalog::{self, CatalogModel};
+use crate::checks::CheckTarget;
+use crate::clean_path;
 use crate::dto::{
     BoundsDto, BuildProgressDto, CatalogEntryDto, CheckDto, CheckStatusDto, ChecksMetaDto, DeclaredRequirementDto, DroppedParamDto, ENGINE_PROTOCOL_VERSION, EngineEvent,
     EngineStateDto, EvidenceState, PartDto, StudyDto, SubsystemDto, SweepDto,
 };
 use crate::load::{OpenInputs, PartBounds, Reads, Recent, Shown};
+use crate::model_checks::{CheckRun, CheckStatus, ModelChecks, Requirements};
+use crate::model_mass::{MassStatus, ModelMass, PartMass, mass_summary};
+use crate::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
 
 fn transform_point(m: &[f64; 12], [x, y, z]: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| {
@@ -559,7 +559,6 @@ impl EngineInner {
             time_span: matches!(build, BuildStatus::Ok { .. }).then(|| self.assembly.playback_span()).flatten(),
             slice: self.slice.clone(),
             forces_shown: false,
-            forces: None,
             ghosting: self.ghosting,
             colored_parts: self.part_colors.len(),
             build,
@@ -811,7 +810,7 @@ impl EngineInner {
         }
     }
 
-    pub(crate) fn set_check_metadata(&mut self, run: Option<ink_agent::checks::CheckRun>) {
+    pub(crate) fn set_check_metadata(&mut self, run: Option<crate::checks::CheckRun>) {
         let Some(run) = run else {
             self.declared_requirements.clear();
             self.checks_meta = None;

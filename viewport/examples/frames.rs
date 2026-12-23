@@ -1,4 +1,4 @@
-use ink_viewport::{Drag, FrameSubmission, Gpu, Input, LookMode, OpenOptions, SlicePlane, Viewport};
+use ink_viewport::{Drag, FrameSubmission, Gpu, Input, LookMode, OpenOptions, PASSES, SlicePlane, Viewport};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ fn main() {
     let mut once = false;
     let mut no_upgrade = false;
     let mut rest_only = false;
+    let mut play = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--no-fit" => {
@@ -35,6 +36,10 @@ fn main() {
             }
             "--no-upgrade" => {
                 no_upgrade = true;
+                continue;
+            }
+            "--play" => {
+                play = true;
                 continue;
             }
             "--rest-only" => {
@@ -84,9 +89,7 @@ fn main() {
             o => panic!("unknown option {o}"),
         }
     }
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    let gpu = Arc::new(Gpu::new(&wgpu::Instance::new(desc), None).unwrap());
+    let gpu = Arc::new(Gpu::new(&wgpu::Instance::new(ink_viewport::instance_descriptor()), None).unwrap());
     println!("{} · {}×{} · AO {}", gpu.name(), size.0, size.1, if ao { "on" } else { "off" });
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut vp = Viewport::new(gpu.clone(), format, size, 1.0);
@@ -116,7 +119,14 @@ fn main() {
             if let Some(e) = vp.poll_watch()
                 && let ink_viewport::Event::Refined(i) = e
             {
-                println!("  fitted: {:.2} s after the open began ({} fitted, {} shaders made)", t.elapsed().as_secs_f64(), i.fitted_bodies, i.shaders_made);
+                println!(
+                    "  fitted: {:.2} s after the open began ({} fitted, {} left, {} shaders made; on the GPU {:.2} s)",
+                    t.elapsed().as_secs_f64(),
+                    i.fitted_bodies,
+                    i.fit_pending,
+                    i.shaders_made,
+                    i.gpu_s
+                );
             }
             vp.tick(0.0);
             for warning in vp.take_warnings() {
@@ -158,14 +168,16 @@ fn main() {
                     eprintln!("  [log] {warning}");
                 }
                 println!(
-                    "  rest sample={} complete={} ms={:.2} gpu_ms={:?} wall_ms={:.2} share={:.2} look={:?}",
+                    "  rest sample={} complete={} ms={:.2} gpu_ms={:?} wall_ms={:.2} share={:.2} look={:?} submissions={} longest_ms={:.1}",
                     f.sample,
                     f.complete,
                     f.ms,
                     f.gpu_ms,
                     st.elapsed().as_secs_f64() * 1e3,
                     f.share,
-                    f.look
+                    f.look,
+                    f.submissions,
+                    f.longest_ms
                 );
                 rest.push(f);
                 if rest.len() >= 3 {
@@ -177,7 +189,7 @@ fn main() {
         return;
     }
     vp.render_to(&view).unwrap();
-    vp.input(Input::Press(Drag::Orbit));
+    vp.input(if play { Input::Play(Some(true)) } else { Input::Press(Drag::Orbit) });
     let mut moving = Vec::new();
     let mut calls = Vec::new();
     let mut polls = Vec::new();
@@ -186,14 +198,22 @@ fn main() {
     let mut previous: Option<Instant> = None;
     let fps = vp.target_fps();
     let period = Duration::from_secs_f64(1.0 / fps);
-    println!("orbit at {fps:.0} Hz (60 warmup frames, 360 measured)");
+    println!("{} at {fps:.0} Hz (60 warmup frames, 360 measured)", if play { "playing" } else { "orbit" });
     let t = Instant::now();
+    let mut ticked = t;
     for k in 0..420 {
         if let Some(wait) = (t + period * k).checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
-        vp.input(Input::Cursor { x: cx + 6.0 * k as f64, y: cy + 2.0 * (k as f64 * 0.1).sin() });
-        vp.tick(period.as_secs_f64());
+        if play {
+            // (As a window does: the time since the picture before, however late it was.)
+            let now = Instant::now();
+            vp.tick((now - ticked).as_secs_f64());
+            ticked = now;
+        } else {
+            vp.input(Input::Cursor { x: cx + 6.0 * k as f64, y: cy + 2.0 * (k as f64 * 0.1).sin() });
+            vp.tick(period.as_secs_f64());
+        }
         if pipelined {
             let start = Instant::now();
             if let Some(f) = vp.poll_frame().unwrap()
@@ -239,7 +259,10 @@ fn main() {
     }
     percentiles("GPU frame time", moving.iter().filter_map(|f| f.gpu_ms).collect());
     percentiles("frame interval (target ready to present)", intervals);
-    vp.input(Input::Release);
+    let mean = |k: usize| moving.iter().map(|f| f.passes[k]).sum::<f64>() / moving.len().max(1) as f64;
+    println!("passes, mean ms: {}", PASSES.iter().enumerate().map(|(k, p)| format!("{p} {:.2}", mean(k))).collect::<Vec<_>>().join(", "));
+    println!("longest submission: {:.1} ms", moving.iter().map(|f| f.longest_ms).fold(0.0, f64::max));
+    vp.input(if play { Input::Play(Some(false)) } else { Input::Release });
     let mut rest = Vec::new();
     for _ in 0..64 {
         vp.tick(0.0);

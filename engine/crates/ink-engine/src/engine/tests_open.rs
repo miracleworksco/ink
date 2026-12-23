@@ -6,12 +6,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use ink_agent::viewer_mcp::BuildStatus;
 use ink_viewport::ink_open::BodyCache;
 use ink_viewport::viewer::watch;
 
 use crate::dto::{BuildProgressDto, EngineEvent};
 use crate::engine::Engine;
+use crate::viewer_mcp::BuildStatus;
 
 #[test]
 fn a_cold_open_inside_the_budget_shows_exact_geometry_once_and_cancels_stale() {
@@ -437,8 +437,8 @@ fn profiled(var: &str, what: &str) -> Option<String> {
 #[tokio::test]
 #[ignore = "benchmark: set INK_ENGINE_PROFILE"]
 async fn profile_real_assemblies() {
+    use crate::catalog;
     use axum::extract::State;
-    use ink_app_core::catalog;
 
     let Some(given) = profiled("INK_ENGINE_PROFILE", "lines of LABEL|MODEL.ink|TEXT|REPLACEMENT") else { return };
     let cases: Vec<(&str, PathBuf, &str, &str)> = given
@@ -593,7 +593,7 @@ async fn profile_real_assemblies() {
 
 #[tokio::test]
 async fn inspect_colors_replace_exact_occurrences_and_reset_on_switch() {
-    use ink_agent::viewer_mcp::{InspectRequest, ViewerController};
+    use crate::viewer_mcp::{InspectRequest, ViewerController};
     use serde_json::json;
 
     let dir = std::env::temp_dir().join(format!("ink-engine-colors-{}", uuid::Uuid::new_v4()));
@@ -885,7 +885,7 @@ fn several_batches_refine_one_preview_before_the_final_fit() {
     }
     std::fs::write(&file, format!("{model}{instances})")).unwrap();
     let mut rev = 0;
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
         assert!(!frame.exact());
         frame.shown.revision = rev + 1;

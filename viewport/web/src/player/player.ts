@@ -2,7 +2,7 @@
 // it (camera.ts, parts.ts, quality, overlays) and draws it a frame at a time (`step`, renderer/).
 // Drives our shared WGSL shaders with <= 8 storage buffers per stage and 0 fragment storage writes.
 
-import { getLensScale, pixelHit, poseAxes, type Pose, type V3 } from '../nav';
+import { depthOf, getLensScale, pixelHit, poseAxes, type Pose, type SceneState, type V3 } from '../nav';
 import { CLEAR_WGSL, REPROJ_SEED_WGSL, liveWgsl } from '../shaders';
 import { STUDIO_PRESETS, StudioEnv } from '../studio';
 import { openDevice, probeFma } from '../device';
@@ -386,7 +386,7 @@ export class WebGpuPlayer extends PlayerScene {
         return null;
       }
       if (this.stale(gen) || this.state !== state || this.pickEpoch !== epoch) return null;
-      return location(rowRuns(staging.getMappedRange(), w, rows.length, instance));
+      return location(rowRuns(staging.getMappedRange(), w, rows.length, instance, (i) => Boolean(state.overrides.get(i)?.ghost)));
     } finally {
       staging.destroy();
       backup?.destroy();
@@ -442,67 +442,79 @@ export class WebGpuPlayer extends PlayerScene {
     enc.copyBufferToBuffer(backup, w * GBUF_BYTES, this.veilBuf!, row * w * VEIL_BYTES, w * VEIL_BYTES);
   }
 
-  async pick(clientX: number, clientY: number): Promise<PickResult | null> {
-    if (this.inFlight && !(await this.finishRestFrame())) return null;
-    if (!this.state || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return null;
-    this.pickPending = true;
-    const pickGen = this.generation;
-    let staging: GPUBuffer | null = null;
+  /**
+   * What the picture last drawn shows at `u`, `v` (0..1 from its top left): the instance (-1: none)
+   * and the point of it, of the scene `state`; null where unfinished or the player changed.
+   * `exact` traces the row again where LOD proxies drew it; one a native tile was drawn over always
+   * is. All it encodes is submitted before it first waits, so frames may be drawn meanwhile.
+   */
+  private async readPicture(u: number, v: number, exact: boolean): Promise<{ inst: number; point: V3; state: SceneState } | null> {
+    const gen = this.generation;
+    const w = this.renderW;
+    const h = this.renderH;
+    const aspect = this.lastRenderAspect > 0 ? this.lastRenderAspect : w / Math.max(h, 1);
+    const orthoDistance = this.lastOrthoDistance;
+    const [jx, jy] = this.lastJitter;
+    const from = this.lastRenderPose ?? this.gbufPose ?? this.pose;
+    const pose: Pose = { eye: [...from.eye] as V3, yaw: from.yaw, pitch: from.pitch };
+    const px = Math.min(w - 1, Math.max(0, Math.round(u * w - 0.5 - jx)));
+    const py = Math.min(h - 1, Math.max(0, Math.round(v * h - 0.5 - jy)));
+    const idx = py * w + px;
+    const staging = this.device.createBuffer({
+      size: GBUF_BYTES + VEIL_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
     let rowBackup: GPUBuffer | null = null;
     try {
-      const rect = this.canvas.getBoundingClientRect();
-      const u = (clientX - rect.left) / Math.max(rect.width, 1);
-      const v = (clientY - rect.top) / Math.max(rect.height, 1);
-      const pickW = this.renderW;
-      const pickH = this.renderH;
-      const pickAspect = this.lastRenderAspect > 0 ? this.lastRenderAspect : pickW / Math.max(pickH, 1);
-      const [jx, jy] = this.lastJitter;
-      const from = this.lastRenderPose ?? this.gbufPose ?? this.pose;
-      const pickPose: Pose = { eye: [...from.eye] as V3, yaw: from.yaw, pitch: from.pitch };
-      const px = Math.min(pickW - 1, Math.max(0, Math.round(u * pickW - 0.5 - jx)));
-      const py = Math.min(pickH - 1, Math.max(0, Math.round(v * pickH - 0.5 - jy)));
-      const idx = py * pickW + px;
-
-      staging = this.device.createBuffer({
-        size: GBUF_BYTES + VEIL_BYTES,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
       const enc = this.device.createCommandEncoder();
       // If the displayed G-buffer used hierarchical LOD proxies or was overwritten by a native 5K tile,
       // back up row `py`, re-trace row `py` with exact full-frame camera and lodRad = 0, copy pixel `idx`,
       // and restore row `py` so picking returns exact geometry without mutating the displayed G-buffer.
       // Sampled gbuf pixels belong to `gbufState` unless `retraceRow` re-traces against live `this.state`.
-      const retraceRow = this.gbufInexact() && this.canRetrace();
-      const pickState = retraceRow ? this.state : (this.gbufState ?? this.state);
-      if (retraceRow) {
-        if (this.hiResGbufDirty) this.writeFrameCam(pickPose, pickW, pickH, pickAspect, jx, jy);
-        rowBackup = this.rowBackup(pickW, 'pick-row-backup');
-        this.retraceRow(enc, rowBackup, py, pickW);
+      const retrace = (exact ? this.gbufInexact() : this.hiResGbufDirty) && this.canRetrace();
+      const state = retrace ? this.state! : (this.gbufState ?? this.state!);
+      if (retrace) {
+        if (this.hiResGbufDirty) this.writeFrameCam(pose, w, h, aspect, jx, jy);
+        rowBackup = this.rowBackup(w, 'pick-row-backup');
+        this.retraceRow(enc, rowBackup, py, w);
       }
-      enc.copyBufferToBuffer(this.gbuf, idx * GBUF_BYTES, staging, 0, GBUF_BYTES);
-      enc.copyBufferToBuffer(this.veilBuf, idx * VEIL_BYTES, staging, GBUF_BYTES, VEIL_BYTES);
-      if (rowBackup) this.restoreRow(enc, rowBackup, py, pickW);
+      enc.copyBufferToBuffer(this.gbuf!, idx * GBUF_BYTES, staging, 0, GBUF_BYTES);
+      enc.copyBufferToBuffer(this.veilBuf!, idx * VEIL_BYTES, staging, GBUF_BYTES, VEIL_BYTES);
+      if (rowBackup) this.restoreRow(enc, rowBackup, py, w);
       this.device.queue.submit([enc.finish()]);
       try {
         await staging.mapAsync(GPUMapMode.READ);
       } catch {
         return null;
       }
-      if (this.stale(pickGen) || !this.state) {
-        staging.unmap();
-        return null;
-      }
-      const raw = staging.getMappedRange().slice(0);
-      staging.unmap();
-      const hit = readHit(raw);
-      if (!hit) return null;
+      if (this.stale(gen) || !this.state) return null;
+      const hit = readHit(staging.getMappedRange(), (i) => Boolean(state.overrides.get(i)?.ghost));
+      return hit && { inst: hit.inst, point: pixelHit(pose, px + 0.5 + jx, py + 0.5 + jy, w, h, aspect, hit.t, orthoDistance), state };
+    } finally {
+      staging.destroy();
+      rowBackup?.destroy();
+    }
+  }
+
+  async pick(clientX: number, clientY: number): Promise<PickResult | null> {
+    if (this.inFlight && !(await this.finishRestFrame())) return null;
+    if (!this.state || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return null;
+    this.pickPending = true;
+    try {
+      const rect = this.canvas.getBoundingClientRect();
+      const hit = await this.readPicture(
+        (clientX - rect.left) / Math.max(rect.width, 1),
+        (clientY - rect.top) / Math.max(rect.height, 1),
+        true,
+      );
+      if (!hit || !this.state) return null;
       if (hit.inst < 0) {
         this.selectInstances([]);
         return null;
       }
-      const point = pixelHit(pickPose, px + 0.5 + jx, py + 0.5 + jy, pickW, pickH, pickAspect, hit.t, this.lastOrthoDistance);
-      const hitInstMeta = pickState.bundle.manifest.instances[hit.inst];
-      if (this.state !== pickState) {
+      const { point } = hit;
+      const hitInstMeta = hit.state.bundle.manifest.instances[hit.inst];
+      if (this.state !== hit.state) {
         const hitPath = hitInstMeta?.path;
         if (!hitPath) return null;
         const remapped = this.state.bundle.manifest.instances.findIndex((i) => i.path === hitPath);
@@ -516,10 +528,23 @@ export class WebGpuPlayer extends PlayerScene {
       this.selectInstances([hit.inst]);
       return { instance: hit.inst, path: hitInstMeta?.path ?? `part ${hit.inst}`, point };
     } finally {
-      staging?.destroy();
-      rowBackup?.destroy();
       this.pickPending = false;
     }
+  }
+
+  /**
+   * Reads how far the surface under a zoom's pointer is, for the zoom to be about it. The glide does
+   * not wait, nor is a frame held. (Called where no frame is being encoded: at an event, or as `step` begins.)
+   */
+  protected override findZoomSurface(): void {
+    const at = this.zoomAt;
+    // (Before the scene's first picture there is nothing to read: asked again as the next frame begins.)
+    if (!at?.unread || !this.state || this.gbufState !== this.state || !this.gbuf || !this.veilBuf || this.renderW === 0) return;
+    at.unread = false;
+    if (this.hiResGbufDirty && !this.canRetrace()) return;
+    void this.readPicture(at.u, at.v, false).then((hit) => {
+      if (hit && hit.inst >= 0 && this.zoomAt === at) this.zoomOnto(at, depthOf(this.pose, hit.point));
+    });
   }
 
   /**

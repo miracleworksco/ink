@@ -241,14 +241,15 @@ impl Doc {
         let usage = "usage: (offset-shape F d): the shape of F grown by d, everything within d of it, or for d < 0 shrunk, what lies farther than -d inside \
                      it; d a number (constants, params, t). ink check warns where F's value is not the distance this reads";
         let [fe, de] = args else { return Err(self.err_hint(e, "bad offset-shape", Some(usage.into()))) };
-        let (f, d) = (self.field(fe, env)?, self.field(de, env)?);
+        let (f_orig, d) = (self.field(fe, env)?, self.field(de, env)?);
         if self.g.depends_on_spatial(d) {
             return Err(self.err_hint(de, "an offset's distance is a number (constants, params, t), not a field of x y z", Some(usage.into())));
         }
-        let f = ink_core::distance::exact(&mut self.g, f);
+        let f = ink_core::distance::exact(&mut self.g, f_orig);
         let out = self.g.sub(f, d);
         let reach = ink_core::distance::reach(&self.g, f);
         let exact = [1.0, -1.0].into_iter().all(|d| reach.grows((d, d), f64::INFINITY) == ink_core::distance::Grows::Exact);
+        self.record_offset_shape(f_orig, f, d, out, exact);
         self.state(Test::Offset { f, d, out, exact }, format!("(offset-shape {fe} {de})"));
         Ok(Value::Field(out, None))
     }

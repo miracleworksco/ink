@@ -11,8 +11,10 @@ use ink_lang::sexp;
 
 mod command;
 mod forms;
+mod magnetics;
 mod receipt;
 pub use self::forms::*;
+pub use self::magnetics::{Magnetics, MagneticsDef};
 pub use ink_fem::*;
 /// The call's time limit a solve stops at, for a plug that reads solves (ink-study) to tell a stop.
 pub use ink_kernel::stop;

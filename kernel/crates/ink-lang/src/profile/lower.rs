@@ -82,6 +82,7 @@ impl Doc {
             if drawn && pts.iter().all(|p| p[2] == 0.) && pts.iter().zip(pts.iter().cycle().skip(1)).any(|(a, b)| a[0] != b[0] && a[1] != b[1]) {
                 d.sheet_polygons.entry(f).or_insert_with(|| pts.iter().map(|p| [p[0], p[1]]).collect());
             }
+            d.record_polygon(&pts, None, f);
             Ok(Value::Field(f, None))
         };
         let Some((d, z0, z1)) = draft else {
@@ -122,7 +123,9 @@ impl Doc {
         let key = drafted_key(&pts, &slopes, z0, z1);
         let solved = Solved::of(self.source.as_ref().map(|o| &*o.polygons), DRAFTED, key, || drafted(&pts, &slopes, z0, z1));
         let d = solved.as_ref().as_ref().map_err(|m| bad(self, m.clone()))?;
-        self.walls_drafted(d, &pts).map(|f| Value::Field(f, None)).map_err(|m| bad(self, m))
+        let out = self.walls_drafted(d, &pts).map_err(|m| bad(self, m))?;
+        self.record_polygon(&pts, Some((angles, z0, z1)), out);
+        Ok(Value::Field(out, None))
     }
 
     pub(super) fn walls_drafted(&mut self, d: &walls::Drafted, pts: &[[f64; 4]]) -> Result<NodeId, String> {

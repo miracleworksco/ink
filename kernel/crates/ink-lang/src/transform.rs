@@ -414,6 +414,7 @@ impl Doc {
     pub(super) fn record_placed(&mut self, world: NodeId, local: NodeId, at: &Xf) {
         if world != local {
             self.placed.insert(world, Placed { shape: local, at: *at });
+            self.record_placed_xf(local, at, world);
         }
     }
 

@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-IMAGE = "hpretl/iic-osic-tools@sha256:e0fc2b1efef48bd17e26dd449b71242325217ee3754967de7d8ca8b63a999b1c"
+# 2026.12 OCI index, shared by both native Linux images.
+IMAGE = "hpretl/iic-osic-tools@sha256:2a21dd4f866df8b10a2ec1754348306339087e0315be6b7915a699a2aa869c19"
 SUPPORT = "a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd"
 ROOT = Path(__file__).resolve().parent
 CACHE = Path(os.getenv("SILICON_CACHE", Path.home() / ".cache/ink-silicon/stages")).resolve()
@@ -54,6 +56,10 @@ def main():
         parser.error("use check shuttle.toml for extracted simulation or sim with a standalone block")
     CACHE.mkdir(parents=True, exist_ok=True)
     (CACHE / "tmp").mkdir(exist_ok=True)
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+    if not arch:
+        raise RuntimeError(f"no native EDA image for {machine} (expected x86_64 or arm64)")
     command = [
         "docker",
         "run",
@@ -61,6 +67,8 @@ def main():
         "-i",
         "--network=none",
         "--pull=never",
+        f"--platform=linux/{arch}",
+        # Match the bind mounts on Linux and macOS, including the private support archive.
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "--entrypoint",
@@ -90,10 +98,6 @@ def main():
             command += ["-v", f"{archive.name}:/support.tar:ro"]
             request["support"] = SUPPORT
         run = invoke(command, request)
-    if run.returncode:
-        if "No such image" in run.stderr or "Unable to find image" in run.stderr:
-            raise RuntimeError(f"pull the image first: docker pull {IMAGE}")
-        raise RuntimeError(run.stderr.strip() or "EDA container failed")
     result = json.loads(run.stdout)
     result["cache"] = str(CACHE)
     for key, file in result["files"].items():
@@ -131,7 +135,22 @@ def invoke(command, request):
         "-c",
         "source /etc/profile.d/iic-osic-tools-setup.sh >/dev/null && exec python3 /src/loop.py",
     ]
-    return subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, check=False)
+    runtime = "Docker Desktop, OrbStack or Colima" if sys.platform == "darwin" else "Docker Engine"
+    try:
+        run = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise RuntimeError(f"Docker CLI not found. Install the Docker CLI and start {runtime}.") from None
+    if run.returncode:
+        error = run.stderr.strip()
+        message = error.lower()
+        if "no such image" in message or "unable to find image" in message:
+            raise RuntimeError(f"pull the image first: docker pull {IMAGE}")
+        if "does not provide the specified platform" in message:
+            raise RuntimeError(f"unset DOCKER_DEFAULT_PLATFORM and pull the native image: docker pull {IMAGE}")
+        if any(s in message for s in ("connect to the docker", "is the docker daemon running", "error during connect")):
+            raise RuntimeError(f"Cannot reach Docker. Start {runtime} and check 'docker info'. {error}")
+        raise RuntimeError(error or "EDA container failed")
+    return run
 
 
 if __name__ == "__main__":

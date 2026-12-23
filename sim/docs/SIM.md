@@ -747,7 +747,8 @@ and carbide have named strengths instead); `min-frequency` needs `(modes
 n)`, `min-buckling-factor` a static study (no `(modes n)`); heat studies give
 `max-temperature`. A solve that broke down or did
 not reach its tolerance has no results: its claims are `unknown` with the
-reason, `ink solve` reports `solver.failure`, and it is not cached.
+reason, `ink solve` is an error with it (`ok` false, exit 1), and it is
+not cached.
 Each grid gets a memory budget before meshing. Ink counts solid blocks
 first, checks boundary cells as it samples them, and checks again before
 splitting cells and assembling matrices. The estimate

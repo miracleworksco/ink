@@ -216,12 +216,10 @@ impl Drop for Server {
     }
 }
 
+/// A model whose load never ends: it doubles its work at each of 200 levels.
 #[cfg(target_os = "linux")]
-pub fn fifo(s: &Scratch) -> String {
-    let p = s.path("never.ink");
-    let ok = Command::new("mkfifo").arg(&p).status().is_ok_and(|s| s.success());
-    assert!(ok, "mkfifo {p} failed");
-    p
+pub fn never_ending(s: &Scratch) -> String {
+    s.model("never.ink", "(fn twice (n) (if (< n 1) 1 (+ (twice (- n 1)) (twice (- n 1))))) (def a (twice 200))\n")
 }
 
 fn text(c: &[Value]) -> &str {

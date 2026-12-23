@@ -228,10 +228,32 @@ impl Doc {
         }
     }
 
+    /// What `read` materializes that nothing had before, noted as only a cable's (`cabled`).
+    pub(super) fn by_cable<T>(&mut self, read: impl FnOnce(&mut Doc) -> R<T>) -> R<T> {
+        let before = std::mem::take(&mut *self.materialized.borrow_mut());
+        let cabled = self.cabled.borrow().clone();
+        let r = read(self);
+        let mut m = self.materialized.borrow_mut();
+        let new = std::mem::replace(&mut *m, before);
+        let mut only = self.cabled.borrow_mut();
+        *only = cabled;
+        for (k, site) in new {
+            m.entry(k).or_insert_with(|| {
+                only.insert(k);
+                site
+            });
+        }
+        drop((m, only));
+        r
+    }
+
     pub(super) fn pin(&self, ks: &[usize]) {
         {
-            let mut m = self.materialized.borrow_mut();
+            let (mut m, mut cabled) = (self.materialized.borrow_mut(), self.cabled.borrow_mut());
             for &k in ks {
+                if cabled.remove(&k) {
+                    m.insert(k, self.form_at.clone());
+                }
                 m.entry(k).or_insert_with(|| self.form_at.clone());
             }
         }

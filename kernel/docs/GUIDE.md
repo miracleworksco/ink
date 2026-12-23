@@ -109,31 +109,24 @@ is not, and 1 on an error. Each claim's row also carries the prover's
 own word, `status`: holds, fails or unknown, the words `ink interfere`
 uses for each pair of parts.
 
-### Check a moving assembly
+### Check an assembly
 
-Two commands, together, are the check for anything that moves:
+**`ink check FILE --stage proof`** is the check. In one answer: whether any
+two parts overlap at any moment of the motion (`t-span`), whether a part is
+left loose, whether your requirements hold and, on inkbuild.com, whether the
+screws hold. `blockers` says what is wrong and where. `not_checked` names
+the questions it leaves (how it goes together, making it, strength, what to
+buy), with the command for each that one settles. A design is checked when
+both are dealt with.
 
-1. **`ink interfere FILE`**: every pair of parts, at every moment of the
-   motion (`t-span`). Look for `all_pairs_proven_clear: true` and check
-   that `verification_scope` covers the intended assembly and motion.
-   A single pose or shorter span proves only that scope. Exit 0 and
-   `ok: true` mean Ink answered, even with an overlap or an estimate.
-   Check `loose` separately for floating parts. If it is missing on a
-   whole design, read `loose_note` for the reason. If
-   [`auto_fastener_contact_pairs`](IR.md#interference) is positive, some pairs
-   hold only because automatic contact zones allow overlap. Check thread
-   fit separately with a `disjoint` requirement on the two placed shapes.
-2. **`ink require FILE`**: the margins you named: a clearance, a travel
-   limit, a reach. It passes when it exits 0. Check each claim’s
-   `motion` for the span it covers.
+`ink interfere` and `ink require` ask its two slow parts alone, while you
+fix one. If [`auto_fastener_contact_pairs`](IR.md#interference) is positive,
+some pairs hold only because a screw's thread may overlap its hole.
 
 A slow claim against a detailed moving part, such as gear or pulley
 teeth, proves much faster against a plain envelope: claim clearance to a
 cylinder that holds the teeth, which is the stricter claim, and leave
-tooth-level overlap to `interfere`. On inkbuild.com, `ink verify poses`
-proves clearance over the motion too: by default every interval between
-its poses (`"status": "certified"`). Its `--sampled` pass
-(`"status": "sampled"`) reads only the poses and is not this proof.
+tooth-level overlap to `interfere`.
 
 ### Push back
 
@@ -141,8 +134,8 @@ A design passes only what it checks. Ask:
 
 1. **"What did you check?"** Each claim in plain words, with its
    numbers.
-2. **"What didn't you check?"** Strength, assembly order and how a part
-   is held are common gaps; a minimum wall is not a strength check.
+2. **"What didn't you check?"** The proof's own `not_checked` is the list.
+   A minimum wall is not a strength check.
 3. **"Guaranteed or estimated?"** Ask to see ink's own answers, not
    only a summary.
 4. **"Over the whole motion?"** A guaranteed hold covers every moment.
@@ -322,14 +315,67 @@ Each cable's slack bows toward its bias direction (default +z; the
 ribbon here hangs down) and around obstacles. If a cable can't reach, the
 error gives the shortest length that lays out; buy that or longer.
 
+#### A flat ribbon folds instead of twisting
+
+In a tight box you crease a flat flex at 45 degrees. Add `(folded RADIUS)`,
+the radius each crease is rolled at, and the ribbon never twists:
+
+```lisp
+(import "std")
+(def camera (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+(def board (cable-port (vec 40 30 0) (vec 0 -1 0) 4 (vec 1 0 0)))
+(def flex (ribbon-cable camera board inf 8 .3 .5 3 "#DFD6C7" (folded 1mm) (length 80)))
+(body ribbon (shape (cable-shape flex)))
+```
+
+It bends only about its own width, no tighter than the bend radius (3 mm
+here), and lies flat in both sockets. The ports decide the folds: none
+where the rows are in one plane, one where they are square, two where the
+ribbon must step sideways. It clears obstacles by its real thickness and
+width, folds included, and the length counts every fold exactly. Rows at
+any other angle, ports too close to fold between and lengths too short
+are refused, saying what is needed.
+
 A cable leaves an open box through its mouth, and a bundle runs between
 headers whose pin rows are turned or face each other: each wire then
 bridges the ones before it. Where no route is clear, the error names
-where the straight run meets material. A cable is routed once, where the
-model loads: an end on a moving part loads, but is claimed to stay on its
-port (`cable:FILE:LINE/to`), which fails once the part moves. To wire a
-moving part, set its pose by a param and check each pose:
-`ink interfere model.ink --require-proven --param pose=0.5`.
+where the straight run meets material.
+
+#### A cable follows a part that moves
+
+State the motion, put a port on the part, and the cable flexes with it,
+one cable of one length throughout:
+
+```lisp
+(import "std")
+(t-span 0 1s)
+(def slide (* 40 (/ t 1s)))
+(def pod (at (rot-x (* 1.5 slide)) (move (- 100 slide) 0 10)))
+(def host (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
+(def plug (cable-port (get pod "origin") (neg (get pod "x")) 4 (get pod "y")))
+(def loom (wire-bundle host plug inf 1.25 .43 .2 10 (vec "#C82D26" "#1E2024") (length 150)))
+(body wires (shape (cable-shape loom)))
+```
+
+Ink proves, over every moment and not at samples, that each wire stays
+within 0.02 mm of its length, inside its bend radius and clear of the
+obstacles given. `ink require` lists the first as `cable:FILE:LINE/length`
+with the tightest bend. Check the finished assembly over the motion with
+`ink interfere --require-proven` as usual: where cables run close to each
+other it can need a longer `--timeout`, and says incomplete until it has
+it. Give each wire a body of its own to keep that, and the viewer, quick.
+If the cable can't follow, the
+model is refused, saying when and what length would do:
+
+    cable length 100.0 mm is too short for its motion, from t = 0.4948:
+    over t in [0, 1] the shortest clear layout found needs 120.5 mm (at t = 1)
+
+Without a `(length MM)` it is cut to a little over the longest route of
+the motion. A `(folded RADIUS)` ribbon doesn't follow: it is laid out once
+and claimed to stay on its ports, which fails once the part moves.
+
+A slider works the same way. Give a param that moves a port its
+`(limits lo hi)`, and the viewer sweeps it live instead of rebuilding.
 
 The language reference is `ink spec` ([docs/IR.md](IR.md)): how to write
 claims, and what every field of an answer means.

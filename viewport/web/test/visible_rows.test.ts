@@ -62,6 +62,29 @@ describe('locating a part in a resting picture', () => {
     expect(p.getSelectedInstances()).toEqual([1]);
   });
 
+  test('a part ghosted by an override is clicked through to the solid behind it; clear material is not', async () => {
+    const { p } = await shown();
+    clearFrame(p);
+    const [jx, jy] = p.lastJitter;
+    const x = (c: number) => (c + 0.5 + jx) / 2;
+    const y = (55.5 + jy) / 2;
+    const shell = { inst: 1, t: 40 };
+    paint(p, 40, 55, { inst: 0, t: 100, veil: shell }); // a gear in the shell
+    paint(p, 41, 55, { inst: -1, veil: shell }); // the shell alone
+    const found = async () => {
+      const at = [await p.pick(x(40), y), await p.pick(x(41), y)];
+      const rows = await p.visibleRows(1, [y]);
+      return [at.map((h) => h?.instance), rows!.rows[0].runs];
+    };
+    expect(await found()).toEqual([[1, 1], [[x(40), x(41)]]]);
+    const eye = p.lastRenderPose.eye;
+    p.state.overrides.set(1, { ghost: true });
+    expect(await found()).toEqual([[0, 1], [[x(41), x(41)]]]);
+    // (Measured there too, not on the ghost before it.)
+    const { point } = (await p.pick(x(40), y))!;
+    expect(Math.hypot(...point.map((v: number, i: number) => v - eye[i]))).toBeCloseTo(100, 6);
+  });
+
   test('a pixel is in a run exactly where pick() there finds the part', async () => {
     const { p } = await shown();
     picture(p);

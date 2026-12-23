@@ -21,9 +21,13 @@ fn promising(t: &ink::tape::Tape) -> bool {
     t.ssa.iter().any(|i| matches!(i.op, ink::tape::Op::Within(_) | ink::tape::Op::Lipschitz)) || t.forms.iter().any(|f| promising(f))
 }
 
-pub enum Fitted {
-    Fitted { store: Box<crate::scene::Dump>, boxes: usize, refused: usize, formulas: Option<Refused> },
-    Unfit(String),
+/// A body's fit: its boxes, how many hold the surface, how many of those are refused (left to
+/// their formula), and the refused ones' formulas.
+pub struct Fitted {
+    pub store: Box<crate::scene::Dump>,
+    pub boxes: usize,
+    pub refused: usize,
+    pub formulas: Option<Refused>,
 }
 
 /// Keep the exact geometry digest beside the immutable fit. Hash it once on
@@ -36,10 +40,7 @@ struct StoredFit {
 
 impl StoredFit {
     fn new(fit: Arc<Fitted>, disk: bool) -> Self {
-        let digest = match fit.as_ref() {
-            Fitted::Fitted { store, .. } if disk => Some(store.geometry_key(0..store.cells.len())),
-            _ => None,
-        };
+        let digest = disk.then(|| fit.store.geometry_key(0..fit.store.cells.len()));
         Self { fit, digest }
     }
 }
@@ -113,6 +114,8 @@ struct Inner {
     cleared: u64,
     completed: u64,
     fitted: Kept<StoredFit>,
+    /// What stands in for bodies not fitted yet (`fit_pass::Fitting::stand_ins`), in memory only.
+    stand_ins: Kept<Fitted>,
     formula: Kept<super::Made>,
     motion: Kept<Motion>,
     /// Paints' cells (paint.rs `paints_kept`), kept in memory only: a reload's are its open's before.
@@ -224,6 +227,7 @@ impl BodyCache {
         let mut i = self.inner.lock().unwrap();
         i.cleared = i.generation;
         i.fitted.clear();
+        i.stand_ins.clear();
         i.formula.clear();
         i.motion.clear();
         i.paint.clear();
@@ -252,6 +256,7 @@ impl BodyCache {
         }
         i.completed = g;
         i.fitted.retain(|_, e| e.0 >= g);
+        i.stand_ins.retain(|_, e| e.0 >= g);
         i.formula.retain(|_, e| e.0 >= g);
         i.motion.retain(|_, e| e.0 >= g);
         i.paint.retain(|_, e| e.0 >= g);
@@ -316,40 +321,37 @@ impl BodyCache {
         self.keep_fitted_if(k, g, f, || true);
     }
 
-    #[cfg(test)]
+    /// `f`'s file written, then `f` kept in memory unless a clear came after `g`: under the newest
+    /// generation if `cancelled`, else under `g` if no later open has completed.
     pub(super) fn keep_fitted_if(&self, k: Key, g: u64, f: Arc<Fitted>, cancelled: impl FnOnce() -> bool) {
-        self.keep_all_fitted_if(vec![(k, f)], g, cancelled);
-    }
-
-    /// Each one's file written at once, on all threads; then all kept under one lock, unless a clear
-    /// came after `g`: under the newest generation if `cancelled`, else under `g` if no later open
-    /// has completed.
-    pub(super) fn keep_all_fitted_if(&self, all: Vec<(Key, Arc<Fitted>)>, g: u64, cancelled: impl FnOnce() -> bool) {
-        use rayon::prelude::*;
-        let all: Vec<_> = all
-            .into_par_iter()
-            .map(|(k, f)| {
-                if self.disk.is_some()
-                    && let Some(bytes) = encode_fitted(&f)
-                {
-                    self.write_layered(&k, g, FIT, &bytes);
-                }
-                (k, Arc::new(StoredFit::new(f, self.disk.is_some())))
-            })
-            .collect();
-        let mut i = self.inner.lock().unwrap();
-        if g <= i.cleared || all.is_empty() {
-            return;
+        if self.disk.is_some()
+            && let Some(bytes) = encode_fitted(&f)
+        {
+            self.write_layered(&k, g, FIT, &bytes);
         }
-        let at = if cancelled() {
+        let f = Arc::new(StoredFit::new(f, self.disk.is_some()));
+        let mut i = self.inner.lock().unwrap();
+        let at = if g <= i.cleared {
+            return;
+        } else if cancelled() {
             i.generation
         } else if g >= i.completed {
             g
         } else {
             return;
         };
-        for (k, f) in all {
-            keep(&mut i.fitted, k, at, f);
+        keep(&mut i.fitted, k, at, f);
+    }
+
+    pub(super) fn stand_in(&self, k: &Key, g: u64) -> Option<Arc<Fitted>> {
+        let i = &mut *self.inner.lock().unwrap();
+        touch(i.cleared, &mut i.stand_ins, k, g)
+    }
+
+    pub(super) fn keep_stand_in(&self, k: Key, g: u64, f: Arc<Fitted>) {
+        let i = &mut *self.inner.lock().unwrap();
+        if g > i.cleared && g >= i.completed {
+            keep(&mut i.stand_ins, k, g, f);
         }
     }
 

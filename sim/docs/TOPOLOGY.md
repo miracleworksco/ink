@@ -109,6 +109,9 @@ ink mesh examples/layout.ink --target bracket --out bracket.stl
   optimize (the answer warns). Elsewhere supports and loads act on
   whatever material is left under them, so the optimizer keeps material
   where they need it.
+- A layout whose solve broke down or did not reach its tolerance has no
+  results: `ink topology` is an error with the reason and what to try
+  (`ok` false, exit 1), and it is not cached.
 - The answer is an estimate: `accuracy` null, `estimate` its cells,
   `method` the search. Its compliance is the density model's (grey
   cells counted at density³), not the extracted part's.

@@ -124,11 +124,31 @@ pub fn mesh_with(
         return (v, dev);
     }
     MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure);
+    let (v, _, dev) = made_with(tape, paint, &ctx, lo, hi, how, want_normals, want_paint_at, measure, None);
     ink_kernel::cache::computed();
     if let Some(k) = key {
         ink_kernel::cache::store(KIND, k, &v);
     }
+    (v, dev)
+}
+
+/// As `mesh_with`, re-running simplification with an extra output-triangle
+/// checker (e.g. world-placed STL float32 folds) without reading or writing the
+/// body-local disk cache.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_with_check(
+    tape: &Arc<Tape>,
+    paint: &[Arc<Tape>],
+    ctx: &Ctx,
+    lo: V3,
+    hi: V3,
+    how: How,
+    want_normals: bool,
+    want_paint_at: bool,
+    measure: bool,
+    extra_bad: &(dyn Fn(&Mesh) -> Vec<u32> + Sync),
+) -> (Viewed, Option<crate::simplify::Deviation>) {
+    let (v, _, dev) = made_with(tape, paint, ctx, lo, hi, how, want_normals, want_paint_at, measure, Some(extra_bad));
     (v, dev)
 }
 
@@ -168,7 +188,7 @@ pub fn make(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, ho
 
 /// `make`, and the paint reads it cost (`Paint::reads`).
 fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> (Viewed, [usize; 3]) {
-    let (v, reads, _) = made_with(tape, paint, ctx, lo, hi, how, true, true, false);
+    let (v, reads, _) = made_with(tape, paint, ctx, lo, hi, how, true, true, false, None);
     (v, reads)
 }
 
@@ -183,6 +203,7 @@ fn made_with(
     want_normals: bool,
     want_paint_at: bool,
     measure: bool,
+    extra_bad: Option<&(dyn Fn(&Mesh) -> Vec<u32> + Sync)>,
 ) -> (Viewed, [usize; 3], Option<crate::simplify::Deviation>) {
     let (mut h, mut limit) = (how.res, how.limit);
     assert!(paint.iter().all(|t| t.outputs().len() == 1), "each paint channel must be a single-output tape");
@@ -213,12 +234,20 @@ fn made_with(
     let sides = Sides::new(&paint, &cut);
     let reads = |q: &[(V3, u32, u32)]| sides.read(q);
     let seams = crate::simplify::Seams { region: &cut.region, seam: &cut.seam, reads: &reads };
-    let simplify = if how.export && tol > 0.0 { crate::simplify::simplify_uncrossed } else { crate::simplify::simplify };
     // Pre-narrow crowded half-blocks only where the level-0 block tape is very large (e.g. long sweeps
     // with 1,800-3,700 ops): simplifying's field probes then read ~130-op half-block tapes instead of
     // 2,000+ ops, while sparing modest tapes (e.g. swept pipe at ~1,193 ops).
     local.dense_at(&cut.mesh.verts, -1, 16, 1536);
-    let simple = simplify(&cut.mesh, tol, Some(&field), how.bend.map(|r| (8.0 * r * tol).sqrt()), &cut.keep, (!paint.tapes.is_empty()).then_some(&seams));
+    let along_x = how.bend.map(|r| (8.0 * r * tol).sqrt());
+    let seam_opt = (!paint.tapes.is_empty()).then_some(&seams);
+    let simple = if how.export && tol > 0.0 {
+        match extra_bad {
+            Some(check) => crate::simplify::simplify_uncrossed_checking(&cut.mesh, tol, Some(&field), along_x, &cut.keep, seam_opt, check),
+            None => crate::simplify::simplify_uncrossed(&cut.mesh, tol, Some(&field), along_x, &cut.keep, seam_opt),
+        }
+    } else {
+        crate::simplify::simplify(&cut.mesh, tol, Some(&field), along_x, &cut.keep, seam_opt)
+    };
     sides.counted(&paint);
     let moved = simple.moved.iter().fold(0.0f64, |a, &d| a.max(d));
     let (m, at, corners) = cut.closed(simple, &paint, &at);

@@ -1317,3 +1317,149 @@ fn a_strict_3mf_and_stl_of_one_call_hold_the_same_closed_bored_plate() {
         }
     }
 }
+
+fn mesh_from_triangles(tris: &[[[f64; 3]; 3]]) -> ink::mesh::Mesh {
+    let mut ids: HashMap<[u64; 3], u32> = HashMap::new();
+    let mut verts = Vec::new();
+    let mut out_tris = Vec::with_capacity(tris.len());
+    for t in tris {
+        out_tris.push(t.map(|p| {
+            *ids.entry(p.map(|x| (x + 0.0).to_bits())).or_insert_with(|| {
+                let id = verts.len() as u32;
+                verts.push(p);
+                id
+            })
+        }));
+    }
+    ink::mesh::Mesh { verts, tris: out_tris }
+}
+
+#[test]
+fn roof_exports_without_folded_faces_and_keeps_sharp_creases() {
+    let s = Scratch::new("folded-faces");
+    let model = s.model(
+        "roof.ink",
+        r#"(import "std")
+(body roof (shape (max (box 4.02 2.44 2.02) (min (+ y 0.8) (- (max (- z) (- z (* 1.7320508075688772 x))))))))
+(body block (shape (move (box 2 2 2) 6 0 0)))"#,
+    );
+    // Exact volume: box (4.02*2.44*2.02) minus 60-degree wedge notch over y in (-0.8, 1.22], plus 2^3 block.
+    let roof_vol = 4.02 * 2.44 * 2.02 - 2.02 * 1.01 * (2.01 - 0.505 / 3.0_f64.sqrt());
+    let total_vol = roof_vol + 8.0;
+    let slanted_n = [3.0_f64.sqrt() / 2.0, 0.0, -0.5];
+    for file in ["roof.stl", "roof.3mf"] {
+        let path = s.path(file);
+        let r = ink(["mesh", &model, "--res", "0.1", "--out", &path]);
+        let objects = r["objects"].as_array().unwrap();
+        let object = |name: &str| objects.iter().find(|o| o["target"] == name).unwrap();
+        for name in ["roof", "block"] {
+            let o = object(name);
+            assert_eq!(o["watertight"], true, "{file} {name}: {r}");
+            assert!(o.get("folded_faces").is_none(), "{file} {name} reported folded_faces: {r}");
+        }
+        if let Some(warnings) = r.get("warnings").and_then(|w| w.as_array()) {
+            assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Folded mesh"))), "{file}: {r}");
+        }
+        let tris = file_triangles(&path);
+        let (shells, euler, volume) = solid(file, &tris);
+        assert_eq!((shells, euler), (2, 4), "{file}: two closed shells (roof + block)");
+        assert!((volume - total_vol).abs() < 1e-3 * total_vol, "{file}: decoded volume {volume} vs exact {total_vol}");
+        let decoded = mesh_from_triangles(&tris);
+        assert_eq!(ink::mesh::folded_faces(&decoded, ink::mesh::Coordinates::Binary, || false), Ok(None), "{file}: decoded faces must not fold");
+        // Verify both faces of the 60-degree sharp wedge crease survive intact on the roof (x < 3).
+        let (mut floor_area, mut slant_area) = (0.0, 0.0);
+        for t in &tris {
+            if t[0][0] > 3.0 {
+                continue;
+            }
+            let n = ink::v3::normal(*t);
+            let l = ink::v3::norm(n);
+            let un = n.map(|c| c / l);
+            if un[2] > 0.999 && t.iter().all(|p| p[2].abs() < 1e-3) {
+                floor_area += 0.5 * l;
+            }
+            if ink::v3::dot(un, slanted_n) > 0.999 && t.iter().all(|p| (p[2] - 3.0_f64.sqrt() * p[0]).abs() < 1e-3) {
+                slant_area += 0.5 * l;
+            }
+        }
+        // Exact areas of the two wedge faces: floor z=0 is 2.01*2.02 = 4.0602, slant is (1.01/sin 60)*2.02 = 2.3558.
+        assert!((floor_area - 4.0602).abs() < 0.05, "{file}: z=0 crease face area {floor_area}");
+        assert!((slant_area - 2.3558).abs() < 0.05, "{file}: 60-deg slanted crease face area {slant_area}");
+    }
+}
+
+#[test]
+fn far_stl_placement_has_no_folded_faces() {
+    let s = Scratch::new("far-stl-folds");
+    let cases = [
+        (
+            "wedge_y4096",
+            "0.15",
+            4, // two genus-0 shells
+            ["root/here", "root/far"],
+            r#"(import "std")
+(body b (shape (subtract (box 3.2 2.1 1.9)
+  (move (max (- z) (- z (* 0.55 x))) 0 0 0.7))))
+(assembly root
+  (instance here b)
+  (instance far b (at (move 0 4096 0))))"#,
+        ),
+        (
+            "cyl_box_z8192",
+            "0.1",
+            0, // two genus-1 ring shells
+            ["root/near", "root/far"],
+            r#"(import "std")
+(body part (shape
+  (min (subtract (cylinder-z 1.5 1) (cylinder-z 0.95 3))
+       (move (box 1.5 1.4 1) 1.1 0 0.7))))
+(assembly root
+  (instance near part)
+  (instance far part (at (move 0 0 8192))))"#,
+        ),
+    ];
+    for (label, res, expected_euler, names, src) in cases {
+        let model = s.model(&format!("{label}.ink"), src);
+        let path = s.path(&format!("{label}.stl"));
+        let r = ink(["mesh", &model, "--res", res, "--out", &path]);
+        let objects = r["objects"].as_array().unwrap();
+        for name in names {
+            let o = objects.iter().find(|o| o["target"] == name).unwrap();
+            assert_eq!(o["watertight"], true, "{label} {name}: {r}");
+            assert!(o.get("folded_faces").is_none(), "{label} {name} reported folded_faces: {r}");
+        }
+        if let Some(warnings) = r.get("warnings").and_then(|w| w.as_array()) {
+            assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Folded mesh"))), "{label}: {r}");
+        }
+        let tris = file_triangles(&path);
+        let (shells, euler, _) = solid(label, &tris);
+        assert_eq!((shells, euler), (2, expected_euler), "{label}: two closed shells");
+        let decoded = mesh_from_triangles(&tris);
+        assert_eq!(ink::mesh::folded_faces(&decoded, ink::mesh::Coordinates::Binary, || false), Ok(None), "{label}: decoded STL faces must not fold");
+    }
+}
+
+#[test]
+fn tiny_and_scaled_rotated_boxes_export_3mf_without_folded_faces_or_triangle_explosion() {
+    let s = Scratch::new("tiny-3mf-folds");
+    for (name, shape) in [("tiny", "(rotate-z (box 0.064 0.042 0.038) 30)"), ("scaled", "(scale (rotate-z (box 3.2 2.1 1.9) 30) 0.02)")] {
+        let model = s.model(&format!("{name}.ink"), &format!("(import \"std\")\n(body b (shape {shape}))\n"));
+        let path = s.path(&format!("{name}.3mf"));
+        let r = ink(["mesh", &model, "--res", "0.002", "--out", &path]);
+        let o = &r["objects"][0];
+        assert_eq!(o["watertight"], true, "{name}: {r}");
+        assert!(o.get("folded_faces").is_none(), "{name} reported folded_faces: {r}");
+        if let Some(warnings) = r.get("warnings").and_then(|w| w.as_array()) {
+            assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Folded mesh"))), "{name}: {r}");
+        }
+        let n = o["triangles"].as_u64().unwrap();
+        assert!(n < 120, "{name}: 3MF rounding must not explode triangle count (got {n})");
+        let tris = file_triangles(&path);
+        let (shells, euler, volume) = solid(name, &tris);
+        assert_eq!((shells, euler), (1, 2), "{name}: one closed box shell");
+        let exact = 0.064 * 0.042 * 0.038;
+        assert!((volume - exact).abs() < 1e-3 * exact, "{name}: volume {volume} vs exact {exact}");
+        let decoded = mesh_from_triangles(&tris);
+        assert_eq!(ink::mesh::folded_faces(&decoded, ink::mesh::Coordinates::Binary, || false), Ok(None), "{name}: decoded 3MF faces must not fold");
+    }
+}

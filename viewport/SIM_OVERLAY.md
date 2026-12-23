@@ -157,7 +157,7 @@ Shown **only** when the active overlay stack has a visible `ScalarFieldOverlay`.
   - `POST /overlay`: registers or replaces an overlay (accepts `.inkv` binary or JSON) and broadcasts SSE `State`.
   - `DELETE /overlay/{id}` (or `DELETE /overlay` to clear all).
   - `POST /overlay/{id}/focus/{witness_id}`: highlights the witness and broadcasts `CameraCommand` to frame `camera_focus`.
-- **Viewer MCP tools (`ink-agent`):** `viewer_set_overlay`, `viewer_clear_overlays`, `viewer_focus_witness`.
+- **Viewer MCP tools (`ink-engine`):** `viewer_set_overlay`, `viewer_clear_overlays`, `viewer_focus_witness`.
 
 ## 6. Performance Targets (To Be Measured on Real GPU)
 

@@ -84,7 +84,7 @@ fn mcp_file_commands_are_answered_by_one_worker_as_by_their_own_processes() {
 #[cfg(target_os = "linux")]
 fn mcp_a_call_on_the_worker_is_cancelled_stopped_and_crashes_as_its_own_process_does() {
     let s = Scratch::new("mcp-worker-stop");
-    let never = fifo(&s);
+    let never = never_ending(&s);
     let shelf = fixture("shelf.ink");
     let mut srv = Server::start(ROOT, &s, &[]);
     let check = json!({"name": "ink", "arguments": {"command": "check", "file": never}});

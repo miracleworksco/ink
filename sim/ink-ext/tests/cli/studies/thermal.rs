@@ -649,3 +649,22 @@ fn single_grid_film_area() {
     let claim = &sc.ink(["require", &file]).any()["requirements"][0];
     assert!(claim["status"] == "unknown" && has(&claim["estimate"], "three grids oscillating"), "{claim}");
 }
+
+#[test]
+fn a_solve_that_does_not_converge_is_an_error() {
+    let sc = Scratch::new("st-not-converged");
+    let f = sc.model(
+        "carrier.ink",
+        r#"(import "std")
+(study diode (shape (subtract (box 40.64 40.64 8.89) (cylinder-z 3 12))) (heat (k 167W/m/K))
+  (source flange (power 1W) (region (cylinder-z 5 5)))
+  (convection ambient -1 (coefficient 10W/m2/K) (ambient 25degC)) (res 1))"#,
+    );
+    let r = fresh(&sc, ["solve", &f, "--res", "2"]).run();
+    let d = r.json();
+    assert!(r.code == Some(1) && d["ok"] == false && d.get("results").is_none(), "{:?}: {}", r.code, pretty(&d));
+    message_has(&d["error"]["message"], &["study 'diode' failed on cells of 2 mm", "did not reach its tolerance", "relative residual"]);
+    message_has(&d["error"]["hint"], &["--res MM", "--setup"]);
+    let plain = fresh(&sc, ["solve", &f, "--res", "2", "--plain"]).run();
+    assert!(plain.code == Some(1) && plain.stdout.contains("did not reach its tolerance"), "{}", plain.stdout);
+}

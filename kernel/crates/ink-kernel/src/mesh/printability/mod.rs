@@ -31,11 +31,13 @@ pub struct PrintCheckOpts {
     pub max_angle_deg: f64,
     /// Bead width, mm.
     pub nozzle_w: f64,
+    /// Longest flat ceiling strung from wall to wall, mm.
+    pub max_bridge: f64,
 }
 
 impl Default for PrintCheckOpts {
     fn default() -> Self {
-        PrintCheckOpts { layer_h: 0.2, max_angle_deg: 45.0, nozzle_w: 0.4 }
+        PrintCheckOpts { layer_h: 0.2, max_angle_deg: 45.0, nozzle_w: 0.4, max_bridge: 15.0 }
     }
 }
 
@@ -48,6 +50,8 @@ impl PrintCheckOpts {
             Some(format!("bead width {} mm is not a length of at least {MIN_LENGTH} mm", self.nozzle_w))
         } else if !(self.max_angle_deg > 0.0 && self.max_angle_deg < 90.0) {
             Some(format!("overhang limit {}° is not between 0° and 90°", self.max_angle_deg))
+        } else if !(self.max_bridge >= 0.0 && self.max_bridge.is_finite()) {
+            Some(format!("bridge limit {} mm is not a length", self.max_bridge))
         } else {
             None
         }
@@ -67,6 +71,15 @@ pub struct OverhangCluster {
     pub area: f64,
     pub centroid: V3,
     pub steepest_deg: f64,
+}
+
+/// An overhang held at both ends: a flat ceiling strung from wall to wall.
+#[derive(Clone, Debug, Serialize)]
+pub struct Bridge {
+    /// Its longest strand, in the direction that keeps that shortest, mm.
+    pub span: f64,
+    pub area: f64,
+    pub centroid: V3,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,10 +126,13 @@ pub struct PrintReport {
     pub bed_contact_area: f64,
     pub bed_footprint_area: f64,
     pub lifted_face: Option<LiftedFace>,
-    /// Total overhanging area (mm²) by face angle alone (bridges included; see `floating_rings`).
+    /// Total overhanging area (mm²) by face angle alone, but for `bridges`.
     pub overhang_area: f64,
     /// Individually reported connected overhang clusters above the minimum cluster area.
     pub overhang_clusters: Vec<OverhangCluster>,
+    /// Clusters that print as bridges, longest first: no issue. Telling one needs the model's field,
+    /// so `check`, which reads a mesh alone, leaves them all in `overhang_clusters`.
+    pub bridges: Vec<Bridge>,
     pub floating_islands: Vec<FloatingIsland>,
     pub floating_rings: Vec<FloatingRing>,
     pub unread: Option<String>,

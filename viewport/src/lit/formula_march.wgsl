@@ -68,7 +68,7 @@ fn fmarch(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_i
   begin_group(lane, wg_idx);
   let t0 = wg_idx * 64u + lane;
   f_spill_tid = t0;
-  let stride = 64u * nw.x * nw.y;
+  let stride = group_stride(64u, nw);
   if F_STAGE == 0u && F_GROUP != 0xffffffffu {
     // A thread a piece of a box of this shader's group alone (fbin, laid out
     // by formula_walk.wgsl `fbin_scatter`): box-innermost, as below.
@@ -268,7 +268,7 @@ fn fsettle(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_
   let wg_idx = wg.x + nw.x * wg.y;
   begin_group(lane, wg_idx);
   let parked = atomicLoad(&fatom[F_PARKED]);
-  let stride = 64u * nw.x * nw.y;
+  let stride = group_stride(64u, nw);
   for (var t = wg_idx * 64u + lane; t < parked; t += stride) {
     settle(fmem[flist_at(2u * fcap() + t)]);
   }
@@ -423,7 +423,7 @@ fn fnormal(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) la
   f_lane = lane;
   f_spill_tid = wg_idx * 16u + lane;
   let parked = atomicLoad(&fatom[F_PARKED]);
-  let stride = 64u * nw.x * nw.y;
+  let stride = group_stride(64u, nw);
   for (var base = 64u * wg_idx; base < parked; base += stride) {
     for (var sub = 0u; sub < 4u; sub++) {
       let t = base + sub * 16u + lane;

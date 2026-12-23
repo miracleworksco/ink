@@ -37,7 +37,7 @@ pub use branch::eval_interval_derivative_cases;
 pub use cases::{Moment, eval_interval_cases, eval_interval_cases_none_inside, moment};
 pub use context::{Ctx, Derivations, Derive, Inputs, MAX_INPUTS, ParamSpan, ParamSpans, span_mid};
 pub(crate) use context::{fixed, fixed_value};
-pub use diagnostics::{Undefined, decided_names, names_on_paths, provenance, undefined_cases};
+pub use diagnostics::{Undefined, construction_scalar, decided_names, names_on_paths, provenance, undefined_cases};
 pub use fork::{forked_count, throttled_count};
 pub use gradient::{
     CubeEvalCache, GradTimeCache, eval_interval_every, eval_interval_every_in, eval_interval_every_live, eval_interval_every_live_in, eval_interval_grad, eval_interval_grad_every,
@@ -54,7 +54,7 @@ pub use range::{
     eval_interval_rounded_while, eval_interval_sign, rotation_tights,
 };
 pub use scope::{
-    Scoped, continuous_in_time, eval_interval_rates, eval_interval_rates_across, eval_interval_rates_jump, eval_interval_scope, eval_interval_scope_blur,
+    Scoped, continuous_in_time, eval_interval_by_rates, eval_interval_rates, eval_interval_rates_across, eval_interval_rates_jump, eval_interval_scope, eval_interval_scope_blur,
     eval_interval_scope_blur_jump, eval_interval_scope_every,
 };
 pub(crate) use seam::Seams;

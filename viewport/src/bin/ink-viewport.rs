@@ -16,7 +16,8 @@ const TRACKPAD_PX_A_NOTCH: f64 = 50.0;
 const USAGE: &str = "usage: ink-viewport FILE.ink [--size WxH] [--scale S] [--no-vsync] [--fps N] [--plain] [--draft] [--draft-always] [--studio lightbox|dark|workshop]
        [--overlay FILE.inkv|FILE.json]... [--solve [STUDY_OR_FLOW]] [--field velocity|pressure] [--colormap viridis|inferno|coolwarm|turbo] [--save-overlay OUT.inkv]
        [--slice OX,OY,OZ:NX,NY,NZ] [--ghost] [--select PART]...
-       [--snapshot OUT.png [--time S] [--focus PART] [--view iso|front|back|left|right|top|bottom] [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]]
+       [--snapshot OUT.png [--fit-seconds S] [--time S] [--focus PART] [--view iso|front|back|left|right|top|bottom] [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]]
+  A snapshot waits for the model's fits, --fit-seconds at most (600); what is left is drawn roughly, and named.
   --look-at is --target; mm, z up. Unset, the eye and target are where focus and view put them";
 
 #[derive(Debug, Default, PartialEq)]
@@ -46,6 +47,7 @@ struct Opts {
     ghost: bool,
     select: Vec<String>,
     snapshot: Option<PathBuf>,
+    fit_seconds: Option<f64>,
     shot: Shot,
 }
 
@@ -67,6 +69,7 @@ fn opts(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
         ghost: false,
         select: Vec::new(),
         snapshot: None,
+        fit_seconds: None,
         shot: Shot::default(),
     };
     let mut args = args.into_iter().peekable();
@@ -115,6 +118,7 @@ fn opts(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             }
             "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| f.is_finite() && *f > 0.0).ok_or("--fps N, pictures a second while moving")?,
             "--snapshot" => o.snapshot = Some(value()?.into()),
+            "--fit-seconds" => o.fit_seconds = Some(value()?.parse().ok().filter(|s: &f64| s.is_finite() && *s > 0.0).ok_or("--fit-seconds S, over 0")?),
             "--time" => o.shot.time = Some(value()?.parse().ok().filter(|t: &f64| t.is_finite()).ok_or("--time S, seconds")?),
             "--focus" => {
                 let v = value()?;
@@ -141,8 +145,8 @@ fn opts(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
     if o.file.as_os_str().is_empty() {
         return Err(USAGE.into());
     }
-    if o.snapshot.is_none() && o.shot != Shot::default() {
-        return Err(format!("--time, --focus, --view, --eye, --target and --fov aim a --snapshot; {USAGE}"));
+    if o.snapshot.is_none() && (o.shot != Shot::default() || o.fit_seconds.is_some()) {
+        return Err(format!("--time, --focus, --view, --eye, --target, --fov and --fit-seconds are a --snapshot's; {USAGE}"));
     }
     Ok(o)
 }
@@ -218,9 +222,7 @@ fn replay_flags(cam: CameraPose, time: Option<f64>) -> String {
 }
 
 fn instance() -> wgpu::Instance {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    wgpu::Instance::new(desc)
+    wgpu::Instance::new(ink_viewport::instance_descriptor())
 }
 
 fn main() {
@@ -252,7 +254,12 @@ fn snapshot(o: &Opts, out: &std::path::Path) -> Result<(), String> {
     let mut vp = Viewport::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb, o.size, o.scale);
     vp.set_studio(o.studio);
     vp.input(Input::Look(o.look));
-    let info = vp.load_ink(&o.file).map_err(|e| e.to_string())?;
+    let mut options = OpenOptions { fit_in_background: false, ..Default::default() };
+    options.fit_seconds = o.fit_seconds.unwrap_or(options.fit_seconds);
+    let info = vp.load_ink_with(&o.file, options).map_err(|e| e.to_string())?;
+    for body in &info.unfit {
+        eprintln!("ink-viewport: drawn roughly: {body}");
+    }
     if let Some(slice) = o.slice {
         vp.set_slice_plane(Some(slice));
     }

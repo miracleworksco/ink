@@ -23,10 +23,23 @@ the display's rate.
 
 ## Fast to open, faster to save
 
-A model shows at once, drawn from its formulas; its still bodies are fitted
-off the caller's thread and swapped in when done. Shaders are made once per
-process, not per model, and each body's boxes are kept between opens, so a
-save that changes one body of an assembly refits that body alone.
+A model shows at once, each still body by a stand-in: a coarse fit made in a
+hundredth of the time, flat in the boxes it has no surface for
+(`fit_pass::Fitting::stand_ins`). So a formula of any length is never marched
+on the GPU for a picture that is replaced in seconds. The bodies are then
+fitted in the background for as long as it takes, on threads that give way to
+everything else: first those that put most of the picture right for their
+work, from where the eye is. Each is kept as it is done, so nothing done is
+lost however the model is closed, and shown a few at a time
+(`Event::Refined`, the last with `fit_pending` 0). A body with boxes left to
+its formula is shown with the last, as its shaders take seconds the first
+time. Shaders are made once per process, not per model, and each body's boxes
+are kept between opens, so a save that changes one body of an assembly refits
+that body alone.
+
+An open that waits for its fits (a snapshot, an export: `fit_in_background`
+false) waits `fit_seconds` at most (600), and names what it then draws by
+stand-ins (`ModelInfo::unfit`).
 
 Measured on a Radeon 8060S desktop (1600 × 1000, release build),
 2026-11-27:
@@ -39,12 +52,29 @@ Measured on a Radeon 8060S desktop (1600 × 1000, release build),
 | the same save: shown fitted | 0.48 s | 0.55 s |
 | shaders made by a save | 0 | 0 |
 | picture at rest, fitted | 3.3 ms | 5.8 ms |
-| picture at rest, from formulas | 9.8 ms | 18.7 ms |
+| picture at rest, from formulas (now with `fit: false` alone) | 9.8 ms | 18.7 ms |
+
+A large model, on an RTX 3080 and 32 threads (1600 × 1000, release
+build), 2026-12-22, before and after stand-ins, `sampled` fits and the
+background fit without a limit: a Voron printer, 238 bodies fitted, 1,250
+placed, on a machine that has never drawn it.
+
+| | before | after |
+|---|---|---|
+| first picture | 27.8 s | 5.0 s |
+| most of its bodies fitted | 117 s: 107 | 6.6 s: 103; 20 s: 175 |
+| shown fitted | 235 after 160 s, and no more | 32 s, 10 s of it the driver making shaders |
+| its fits, all 32 threads: time, CPU | 99 s, 3,040 s | 13 s, 370 s |
+| boxes left to their formulas | 1,286,000 | 119,000 |
+| longest GPU submission of a first picture | 2.2 s | 0.2 s |
+| playing at 60 Hz (`frames --play --submission pipelined`): pictures a second, share of the window each way | 28, 0.27 | 59, 0.38 |
+
+Opened again it is fitted in 2 s.
 
 ### Kept between runs
 
 What a body is fitted to, and its paint's cells and formula windows, are
-kept on disk by what they are made from alone (`fitted-v4` names the
+kept on disk by what they are made from alone (`fitted-v9` names the
 fitter; a test pins its output, so a fitter that changes must change it),
 never by the build, the machine or the folder. So a new build, a moved
 project or another assembly placing the same part finds them. An open
@@ -86,7 +116,7 @@ ink-viewport = { path = "../viewport", default-features = false }
 
 ```sh
 cargo run --release -- FILE.ink [--size WxH] [--scale S] [--no-vsync] [--fps N] [--plain] [--draft] [--draft-always]
-cargo run --release -- FILE.ink --snapshot OUT.png [--time S] [--focus PART] [--view iso|front|...|bottom] [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]
+cargo run --release -- FILE.ink --snapshot OUT.png [--fit-seconds S] [--time S] [--focus PART] [--view iso|front|...|bottom] [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]
 ```
 
 A snapshot is aimed in order: `--time`, then `--focus` frames a part path (matching
@@ -101,6 +131,7 @@ can be repeated or nudged.
 | Drag | Orbit about the point under the cursor |
 | Shift-drag, middle or right drag | Pan |
 | Wheel, pinch | Zoom at the cursor |
+| Shift-scroll (browser) | Pan |
 | Click / Esc | Select a part / let it go (Esc with nothing selected quits, as Q does) |
 | F / H | Fit / return home |
 | L | Toggle plain and real |
@@ -119,7 +150,7 @@ two to try, native and in the browser.
 ```sh
 INK_OPEN_TIMING=1 cargo run --release --example reload_times -- FILE.ink [EDITED.ink FIND REPLACE]
 cargo run --release --example open_times -- FILE.ink [FIND REPLACE] [--no-fit] [--fit-now] [--fit-grid N]
-cargo run --release --example frames -- FILE.ink [--size WxH] [--look real|draft|draft-moving|plain] [--fps N]
+cargo run --release --example frames -- FILE.ink [--play] [--size WxH] [--look real|draft|draft-moving|plain] [--fps N]
 cargo run --release --example fit_times -- FILE.ink [GRID] [ROUNDS]
 ```
 
@@ -129,6 +160,7 @@ cargo run --release --example fit_times -- FILE.ink [GRID] [ROUNDS]
 - `open_times`: a cold open, a save that replaces FIND with REPLACE, and
   the picture at rest (the table above).
 - `frames`: a first open and a second (the shaders each made), then a
-  drag's pictures and those at rest.
+  drag's pictures (or its motion's, `--play`; `--submission pipelined` queues
+  them as a window does) and those at rest, with the longest GPU submission.
 - `fit_times`: fitting alone, repeated: time, CPU, boxes, memory and a
   digest of what it made.

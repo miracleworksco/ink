@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use ink_app_core::model_checks::ModelChecks;
-use ink_app_core::model_mass::ModelMass;
 use ink_viewport::ink_open::BodyCache;
 use serde_json::{Value, json};
 
-use super::tests_api::{post, sliders, sliders_model, state_json};
 use crate::dto::EvidenceState;
 use crate::engine::Engine;
 use crate::inner::Write;
+use crate::model_checks::ModelChecks;
+use crate::model_mass::ModelMass;
+
+use super::tests_api::{post, sliders, sliders_model, state_json};
 
 fn values(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
     pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
@@ -190,6 +191,31 @@ async fn late_writes_never_undo_later_ones_nor_reach_another_tab_or_file() {
     engine.wait_for_build().await.unwrap();
     let state = state_json(&engine).await;
     assert!(state.get("params").is_none() && state["fileAbs"] == json!(other.to_string_lossy()), "{state}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A param that moves the port of a bought cable is swept as any other: the cable follows it. One too short for the
+/// range asked is refused, the shortest that does named, and drawn again at the value it was at.
+#[tokio::test]
+async fn a_slider_that_moves_a_bought_cables_port_is_swept_not_rebuilt() {
+    let (engine, dir, file) = model(
+        "cable",
+        "(import \"std\")\n(param reach 0 (limits 0 60))\n(def end (at (rot-z (* .5 reach)) (move (+ 60 reach) 0 0)))\n\
+         (def loom (wire-bundle (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)) (cable-port (get end \"origin\") (neg (get end \"x\")) 4 (get end \"y\")) inf 1.25 .43 .2 10 (vec 1) (length 110)))\n\
+         (body wires (shape (cable-shape loom)))\n(body pod (shape (box 4 4 4)))\n(assembly root (instance wires wires) (instance pod pod end))\n",
+    );
+    engine.open_sync(file, None);
+    let arm = async |body: Value| post(crate::http::handle_arm_sweep, &engine, body).await;
+    let (status, armed) = arm(json!({"name": "reach", "lo": 0, "hi": 30, "value": 0})).await;
+    assert_eq!((status, &armed["arm"]), (StatusCode::OK, &json!("accepted")), "{armed}");
+    engine.wait_for_build().await.unwrap();
+    assert_eq!(state_json(&engine).await["shownSweep"]["name"], json!("reach"));
+    let (status, refused) = arm(json!({"name": "reach", "lo": 0, "hi": 60, "value": 0})).await;
+    assert_eq!((status, &refused["arm"], &refused["fallback"]), (StatusCode::CONFLICT, &json!("refused"), &json!("rebuild")), "{refused}");
+    let why = refused["why"].as_str().unwrap();
+    assert!(why.contains("cable length 110.0 mm is too short for its motion, from reach = ") && why.contains("(at reach = 60)"), "{why}");
+    settled(&engine, |g| g.shown.is_some()).await;
+    assert!(state_json(&engine).await.get("shownSweep").is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
 

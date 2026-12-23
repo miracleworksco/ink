@@ -164,11 +164,13 @@ pub struct Options<'a> {
     pub overhang_cos: Option<(f64, f64)>,
     /// When true, omit magenta `left_out` boxes and only count them in the caption.
     pub clean: bool,
+    /// When true, the views are drawn without their names.
+    pub unlabeled: bool,
 }
 
 /// Views in a row-major grid `size` px across; transmission composites in depth order (no refraction).
 pub fn render(objects: &[Object], cameras: &[Camera], size: usize, section: Option<(usize, f64)>, left_out: &[(V3, V3)]) -> (Vec<u8>, usize, usize, Vec<View>) {
-    render_with(objects, cameras, size, Options { section, left_out, overhang_cos: None, clean: false })
+    render_with(objects, cameras, size, Options { section, left_out, overhang_cos: None, clean: false, unlabeled: false })
 }
 
 pub fn render_with(objects: &[Object], cameras: &[Camera], size: usize, opts: Options) -> (Vec<u8>, usize, usize, Vec<View>) {
@@ -203,7 +205,7 @@ pub fn render_with(objects: &[Object], cameras: &[Camera], size: usize, opts: Op
             text(&mut img, w, [v.origin[0] + 4 * k, v.origin[1] + panel - 12 * k], v.origin[0] + panel - 2, &caption, k, LEFT_OUT);
         }
     }
-    for (_, v) in &drawn {
+    for (_, v) in drawn.iter().filter(|_| !opts.unlabeled) {
         let label = match NAMED.iter().any(|n| n.0 == v.name) {
             true => format!("{}: from {}", v.name, from_text(v.eye)),
             false => v.name.clone(),

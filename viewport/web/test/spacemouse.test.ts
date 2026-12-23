@@ -181,7 +181,7 @@ test('window blur never hands a native-owned SpaceMouse to WebHID or Gamepad', (
     sm.destroy();
   } finally {
     Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+    Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
   }
 });
 

@@ -1,5 +1,46 @@
 # Changes
 
+## 0.3.9
+
+### Design and wiring
+
+- **Cables that follow moving parts.** Put a port on a part that moves and a wire bundle, twisting ribbon or route flexes with it as one cable of one length. Ink proves over every moment of the motion, not at samples, that each wire stays within 0.02 mm of its length, inside its bend radius and clear of the obstacles given. A cable that cannot follow is refused with the moment and, where one works, a length that would do. A slider (a parameter with `limits`) that moves a port now sweeps live in the viewer instead of rebuilding.
+- **Ribbons that fold.** `(ribbon-cable … (folded 1mm))` lays a flat flex as you would by hand: bent only about its width and folded flat over 45° creases, with no twist. The ports decide whether it takes no fold, one or two. The length counts every fold, and the strip is kept clear of obstacles and of itself. Folded ribbons do not follow a moving port.
+- **Flat in the connector.** A twisting ribbon now keeps the lead inside each connector flat and twists only between them. A turned ribbon with no straight to twist along is refused.
+- **Stated fits.** `(relate INSERT PART (heat-set SPEC))` and `(relate SCREW PART (self-tapped D HOLE-D))` let `ink interfere` allow just the bite of a heat-set insert's knurl or of a screw that cuts its own thread. An insert in an undrilled hole, or either part off its axis, still overlaps.
+- **Materials.** `acrylic` (`pmma`), `pa12` and `pa66` load by name. `nylon` could be any of three materials, so it now warns with their names instead of stopping the load.
+- **Construction records (opt-in).** `ink inspect FILE --construction` returns how each shape was built as structured JSON: primitives, profiles, transforms, booleans, cables, threads and materials. Rust callers get the same from `ink_lang::construction`. Shapes it cannot describe exactly are marked opaque.
+- **What a model may read.** Files a model names must be regular files of at most 16 MiB (256 MiB for a mesh or font), and a list it builds holds at most a million elements. `read-json` and `import-stl` now search the library folders as imports do. A folder marked as a published project reads only its own files and those libraries.
+
+### Verification
+
+- **One check, and what it leaves.** `ink check FILE --stage proof` now lists in `not_checked` the questions it did not answer, each with the command that settles it or the reason there is none. `ink --help` opens with the same questions.
+- **Overlaps explained.** `ink interfere` says how deep an overlap a declared contact hides, names contacts that hold nothing, and for a failing pair gives a straight move proven to part them, where it finds one.
+- **Faster motion proofs.** On one 56-instance assembly, continuous interference over a 45° sweep fell from 276 s to 84 s, with the same results. `--timeout` is now respected while a proof is being prepared. Parts that ride the same ranged travel can be proven clear even where they touch.
+- **Joints.** A joint that wraps a whole turn is no longer reported as a jump, and position limits are judged on the values a joint actually takes.
+
+### Meshes and printing
+
+- **Folded faces fixed.** Meshing could fold two neighboring triangles flat onto each other at a re-entrant corner, and rounding could do the same to an STL placed far from the origin. Both are fixed, and sharp creases are kept. `ink mesh` and `ink print-check` now report any fold they still find.
+- **Bridges are not overhangs.** `ink print-check` passes a flat ceiling held at both ends, up to `--max-bridge` (15 mm by default, 0 for none), and lists it under `bridges`. Ledges, slit or sloping roofs and round hole crowns still fail.
+- `ink render --no-labels` leaves the view names off a picture.
+
+### Simulation
+
+- **Magnetics.** `(magnetics …)` and `ink magnetics` give the field of permanent magnets and coils, how even and well aligned it is over a region, and the forces between them. There is no mesh to choose. Claims are decided on error bounds, and one that cannot be bounded is not settled. Iron and steel are not modeled, so do not rely on it near either. Start with the [bias-field example](../sim/examples/bias-stage.ink).
+- **Failed solves are errors.** `ink solve` and `ink topology` now exit 1 with the reason when a solve does not converge.
+
+### Viewer and live engine
+
+- **Large models open sooner.** Each still body shows at once as a coarse stand-in and is refined in the background. On an RTX 3080, a printer with 238 fitted bodies showed its first picture in 5.0 s instead of 27.8 s, and its motion played at 59 frames a second instead of 28. The longest single GPU submission in that first picture fell from 2.2 s to 0.2 s. Long submissions can make a driver reset the GPU.
+- **Zoom where you point.** In the browser viewer, the wheel, a trackpad pinch and Safari's gestures zoom at the pointer. You can zoom back out to the whole scene after focusing a part, Shift-scroll pans, and clicks and measurements pass through ghosted parts to the solid behind.
+- **OpenGL.** Shaders now compile one at a time. On a slow driver, parallel compiles could queue past a 6-second lock limit and crash the viewer.
+- **A smaller engine.** `engine/` is now two crates, `ink-engine` and `ink-bin`. The unused `ink-agent` and `ink-app-core` crates are gone. The HTTP, event-stream, MCP and command-line interfaces are unchanged.
+
+### Research
+
+- **Ink Silicon (public alpha).** [research/silicon](../research/silicon/README.md) holds analog and mixed-signal chip blocks on the open SKY130A process, checked from schematic to extracted layout. It runs locally with Docker and is not part of the default `ink` binary. Nothing in it has been fabricated.
+
 ## 0.3.8
 
 ### Design, wiring and live controls

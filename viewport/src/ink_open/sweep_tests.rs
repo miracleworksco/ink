@@ -182,6 +182,77 @@ fn kestrels_strokes_sweep_exactly() {
     }
 }
 
+/// A pod that slides in, out to the side and up while it turns and rolls, on two bought wires, by a param at 0.3.
+const POD: &str = "(import \"std\")\n(param reach 0.3 (limits 0 1))\n(param long 110)\n(param n 1)\n\
+    (def pod (at (rot-x (* 60 reach)) (rot-y (* 20 reach)) (rot-z (* 30 reach)) (move (- 80 (* 30 reach)) (* 15 (sin (* pi reach))) (* 10 reach))))\n\
+    (def here (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))\n\
+    (def there (cable-port (get pod \"origin\") (neg (get pod \"x\")) 4 (get pod \"y\")))\n\
+    (def loom (wire-bundle here there inf 1.25 .43 .2 10 (vec 1 2) (length long)))\n\
+    (body wires (shape (cable-shape loom)))\n(body block (shape (box 4 4 4)))\n\
+    (assembly root (instance wires wires) (instance pod block pod))\n";
+
+/// The most the surface of the cable an open draws stands off the one drawn at a moment of its sweep: over points
+/// near it, brought onto it.
+fn far_apart(a: &crate::shapes::Part, ta: f64, b: &crate::shapes::Part, tb: f64) -> f64 {
+    const N: usize = 16;
+    let (lo, hi) = (b.lo.map(|v| v as f64), b.hi.map(|v| v as f64));
+    let at = |p: [f64; 3]| b.formula.at(tb, p);
+    let (mut most, mut found) = (0f64, 0);
+    for i in 0..N * N * N {
+        let mut p: [f64; 3] = std::array::from_fn(|k| lo[k] + (hi[k] - lo[k]) * ((i / N.pow(k as u32) % N) as f64 + 0.5) / N as f64);
+        if at(p).abs() > 4.0 {
+            continue;
+        }
+        for _ in 0..6 {
+            let g: [f64; 3] = std::array::from_fn(|k| {
+                let step = |by: f64| std::array::from_fn(|m| p[m] + if m == k { by } else { 0.0 });
+                (at(step(1e-3)) - at(step(-1e-3))) / 2e-3
+            });
+            let (y, gg) = (at(p), g.iter().map(|x| x * x).sum::<f64>().max(1e-3));
+            p = std::array::from_fn(|k| p[k] - y * g[k] / gg);
+        }
+        if at(p).abs() < 1e-3 {
+            found += 1;
+            most = most.max(a.formula.at(ta, p).abs());
+        }
+    }
+    assert!(found > 20, "{found} points on it");
+    most
+}
+
+#[test]
+fn a_routed_cable_follows_the_param_that_moves_its_port() {
+    let m = Model::new("cables", POD);
+    let s = Sweep { name: "reach".into(), lo: 0.0, hi: 1.0, t: 0.0 };
+    let o = swept(&m.0, s.clone()).unwrap_or_else(|e| panic!("{e}"));
+    // At any value the bundle is the one an open there lays out, but for how each is made of arcs.
+    for u in [0.0, 0.3, 1.0] {
+        let at = plain(&m.0, &[("reach", s.value(u))]);
+        let off = far_apart(part(&o, "wires"), u, part(&at, "wires"), s.t);
+        assert!(off < 0.4, "the wires at {u} are {off} mm from those an open there lays out");
+    }
+    assert!(o.shapes.parts.iter().filter(|p| !p.formula.frontier.is_empty()).count() == 1, "the cable moves with the slider");
+    let table = o.motion.as_ref().expect("the pod moves over the sweep");
+    assert_eq!(table.moving(), [1], "the cable bends in place: the pod alone is carried");
+    // Two wires in one body are more pieces than a mask names: still a shader's, not the interpreter's.
+    let labels = o.labels.clone();
+    let (scene, tables, motion) = o.scene().unwrap();
+    let moving = scene.moving.as_ref().expect("the cable reads the timeline");
+    assert!(moving.moment_words() > 0 && moving.interpreted().is_empty(), "interpreted: {:?}", moving.interpreted());
+    crate::bundle::encode("cables", &labels, &scene, &tables, motion.as_ref(), crate::bundle::Frame::Plain).unwrap();
+}
+
+#[test]
+fn a_sweep_a_cable_cannot_follow_is_refused_saying_where() {
+    let m = Model::new("cable-short", &POD.replace("(- 80 (* 30 reach))", "(+ 80 (* 40 reach))"));
+    let e = swept(&m.0, Sweep { name: "reach".into(), lo: 0.0, hi: 1.0, t: 0.0 }).err().expect("110 mm does not reach 120");
+    assert!(e.starts_with("sweep:") && e.contains("110.0 mm is too short for its motion, from reach = 0.") && e.contains("(at reach = 1)"), "{e}");
+    // Beside a cable that follows it, a count read at load still wants a reload.
+    let m = Model::new("cable-count", &format!("{POD}(def also (range (+ n (floor reach))))\n"));
+    let e = swept(&m.0, Sweep { name: "reach".into(), lo: 0.0, hi: 0.9, t: 0.0 }).err().expect("a count reads it");
+    assert!(e.starts_with("sweep: 'reach' is read at load"), "{e}");
+}
+
 #[test]
 fn a_param_read_at_load_or_by_a_solve_on_t_is_refused_a_sweep() {
     let m = Model::new(
@@ -215,4 +286,76 @@ fn a_param_read_at_load_or_by_a_solve_on_t_is_refused_a_sweep() {
     let o = Options { fit: false, grid: 100.0, sweep: Some(Sweep { name: "r".into(), lo: 1.0, hi: 3.0, t: 0.0 }), ..Options::default() };
     let e = open_doc(doc, &dir.join("cliff-sweep.ink"), &o).err().unwrap();
     assert_eq!(e, "sweep: a solve on t reads what is drawn, so t cannot be 'r': a reload with its value draws it");
+}
+
+/// A model already loaded is swept as its file is: loaded again knowing the range, whatever range it knew before.
+#[test]
+fn a_loaded_model_opened_swept_has_its_cables_follow() {
+    let m = Model::new("cable-doc", POD);
+    let options = |s: &Sweep| Options { fit: false, grid: 50.0, sweep: Some(s.clone()), ..Options::default() };
+    let load = |sweep: Option<&ink::lang::Sweeping>| ink::lang::Doc::load_drawing_swept(ink::registry(), &m.0, &[], false, &[], sweep, None).map_err(|(e, _)| e).unwrap();
+    let s = Sweep { name: "reach".into(), lo: 0.0, hi: 1.0, t: 0.0 };
+    let whole = swept(&m.0, s.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let less = ink::lang::Sweeping { name: "reach".into(), lo: 0.2, hi: 0.4, t: 0.0 };
+    for known in [None, Some(&less)] {
+        let o = open_doc(load(known), &m.0, &options(&s)).unwrap_or_else(|e| panic!("{e}"));
+        for u in MOMENTS {
+            let (a, b) = (part(&o, "wires"), part(&whole, "wires"));
+            assert!(distances(a, u, b) == distances(b, u, b), "loaded knowing {known:?} the cable at {u} is not the file's own");
+        }
+    }
+    let past = Sweep { hi: 5.0, ..s };
+    assert!(open_doc(load(None), &m.0, &options(&past)).err().is_some_and(|e| e.starts_with("sweep: 'reach' is (limits 0 1)")));
+}
+
+/// A loaded model is opened with the values asked, as its file is, whatever values and sweep it was loaded with: the
+/// cable is laid out for those.
+#[test]
+fn a_loaded_model_opened_swept_lays_its_cables_out_for_the_values_asked() {
+    let long = Model::new("cable-doc-long", POD);
+    let beside = Model::new(
+        "cable-doc-aside",
+        "(import \"std\")\n(param reach 0)\n(param aside 10)\n(param size 4)\n\
+         (def loom (wire-bundle (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)) (cable-port (vec (+ 60 (* 10 reach)) 0 0) (vec -1 0 0) 4 (vec 0 1 0))\n\
+           (move (sphere 1) 2 aside 0) 0 .6 .3 8 (vec 1) (length 90)))\n\
+         (body wires (shape (cable-shape loom)))\n(body ball (shape (move (sphere 1) 2 aside 0)))\n(body block (shape (move (box 1 1 size) 0 30 0)))\n",
+    );
+    let given = |v: &[(&str, f64)]| v.iter().map(|(k, v)| (k.to_string(), Given::from(*v))).collect::<Vec<_>>();
+    let load = |m: &Model, v: &[(&str, f64)], s: Option<&ink::lang::Sweeping>| {
+        ink::lang::Doc::load_drawing_swept(ink::registry(), &m.0, &[], false, &given(v), s, None).map_err(|(e, _)| e).unwrap()
+    };
+    let options = |name: &str, hi: f64, v: &[(&str, f64)]| Options {
+        fit: false,
+        grid: 50.0,
+        params: given(v),
+        sweep: Some(Sweep { name: name.into(), lo: 0.0, hi, t: 0.0 }),
+        ..Options::default()
+    };
+    // Swept by the param that moves the cable, and by one that does not.
+    for (m, name, hi, asked, why) in [
+        (&long, "reach", 1.0, ("long", 75.0), "75.0 mm is too short"),
+        (&beside, "reach", 1.0, ("aside", 0.0), "lead meets an obstacle"),
+        (&beside, "size", 4.0, ("aside", 0.0), "lead meets an obstacle"),
+    ] {
+        let o = options(name, hi, &[asked]);
+        let direct = open(&m.0, &o).err().expect("no such cable");
+        assert!(direct.contains(why), "{direct}");
+        let e = open_doc(load(m, &[], None), &m.0, &o).err().unwrap_or_else(|| panic!("{name} with {asked:?}: drawn as it was loaded"));
+        assert_eq!(e, direct);
+        // Loaded with the values, or with others, it is the file opened with none.
+        if name == "reach" {
+            let none = options(name, hi, &[]);
+            let whole = open(&m.0, &none).unwrap();
+            let other = if m.0 == long.0 { ("long", 120.0) } else { ("aside", 20.0) };
+            let o = open_doc(load(m, &[other], None), &m.0, &none).unwrap_or_else(|e| panic!("{e}"));
+            for u in MOMENTS {
+                assert!(distances(part(&o, "wires"), u, part(&whole, "wires")) == distances(part(&whole, "wires"), u, part(&whole, "wires")), "{name} at {u}");
+            }
+        }
+    }
+    // Loaded knowing a sweep that is not the one asked, it is loaded again.
+    let was = ink::lang::Sweeping { name: "reach".into(), lo: 0.0, hi: 0.5, t: 0.0 };
+    let o = options("size", 4.0, &[("reach", 1.0)]);
+    let (a, whole) = (open_doc(load(&beside, &[("reach", 1.0)], Some(&was)), &beside.0, &o).unwrap(), open(&beside.0, &o).unwrap());
+    assert!(distances(part(&a, "wires"), 0.0, part(&whole, "wires")) == distances(part(&whole, "wires"), 0.0, part(&whole, "wires")), "it stops where the old sweep did");
 }

@@ -4,6 +4,7 @@
 
 mod compile;
 mod fingerprint;
+mod held;
 mod instruction;
 mod joins;
 mod kept;

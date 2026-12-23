@@ -264,7 +264,38 @@ impl State<'_> {
                 let pn = tri.map(|i| pos[i as usize]);
                 let nn = normal(pn);
                 let reference = un[t].unwrap_or_else(|| std::array::from_fn(|k| tri.iter().map(|&v| neighborhood[v as usize][k]).sum()));
-                has_area(pn, nn) && dot(reference, nn) > 0.0 && (0..3).all(|k| (pn[k][0] - pn[(k + 1) % 3][0]).abs() <= self.along_x)
+                if !(has_area(pn, nn) && dot(reference, nn) > 0.0 && (0..3).all(|k| (pn[k][0] - pn[(k + 1) % 3][0]).abs() <= self.along_x)) {
+                    return false;
+                }
+                // Never snap a triangle flat onto a detected face while facing opposite to it.
+                for vid in tri {
+                    for pid in ids(&cand_planes[vid as usize]) {
+                        let (n, d) = planes[pid as usize];
+                        if pn.iter().all(|&p| (dot(n, p) + d).abs() <= plane_eps) && dot(nn, n) <= 0.0 {
+                            return false;
+                        }
+                    }
+                }
+                // Never fold a triangle coplanar onto an edge-adjacent neighbour.
+                for k in 0..3 {
+                    let (a, b, c) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
+                    for &nb in &self.vt[a as usize] {
+                        let nb = nb as usize;
+                        if nb == t {
+                            continue;
+                        }
+                        let nbt = self.tris[nb];
+                        if !nbt.contains(&b) {
+                            continue;
+                        }
+                        let Some(d) = nbt.into_iter().find(|&w| w != a && w != b) else { continue };
+                        let nb_n = normal(nbt.map(|i| pos[i as usize]));
+                        if dot(nn, nb_n) < 0.0 && ink_kernel::mesh::Coordinates::Binary.overlaps([pos[a as usize], pos[b as usize], pos[c as usize], pos[d as usize]]) {
+                            return false;
+                        }
+                    }
+                }
+                true
             };
             let step_down = |v: usize, snap_len: &mut [u8], cand_pos: &mut [V3], snapped: &mut [bool]| {
                 snap_len[v] -= 1;
