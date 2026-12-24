@@ -76,7 +76,7 @@ impl Doc {
                     bounds[slot] = Some(JointLimit {
                         ends: [l, h],
                         written: [(vl, lo), (vh, hi)],
-                        text: [lo.to_string(), hi.to_string()],
+                        text: [self.form_text(lo)?, self.form_text(hi)?],
                         accuracy: tol.first(),
                         tolerance: None,
                         quantity: None,
@@ -204,7 +204,12 @@ impl Doc {
             None => None,
         };
         let met = cframe.map(|(n, _)| n);
-        Ok((self.compose(&at, &anchor), joint, on, met))
+        let placed = self.compose(&at, &anchor);
+        if let Some(Joint { turn: false, axis, drive, below, .. }) = &joint {
+            let rest = self.compose(below, &anchor);
+            self.slid(&placed, *drive, anchor.r.map(|row| row[*axis]), &rest);
+        }
+        Ok((placed, joint, on, met))
     }
 
     pub(super) fn instance_rests(&mut self, name: &str, on: &[(usize, String)]) -> Vec<Rest> {

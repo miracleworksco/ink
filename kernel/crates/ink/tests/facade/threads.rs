@@ -33,7 +33,7 @@ fn every_answer_is_the_same_at_any_thread_count() {
             let ctx = Ctx::new(0.0, Vec::new());
             let empty = prove_empty(&touch, &ctx, [-5.1; 3], [12.3; 3], Some(0.37), 0.37, 0.0).verdict;
             let way = Way { grown: a, covered: b, lo: [-4.1; 3], hi: [11.1; 3], swapped: false };
-            let clear = computed(|| clearance(&[way], &ctx, 0.53, 0.37, BOXES).0);
+            let clear = computed(|| clearance(&[way], &ctx, 0.5426, 0.37, BOXES).0);
             for (verdict, x) in [(empty, Some(3.823)), (clear, None)] {
                 let Verdict::Unknown { cells, volume, ended, cell: Some([lo, hi]), .. } = verdict else { panic!("{verdict:?}") };
                 assert!(ended == ink::query::Ended::Finest, "exercise a complete search, not the shared proof budget");

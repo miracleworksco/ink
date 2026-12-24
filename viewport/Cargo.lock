@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "ink"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-io",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "ink-carried"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-lang",
@@ -733,11 +733,11 @@ dependencies = [
 
 [[package]]
 name = "ink-claims"
-version = "0.3.9"
+version = "0.3.10"
 
 [[package]]
 name = "ink-cli"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink",
  "ink-claims",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "ink-core"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "libm",
  "num-rational",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "ink-dynamics"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-carried",
  "ink-core",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "ink-effort"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-claims",
  "ink-dynamics",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "ink-ext"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink",
  "ink-claims",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "ink-fem"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "ink-flow"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -819,14 +819,14 @@ dependencies = [
 
 [[package]]
 name = "ink-formula"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-claims",
 ]
 
 [[package]]
 name = "ink-gpu-readback"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ash",
  "wgpu",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "ink-io"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "crc32fast",
  "ink-core",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "ink-kernel"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "libm",
@@ -861,12 +861,13 @@ dependencies = [
 
 [[package]]
 name = "ink-lang"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "harfrust",
  "ink-core",
  "ink-io",
  "ink-kernel",
+ "ink-route",
  "rayon",
  "read-fonts",
  "serde",
@@ -877,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "ink-lbm"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "bytemuck",
  "ink-core",
@@ -890,11 +891,11 @@ dependencies = [
 
 [[package]]
 name = "ink-mma"
-version = "0.3.9"
+version = "0.3.10"
 
 [[package]]
 name = "ink-ratings"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-claims",
  "ink-formula",
@@ -903,8 +904,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ink-route"
+version = "0.3.10"
+dependencies = [
+ "ink-core",
+ "libm",
+ "rayon",
+ "serde",
+]
+
+[[package]]
 name = "ink-sim"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-fem",
@@ -916,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "ink-study"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-claims",
  "ink-lang",
@@ -925,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "ink-topology"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ink-core",
  "ink-kernel",
@@ -940,11 +951,12 @@ dependencies = [
 
 [[package]]
 name = "ink-viewport"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ash",
  "bytemuck",
  "flate2",
+ "ink-carried",
  "ink-core",
  "ink-ext",
  "naga",

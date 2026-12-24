@@ -104,6 +104,8 @@ fn stamp_old_enough(stamp: &FileStamp) -> bool {
 
 pub(super) struct Kept {
     key: Key,
+    /// Wires in it are guessed (`Doc::guessed`): for a load that may guess alone.
+    guessed: bool,
     /// After all the file's forms (`Doc::finished`), not after its imports.
     whole: bool,
     /// The file's text before the first form not run: all of it, after all its forms.
@@ -277,7 +279,11 @@ impl Doc {
     /// A copy of a load after all its forms that fits a load of `origin` under `key`, if one is
     /// kept: the same file, text and settings, every file it read reading the same.
     pub(super) fn finished(key: &Key, origin: &Origin) -> Option<Doc> {
-        let k = kept().iter().rev().find(|k| k.whole && k.key == *key && k.text == origin.src).cloned()?;
+        // (A pass is there for what its forms come to.)
+        if origin.passes() {
+            return None;
+        }
+        let k = kept().iter().rev().find(|k| k.whole && k.key == *key && k.text == origin.src && (origin.read_as == As::Guess || !k.guessed)).cloned()?;
         if !k.reads.par_iter().all(unchanged) {
             return None;
         }
@@ -292,7 +298,7 @@ impl Doc {
 
     /// A copy of this load after all its forms kept, for a load of the same text to start from.
     pub(super) fn keep_finished(&mut self, key: Key) {
-        if !self.refused.is_empty() || self.holds_source {
+        if !self.refused.is_empty() || self.holds_source || self.passes() {
             return;
         }
         let Some(source) = self.source.take() else { return };
@@ -302,7 +308,7 @@ impl Doc {
         let doc = self.clone();
         self.source = Some(source);
         let defined = doc.defined.clone();
-        admit(std::sync::Arc::new(Kept { key, whole: true, text, run, asked: Vec::new(), reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
+        admit(std::sync::Arc::new(Kept { key, guessed: self.guessed() > 0, whole: true, text, run, asked: Vec::new(), reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
     }
 
     /// The loaded file's forms, run from where a kept copy stands when one fits, and a copy
@@ -317,7 +323,7 @@ impl Doc {
         (self.resumed, self.root_forms) = (from, forms.len());
         if from < upto {
             self.run_forms(&forms[from..upto], base)?;
-            if self.refused.is_empty() && !self.holds_source {
+            if self.refused.is_empty() && !self.holds_source && !(self.passes() && self.guessed() > 0) {
                 self.keep(key, forms, src, upto);
             }
         }
@@ -326,7 +332,9 @@ impl Doc {
 
     /// Becomes the kept copy that fits this load, if one does: the forms it ran.
     fn resume(&mut self, key: &Key, src: &str) -> usize {
-        let Some(k) = kept().iter().rev().find(|k| !k.whole && k.fits(key) && src.starts_with(&k.text)).cloned() else { return 0 };
+        let Some(k) = kept().iter().rev().find(|k| !k.whole && k.fits(key) && (self.may_guess() && !self.passes() || !k.guessed) && src.starts_with(&k.text)).cloned() else {
+            return 0;
+        };
         let root = &self.files[ROOT as usize];
         if !k.asked.iter().all(|(n, ahead, declared)| root.ahead.get(n) == ahead.as_ref() && root.declared.contains(n) == *declared) {
             return 0;
@@ -365,6 +373,6 @@ impl Doc {
         let doc = self.clone();
         (self.parsed, self.source) = (parsed, source);
         let (nodes, defined) = (doc.g.nodes.len(), doc.defined.clone());
-        admit(std::sync::Arc::new(Kept { key, whole: false, text, run, asked, reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
+        admit(std::sync::Arc::new(Kept { key, guessed: self.guessed() > 0, whole: false, text, run, asked, reads, defined, polygons, nodes, doc: Mutex::new(doc) }));
     }
 }

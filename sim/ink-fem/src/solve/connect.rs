@@ -76,8 +76,9 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     let (mut dropped_cells, mut dropped_volume) = (0, 0.0);
     let mut dropped_at = None;
     let multiple = if keep_free { parent.iter().enumerate().filter(|(i, p)| *i == **p as usize).nth(1).is_some() } else { anchored.iter().filter(|v| **v).nth(1).is_some() };
-    let mut kept = std::collections::BTreeMap::<u32, KeptPiece>::new();
-    let mut kept_mat = std::collections::HashMap::<u32, std::collections::HashSet<u32>>::new();
+    // Kept material by what its cells join: whole where holds alone part it, for no web is missed there.
+    let mut bodies = std::collections::BTreeMap::<u32, KeptPiece>::new();
+    let mut insulated_pieces = std::collections::BTreeMap::<u32, (f64, V3)>::new();
     let mut incomplete: Vec<Incomplete> = Vec::new();
     // A lip the cells cannot carry reads whatever acts on it wrong, so an acted lip leaves the study
     // incomplete (a bar read 0.00067 N mm for 0.0064 and its claim held); an idle one is only warned.
@@ -146,7 +147,6 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
             100.0 * MIN_FRACTION
         )));
     }
-    let mut insulated_notes = Vec::new();
     let keep: Vec<bool> = classified
         .iter()
         .enumerate()
@@ -154,16 +154,13 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
             let r = find(&mut parent, cell_nodes[ci][0]);
             let (ctr, side) = place(grid, c);
             if anchored[r as usize] || keep_free {
-                let piece = kept.entry(r).or_default();
+                let piece = bodies.entry(cells.material_comp.get(ci).copied().unwrap_or(r)).or_default();
                 if piece.cells.is_empty() || multiple && piece.cells.last() != Some(&c.idx) {
                     piece.cells.push(c.idx);
                 }
-                piece.volume += c.frac * side.powi(3);
-                if !cells.material_comp.is_empty() {
-                    kept_mat.entry(r).or_default().insert(cells.material_comp[ci]);
-                }
                 if !anchored[r as usize] && s.transient.is_some() {
                     insulated.insert(r);
+                    insulated_pieces.entry(r).or_insert((0.0, grid.pos(c.idx))).0 += c.frac * side.powi(3);
                 }
                 return true;
             }
@@ -174,20 +171,15 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
         })
         .collect();
 
-    for (&root, piece) in &kept {
-        let at = grid.pos(piece.cells[0]);
-        if insulated.contains(&root) {
-            insulated_notes.push((piece.volume, at));
-        }
-        if incomplete.is_empty() {
-            for (&other_root, other) in kept.range(..root) {
-                let same_material = !cells.material_comp.is_empty() && kept_mat.get(&root).zip(kept_mat.get(&other_root)).is_some_and(|(a, b)| a.iter().any(|x| b.contains(x)));
-                if !same_material && !enclosed_apart(&s.shape, ctx, grid, piece, other) {
-                    incomplete.push(Incomplete::Separation(format!("the mesh separated material near {at:?} mm from material near {:?} mm, but the shape may join them through a web the cells missed. Refine (res r) across the possible connection", grid.pos(other.cells[0]))));
-                    break;
-                }
+    if incomplete.is_empty() {
+        for (&body, piece) in &bodies {
+            if let Some((_, other)) = bodies.range(..body).find(|(_, other)| !enclosed_apart(&s.shape, ctx, grid, piece, other)) {
+                let (at, from) = (grid.pos(piece.cells[0]), grid.pos(other.cells[0]));
+                incomplete.push(Incomplete::Separation(format!("the mesh separated material near {at:?} mm from material near {from:?} mm, but the shape may join them through a web the cells missed. Refine (res r) across the possible connection")));
+                break;
             }
         }
     }
+    let insulated_notes = insulated_pieces.into_values().collect();
     Pieces { parent, insulated, keep, dropped_cells, dropped_volume, dropped_at, incomplete, duplicate_cut, idle, insulated_notes }
 }

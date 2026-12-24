@@ -43,8 +43,8 @@ struct Stop {
     radius: f64,
     /// 1 wrapped counter-clockwise about its z, -1 clockwise.
     dir: f64,
-    /// The frame of its part a wheel's groove is at, where it names one: a drum with a groove a tendon.
-    groove: Option<String>,
+    /// Where on its part a wheel's groove is, where it says: a drum with a groove a tendon.
+    groove: Option<Xf>,
 }
 
 impl Stop {
@@ -135,14 +135,10 @@ impl Doc {
                     };
                     let (path, mut xf) = self.cable_part(path_at)?;
                     // A groove of its own: the part's frame there, its origin the groove's centre and its z the axis.
-                    let groove = match groove {
-                        Some(g) => {
-                            let Some(n) = g.sym() else { return Err(bad(self, g, "a wheel's FRAME is the name of a frame of its part, the groove's centre and axis")) };
-                            xf = self.frame_of(&path, Some(n)).map_err(|m| self.err(g, m))?.0;
-                            Some(n.to_string())
-                        }
-                        None => None,
-                    };
+                    let groove = groove.map(|g| self.groove_at(&path, g)).transpose()?;
+                    if let Some(g) = &groove {
+                        xf = self.compose(g, &xf);
+                    }
                     let r = self.drive_number(radius, "a wheel's radius")?;
                     let Some(r) = self.g.as_const(r).filter(|v| *v != 0.0 && v.is_finite()) else {
                         let msg = "a wheel's RADIUS is its groove's tread radius, fixed when the model loads: above 0 wrapped counter-clockwise about its z, below 0 clockwise";
@@ -403,10 +399,10 @@ impl Doc {
             clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the cable's attributes parse"));
         }
         clauses.extend(attrs);
-        let mut built = self.drive_body(&body, shape, carried, &clauses, c)?;
+        let mut built = self.made_body(&body, vec![("drive.shape".into(), shape), ("drive.carried".into(), carried)], &clauses, c)?;
         // In the assembly's own coordinates.
         let place = self.identity();
-        self.drive_instance(&name, &body, place);
+        self.made_instance(&name, &body, place);
 
         // The fleet angle it may meet a wheel at: the design's, else its rope's.
         let has_wheel = stops.iter().any(Stop::wheel);
@@ -535,19 +531,9 @@ impl Doc {
             // diameter of it, over that arc, is the same every step both ways: one land at RADIUS, the rest of the
             // rim short of it, touches the rope and is held to it nowhere else.
             {
-                let wheel = self.end_shape(&path).map_err(|m| self.err(&at, m))?;
-                let (wheel, placed) = match &stops[i].groove {
-                    Some(g) => {
-                        let child = self.end_child(&path).map_err(|m| self.err(&at, m))?;
-                        let Some(local) = self.frames_of(&child).iter().find(|(n, _)| n == g).map(|(_, xf)| *xf) else {
-                            unreachable!("a groove's frame was found when its station was read")
-                        };
-                        let back = self.inverse(&local);
-                        let Value::Field(w, _) = self.to_world(&Value::Field(wheel, None), &back) else { unreachable!("a placed field is a field") };
-                        (w, self.frame_of(&path, Some(g)).ok().map(|f| f.0))
-                    }
-                    None => (wheel, self.frame_of(&path, None).ok().map(|f| f.0)),
-                };
+                let wheel = self.wheel_shape(&path, stops[i].groove.as_ref()).map_err(|m| self.err(&at, m))?;
+                let placed = self.frame_of(&path, None).ok().map(|f| f.0);
+                let placed = placed.map(|xf| stops[i].groove.map_or(xf, |g| self.compose(&g, &xf)));
                 let (major, minor, wide) = (num(self, r), num(self, half), num(self, 2.0 * half));
                 let torus = self.std_field("torus-z", vec![major.clone(), minor], &at)?;
                 let band = self.std_field("torus-z", vec![major, wide], &at)?;

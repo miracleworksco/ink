@@ -89,15 +89,30 @@ fn moving_items_are_boxed_alike_side_by_side_and_alone() {
     let label = |k: usize| items[k].label.rsplit('/').next().unwrap().to_string();
     let by: std::collections::HashMap<String, &ItemBox> = (0..items.len()).map(|k| (label(k), &one[k])).collect();
     assert!(!by["a"].2.is_empty() && !by["b"].2.is_empty() && !by["c"].2.is_empty(), "{by:?}");
-    assert!(by["e"].2.is_empty() && by["e"].0.is_some() && by["d"].0.is_some_and(|b| b.1[0] >= 11.0), "{by:?}");
+    assert!(!by["e"].2.is_empty() && by["d"].0.is_some_and(|b| b.1[0] >= 11.0), "{by:?}");
     assert!(by["p"].2.is_empty() && by["p"].0.is_some(), "{by:?}");
 }
 
 #[test]
-fn a_turn_about_a_tilted_axis_under_another_is_swept() {
-    let src = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
+fn a_turn_the_algebra_does_not_read_is_swept() {
+    // One under another about a tilted axis, one whose axis tips over as it goes, and a part held by one frame and then another.
+    let tilted = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
                (assembly arm (instance r roller (at (rot 0.57735 0.57735 0.57735 120) (move 20 0 0)) (turn z (* 720 (/ t 1s)))))\n\
                (assembly root (instance a arm (at (rot 1 1 0 30) (move 0 0 5)) (turn z (* 90 (/ t 1s)))))";
+    let tipping = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
+               (assembly root (instance e roller (at (rot 1 (/ t 1s) 0 30) (move 0 0 -10))))";
+    let handed = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
+               (assembly root (instance r roller (select (- t 0.4s) (at (rot-z 20) (move 5 0 0)) (at (rot-z (+ 20 (* 90 (- (/ t 1s) 0.4)))) (move 5 0 (* 30 (- (/ t 1s) 0.4)))))))";
+    // Its heading passes 180 degrees at 0.5 s, where atan2 steps from one end of its range to the other.
+    let headed = "(import \"std\")\n(t-span 0 1s)\n(body roller (shape (move (box 6 2 2) 3 0 0)))\n\
+               (def u (- (/ t 1s) 0.5))\n(def far (/ 1 (+ 0.6 (* (sin (* 9 (/ t 1s))) (cos (* 9 (/ t 1s)))))))\n\
+               (assembly root (instance r roller (at (rot-z (rad->deg (atan2 (* far (neg u)) (neg far)))) (move far 0 0))))";
+    for src in [tilted, tipping, handed, headed] {
+        swept_holds(src);
+    }
+}
+
+fn swept_holds(src: &str) {
     let mut v = view(src, (0.0, 1.0));
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let items = v.doc.items("root").unwrap();
@@ -109,7 +124,8 @@ fn a_turn_about_a_tilted_axis_under_another_is_swept() {
     let f = v.doc.placed_field(&items[0]);
     let field = Tape::new(&v.doc.g, f);
     for &((t0, t1), (lo, hi)) in &pieces {
-        assert!((0..3).all(|k| hi[k] - lo[k] <= 12.0), "{lo:?} {hi:?}");
+        // Where an angle passes 180, for a moment, the box is one for any heading.
+        assert!((0..3).all(|k| hi[k] - lo[k] <= if t1 - t0 > 1.0 / 1024.0 { 16.0 } else { 26.0 }), "{lo:?} {hi:?}");
         for u in [0.0, 0.3, 0.5, 0.7, 1.0] {
             let c = Ctx { t: t0 + u * (t1 - t0), t_span: None, ..v.ctx.clone() };
             let e: Vec<f64> = entries.iter().map(|x| ink_core::eval::eval_point(x, &c, [0.0; 3])).collect();

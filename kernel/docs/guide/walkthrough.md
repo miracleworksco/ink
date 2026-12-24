@@ -202,12 +202,13 @@ ink require bracket.ink --param edge=7.25
 ```json
 {"ok": true, "all_yes": false,
  "requirements": [{"name": "edge-distance", "verdict": "not settled", "accuracy": null,
-              "accuracy_asked": 0.05, "accuracy_attained": 0.012}]}
+              "accuracy_asked": 0.05, "on_limit": {"proven": 7.249, "gap": 7.25001}}]}
 ```
 
 The claim is true with nothing to spare, and a search in finite steps
-can't prove a margin of zero. Ink got to within 0.012 mm and stopped
-rather than guess; its `hint` says what would decide it. What to ask for
+can't prove a margin of zero. Ink says that rather than guess: nowhere are
+they nearer than 7.249 mm, and two points are 7.25001 mm apart. Its `hint` says
+what to do: ask 7.249 to have it proven, or draw more room. What to ask for
 depends on why a claim is unknown:
 
 | Why it's unknown | What to ask for |
@@ -330,24 +331,22 @@ ink interfere swing.ink
 ```
 
 ```json
-{"ok": true, "all_pairs_proven_clear": true, "accuracy": 0.05, "overlapping_pairs": 0, "undecided_pairs": 0,
- "pairs": [{"pair": ["root/b", "root/lever"], "status": "holds", "accuracy": 0.05,
+{"ok": true, "all_pairs_proven_clear": true, "accuracy": 0.001, "overlapping_pairs": 0, "undecided_pairs": 0,
+ "pairs": [{"pair": ["root/b", "root/lever"], "status": "holds", "accuracy": 0.001,
             "motion": {"how": "t ranged", "span": [0, 1]}},
-           {"pair": ["root/b", "root/pin"], "status": "holds", "accuracy": 0.05,
+           {"pair": ["root/b", "root/pin"], "status": "holds", "accuracy": 0.001,
             "motion": {"how": "t ranged", "span": [0, 1]}},
-           {"pair": ["root/lever", "root/pin"], "status": "holds", "accuracy": 0.05}]}
+           {"pair": ["root/lever", "root/pin"], "status": "holds", "accuracy": 0.001}]}
 ```
 
 Here `all_pairs_proven_clear` is true over the whole swing. Check
 `verification_scope` for the assembly and time covered, and `loose` for
-floating parts. `interfere` exits 0 and returns `ok: true` whenever it
-answers, even with an overlap. `ink require` exits 0 only when every
-claim is yes. Touching is not overlapping, so the pin
-pressed into the fork passes. Interference lets
-through an overlap a little deeper than its accuracy: at the default
-0.05 mm, a shaft up to about 0.15 mm over its bore's diameter passes,
-and about 0.2 mm (four times the accuracy) comes back unknown. A fine fit
-needs its own claim, as `pin-fit` is.
+floating parts. Read `verdict` for the result. Both `ink interfere` and
+`ink require` exit 0 only when every requested check passes. Touching is
+allowed, so the pin pressed into the fork passes. By default `interfere`
+checks to 0.001 mm. Its `overlap_passed` of 0.002 mm is how far one flat
+face can enter another and still pass. A fine fit needs its own claim,
+as `pin-fit` is.
 
 To see it half way through the swing:
 

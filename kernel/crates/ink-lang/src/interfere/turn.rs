@@ -62,7 +62,7 @@ pub(super) fn question(v: &mut ModelView, items: [&Item; 2], world: &Question) -
     let region = (lo.map(|x| x - pad), hi.map(|x| x + pad));
     let node = v.doc.clip(f, region.0, region.1);
     let turn = Some(Frame { to_world, world: world.node });
-    Some(Question { node, region, except: None, framed: false, turn, tol: world.tol })
+    Some(Question { node, region, except: None, framed: false, turn, tol: world.tol, ready: None, thinnest: None })
 }
 
 impl Frame {

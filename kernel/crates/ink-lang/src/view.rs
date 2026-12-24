@@ -24,6 +24,9 @@ use prove::Finding;
 pub(crate) use prove::receive_before_stop;
 pub(crate) use reach::ReachSearch;
 
+/// Boxes over pieces of time, in order.
+pub(crate) type Pieces = Vec<((f64, f64), (ink_core::V3, ink_core::V3))>;
+
 #[derive(Clone, Debug, Default)]
 pub struct ClaimScope {
     pub motion: Option<(f64, f64)>,
@@ -42,7 +45,6 @@ pub struct ModelView {
     answers: Answers,
     ahead: Option<((u32, Scope), Reach)>,
     finding: Option<Finding>,
-    prefetched: HashMap<(u32, Option<(u32, u32)>, Scope), (ink_kernel::ranged::ProofOptions, Reach, Arc<Tape>, ink_kernel::ranged::Proof)>,
     pub(crate) ahead_at: Vec<f64>,
     worst: HashMap<(&'static str, String), Worst>,
     over: HashMap<(&'static str, String, &'static str, Option<String>, crate::ext::RunBits), Arc<Vec<Measured>>>,
@@ -55,6 +57,9 @@ pub struct ModelView {
     lost: HashMap<(u32, Scope), Option<f64>>,
     t_param: Option<u32>,
     pub upgrades: Vec<crate::motion::Upgrade>,
+    /// Boxes placed fields are known to lie in, each over a piece of the motion (`known_reach`): set by
+    /// a plan while it runs, for the params it boxed them at.
+    pub(crate) known: HashMap<u32, Arc<Pieces>>,
     pub search_boxes: usize,
     pub(crate) plane: bool,
     /// Placed covers a search over a turn reads by their symmetry, set only while
@@ -125,7 +130,6 @@ impl ModelView {
             answers: Answers::default(),
             ahead: None,
             finding: None,
-            prefetched: HashMap::new(),
             ahead_at: Vec::new(),
             worst: HashMap::new(),
             over: HashMap::new(),
@@ -138,6 +142,7 @@ impl ModelView {
             lost: HashMap::new(),
             t_param: None,
             upgrades: Vec::new(),
+            known: HashMap::new(),
             search_boxes: ink_kernel::query::BOXES,
             plane: false,
             covers: Vec::new(),
@@ -154,5 +159,12 @@ impl ModelView {
     /// moment between can leave the view anywhere else.
     pub fn put_back(&mut self, h: Held) {
         (self.ctx, self.motion, self.unsolved, self.answers) = (h.ctx, h.motion, h.unsolved, h.answers);
+        // A check can add the document's time parameter after this context was saved.
+        if let Some(k) = self.t_param
+            && self.ctx.params.len() <= k as usize
+        {
+            self.ctx.params.resize(k as usize + 1, f64::NAN);
+            self.ctx.params[k as usize] = self.ctx.t;
+        }
     }
 }

@@ -37,6 +37,7 @@ mod font;
 mod frame;
 mod inexact;
 pub mod interfere;
+mod lists;
 mod load;
 pub mod look;
 mod lookup;
@@ -47,11 +48,11 @@ pub mod materials;
 mod model;
 pub mod motion;
 pub mod pairs;
-mod par_import;
 mod params;
 mod place;
 mod profile;
 pub use profile::{PolygonLevel, arc_polygon_level};
+pub use services::route::ahead::HoldAhead;
 mod drawing;
 mod rates;
 mod reach;
@@ -84,7 +85,10 @@ pub use self::ext::*;
 pub use self::follow::Follow;
 pub use self::inexact::*;
 use self::load::{canonical, index_read, not_read, sibling};
-pub use self::load::{clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, read_file, shown, strip_verbatim_str};
+pub use self::load::{
+    catalog_above, catalog_server, catalog_server_asked_for, clean_path, count_ink_files_bounded, default_catalog_dirs, import_dirs, import_dirs_for, import_path, imports_rest_on,
+    installed_import_dirs, is_kept_catalog, read_file, search_catalog_server, shown, strip_verbatim_str,
+};
 pub use self::model::{
     Accuracy, ArgDef, Assembly, AssemblyMass, AssertDef, Attrs, Body, Claim, Cmp, FlatBend, Formula, Instance, Item, Joint, Kind, Link, OwnedClause, Placed, PlacedClause,
     PlacedRelation, Relation, Require, Stated, Target, Xf, Zone,
@@ -111,6 +115,22 @@ pub const DEFAULT_DOMAIN: (V3, V3) = ([-500.0; 3], [500.0; 3]);
 /// 1/20 000 of the window: 0.05 mm, below what parts are made to.
 pub const ACCURACY: f64 = 1.0 / 20_000.0;
 
+/// Which document this is. A copy is another: what the two are made of may part ways.
+pub(crate) struct DocId(u64);
+
+impl Default for DocId {
+    fn default() -> DocId {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        DocId(MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for DocId {
+    fn clone(&self) -> DocId {
+        DocId::default()
+    }
+}
+
 // Field by field, so every field added to `Doc` is initialized in `Doc::empty` and copied in
 // `Doc::clone_with` for the warm-load cache (`warm`).
 macro_rules! define_doc {
@@ -122,7 +142,8 @@ macro_rules! define_doc {
             path_calls: FxMap<expr::PathCall, Value>,
             pub(crate) route_tapes: FxMap<NodeId, Arc<Tape>>,
             pub(crate) route_fps: (u128, FxMap<NodeId, u128>),
-            par: Option<par_import::ParState>,
+            /// Each wire laid, by the solid it is drawn as: its pieces and its radius.
+            pub(crate) route_wires: FxMap<NodeId, (Arc<[ink_route::Piece]>, f64)>,
             expand_forms: usize,
             subst_nodes: usize,
             params_of: std::sync::Mutex<HashMap<Vec<NodeId>, Vec<usize>>>,
@@ -139,7 +160,7 @@ macro_rules! define_doc {
                     path_calls: Default::default(),
                     route_tapes: Default::default(),
                     route_fps: Default::default(),
-                    par: None,
+                    route_wires: Default::default(),
                     expand_forms: 0,
                     subst_nodes: 0,
                     params_of: Default::default(),
@@ -157,7 +178,7 @@ macro_rules! define_doc {
                     path_calls: Default::default(),
                     route_tapes: Default::default(),
                     route_fps: Default::default(),
-                    par: None,
+                    route_wires: Default::default(),
                     expand_forms: 0,
                     subst_nodes: 0,
                     params_of: std::sync::Mutex::new(self.params_of.lock().unwrap_or_else(|e| e.into_inner()).clone()),
@@ -185,7 +206,7 @@ define_doc! {
     pub assemblies: Vec<Assembly>,
     assembly_index: FxMap<String, usize>,
     pub arg_defs: HashMap<String, Arc<ArgDef>>,
-    built: FxMap<BuildKey<String>, String>,
+    built: FxMap<BuildKey, String>,
     args: Env,
     pub asserts: Vec<AssertDef>,
     pub requires: Vec<Require>,
@@ -225,6 +246,7 @@ define_doc! {
     found_from: Vec<(Arc<crate::grid::Source>, Vec<Arc<crate::grid::Source>>)>,
     pub ranged: Vec<(usize, (f64, f64))>,
     pub allowances: Vec<(usize, f64)>,
+    pub(crate) id: DocId,
     allowance_next: HashMap<String, usize>,
     typical_seen: std::cell::Cell<(usize, bool)>,
     pub value_bounds: HashMap<(NodeId, u64), NodeId>,
@@ -256,6 +278,8 @@ define_doc! {
     depth: usize,
     /// Steps of evaluation until it next asks whether to stop (`spend`).
     until_asked: usize,
+    /// What its lists hold, bounded (`counted`).
+    lists: lists::Lists,
     inputs: Vec<usize>,
     import_depth: usize,
     overrides: Vec<(String, Given)>,
@@ -361,6 +385,19 @@ const _: fn() = || {
     send::<Doc>();
 };
 
+/// What a load is for.
+#[derive(Clone, Copy, PartialEq)]
+enum As {
+    Model,
+    /// A picture of it (`drawing`).
+    Drawing,
+    /// A picture until that one is there: wires nobody has settled yet are laid as if nothing were in their way.
+    Guess,
+}
+
+/// Who is told, and maybe again, that a load has wires to guess: long before it is done.
+pub type Guessing = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 struct Origin {
     src: String,
@@ -374,33 +411,16 @@ struct Origin {
     polygons: Arc<profile::Solved>,
     /// Read from a file (not a string): its loads keep and start from a copy (`warm`).
     from_file: bool,
-    drawing: bool,
+    read_as: As,
     record_construction: bool,
     /// The param a viewer sweeps with this load.
     sweep: Option<Sweeping>,
     /// Set once nobody waits for this load any more: it stops (`Doc::spend`).
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-}
-
-impl Origin {
-    /// A file this load imports, read by a document of its own (`par_import`).
-    fn importing(&self, name: &str, path: &Path, base: &Path) -> Origin {
-        Origin {
-            src: String::new(),
-            name: name.into(),
-            path: path.into(),
-            base: base.into(),
-            member: None,
-            import_dirs: self.import_dirs.clone(),
-            project: self.project.clone(),
-            polygons: self.polygons.clone(),
-            from_file: false,
-            drawing: self.drawing,
-            record_construction: self.record_construction,
-            sweep: None,
-            cancel: self.cancel.clone(),
-        }
-    }
+    /// Told as soon as wires are guessed (`Doc::load_guess`).
+    guessing: Option<Guessing>,
+    /// The loose wires that settle ahead of the load they are for, while that lasts.
+    ahead: Option<Arc<services::route::ahead::Ahead>>,
 }
 
 /// A param swept over a range with t held: a load that knows of it has the routed cables the param moves follow
@@ -432,7 +452,7 @@ impl Reload {
 
     /// The same source given `overrides`, knowing the param a viewer sweeps if any.
     pub fn given(&self, overrides: &[(String, Given)], sweep: Option<&Sweeping>) -> R<Doc> {
-        let origin = Origin { sweep: sweep.cloned(), drawing: false, ..self.origin.clone() };
+        let origin = Origin { sweep: sweep.cloned(), read_as: As::Model, ..self.origin.clone() };
         Doc::load_origin(self.registry, origin, overrides, None, false).map_err(|(e, _)| e)
     }
 
@@ -450,9 +470,8 @@ pub struct Coord {
     pub passed: NodeId,
 }
 
-// Definition, arguments, claim site and resolved replacements. Parallel drawing
-// imports keep the arguments as values until their graph nodes have been remapped.
-type BuildKey<E> = (String, E, Option<(Scope, Option<usize>)>, Vec<(String, String)>);
+/// Definition, arguments, claim site and resolved replacements.
+type BuildKey = (String, u128, Option<(Scope, Option<usize>)>, Vec<(String, String)>);
 type Env = Vec<(String, Value)>;
 type R<T> = Result<T, InkError>;
 

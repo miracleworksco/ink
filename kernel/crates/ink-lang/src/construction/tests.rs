@@ -1183,6 +1183,11 @@ fn construction_diagnoses_scalar_domains_in_shapes_and_placements() {
         "(/ 80 n)",
         "(* n (pow n -1))",
         "(* 0 (ln 0))",
+        "(* 0mm (pow 0 -1))",
+        "(* 0 (pow 0 -1) 1 1)",
+        "(* 0 1 1 (ln 0))",
+        "(dot (vec 0 0) (vec (pow 0 -1) 0))",
+        "(* 0 (* 1e200 1e200 1 1))",
         "(- h h)",
         "(gear-pair-turn 40 n 30)",
         "(trapezoid-position 1 4 n 8)",
@@ -1226,11 +1231,95 @@ fn construction_checks_only_the_selected_arm_at_each_pose() {
 
 #[test]
 fn construction_refuses_nonfinite_constants_and_graph_results() {
-    for size in ["inf", "(exp 1000)", "(exp n)"] {
+    for size in ["inf", "(exp 1000)", "(exp n)", "(pow 0 -1)", "(* 1e200 1e200 1 1)"] {
         let mut doc = load_rec(&format!("(param n 1000) (body b (shape (box {size} 2 4)))"));
         let ctx = doc.ctx(&[], 0.).unwrap();
         let record = doc.construction_for("b", &ctx).unwrap();
         assert!(record.bodies[0].shape.is_opaque(), "{size}: {record:?}");
         assert!(record.warnings.iter().any(|w| w.contains("non-finite")), "{size}: {record:?}");
+    }
+    // Literal poles and overflows must not fold into the same +inf node as written `inf`:
+    // active cuts refuse with warnings, while inactive select arms allow intentional `inf`.
+    for bad in ["(pow 0 -1)", "(exp 1000)", "(neg (ln 0))", "(* 1e200 1e200 1 1)"] {
+        let mut doc = load_rec(&format!(
+            "(param on 0)
+            (body active (shape (subtract (box 4 4 4) {bad})))
+            (body chosen (shape (subtract (box 4 4 4) (select on inf {bad}))))
+            (body guarded (shape (subtract (box 4 4 4) (select on {bad} inf))))"
+        ));
+        let ctx = doc.ctx(&[], 0.).unwrap();
+        for target in ["active", "chosen"] {
+            let record = doc.construction_for(target, &ctx).unwrap();
+            assert!(record.bodies[0].shape.is_opaque(), "{bad} {target}: {record:?}");
+            assert!(record.warnings.iter().any(|w| w.contains("non-finite")), "{bad} {target}: {record:?}");
+        }
+        let guarded = doc.construction_for("guarded", &ctx).unwrap();
+        assert!(guarded.warnings.is_empty(), "{bad} guarded: {guarded:?}");
+        let ShapeNode::Subtract { tools, .. } = &guarded.bodies[0].shape else { panic!("{bad}: {guarded:?}") };
+        assert!(matches!(tools.as_slice(), [ShapeNode::OpaqueField { analytic: Some(f), .. }] if matches!(**f, AnalyticField::PositiveInfinity)), "{bad}: {tools:?}");
+    }
+}
+
+#[test]
+fn analytic_leaves_match_the_original_graph_at_each_pose() {
+    fn ink(f: &AnalyticField) -> String {
+        use AnalyticField::*;
+        match f {
+            Constant(k) => fmt_f(*k),
+            PositiveInfinity => "inf".into(),
+            Coordinate(a) => format!("{a:?}").to_lowercase(),
+            Radius(a) => format!(
+                "(len2 {})",
+                match a {
+                    Axis::X => "y z",
+                    Axis::Y => "z x",
+                    Axis::Z => "x y",
+                }
+            ),
+            Neg(a) => format!("(neg {})", ink(a)),
+            Abs(a) => format!("(abs {})", ink(a)),
+            Scale(k, a) => format!("(* {} {})", fmt_f(*k), ink(a)),
+            Divide(a, k) => format!("(/ {} {})", ink(a), fmt_f(*k)),
+            VaryingRect { width, height } => format!("(rect-2d {} {})", ink(width), ink(height)),
+            Add(a, b) => format!("(+ {} {})", ink(a), ink(b)),
+            Sub(a, b) => format!("(- {} {})", ink(a), ink(b)),
+            Min(a, b) => format!("(min {} {})", ink(a), ink(b)),
+            Max(a, b) => format!("(max {} {})", ink(a), ink(b)),
+            CornerFillet { u, v, radius } => format!("(corner-fillet {} {} {})", ink(u), ink(v), fmt_f(*radius)),
+            ThreadIso { diameter, pitch, .. } => format!("(thread-iso {} {})", fmt_f(*diameter), fmt_f(*pitch)),
+        }
+    }
+    for expr in [
+        "(* (cos 45deg) (+ (- (len2 x y) 3) (- 0.5 (min z (- h z)))))",
+        "(- (abs (- x 1)) (- 3 (* .25 z)))",
+        "(max (- (len2 z x) h) (neg y))",
+        "(corner-fillet (- h (abs y)) (- z 3) .75)",
+        "(thread-iso h .5)",
+        "(rect-2d (+ 4 (* .5 z)) (+ 3 (/ (- z 1) h)))",
+        "1000000",
+        "inf",
+    ] {
+        let mut doc = load_rec(&format!("(param h 5) (body p (shape (subtract (box 10 10 10) {expr})))"));
+        for h in [5., 8.] {
+            let ctx = doc.ctx(&[("h".into(), Given::from(h))], 0.).unwrap();
+            let json = doc.construction_for("p", &ctx).unwrap().to_json();
+            let c: DocConstruction = serde_json::from_value(json).unwrap();
+            assert!(c.warnings.is_empty(), "{c:?}");
+            let ShapeNode::Subtract { tools, .. } = &c.bodies[0].shape else { panic!("{expr}: {c:?}") };
+            let [ShapeNode::OpaqueField { analytic: Some(f), node_id: Some(id), .. }] = tools.as_slice() else { panic!("{expr}: {tools:?}") };
+            let rebuilt = load_rec(&format!("(body p (shape {}))", ink(f)));
+            let want = Tape::new(&doc.g, *id);
+            let got = Tape::new(&rebuilt.g, rebuilt.body("p").unwrap().shape);
+            let pose = rebuilt.ctx(&[], 0.).unwrap();
+            for x in [-6.3, 0., 3.2, h - 0.3] {
+                for y in [-5.2, 0., 2.5, h - 0.4] {
+                    for z in [-1.1, 0., 3.25, h + 0.1] {
+                        let p = [x, y, z];
+                        let (a, b) = (eval_tape_at(&want, &ctx, p), eval_tape_at(&got, &pose, p));
+                        assert!(a == b || (a - b).abs() < 1e-12, "{expr} {p:?}: {a} vs {b}");
+                    }
+                }
+            }
+        }
     }
 }

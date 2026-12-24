@@ -85,6 +85,8 @@ pub struct DoctorEnv {
     pub ink_bin: Option<OsString>,
     pub ink_engine_bin: Option<OsString>,
     pub ink_path: Option<OsString>,
+    /// The catalog's server, asked for parts where no catalog is installed.
+    pub catalog_server: Option<String>,
     pub ink_plugins: Option<OsString>,
     pub ink_no_plugins: bool,
     pub ink_skill_path: Option<OsString>,
@@ -128,6 +130,7 @@ impl DoctorEnv {
             ink_bin: std::env::var_os("INK_BIN"),
             ink_engine_bin: std::env::var_os("INK_ENGINE_BIN"),
             ink_path: std::env::var_os("INK_PATH"),
+            catalog_server: ink::lang::catalog_server(),
             ink_plugins: std::env::var_os("INK_PLUGINS"),
             ink_no_plugins,
             ink_skill_path: std::env::var_os("INK_SKILL_PATH"),
@@ -241,6 +244,21 @@ pub fn cmd_doctor(a: &Args) -> Result<(String, i32), InkError> {
     Ok((text, code))
 }
 
+/// A distribution's own test of its arithmetic on shapes whose answer is known: whether it held, a line on it, and what it measured.
+pub type SelfTest = fn() -> (bool, String, J);
+static SELF_TEST: std::sync::OnceLock<SelfTest> = std::sync::OnceLock::new();
+
+/// Has `ink doctor` run `test` too.
+pub fn set_self_test(test: SelfTest) {
+    _ = SELF_TEST.set(test);
+}
+
+fn check_arithmetic(test: SelfTest) -> CheckResult {
+    let (held, summary, details) = test();
+    let (status, fix) = if held { (CheckStatus::Pass, None) } else { (CheckStatus::Fail, Some("Reinstall ink: this build measures a known gap or clash wrong".into())) };
+    CheckResult { id: "arithmetic", name: "arithmetic", status, summary, fix, details }
+}
+
 pub fn run_doctor(env: &DoctorEnv) -> DoctorReport {
     let t0 = Instant::now();
     let exe_dir = env.current_exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
@@ -268,7 +286,10 @@ pub fn run_doctor(env: &DoctorEnv) -> DoctorReport {
         os: env.os.clone(),
         arch: env.arch.clone(),
         ms: t0.elapsed().as_millis() as u64,
-        checks: vec![ink_check, engine_check, plugins_check, catalog_check, skill_check, dirs_check, platform_check],
+        checks: [ink_check, engine_check, plugins_check, catalog_check, skill_check, dirs_check, platform_check]
+            .into_iter()
+            .chain(SELF_TEST.get().map(|&test| check_arithmetic(test)))
+            .collect(),
         windows_hints,
     }
 }

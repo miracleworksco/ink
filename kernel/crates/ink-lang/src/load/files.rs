@@ -48,14 +48,14 @@ pub(super) fn published(dir: &Path) -> Option<Arc<Path>> {
     real_dir(here(dir))?.ancestors().find(|d| d.join(ORIGIN).symlink_metadata().is_ok()).map(Arc::from)
 }
 
-fn here(dir: &Path) -> &Path {
+pub(super) fn here(dir: &Path) -> &Path {
     if dir.as_os_str().is_empty() { Path::new(".") } else { dir }
 }
 
 /// Whether a file of `dir` may name the file it writes as `name`, and what is read for that (a
 /// family's table, a member's record): of a published project, not where one leads elsewhere.
 pub(crate) fn allowed(dir: &Path, name: &str) -> Result<(), String> {
-    if paths::project().is_none() {
+    if paths::project().is_none() && kept(dir).is_none() {
         return Ok(());
     }
     let p = Path::new(name);
@@ -67,12 +67,17 @@ pub(crate) fn allowed(dir: &Path, name: &str) -> Result<(), String> {
 /// the import directories. Answered from the words of the path and of each link on its way, never
 /// by following one: on Windows, to touch a network path is to send it the user's login.
 pub(super) fn reachable(dir: &Path, name: &Path) -> Result<(), String> {
+    // What a server sent reads only what it sent, whoever's model it is in.
+    if let Some((kept, real)) = kept(dir) {
+        let why = if rooted(name) { Some("is an absolute or network path".to_string()) } else { leaves(&kept, real, name, "catalog") };
+        return why.map_or(Ok(()), |why| Err(format!("\"{}\" {why}: a part from the catalog's server reads only the catalog's files", name.display())));
+    }
     let Some(project) = paths::project() else { return Ok(()) };
     let why = if rooted(name) {
         Some("is an absolute or network path".to_string())
     } else {
         match real_dir(here(dir)) {
-            Some(real) if real.starts_with(&project) => leaves(&project, real, name),
+            Some(real) if real.starts_with(&project) => leaves(&project, real, name, "project"),
             _ => {
                 // An import directory above the project is there for its catalog, not all that is in it.
                 let at = flat(&dir.join(name));
@@ -84,13 +89,21 @@ pub(super) fn reachable(dir: &Path, name: &Path) -> Result<(), String> {
     why.map_or(Ok(()), |why| Err(format!("\"{}\" {why}: a published project ({ORIGIN}) reads only what is inside its own folder and the parts catalog", name.display())))
 }
 
+/// The generation of the parts kept from a server that `dir` is in, and its real path: where it is
+/// in none but among them, all of them.
+fn kept(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let kept = paths::kept_dir()?;
+    let real = real_dir(here(dir)).filter(|d| d.starts_with(&kept))?;
+    Some((remote::generation(&kept, &real).unwrap_or(kept), real))
+}
+
 /// Absolute on any system, or a network path, whichever this one is.
 fn rooted(p: &Path) -> bool {
     let p = p.as_os_str().as_encoded_bytes();
     matches!(p, [b'/' | b'\\', ..]) || matches!(p, [d, b':', ..] if d.is_ascii_alphabetic())
 }
 
-fn flat(p: &Path) -> PathBuf {
+pub(super) fn flat(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -102,11 +115,11 @@ fn flat(p: &Path) -> PathBuf {
     out
 }
 
-/// How `name`, from `at` in `project` (both real paths), leaves it, if it does: step by step, each link by what it says.
-fn leaves(project: &Path, mut at: PathBuf, name: &Path) -> Option<String> {
+/// How `name`, from `at` in `project` (both real paths; `what` it is), leaves it, if it does: step by step, each link by what it says.
+fn leaves(project: &Path, mut at: PathBuf, name: &Path, what: &str) -> Option<String> {
     let steps = |p: &Path| p.components().rev().map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>();
     let (mut left, mut links) = (steps(name), 0);
-    let mut out = "leads out of the project".to_string();
+    let mut out = format!("leads out of the {what}");
     while let Some(step) = left.pop() {
         if step == ".." {
             if at == project {
@@ -118,7 +131,7 @@ fn leaves(project: &Path, mut at: PathBuf, name: &Path) -> Option<String> {
         at.push(&step);
         if let Ok(to) = at.read_link() {
             links += 1;
-            out = format!("goes through the link {}, which leads out of the project", at.strip_prefix(project).unwrap_or(&at).display());
+            out = format!("goes through the link {}, which leads out of the {what}", at.strip_prefix(project).unwrap_or(&at).display());
             at.pop();
             let to = match to.strip_prefix(project) {
                 Ok(inside) => {

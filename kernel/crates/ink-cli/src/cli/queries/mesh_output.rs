@@ -922,6 +922,7 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         plan.add_stl(s, how.paint_color_only);
     }
     let (meshed, budget) = make_meshes(s, a, plan, &how)?;
+    let made = check.and_then(|opts| print::made(s, &items, opts));
     let mesh_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut write = |path: &str, meshes: &[Meshed], staged: Option<fs::File>| -> Result<J, InkError> {
         let mut cache = Reports::default();
@@ -945,7 +946,7 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         let advice = check.map(|opts| {
             let format = PrintFormat::of(path);
             let folds: Vec<_> = meshes.iter().map(|m| report_for(m, &mut cache, format).folded).collect();
-            print::advice(s, &items, meshes, opts, format, &mut warnings, &folds)
+            print::advice(s, &items, meshes, opts, format, made.as_ref(), &mut warnings, &folds)
         });
         let mut r = file_report(&items, a, path, len, (!pair).then_some(mesh_ms), meshes, warnings, &mut cache)?;
         if let Some(advice) = advice {

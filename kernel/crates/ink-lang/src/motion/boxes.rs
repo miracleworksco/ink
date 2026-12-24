@@ -158,7 +158,10 @@ pub(crate) fn boxes_of(v: &mut ModelView, items: &[crate::Item], motions: &[Fiel
                 if v.inexact(&[f], &[]).any() {
                     Some((None, false, Vec::new()))
                 } else {
-                    let sweep = v.doc.placed.get(&f).map(|p| (p.shape, p.at)).and_then(|(s, at)| Some((s, sweep(v, it, &at, over, &mut turns)?)));
+                    // A shape drawn where it stands (a belt, a rope) is its own shape at the identity.
+                    let stands = (f, v.doc.identity());
+                    let (s, at) = v.doc.placed.get(&f).map_or(stands, |p| (p.shape, p.at));
+                    let sweep = sweep(v, it, &at, over, &mut turns).map(|w| (s, w));
                     moving.push((k, f, sweep));
                     None
                 }
@@ -289,12 +292,14 @@ fn swept_over_band(v: &mut ModelView, it: &crate::Item, f: u32, over: &Ctx) -> O
 pub(super) struct Sweep {
     pub r: [[u32; 3]; 3],
     pub t: [u32; 3],
-    pub slack: f64,
+    /// None where the algebra shows no turn over the whole span (a part held by one frame and then
+    /// another): each piece of it is then read as near a turn as its own bounds are.
+    pub slack: Option<f64>,
 }
 
 impl From<&Isometry> for Sweep {
     fn from(iso: &Isometry) -> Self {
-        Sweep { r: *iso.r(), t: *iso.t(), slack: 0.0 }
+        Sweep { r: *iso.r(), t: *iso.t(), slack: Some(0.0) }
     }
 }
 
@@ -302,6 +307,15 @@ fn sweep(v: &mut ModelView, it: &crate::Item, at: &Xf, over: &Ctx, turns: &mut H
     if let Some(iso) = Isometry::over(&v.doc.g, &at.r, &at.t, over) {
         return Some(Sweep::from(&iso));
     }
+    let entries: Vec<u32> = at.r.iter().flatten().chain(&at.t).copied().collect();
+    if entries.iter().any(|&n| v.doc.g.depends_on_spatial(n)) {
+        return None;
+    }
+    Some(Sweep { r: at.r, t: at.t, slack: composed_slack(v, it, at, over, turns) })
+}
+
+/// How near a turn a placement is, by the links it is composed of.
+fn composed_slack(v: &mut ModelView, it: &crate::Item, at: &Xf, over: &Ctx, turns: &mut HashMap<Xf, Option<TurnBounds>>) -> Option<f64> {
     let id = v.doc.identity();
     if it.links.is_empty() || it.links.iter().fold(id, |x, l| v.doc.compose(&l.at, &x)) != *at {
         return None;
@@ -322,7 +336,7 @@ fn sweep(v: &mut ModelView, it: &crate::Item, at: &Xf, over: &Ctx, turns: &mut H
     let g = &v.doc.g;
     let read = |f: &Xf| ink_kernel::rigid::finite_over(g, f.r.iter().flatten().chain(&f.t), over).then(|| ink_kernel::rigid::turn_bounds(g, &f.r, over)).flatten();
     let bounds: Vec<TurnBounds> = factors.iter().map(|f| *turns.entry(*f).or_insert_with(|| read(f))).collect::<Option<_>>()?;
-    Some(Sweep { r: at.r, t: at.t, slack: TurnBounds::composed(&bounds).slack()? })
+    TurnBounds::composed(&bounds).slack()
 }
 
 fn found(v: &mut ModelView, fs: &[u32]) -> Vec<(bool, Option<(V3, V3, f64)>)> {
@@ -337,23 +351,27 @@ pub(super) fn swept(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, (lo, hi):
     let entry = |n: u32| Tape::new(g, n);
     let r: Vec<Tape> = at.r.iter().flatten().map(|&n| entry(n)).collect();
     let t: Vec<Tape> = at.t.iter().map(|&n| entry(n)).collect();
-    let d = interval::mul_up(at.slack, lo.into_iter().chain(hi).map(f64::abs).fold(0.0, f64::max));
-    let (lo, hi) = match d == 0.0 {
-        true => (lo, hi),
-        false => (lo.map(|x| interval::sub_o(I::point(x), I::point(d)).lo), hi.map(|x| interval::add_o(I::point(x), I::point(d)).hi)),
-    };
-    let p: [I; 3] = std::array::from_fn(|k| I::new(lo[k], hi[k]));
+    let far = lo.into_iter().chain(hi).map(f64::abs).fold(0.0, f64::max);
     let o = [I::point(0.0); 3];
     let size = |b: &(V3, V3)| (0..3).map(|k| b.1[k] - b.0[k]).fold(0.0, f64::max);
     let own = size(&(lo, hi));
-    let boxed = |s: (f64, f64)| -> Option<(V3, V3)> {
+    let finest = (span.1 - span.0) / SWEPT_FINEST as f64;
+    // None where the piece is too wide to bound: its entries have no finite range over it, or are no turn within theirs.
+    // `last`, for a piece halved no further: an angle that passes 180 reads as any over it, and the algebra still shows a turn.
+    let boxed = |s: (f64, f64), last: bool| -> Option<(V3, V3)> {
         let c = Ctx { t: ink_core::eval::span_mid(s), t_span: Some(s), ..ctx.clone() };
+        let read = |t: &Tape| Some(ink_core::eval::eval_interval(t, &c, o, None)).filter(|x| x.lo.is_finite() && x.hi.is_finite());
+        let r: Vec<I> = r.iter().map(read).collect::<Option<_>>()?;
+        let algebra = || last.then(|| ink_kernel::rigid::turn_bounds(g, &at.r, &c)).flatten().and_then(|b| b.slack());
+        let slack = at.slack.or_else(|| ink_kernel::rigid::turn_within(&r).slack()).or_else(algebra)?;
+        let d = interval::mul_up(slack, far);
+        let p: [I; 3] = std::array::from_fn(|k| match d == 0.0 {
+            true => I::new(lo[k], hi[k]),
+            false => I::new(interval::sub_o(I::point(lo[k]), I::point(d)).lo, interval::add_o(I::point(hi[k]), I::point(d)).hi),
+        });
         let mut b = ([0.0; 3], [0.0; 3]);
         for j in 0..3 {
-            let mut x = ink_core::eval::eval_interval(&t[j], &c, o, None);
-            for k in 0..3 {
-                x = interval::bin(BinOp::Add, x, interval::bin(BinOp::Mul, ink_core::eval::eval_interval(&r[3 * j + k], &c, o, None), p[k]).0).0;
-            }
+            let x = (0..3).fold(read(&t[j])?, |x, k| interval::add_o(x, interval::mul_o(r[3 * j + k], p[k])));
             if !(x.lo.is_finite() && x.hi.is_finite()) {
                 return None;
             }
@@ -362,20 +380,20 @@ pub(super) fn swept(g: &ink_core::graph::Graph, ctx: &Ctx, at: &Sweep, (lo, hi):
         Some(b)
     };
     let n = SWEPT_PIECES;
-    let finest = (span.1 - span.0) / SWEPT_FINEST as f64;
     let mut todo: Vec<(f64, f64)> = (0..n)
         .rev()
         .map(|i| (span.0 + (span.1 - span.0) * i as f64 / n as f64, if i + 1 == n { span.1 } else { span.0 + (span.1 - span.0) * (i + 1) as f64 / n as f64 }))
         .collect();
     let mut out = Vec::new();
     while let Some(s) = todo.pop() {
-        let b = boxed(s)?;
+        let b = boxed(s, false);
         let m = ink_core::eval::span_mid(s);
-        if refine && size(&b) > own * (1.0 + BLUR_SHARE) && s.1 - s.0 > finest && s.0 < m && m < s.1 {
-            todo.extend([(m, s.1), (s.0, m)]);
-            continue;
+        let halves = s.1 - s.0 > finest && s.0 < m && m < s.1;
+        match b {
+            Some(b) if !(refine && halves && size(&b) > own * (1.0 + BLUR_SHARE)) => out.push((s, b)),
+            _ if halves => todo.extend([(m, s.1), (s.0, m)]),
+            _ => out.push((s, boxed(s, true)?)),
         }
-        out.push((s, b));
     }
     Some(out)
 }
@@ -385,15 +403,27 @@ const BLUR_SHARE: f64 = 1.0 / 8.0;
 const SWEPT_FINEST: usize = 1 << 10;
 
 pub fn apart_over(a: &[((f64, f64), (V3, V3))], b: &[((f64, f64), (V3, V3))]) -> bool {
-    let meet = |x: &(V3, V3), y: &(V3, V3)| (0..3).all(|k| x.0[k] <= y.1[k] && y.0[k] <= x.1[k]);
+    meets(a, b).next().is_none()
+}
+
+/// Each stretch of time two items' boxes meet over, in order, with the box they share there.
+pub(crate) fn meets<'a>(a: &'a [((f64, f64), (V3, V3))], b: &'a [((f64, f64), (V3, V3))]) -> impl Iterator<Item = ((f64, f64), (V3, V3))> + 'a {
     let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let ((sa, ba), (sb, bb)) = (&a[i], &b[j]);
-        if sb.0 <= sa.1 && sa.0 <= sb.1 && meet(ba, bb) {
-            return false;
+    std::iter::from_fn(move || {
+        while i < a.len() && j < b.len() {
+            let ((sa, ba), (sb, bb)) = (&a[i], &b[j]);
+            // Closed intervals: on a tie, advance one so the other still checks the next sharing its end.
+            if sa.1 <= sb.1 {
+                i += 1
+            } else {
+                j += 1
+            }
+            let s = (sa.0.max(sb.0), sa.1.min(sb.1));
+            let (lo, hi): (V3, V3) = (std::array::from_fn(|k| ba.0[k].max(bb.0[k])), std::array::from_fn(|k| ba.1[k].min(bb.1[k])));
+            if s.0 <= s.1 && (0..3).all(|k| lo[k] <= hi[k]) {
+                return Some((s, (lo, hi)));
+            }
         }
-        // Closed intervals: on a tie, advance one so the other still checks the next sharing its end.
-        if sa.1 <= sb.1 { i += 1 } else { j += 1 }
-    }
-    true
+        None
+    })
 }

@@ -54,13 +54,9 @@ pub struct Search {
     pub(super) opts: ink_kernel::ranged::ProofOptions,
 }
 
+/// What is left to ask of a claim answered for now.
 pub struct Upgrade {
-    pub start: Box<dyn FnOnce(&mut ModelView) -> Result<Later, InkError>>,
-}
-
-pub enum Later {
-    Now(Option<Check>),
-    Wait(Search, Box<dyn FnOnce(&mut ModelView, Found) -> Result<Option<Check>, InkError>>),
+    pub start: Box<dyn FnOnce(&mut ModelView) -> Result<Check, InkError>>,
 }
 
 pub struct Found {

@@ -266,7 +266,7 @@ fn copies_of_a_sub_assembly_searched_side_by_side_ask_one_question() {
             (0..4).map(|k| format!(" (instance u{k} unit (at (move {} 0 0)))", 200 * k)).collect::<String>()
         ),
     );
-    let run = || s.ink(["interfere", &copies]).env("RAYON_NUM_THREADS", "2").env("XDG_CACHE_HOME", s.path("cache")).env_remove("INK_NO_CACHE").ok();
+    let run = || s.ink(["interfere", &copies, "--accuracy", "0.05"]).env("RAYON_NUM_THREADS", "2").env("XDG_CACHE_HOME", s.path("cache")).env_remove("INK_NO_CACHE").ok();
     let (first, again) = (run(), run());
     let moving = |d: &Value| -> Vec<Value> { rows(d).iter().filter(|p| has(p, "motion")).cloned().collect() };
     assert!(moving(&first).len() == 4 && moving(&first).iter().all(|p| verdict(p) == "holds" && p["motion"]["how"] == "t ranged"), "{}", pretty(&first));

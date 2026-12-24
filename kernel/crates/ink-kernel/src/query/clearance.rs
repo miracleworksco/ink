@@ -296,8 +296,11 @@ impl Clear<'_> {
         let la = lipschitz(&ga);
         let centre_a = eval_interval_scope(&sa, ctx, c.map(I::point), None);
         let ac = centre_a.lo;
+        // What A may fall by from the centre to anywhere in the box: along each axis by its own slope, so by nothing for
+        // the length of a box along which A is the same.
+        let fall = ink_core::interval::sum_up((0..3).map(|k| if hw[k] > 0.0 { mul_up(ink_core::interval::mag(ga.d[k]), hw[k]) } else { 0.0 })).min(mul_up(la, r));
         let alo = eval_interval(&sa, ctx, bx, None).lo;
-        if la.is_finite() && ac > 0.0 && (d > 0.0 && alo >= mul_up(d, la) || ac >= mul_up(la, add_up(r, d))) {
+        if la.is_finite() && ac > 0.0 && (d > 0.0 && alo >= mul_up(d, la) || ac >= add_up(fall, mul_up(la, d))) {
             return Settled;
         }
         if la.is_finite() && crate::centred::centred_at_least(&[(&sb, 0.0), (&sa, mul_up(la, d))], ctx, bx, 0.0) {
@@ -322,8 +325,13 @@ impl Clear<'_> {
             params = ps.iter().map(|&k| (k, share(&shares, k))).collect();
             t = if ts { tb } else { 0.0 };
         }
+        // Once a round, where the box is some eighth to half of the gap across: a finer one is a part of a box tried.
+        let size = fall / la;
+        if ps.is_empty() && !ts && size > 0.125 * self.d && size <= 0.5 * self.d && self.none_near(full.0, ctx, bx) {
+            return Settled;
+        }
         // Every point of B here is at least a / L from A, where a > 0 there.
-        let bound = if la.is_finite() && la > 0.0 { (alo / la).next_down().max(((ac / la).next_down() - r.next_up()).next_down()) } else { 0.0 };
+        let bound = if la.is_finite() && la > 0.0 { (alo / la).next_down().max(((ac - fall).next_down() / la).next_down()) } else { 0.0 };
         let space: V3 = std::array::from_fn(|k| match slope_share(&ga, la, k) {
             0.0 => 0.0,
             s => s * hw[k],
@@ -337,6 +345,41 @@ impl Clear<'_> {
             None => (sa, sb, None),
         };
         Open { bound, smear: search::Smear { space, params, t, still }, state }
+    }
+
+    /// Whether A has no point within the gap of the box, all that lies so near it read in pieces. However small the box, it
+    /// is the gap that sets how much of A is read, and in one piece a field that is no distance there (short past the
+    /// mouth of a hole cut a little beyond its face) shows nothing.
+    fn none_near(&self, a: &Arc<Tape>, ctx: &Ctx, bx: [I; 3]) -> bool {
+        use ink_core::interval::{add_dir, lipschitz};
+        let grown = grow_box(bx, self.d);
+        let g = ink_core::eval::eval_interval_grad(a, ctx, grown);
+        let l = lipschitz(&g);
+        let share: V3 = std::array::from_fn(|k| slope_share(&g, l, k));
+        let far = |b: &[I; 3]| {
+            let off = (0..3)
+                .map(|k| add_dir(b[k].lo, -bx[k].hi, false).max(add_dir(bx[k].lo, -b[k].hi, false)).max(0.0))
+                .fold(0.0, |s, x| add_dir(s, (x * x).next_down().max(0.0), false));
+            off >= (self.d * self.d).next_up()
+        };
+        let mut todo = vec![grown];
+        let mut read = 0;
+        while let Some(b) = todo.pop() {
+            if far(&b) || eval_interval(a, ctx, b, None).none_inside() {
+                continue;
+            }
+            read += 1;
+            let wide = |k: usize| share[k] * (b[k].hi - b[k].lo);
+            let k = (0..3).max_by(|&i, &j| wide(i).total_cmp(&wide(j))).expect("three axes");
+            let m = b[k].mid();
+            if read > NEAR_PIECES || !(wide(k) > self.d / 16.0) || !(b[k].lo < m && m < b[k].hi) {
+                return false;
+            }
+            let (mut p, mut q) = (b, b);
+            (p[k].hi, q[k].lo) = (m, m);
+            todo.extend([p, q]);
+        }
+        true
     }
 
     fn walk(&self, sa: &Arc<Tape>, ctx: &Ctx, q: V3) -> Option<Near> {
@@ -561,6 +604,56 @@ pub(super) fn best(ended: &[Option<search::Undecided>]) -> Option<(usize, search
     Some((k, search::Undecided { ended: if stopped { Ended::Stopped } else { u.ended }, ..u.clone() }))
 }
 
+/// What a search whose cells are stuck finds a hair to either side of the gap asked.
+enum Stuck {
+    /// Two points nearer than asked after all.
+    Nearer(usize, Near),
+    /// None, in finer cells than it was asked to go down to: their size.
+    Clear(f64),
+    /// The gap is the one asked as nearly as can be told, which no search settles: two points about as far apart, and none
+    /// a hair nearer. The hair.
+    AtIt(usize, Near, f64),
+}
+
+fn stuck(ways: &[Way], ctx: &Arc<Ctx>, d: f64, finest: f64, budget: usize) -> Option<Stuck> {
+    // A tenth of the cells the search goes down to, or less, to one digit: a gap to be asked for instead reads well.
+    let hair = 10f64.powf((0.1 * finest).log10().floor());
+    if !(hair < d) {
+        return None;
+    }
+    let ask = |d: f64, budget: usize| {
+        let (near, mut searches) = start_searches(ways, ctx, d, 0.5 * hair);
+        let (k, found) = decide(ways, &near, &mut searches, &mut vec![None; ways.len()], d, budget)?;
+        Some((k, found, searches[k].res()))
+    };
+    let clear = |d: f64| ask(d, budget).filter(|r| r.1.is_none()).map(|r| r.2);
+    if let Some((k, Some((q, p, at)), _)) = ask(d + hair, FOUND_BOXES.min(budget)) {
+        let mut pose = Ctx { t: at.t, t_span: None, ..(**ctx).clone() };
+        for &(k, x) in &at.params {
+            pose.params[k as usize] = x;
+            pose.p_spans.narrow(k, (x, x));
+        }
+        let way = clear_for(&ways[k], &ways[k].grown, d);
+        let (gap, near_p, near_q) = closer_pair(&ways[k].grown, &ways[k].covered, &pose, p, q, way.scale);
+        if gap < d {
+            return way.confirmed(&pose, near_q, near_p).map(|near| Stuck::Nearer(k, near));
+        }
+        if gap < d + 0.5 * hair {
+            return clear(d - hair).map(|_| Stuck::AtIt(k, (q, p, at), hair));
+        }
+    }
+    clear(d).map(Stuck::Clear)
+}
+
+/// Pieces what lies near one box may be read in.
+const NEAR_PIECES: usize = 1 << 9;
+
+/// Boxes that may be read to find two points about as far apart as asked.
+const FOUND_BOXES: usize = 1 << 14;
+
+/// Boxes, beside twice those the search read, that may be read to show there are none nearer.
+const HAIR_BOXES: usize = 1 << 18;
+
 pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget: usize) -> (Verdict, Option<(V3, V3)>, f64, usize) {
     let ctx = Arc::new(in_span(ctx));
     // A tilted extrusion each way splits into a slab and a profile; where the two shapes share an
@@ -576,6 +669,24 @@ pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget
         if hunt {
             if ended.iter().flatten().any(|u| u.stopped()) {
                 break;
+            }
+            // One cut off by its budget is not stuck. A hair nearer takes some twice the cells of a long search, and many
+            // times those of a short one.
+            let some = budget.min(2 * total_tested(&searches) + HAIR_BOXES);
+            let end = ended.iter().flatten().all(|u| u.ended == Ended::Finest).then(|| stuck(ways, &ctx, d, finest, some)).flatten();
+            let pair = |k: usize, q: V3, p: V3| Some(if ways[k].swapped { (p, q) } else { (q, p) });
+            match end {
+                None => {}
+                Some(Stuck::Clear(res)) => return (Verdict::Proven, None, res, total_tested(&searches)),
+                Some(Stuck::Nearer(k, (q, p, at))) => {
+                    let v = Verdict::Disproven { witness: q, t: at.t, value: distance_up(p, q), params: at.params };
+                    return (v, pair(k, q, p), searches[k].res(), total_tested(&searches));
+                }
+                Some(Stuck::AtIt(k, (q, p, _), hair)) => {
+                    let (n, u) = best(&ended).expect("each search ended");
+                    let v = Verdict::Unknown { cells: u.cells, volume: u.volume, ended: u.ended, cell: u.cell, attained: Some(hair), hunt: None };
+                    return (v, pair(k, q, p), searches[n].res(), total_tested(&searches));
+                }
             }
             searches.iter_mut().for_each(|s| s.hunt());
             ended.fill(None);

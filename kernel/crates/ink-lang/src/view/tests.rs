@@ -9,6 +9,18 @@ fn view(src: &str) -> ModelView {
 }
 
 #[test]
+fn restoring_a_view_keeps_the_time_slot_added_during_a_check() {
+    let mut v = view("(import \"std\")\n(t-span 0 1s)\n(body part (shape (box 2 2 2)))");
+    let before = v.held();
+    v.set_moment(0.5).unwrap();
+    let k = v.t_param();
+    v.put_back(before);
+    assert_eq!(v.t_param(), k);
+    assert_eq!(v.ctx.params.len(), v.doc.params.len());
+    assert_eq!(v.ctx.params[k as usize], 0.0);
+}
+
+#[test]
 fn a_stopped_reach_found_ahead_is_not_reused() {
     let mut v = view("(import \"std\")\n(body part (shape (move (box 2 2 2) 2000 0 0)))");
     let shape = v.doc.body("part").unwrap().shape;

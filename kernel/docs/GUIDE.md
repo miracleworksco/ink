@@ -294,88 +294,39 @@ fastener loops:
 - **2D vs 3D opening:** `(opening-2d profile r)` rounds off features thinner than `2r` on a
   planar profile; `(opening solid r)` is for bounded 3D solids.
 
-### Bought cables keep their length
+### Wiring
 
-A cable from a catalog comes in one length. Give it to the router and every
-wire is cut to it, so the cut list matches the part you buy:
+Put a port at each end, then say how the wires lie. `wire-bundle` and
+`ribbon-cable` hold them to a route clear of the parts. `settle-wires` lets
+them go, and finds where they come to rest:
 
 ```lisp
 (import "std")
 (fn socket (x y z exit) (cable-port (vec x y z) (vec exit 0 0) 4 (vec 0 1 0)))
-(def jumper (wire-bundle (socket 0 0 0 1) (socket 90 0 20 -1) inf
+(def bench (box-bounds -10 100 -30 40 -24 -20))
+(def jumper (wire-bundle (socket 0 0 0 1) (socket 90 0 20 -1) bench
               1.25 .43 .2 10 (vec "#C82D26" "#1E2024" "#F5F2EA") (length 150)))
-(def flex (ribbon-cable (socket 0 20 0 1) (socket 90 20 20 -1) (cable-shape jumper)
-            12 .2 .5 10 "#DFD6C7" (vec 0 0 -1) (length 150mm)))
-(def cuts (concat (cut-lengths jumper) (cut-lengths flex)))
+(def lead (settle-wires (vec (loose-wire (socket 0 20 0 1) (socket 90 20 0 -1) (fep-wire 24) (length 130)))
+            (min bench (cable-shape jumper))))
 (body wires (shape (cable-shape jumper)))
-(body ribbon (shape (cable-shape flex)))
+(body loose (shape (cable-shape lead)))
+(def cuts (concat (cut-lengths jumper) (cut-lengths lead)))
 ```
 
-Each cable's slack bows toward its bias direction (default +z; the
-ribbon here hangs down) and around obstacles. If a cable can't reach, the
-error gives the shortest length that lays out; buy that or longer.
+`(length 150)` cuts every wire to a bought cable's length, its slack bowed
+clear of the parts. One too short is refused, naming the shortest that lays
+out. A port on a part that moves takes its cable with it, proven clear and in
+one length over every moment. A ribbon in a tight box folds like a flat flex,
+with `(folded 1mm)`.
 
-#### A flat ribbon folds instead of twisting
+In a machine a wire is clamped on its way: write each `hold` among its
+options, and Ink settles it from hold to hold and finds every wire its place
+there. [A wired control box](../demos/control-box.ink) shows it whole.
 
-In a tight box you crease a flat flex at 45 degrees. Add `(folded RADIUS)`,
-the radius each crease is rolled at, and the ribbon never twists:
-
-```lisp
-(import "std")
-(def camera (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
-(def board (cable-port (vec 40 30 0) (vec 0 -1 0) 4 (vec 1 0 0)))
-(def flex (ribbon-cable camera board inf 8 .3 .5 3 "#DFD6C7" (folded 1mm) (length 80)))
-(body ribbon (shape (cable-shape flex)))
-```
-
-It bends only about its own width, no tighter than the bend radius (3 mm
-here), and lies flat in both sockets. The ports decide the folds: none
-where the rows are in one plane, one where they are square, two where the
-ribbon must step sideways. It clears obstacles by its real thickness and
-width, folds included, and the length counts every fold exactly. Rows at
-any other angle, ports too close to fold between and lengths too short
-are refused, saying what is needed.
-
-A cable leaves an open box through its mouth, and a bundle runs between
-headers whose pin rows are turned or face each other: each wire then
-bridges the ones before it. Where no route is clear, the error names
-where the straight run meets material.
-
-#### A cable follows a part that moves
-
-State the motion, put a port on the part, and the cable flexes with it,
-one cable of one length throughout:
-
-```lisp
-(import "std")
-(t-span 0 1s)
-(def slide (* 40 (/ t 1s)))
-(def pod (at (rot-x (* 1.5 slide)) (move (- 100 slide) 0 10)))
-(def host (cable-port (vec 0 0 0) (vec 1 0 0) 4 (vec 0 1 0)))
-(def plug (cable-port (get pod "origin") (neg (get pod "x")) 4 (get pod "y")))
-(def loom (wire-bundle host plug inf 1.25 .43 .2 10 (vec "#C82D26" "#1E2024") (length 150)))
-(body wires (shape (cable-shape loom)))
-```
-
-Ink proves, over every moment and not at samples, that each wire stays
-within 0.02 mm of its length, inside its bend radius and clear of the
-obstacles given. `ink require` lists the first as `cable:FILE:LINE/length`
-with the tightest bend. Check the finished assembly over the motion with
-`ink interfere --require-proven` as usual: where cables run close to each
-other it can need a longer `--timeout`, and says incomplete until it has
-it. Give each wire a body of its own to keep that, and the viewer, quick.
-If the cable can't follow, the
-model is refused, saying when and what length would do:
-
-    cable length 100.0 mm is too short for its motion, from t = 0.4948:
-    over t in [0, 1] the shortest clear layout found needs 120.5 mm (at t = 1)
-
-Without a `(length MM)` it is cut to a little over the longest route of
-the motion. A `(folded RADIUS)` ribbon doesn't follow: it is laid out once
-and claimed to stay on its ports, which fails once the part moves.
-
-A slider works the same way. Give a param that moves a port its
-`(limits lo hi)`, and the viewer sweeps it live instead of rebuilding.
+All of it is in the reference: `ink spec --section "Routed wiring"` for
+routes, bought lengths, folds and moving ports, `ink spec --section
+"Holds"` for what clamps wires, and `ink spec --section "Loose wires"` for
+clips, ties and ways round.
 
 The language reference is `ink spec` ([docs/IR.md](IR.md)): how to write
 claims, and what every field of an answer means.

@@ -25,3 +25,27 @@ fn ran_alone(test: &str) -> bool {
     assert!(out.status.success() && said.contains("1 passed"), "{test}, in a process of its own:\n{said}");
     true
 }
+
+/// This process's CPU time, s: the work it has done. Wall time counts what a loaded machine kept it waiting too.
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
+fn worked() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, t: *mut Timespec) -> i32;
+    }
+    const PROCESS_CPUTIME: i32 = if cfg!(target_os = "macos") { 12 } else { 2 };
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: writes the process's CPU clock into `t`, a C timespec on a 64-bit target.
+    assert_eq!(unsafe { clock_gettime(PROCESS_CPUTIME, &mut t) }, 0, "the process's CPU clock");
+    t.sec as f64 + t.nsec as f64 * 1e-9
+}
+
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64")))]
+fn worked() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}

@@ -57,6 +57,132 @@ fn one_drive_is_its_belt_its_couplings_its_turns_and_its_claims() {
     assert_eq!(runs, ["motor~driven", "driven~idler", "idler~motor"], "a run from each station to the next: {}", pretty(solved));
 }
 
+/// The solved belt `root/belt` of a file: its data, and which way it runs round each wheel.
+fn solved(s: &Scratch, name: &str, text: &str) -> (Value, Vec<String>) {
+    let f = s.model(name, &format!("{text}(def solved (attr-of root/belt drive))\n"));
+    let d = run(s, &["check", &f, "--name", "solved"]);
+    let data = d["value"]["data"].clone();
+    let ways = data["stations"].as_array().unwrap_or_else(|| panic!("{}", pretty(&d))).iter().filter_map(|r| r["wraps"].as_str().map(str::to_string)).collect();
+    (data, ways)
+}
+
+#[test]
+fn a_belt_whose_toothed_wheel_stands_outside_its_loop_faces_its_teeth_out() {
+    let s = sc("drive-teeth-out");
+    // Four drums of radius 8 at a rectangle's corners, inside the belt, and a 20 tooth pulley on its top edge, outside:
+    // the belt dips under it, teeth out, as on a CoreXY.
+    let file = |order: &str| {
+        format!(
+            "{PARTS}(body p20 (shape (wheel 20)) (attr density 2.7g/cm3))\n(def s (* 6 (/ t 1s)))\n(t-span 0 2s)\n(assembly root\n  \
+             (instance a drum (at)) (instance b drum (at (move 100 0 0))) (instance c drum (at (move 100 60 0))) (instance d drum (at (move 0 60 0)))\n  \
+             (instance motor p20 (at (move 50 60 0)) (turn z (neg (* (/ 180 pi) (/ s (sync-pitch-r 2 20))))))\n  \
+             (drive belt (timing-belt gt2-2mm 6) {order} (teeth 188) (fit 5) (attr density 1.31g/cm3)))\n"
+        )
+    };
+    let round = "(idler a 8) (idler b 8) (idler c 8) (pulley motor 20) (idler d 8) (advance s)";
+    let f = s.model("out.ink", &file(round));
+    let (data, ways) = solved(&s, "out-solved.ink", &file(round));
+    assert_eq!(ways, ["ccw", "ccw", "ccw", "cw", "ccw"], "{}", pretty(&data));
+    // Its length by hand: three sides, half a turn at the lower corners, and over the top each side of the pulley a run
+    // that crosses between the two circles.
+    let (big, small) = (8.0 + 0.63 - 0.254, 20.0 / std::f64::consts::PI);
+    let dip = ((big + small) / 50.0_f64).asin();
+    let by_hand = 220.0 + big * std::f64::consts::PI + 2.0 * big * (0.5 * std::f64::consts::PI + dip) + 2.0 * 50.0 * dip.cos() + 2.0 * small * dip;
+    assert!((f64_of(&data["length"]) - by_hand).abs() < 1e-6, "{by_hand}: {}", pretty(&data));
+    // The motor turns against the belt's way round its loop, and meshes; the belt sits on every wheel.
+    let st = statuses(&run(&s, &["require", &f]));
+    for claim in ["closure", "mesh-motor", "seats-motor", "seats-a", "seats-d", "support-motor"] {
+        assert_eq!(st.get(&format!("drive:root/belt/{claim}")).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    // Met in the other order it is the same belt, circulating the other way.
+    let back = "(idler d 8) (pulley motor 20) (idler c 8) (idler b 8) (idler a 8) (advance (neg s))";
+    let f = s.model("back.ink", &file(back));
+    let (data, ways) = solved(&s, "back-solved.ink", &file(back));
+    assert_eq!(ways, ["cw", "ccw", "cw", "cw", "cw"], "{}", pretty(&data));
+    assert!((f64_of(&data["length"]) - by_hand).abs() < 1e-6, "{}", pretty(&data));
+    assert_eq!(statuses(&run(&s, &["require", &f]))["drive:root/belt/mesh-motor"], "holds");
+}
+
+#[test]
+fn where_a_belt_could_run_either_way_a_wheel_says_which() {
+    let s = sc("drive-way");
+    // From clamp to clamp in a line, between a pulley and a drum: over the one and under the other, or the reverse.
+    let file = |pulley: &str, drum: &str| {
+        format!(
+            "{PARTS}(body p20 (shape (wheel 20)) (attr density 2.7g/cm3))\n(assembly root\n  (instance base slab (at (move 0 -60 0)))\n  \
+             (instance p p20 (at)) (instance i drum (at (move 40 0 0)))\n  \
+             (drive belt (timing-belt gt2-2mm 6) (clamp base (vec -100 60 0)) (pulley p 20 {pulley}) (idler i 8 {drum}) (clamp base (vec 140 60 0)) (length 245) (fit 9) (phase 0)))\n"
+        )
+    };
+    let unsaid = s.model("unsaid.ink", &file("", ""));
+    let (_, ways) = solved(&s, "unsaid-solved.ink", &file("", ""));
+    assert_eq!(ways, ["ccw", "cw"]);
+    let d = run(&s, &["require", &unsaid]);
+    let row = d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == "drive:root/belt/closure").unwrap();
+    assert!(row["claim"].as_str().is_some_and(|c| c.contains("say cw or ccw at one")), "{}", pretty(row));
+    for (k, (pulley, drum, want)) in [("cw", "", ["cw", "ccw"]), ("", "ccw", ["cw", "ccw"]), ("ccw", "cw", ["ccw", "cw"])].into_iter().enumerate() {
+        let f = s.model(&format!("said{k}.ink"), &file(pulley, drum));
+        assert_eq!(solved(&s, "said-solved.ink", &file(pulley, drum)).1, want, "{pulley} {drum}");
+        let d = run(&s, &["require", &f]);
+        assert!(!pretty(&d).contains("say cw or ccw at one"), "{}", pretty(&d));
+    }
+    // Its teeth and its back cannot both lie to one side.
+    let e = refused(&s, &["check", &s.model("both.ink", &file("cw", "cw"))]);
+    assert!(message_of(&e).contains("cannot run both ways said round 'p' and 'i'"), "{}", pretty(&e));
+    // A loop round two pulleys, said to run the way it would cross itself.
+    let e = refused(&s, &["check", &s.model("crossed.ink", &loop_of("(pulley motor 24 cw) (pulley driven 60) (idler idler 8)", "(teeth 92) (advance s)", ""))]);
+    assert!(message_of(&e).contains("run cw round 'motor', the belt crosses itself"), "{}", pretty(&e));
+    // Round a pulley on its teeth and a drum on its back no loop closes without crossing.
+    let e = refused(&s, &["check", &s.model("eight.ink", &loop_of("(pulley motor 24) (idler idler 8)", "(teeth 60) (advance s)", ""))]);
+    assert!(message_of(&e).contains("crosses itself whichever way"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_length_says_which_of_two_ways_closes_and_wheels_on_each_other_are_named() {
+    let s = sc("drive-closes");
+    // As above, the drum 8 mm higher: under it and over the pulley is longer than the reverse, by hand 247.937 mm for 240.780.
+    let file = |drum: &str, length: &str| {
+        format!(
+            "{PARTS}(body p20 (shape (wheel 20)) (attr density 2.7g/cm3))\n(assembly root\n  (instance base slab (at (move 0 -60 0)))\n  \
+             (instance p p20 (at)) (instance i drum (at (move {drum} 0)))\n  \
+             (drive belt (timing-belt gt2-2mm 6) (clamp base (vec -100 60 0)) (pulley p 20) (idler i 8) (clamp base (vec 140 60 0)) (length {length}) (phase 0)))\n"
+        )
+    };
+    for (length, status, says) in [
+        ("240.78", "holds", "247.937 mm: only the way it runs closes"),
+        ("247.937", "fails", "247.937 mm: the other way closes: say ccw at 'p'"),
+        ("244", "fails", "247.937 mm: neither way closes"),
+    ] {
+        let d = run(&s, &["require", &s.model("way.ink", &file("40 8", length)), "--name", "drive:root/belt/closure"]);
+        let row = &d["requirements"][0];
+        assert!(row["status"] == status && row["claim"].as_str().is_some_and(|c| c.contains(says)), "{length}: {}", pretty(row));
+    }
+    // What it says to write closes.
+    let said = file("40 8", "247.937").replace("(pulley p 20)", "(pulley p 20 ccw)");
+    assert_eq!(statuses(&run(&s, &["require", &s.model("said.ink", &said)]))["drive:root/belt/closure"], "holds");
+    // The drum pushed into the pulley: no run between them, which is no crossing.
+    let e = refused(&s, &["check", &s.model("on.ink", &file("10 0", "240"))]);
+    assert!(message_of(&e).contains("no straight run from 'p' to 'i': one is on the other, 10.000 mm apart"), "{}", pretty(&e));
+}
+
+#[test]
+fn a_wheel_that_leaves_its_belt_in_the_motion_is_said() {
+    let s = sc("drive-leaves");
+    // A drum on the back of the upper run, pressing on it until it is lifted 14.74 mm above the pulleys' centres.
+    let file = |to: &str| {
+        format!(
+            "{PARTS}(body p20 (shape (wheel 20)) (attr density 2.7g/cm3))\n(t-span 0 2s)\n(assembly root (instance a p20 (at)) (instance b p20 (at (move 100 0 0)))\n  \
+             (instance i drum (at (move 50 (+ 14 (* {to} (/ t 1s))) 0)))\n  (drive belt (timing-belt gt2-2mm 6) (pulley a 20) (pulley b 20) (idler i 8) (teeth 120) (fit 8)))\n"
+        )
+    };
+    let d = run(&s, &["require", &s.model("lifts.ink", &file("1")), "--name", "drive:root/belt/way"]);
+    let row = &d["requirements"][0];
+    assert!(row["status"] == "fails" && row["claim"].as_str().is_some_and(|c| c.contains("at 0.74") && c.contains("lifted off")), "{}", pretty(row));
+    // Pressed further in it is the same belt all along, and there is nothing to say.
+    let d = run(&s, &["require", &s.model("presses.ink", &file("-1"))]);
+    assert!(!pretty(&d).contains("belt/way"), "{}", pretty(&d));
+}
+
 #[test]
 fn a_station_deleted_or_a_wrong_length_fails_its_closure() {
     let s = sc("drive-closure");
@@ -439,6 +565,94 @@ fn a_connecting_link_rides_the_chain_as_a_part_of_its_own() {
     };
     let (p0, p1) = (at("0"), at("0.5"));
     assert!((p0[0] - p1[0]).hypot(p0[1] - p1[1]) > 5.0, "{p0:?} then {p1:?}");
+}
+
+/// A carriage on the upper run of a #25 chain round two sprockets of 16 teeth, 30 pitches apart: 76 links would close it. The
+/// pins of that run stand whole pitches from the motor's axis, and it runs away from its sprocket as `travel` says.
+fn lift(travel: &str, stations: &str, options: &str, claims: &str) -> String {
+    format!(
+        "{SPROCKETS}(def R (roller-chain-r 6.35 16))\n(body block (shape (move (box 60 6 12) 0 12 0)) (attr density 2.7g/cm3))\n(body probe (shape (sphere 0.1)))\n\
+         (assembly (lift (a 0))\n  (instance motor s16 (at) (turn z (neg (* (/ 180 pi) a))))\n  (instance far s16 (at (move 190.5 0 0)))\n  \
+         (instance car block (at (move 63.5 R 0)) (slide x {travel}))\n  (drive chain (chain ANSI-25) {stations} {options}))\n\
+         (t-span 0 2s)\n(assembly root (instance lift (lift (* 3 (/ t 1s)))))\n(fn at-car (x y z) (place (shape-of probe) (at (move x y z) (frame-of root/lift/car))))\n{claims}\n"
+    )
+}
+
+#[test]
+fn a_clamp_holds_a_chain_by_a_pin_or_a_link_and_it_moves_with_what_it_lifts() {
+    let s = sc("drive-chain-clamp");
+    let (ride, loop_of) = ("(* a (sync-pitch-r 6.35 16))", |clamp: &str| format!("(sprocket motor 16) (sprocket far 16) (clamp car {clamp})"));
+    let verdicts = |name: &str, text: String| statuses(&run(&s, &["require", &s.model(name, &text)]));
+    // Held by a pin: the motor's sprocket keeps its gaps under the pins as the carriage goes, and the pin goes with it.
+    let pin = "(require pin-rides (subset (at-car 0 0 0) (shape-of root/lift/chain)))";
+    let st = verdicts("pin.ink", lift(ride, &loop_of("(vec 0 0 0)"), "(links 76)", pin));
+    for claim in ["drive:root/lift/chain/closure", "drive:root/lift/chain/mesh-motor", "drive:root/lift/chain/clamp-car", "drive:root/lift/chain/seats-far", "pin-rides"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    // By a link's middle, half a pitch on, where no pin is: said to be at one, it is not.
+    let half = "(vec 3.175 0 0)";
+    let st = verdicts("link.ink", lift(ride, &loop_of(&format!("{half} link")), "(links 76)", ""));
+    assert!(st["drive:root/lift/chain/mesh-motor"] == "holds" && st["drive:root/lift/chain/clamp-car"] == "holds", "{st:?}");
+    let st = verdicts("between.ink", lift(ride, &loop_of(half), "(links 76)", ""));
+    assert!(st["drive:root/lift/chain/mesh-motor"] == "holds" && st["drive:root/lift/chain/clamp-car"] == "fails", "{st:?}");
+    // A carriage written to travel 2% further.
+    let st = verdicts("slips.ink", lift(&format!("(* 1.02 {ride})"), &loop_of("(vec 0 0 0)"), "(links 76)", ""));
+    assert_eq!(st["drive:root/lift/chain/mesh-motor"], "fails", "{st:?}");
+    // A sprocket's teeth 4 mm up its part, whose axis is the part's y: the station says where they are.
+    let text = lift(ride, &loop_of("(vec 0 0 0)").replace("motor 16", "motor 16 (at (rot-x -90) (move 0 4 0))"), "(links 76)", pin)
+        .replace("(assembly (lift", "(body up (shape (place (shape-of s16) (at (rot-x -90) (move 0 4 0)))) (attr density 7.85g/cm3))\n(assembly (lift")
+        .replace("(instance motor s16 (at) (turn z (neg (* (/ 180 pi) a))))", "(instance motor up (at (move 0 -4 0) (rot-x 90)) (turn y (neg (* (/ 180 pi) a))))");
+    assert!(text.contains("instance motor up") && text.contains("16 (at (rot-x"), "{text}");
+    let st = verdicts("up.ink", text);
+    for claim in ["drive:root/lift/chain/mesh-motor", "drive:root/lift/chain/clamp-car", "drive:root/lift/chain/seats-motor", "pin-rides"] {
+        assert_eq!(st.get(claim).map(String::as_str), Some("holds"), "{claim}: {st:?}");
+    }
+    // The clamp says where the pins are; nothing else may.
+    let e = refused(&s, &["check", &s.model("phase.ink", &lift(ride, &loop_of("(vec 0 0 0)"), "(links 76) (phase 1)", ""))]);
+    assert!(message_of(&e).contains("holds a chain by a pin"), "{}", pretty(&e));
+}
+
+#[test]
+fn an_open_chain_is_whole_links_from_clamp_to_clamp() {
+    let s = sc("drive-chain-open");
+    let ride = "(* a (sync-pitch-r 6.35 16))";
+    // Cut, and joined through what it carries: from two pitches before the carriage's middle round to two or three after.
+    let ends = |past: f64, more: &str| format!("(clamp car (vec -12.7 0 0)) (sprocket motor 16) (sprocket far 16) (clamp car (vec {past} 0 0){more})");
+    // Its first link is an inner one, whole: its plate runs on round the end pin, and no other link's is there.
+    let whole = "(require plate-round-the-end (subset (at-car -10.7 0 1.9) (shape-of root/lift/chain)))\n\
+                 (require no-link-before-it (disjoint (at-car -13.5 2 2.8) (shape-of root/lift/chain)))\n\
+                 (require second-link (subset (at-car -19.05 2 2.8) (shape-of root/lift/chain)))";
+    // An even number of links, and an odd one, which a loop cannot have.
+    for (past, links) in [(12.7, "72"), (19.05, "71")] {
+        let f = s.model("open.ink", &lift(ride, &ends(past, ""), &format!("(links {links})"), whole));
+        let st = statuses(&run(&s, &["require", &f]));
+        for claim in ["closure", "mesh-motor", "clamps", "wrap-motor", "seats-motor"] {
+            assert_eq!(st.get(&format!("drive:root/lift/chain/{claim}")).map(String::as_str), Some("holds"), "{links}, {claim}: {st:?}");
+        }
+        // (A probe this small goes too far in a step to be followed between moments.)
+        for t in ["0", "0.7"] {
+            let st = statuses(&run(&s, &["require", &f, "--t", t]));
+            for claim in ["plate-round-the-end", "no-link-before-it", "second-link"] {
+                assert_eq!(st[claim], "holds", "{links}, {claim} at {t}");
+            }
+        }
+    }
+    let st = statuses(&run(&s, &["require", &s.model("short.ink", &lift(ride, &ends(12.7, ""), "(links 70)", ""))]));
+    assert_eq!(st["drive:root/lift/chain/closure"], "fails", "{st:?}");
+    // It is bought whole: every link of it, at its standard's mass, and no link to close it.
+    let d = run(&s, &["check", &s.model("bought.ink", &lift(ride, &ends(12.7, ""), "(links 72)", ""))]);
+    let a = &d["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "root/lift/chain").unwrap()["attrs"];
+    assert!(a["links"] == 72.0 && (f64_of(&a["mass"]) - 0.12 * 72.0 * 6.35).abs() < 1e-9, "{}", pretty(a));
+    assert!(a["description"].as_str().is_some_and(|t| t.contains("72 links (")), "{}", pretty(a));
+    for (stations, options, why) in [
+        (ends(12.7, " link"), "(links 72)", "an open chain ends at its pins"),
+        (ends(12.7, ""), "(links 72) (slack 1)", "are a loop's"),
+        (ends(12.7, ""), "(length 457.2)", "bought by its links"),
+        (ends(12.7, ""), "(links 72.5)", "whole number"),
+    ] {
+        let e = refused(&s, &["check", &s.model("refused.ink", &lift(ride, &stations, options, ""))]);
+        assert!(message_of(&e).contains(why), "{why}: {}", pretty(&e));
+    }
 }
 
 #[test]

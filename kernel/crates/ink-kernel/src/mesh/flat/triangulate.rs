@@ -2,6 +2,7 @@
 //! exact orientation and incircle signs.
 
 use ink_core::interval::I;
+use num_rational::{BigRational, Ratio};
 use std::collections::HashMap;
 
 /// Edges flipped toward the Delaunay triangulation of `q`, `p` stretched (narrow across a bend) by a map keeping its
@@ -56,8 +57,8 @@ pub(super) fn relax(p: &[[f64; 2]], q: &[[f64; 2]], mut tris: Vec<[usize; 3]>, f
 }
 
 /// Exact sign (-1, 0, +1) of `incircle(a, b, c, d)`: positive when `d` lies strictly inside the circle through
-/// counterclockwise `a b c`. Uses outward-rounded interval fast path and falls back to exact Shewchuk
-/// floating-point expansions so near-cocircular configurations have a consistent, antisymmetric sign and never cycle.
+/// counterclockwise `a b c`. Uses outward-rounded interval fast path and falls back to exact
+/// integers so near-cocircular configurations have a consistent, antisymmetric sign and never cycle.
 pub(super) fn incircle_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     use ink_core::interval::{add_o, mul_o, sub_o};
     let r = |p: [f64; 2]| {
@@ -80,150 +81,72 @@ pub(super) fn incircle_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) 
     incircle_exact_sign(a, b, c, d)
 }
 
+/// Exact sign (-1, 0, +1) of twice the signed area of `a b c`: the rounded one's where it is past its rounding
+/// (Shewchuk 1997's bound on it, and for products that underflow), 0 where each product has a side of no length
+/// (unequal floats never subtract to 0), else by exact integers.
 pub(super) fn orient_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    use ink_core::interval::{mul_o, sub_o};
-    let det = sub_o(
-        mul_o(sub_o(I::point(b[0]), I::point(a[0])), sub_o(I::point(c[1]), I::point(a[1]))),
-        mul_o(sub_o(I::point(b[1]), I::point(a[1])), sub_o(I::point(c[0]), I::point(a[0]))),
-    );
-    if det.lo > 0.0 {
-        return 1.0;
+    const ROUNDING: f64 = (3.0 + 8.0 * f64::EPSILON) * 0.5 * f64::EPSILON;
+    let (bx, by, cx, cy) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
+    let (l, r) = (bx * cy, by * cx);
+    let det = l - r;
+    if det.abs() > ROUNDING * (l.abs() + r.abs()) + f64::MIN_POSITIVE {
+        return det.signum();
     }
-    if det.hi < 0.0 {
-        return -1.0;
+    if (bx == 0.0 || cy == 0.0) && (by == 0.0 || cx == 0.0) {
+        return 0.0;
     }
     orient_exact_sign(a, b, c)
 }
 
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let x = a + b;
-    let bv = x - a;
-    let y = (a - (x - bv)) + (b - bv);
-    (x, y)
+/// `num_rational`'s big integer.
+type Int = <BigRational as Whole>::Int;
+trait Whole {
+    type Int;
+}
+impl<T> Whole for Ratio<T> {
+    type Int = T;
 }
 
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let x = a * b;
-    let y = a.mul_add(b, -x);
-    (x, y)
-}
-
-fn grow_expansion(e: &[f64], mut q: f64) -> Vec<f64> {
-    let mut out = Vec::with_capacity(e.len() + 1);
-    for &en in e {
-        let (qn, h) = two_sum(q, en);
-        q = qn;
-        if h != 0.0 {
-            out.push(h);
-        }
-    }
-    if q != 0.0 || out.is_empty() {
-        out.push(q);
-    }
-    out
-}
-
-fn expansion_sum(e: &[f64], f: &[f64]) -> Vec<f64> {
-    let mut out = e.to_vec();
-    for &x in f {
-        out = grow_expansion(&out, x);
-    }
-    out
-}
-
-fn scale_expansion(e: &[f64], b: f64) -> Vec<f64> {
-    if e.is_empty() || b == 0.0 {
-        return vec![0.0];
-    }
-    let mut out = Vec::with_capacity(2 * e.len());
-    let (mut q, hh) = two_prod(e[0], b);
-    if hh != 0.0 {
-        out.push(hh);
-    }
-    for &en in &e[1..] {
-        let (t1, t0) = two_prod(en, b);
-        let (q1, h1) = two_sum(q, t0);
-        if h1 != 0.0 {
-            out.push(h1);
-        }
-        let (q2, h2) = two_sum(t1, q1);
-        if h2 != 0.0 {
-            out.push(h2);
-        }
-        q = q2;
-    }
-    if q != 0.0 || out.is_empty() {
-        out.push(q);
-    }
-    out
-}
-
-fn expansion_mul(e: &[f64], f: &[f64]) -> Vec<f64> {
-    let mut acc = vec![0.0];
-    for &x in f {
-        acc = expansion_sum(&acc, &scale_expansion(e, x));
-    }
-    acc
-}
-
-fn expansion_neg(e: &[f64]) -> Vec<f64> {
-    e.iter().map(|&x| -x).collect()
-}
-
-fn expansion_sign(e: &[f64]) -> f64 {
-    for &x in e.iter().rev() {
-        if x > 0.0 {
-            return 1.0;
-        }
-        if x < 0.0 {
-            return -1.0;
-        }
-    }
-    0.0
-}
-
-fn exact_scale(pts: &[[f64; 2]]) -> Option<f64> {
-    let max_abs = pts.iter().flat_map(|p| p.iter()).map(|x| x.abs()).fold(0.0f64, f64::max);
-    if !max_abs.is_finite() || max_abs == 0.0 {
+/// The points as whole multiples of one power of two, the least any coordinate needs: exact however far apart their
+/// exponents lie, and turning and circling as they do. None if any is not finite.
+fn whole<const N: usize>(p: [[f64; 2]; N]) -> Option<[[Int; 2]; N]> {
+    // A float's magnitude is its mantissa times 2^exponent (less one offset for all).
+    let parts = |x: f64| {
+        let (raised, low) = (x.to_bits() >> 52 & 0x7ff, x.to_bits() & ((1 << 52) - 1));
+        (low | ((raised > 0) as u64) << 52, raised.max(1))
+    };
+    let all = p.iter().flatten();
+    if !all.clone().all(|x| x.is_finite()) {
         return None;
     }
-    let exp = ((max_abs.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-    if exp.abs() > 900 {
-        return None;
-    }
-    Some(f64::from_bits(((1023 - exp) as u64) << 52))
+    let least = all.filter(|x| **x != 0.0).map(|&x| parts(x).1).min().unwrap_or(1);
+    Some(p.map(|p| {
+        p.map(|x| {
+            let (mantissa, exponent) = parts(x);
+            let signed = if x < 0.0 { -(mantissa as i64) } else { mantissa as i64 };
+            Int::from(signed) << exponent.saturating_sub(least)
+        })
+    }))
 }
 
-fn exact_diff(a: f64, b: f64) -> Vec<f64> {
-    let (hi, lo) = two_sum(a, -b);
-    if lo == 0.0 { vec![hi] } else { vec![lo, hi] }
+fn sign(l: Int, r: Int) -> f64 {
+    l.cmp(&r) as i8 as f64
 }
 
 fn orient_exact_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    let Some(s) = exact_scale(&[a, b, c]) else { return 0.0 };
-    let (ax, ay, bx, by, cx, cy) = (a[0] * s, a[1] * s, b[0] * s, b[1] * s, c[0] * s, c[1] * s);
-    let p1 = expansion_mul(&exact_diff(bx, ax), &exact_diff(cy, ay));
-    let p2 = expansion_mul(&exact_diff(by, ay), &exact_diff(cx, ax));
-    expansion_sign(&expansion_sum(&p1, &expansion_neg(&p2)))
+    let Some([a, b, c]) = whole([a, b, c]) else { return 0.0 };
+    sign((&b[0] - &a[0]) * (&c[1] - &a[1]), (&b[1] - &a[1]) * (&c[0] - &a[0]))
 }
 
 fn incircle_exact_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
-    let Some(s) = exact_scale(&[a, b, c, d]) else { return 0.0 };
-    let row = |p: [f64; 2]| {
-        let dx = exact_diff(p[0] * s, d[0] * s);
-        let dy = exact_diff(p[1] * s, d[1] * s);
-        let r2 = expansion_sum(&expansion_mul(&dx, &dx), &expansion_mul(&dy, &dy));
-        (dx, dy, r2)
-    };
-    let (ax, ay, ar) = row(a);
-    let (bx, by, br) = row(b);
-    let (cx, cy, cr) = row(c);
-    let det2 = |u1: &[f64], u2: &[f64], v1: &[f64], v2: &[f64]| expansion_sum(&expansion_mul(u1, v2), &expansion_neg(&expansion_mul(u2, v1)));
-    let m0 = det2(&by, &br, &cy, &cr);
-    let m1 = det2(&bx, &br, &cx, &cr);
-    let m2 = det2(&bx, &by, &cx, &cy);
-    let det = expansion_sum(&expansion_sum(&expansion_mul(&ax, &m0), &expansion_neg(&expansion_mul(&ay, &m1))), &expansion_mul(&ar, &m2));
-    expansion_sign(&det)
+    let Some([a, b, c, d]) = whole([a, b, c, d]) else { return 0.0 };
+    let [a, b, c] = [a, b, c].map(|p| {
+        let (x, y) = (&p[0] - &d[0], &p[1] - &d[1]);
+        let r = &x * &x + &y * &y;
+        [x, y, r]
+    });
+    let minor = |j: usize, k: usize| &b[j] * &c[k] - &b[k] * &c[j];
+    sign(&a[0] * minor(1, 2) + &a[2] * minor(0, 1), &a[1] * minor(0, 2))
 }
 
 /// Twice the signed area of triangle a b c.
@@ -317,11 +240,13 @@ pub(super) fn bridge(p: &[[f64; 2]], mut poly: Vec<usize>, mut holes: Vec<Vec<us
     Some(poly)
 }
 
+/// Triangles tiling `poly`, on exact signs: a flat face's ring is runs of vertices on about one line, whose rounded
+/// signs contradict each other until the last corners left turn the wrong way.
 pub(super) fn ear_clip(p: &[[f64; 2]], poly: &[usize], way: f64) -> Option<Vec<[usize; 3]>> {
     let n = poly.len();
     let at = |k: usize| p[poly[k]];
     let (mut prev, mut next): (Vec<usize>, Vec<usize>) = ((0..n).map(|k| (k + n - 1) % n).collect(), (0..n).map(|k| (k + 1) % n).collect());
-    let convex = |a: usize, b: usize, c: usize| orient(at(a), at(b), at(c)) * way > 0.0;
+    let convex = |a: usize, b: usize, c: usize| orient_sign(at(a), at(b), at(c)) * way > 0.0;
     let mut reflex: std::collections::BTreeSet<usize> = (0..n).filter(|&k| !convex(prev[k], k, next[k])).collect();
     let ear = |prev: &[usize], next: &[usize], reflex: &std::collections::BTreeSet<usize>, k: usize| {
         let (a, c) = (prev[k], next[k]);
@@ -329,10 +254,7 @@ pub(super) fn ear_clip(p: &[[f64; 2]], poly: &[usize], way: f64) -> Option<Vec<[
         convex(a, k, c)
             && !reflex.iter().any(|&q| {
                 let pq = at(q);
-                !corners.contains(&pq) && {
-                    let (o1, o2, o3) = (orient(corners[0], corners[1], pq) * way, orient(corners[1], corners[2], pq) * way, orient(corners[2], corners[0], pq) * way);
-                    o1 >= 0.0 && o2 >= 0.0 && o3 >= 0.0
-                }
+                !corners.contains(&pq) && (0..3).all(|e| orient_sign(corners[e], corners[(e + 1) % 3], pq) * way >= 0.0)
             })
     };
     let mut out = Vec::with_capacity(n.saturating_sub(2));

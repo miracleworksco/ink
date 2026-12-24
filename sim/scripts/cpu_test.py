@@ -145,7 +145,7 @@ SHARDS: dict[tuple[str, str], int] = {
 # (zero tests skipped or duplicated). Read off a cold run of every test, 16 cores, 2026-12-20.
 TEST_WEIGHTS: dict[str, float] = {
     # ink-ext::cli
-    "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers": 200.0,
+    "docs::the_docs_open_with_models_that_run_and_show_what_ink_answers": 100.0,
     "dynamics::study_loads::a_studys_load_reads_the_models_reaction": 85.0,
     "dynamics::study_loads::a_motion_answers_no_better": 73.0,
     "dynamics::study_loads::": 4.5,
@@ -221,8 +221,8 @@ TEST_WEIGHTS: dict[str, float] = {
     "simulate::stick_tests::bands::": 3.0,
     "validation::simulate::the_masses_band_is_what": 12.0,
 }
-# Tests that fan out heavy child processes (the docs' flow steps a lattice on lavapipe: 450 s of CPU,
-# the longest test of a warm run by far). Each runs in a shard of its own beside the jobs, from the
+# Tests that fan out heavy child processes (the docs' flow steps a lattice on lavapipe: 230 s of CPU,
+# 450 when the times below were taken). Each runs in a shard of its own beside the jobs, from the
 # start, lavapipe on half the cores. lavapipe waits on its slowest thread at each step, so it does
 # worse with more threads beside the jobs (cold, 16 cores, 2026-12-20; the run, warm): in a job's
 # share of 4, 326 s; beside the jobs on 16 cores, 330 s (108 s warm), niced 343 s (110); on 8, 319 s

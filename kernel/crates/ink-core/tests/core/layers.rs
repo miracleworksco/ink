@@ -9,9 +9,10 @@ use std::path::Path;
 const LAYERS: &[(&str, &[&str])] = &[
     ("ink-core", &[]),
     ("ink-mma", &[]),
+    ("ink-route", &["ink-core"]),
     ("ink-kernel", &["ink-core"]),
     ("ink-io", &["ink-core", "ink-kernel"]),
-    ("ink-lang", &["ink-core", "ink-kernel", "ink-io"]),
+    ("ink-lang", &["ink-core", "ink-route", "ink-kernel", "ink-io"]),
     ("ink", &["ink-core", "ink-kernel", "ink-io", "ink-lang"]),
     ("ink-claims", &[]),
     ("ink-formula", &["ink-claims"]),

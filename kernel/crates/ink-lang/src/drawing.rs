@@ -1,16 +1,7 @@
-//! Evaluation for a drawing with no parameter overrides. Keep each namespace and
-//! its source reads, sharing graph nodes only within this document. Ordinary loads
+//! Evaluation for a drawing. Keep each namespace and its source reads, sharing
+//! graph nodes only within this document. Ordinary loads
 //! need independent parameters, claims, and default assemblies for every namespace.
 use super::*;
-
-#[derive(Clone)]
-pub(super) struct JsonRead {
-    pub(super) path: PathBuf,
-    pub(super) canon: PathBuf,
-    pub(super) files: std::ops::Range<usize>,
-    pub(super) source: Option<usize>,
-    pub(super) member: bool,
-}
 
 #[derive(Default, Clone)]
 pub(super) struct Drawing {
@@ -23,6 +14,10 @@ pub(super) struct Drawing {
     pub(super) deferred_mass: bool,
     pub(super) deferred_limits: bool,
     pub(super) relations_asked: bool,
+    /// The stretches of loose wire laid as if nothing were in their way (`As::Guess`).
+    pub(super) guessed: usize,
+    /// By node: whether one of those is in it (`Doc::is_guess`).
+    pub(super) guesses: Vec<bool>,
 }
 
 impl Drawing {
@@ -117,9 +112,13 @@ impl Doc {
         let rest = &forms[prefix..];
         let id = self.scope.file;
         let f = &self.files[id as usize];
+        // A copy whose param this load is given a value for, or swept over, is its own: no other's moves with it.
+        let own = self.public("");
+        let told = self.overrides.iter().map(|(n, _)| n).chain(self.sweeping().map(|s| &s.name)).any(|n| n.starts_with(&own));
         // Package forms, generated declarations and dimensioned assignments have
         // additional state beyond these bindings. Evaluate those in their own scope.
-        if f.given.iter().any(|v| v.said.is_some() || v.requirement.is_some() || v.ends.iter().any(|e| e.said.is_some()))
+        if told
+            || f.given.iter().any(|v| v.said.is_some() || v.requirement.is_some() || v.ends.iter().any(|e| e.said.is_some()))
             || rest.iter().any(|form| !matches!(form.head_args(), Some(("def" | "param" | "members" | "fn" | "body" | "assembly" | "require", _))))
         {
             return self.run_forms(rest, base);
@@ -151,99 +150,6 @@ impl Doc {
             self.drawing.as_mut().unwrap().imported.insert(key, made);
         }
         Ok(())
-    }
-
-    /// Merge a parallel child's `drawing.imported` entries into `self.drawing.imported`,
-    /// returning a map from remapped child file IDs to canonical existing file IDs when an
-    /// imported dependency already existed in `self.drawing.imported`.
-    pub(super) fn merge_drawing_imports(
-        &mut self,
-        child_imported: &HashMap<Key, Evaluated>,
-        child_original: &HashMap<u32, u32>,
-        file_offset: u32,
-        bodies_start: usize,
-        assemblies_start: usize,
-    ) -> HashMap<u32, u32> {
-        let remap_file = |f: u32| if f == 0 { 0 } else { f + file_offset };
-        let mut orig_map: HashMap<u32, u32> = HashMap::new();
-        let Some(drawing) = &mut self.drawing else { return orig_map };
-        // Process in descending `eval.file` order (dependencies have larger file IDs than importers).
-        let mut entries: Vec<(&Key, &Evaluated)> = child_imported.iter().collect();
-        entries.sort_by_key(|b| std::cmp::Reverse(b.1.file));
-        for (k, ev) in entries {
-            let mut nk = k.clone();
-            nk.imports = k
-                .imports
-                .iter()
-                .map(|&d| {
-                    let rd = remap_file(d);
-                    *orig_map.get(&rd).unwrap_or(&rd)
-                })
-                .collect();
-            let rf = remap_file(ev.file);
-            if let Some(prev) = drawing.imported.get(&nk) {
-                orig_map.insert(rf, prev.file);
-                drawing.original.insert(rf, prev.file);
-            } else {
-                let ne = Evaluated {
-                    file: rf,
-                    bodies: (ev.bodies.start + bodies_start)..(ev.bodies.end + bodies_start),
-                    assemblies: (ev.assemblies.start + assemblies_start)..(ev.assemblies.end + assemblies_start),
-                };
-                drawing.imported.insert(nk, ne);
-            }
-        }
-        for (&k, &v) in child_original {
-            let rk = remap_file(k);
-            let rv = remap_file(v);
-            let target = *orig_map.get(&rv).unwrap_or(&rv);
-            orig_map.entry(rk).or_insert(target);
-            drawing.original.entry(rk).or_insert(target);
-        }
-        orig_map
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_drawing_import(
-        &mut self,
-        id: u32,
-        forms: &[Sexp],
-        base: &Path,
-        content: u128,
-        bodies: std::ops::Range<usize>,
-        assemblies: std::ops::Range<usize>,
-        child_deps: &HashMap<u32, Vec<u32>>,
-        orig_map: &HashMap<u32, u32>,
-        file_offset: u32,
-    ) {
-        let prefix = forms.iter().take_while(|f| matches!(f.head_args(), Some(("import", _)))).count();
-        let rest = &forms[prefix..];
-        let f = &self.files[id as usize];
-        if rest.is_empty()
-            || f.given.iter().any(|v| v.said.is_some() || v.requirement.is_some() || v.ends.iter().any(|e| e.said.is_some()))
-            || rest.iter().any(|form| !matches!(form.head_args(), Some(("def" | "param" | "members" | "fn" | "body" | "assembly" | "require", _))))
-        {
-            return;
-        }
-        let imports: Vec<u32> = child_deps
-            .get(&1)
-            .map(|deps| {
-                deps.iter()
-                    .map(|&d| {
-                        let rd = if d == 0 { 0 } else { d + file_offset };
-                        *orig_map.get(&rd).unwrap_or(&rd)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut given: Vec<_> = f.given.iter().map(|v| (v.name.clone(), v.value.to_bits(), v.text.clone(), v.tol.map(|(a, b)| (a.to_bits(), b.to_bits())))).collect();
-        given.sort_unstable();
-        let key =
-            Key { path: f.path.clone(), dir: base.to_owned(), content, given, member: f.member.as_ref().map(|m| m.content), stem: f.stem.clone(), imports, std: self.std_imported };
-        let made = Evaluated { file: id, bodies, assemblies };
-        if let Some(drawing) = &mut self.drawing {
-            drawing.imported.entry(key).or_insert(made);
-        }
     }
 
     fn alias(&mut self, prev: &Evaluated, at: &Sexp) -> R<()> {
@@ -293,7 +199,7 @@ impl Doc {
                 }
                 let site = site.map(|(scope, depth)| (if scope.file == prev.file { self.scope } else { scope }, depth));
                 let swaps = swaps.iter().map(|(which, child)| (which.clone(), rename(child))).collect();
-                Some(((rename(name), env.clone(), site, swaps), rename(made)))
+                Some(((rename(name), *env, site, swaps), rename(made)))
             })
             .collect();
         self.built.extend(builds);

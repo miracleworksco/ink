@@ -1,6 +1,6 @@
 use crate::claims::{self, ClaimOptions, Status};
 use crate::view::ModelView;
-use crate::{Claim, InkError, Item};
+use crate::{InkError, Item};
 use ink_core::V3;
 use ink_core::interval::add_up;
 use ink_core::tape::Tape;
@@ -153,7 +153,7 @@ pub fn loose(v: &mut ModelView, items: &[Item], relations: &[(String, String)], 
         let apart = !unproven[i]
             && !unproven[j]
             && (whole[i] || whole[j])
-            && claims::check(v, Claim::Clearance(fields[i], fields[j], gap), None, opts).is_ok_and(|c| c.status == Status::Holds && c.accuracy.is_some() && !c.unbounded);
+            && claims::stand_apart(v, fields[i], fields[j], gap, opts).is_ok_and(|c| c.status == Status::Holds && !c.unbounded);
         if !apart {
             groups.join(i, j);
         }

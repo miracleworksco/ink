@@ -1186,17 +1186,6 @@
       ],
       "type": "object"
     },
-    "MotionVerdict": {
-      "description": "Motion verification verdict status.\nThis is a verify result, separate from the checks and build status in /state.",
-      "enum": [
-        "certified",
-        "sampled",
-        "clash",
-        "failed",
-        "uncertified"
-      ],
-      "type": "string"
-    },
     "OverlaySummary": {
       "description": "Lightweight overlay metadata carried over SSE / state JSON without bulky grids.",
       "properties": {

@@ -11,10 +11,32 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
         }
         let roots: Vec<u32> = v.doc.claim_roots(&claim).into_iter().chain(bound).collect();
         let solved = v.doc.solves_read(&roots).iter().any(|&i| v.doc.solves[i].on_t);
-        if bound.is_none() && !solved && let Some(check) = belts::clear(v, &claim, span) { return Ok(Asked::Done(check)); }
-        if bound.is_none() && !solved && let Some(check) = sockets::clear(v, &claim, span) { return Ok(Asked::Done(check)); }
-        if bound.is_none() && !solved && let Some(check) = rollers::clear(v, &claim, span) { return Ok(Asked::Done(check)); }
-        if !opts.ranged_first && bound.is_none() && !solved && !roots.iter().any(|&r| !v.doc.g.motion_reads(r).is_empty()) {
+        if bound.is_none()
+            && !solved
+            && let Some(check) = belts::clear(v, &claim, span)
+        {
+            return Ok(Asked::Done(check));
+        }
+        if bound.is_none()
+            && !solved
+            && let Some(check) = sockets::clear(v, &claim, span)
+        {
+            return Ok(Asked::Done(check));
+        }
+        if bound.is_none()
+            && !solved
+            && let Some(check) = rollers::clear(v, &claim, span)
+        {
+            return Ok(Asked::Done(check));
+        }
+        if !opts.beside && bound.is_none() && !solved {
+            let still = as_standing(v, &claim, span, opts);
+            v.set_moment(t0)?;
+            if let Some(c) = still? {
+                return Ok(Asked::Done(c));
+            }
+        }
+        if !opts.beside && bound.is_none() && !solved && !roots.iter().any(|&r| !v.doc.g.motion_reads(r).is_empty()) {
             let still = exact_still(v, &claim, span, opts);
             v.set_moment(t0)?;
             if let Some(c) = still? {
@@ -36,53 +58,62 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                 Ranged::Wait(..) => unreachable!("ranged_only runs with beside: false"),
             }));
         }
-        let keep = |sampled: Check, why: String, answer: Option<Check>| Check { motion: sampled.motion.map(|s| Stepped { left: Some(why), left_answer: answer.map(Box::new), ..s }), ..sampled };
-        let later = move |v: &mut ModelView, asked: &Claim, roots: &[u32], sampled: &Check, limit: bool, finish_upgrade: bool| -> Result<Option<Check>, InkError> {
-            if sampled.status != Status::Holds || sampled.motion.as_ref().is_none_or(|s| s.basis.is_some()) || ink_kernel::stop::reached() {
-                return Ok(None);
-            }
-            let alone = ClaimOptions { beside: false, ranged_first: false, ..opts };
-            let c = between(v, asked, roots, bound, span, alone, sampled.clone(), limit, proven);
-            v.set_moment(t0)?;
-            let c = c?;
-            if c.status == Status::Unknown && ink_kernel::stop::reached() {
-                return Ok(None);
-            }
-            let sampled = c.status == Status::Holds && !c.motion.as_ref().is_some_and(|s| s.ranged);
-            Ok(Some(if sampled || !finish_upgrade { c } else { claims::finish_later(v, asked, bound, c, opts) }))
+        let keep = |sampled: Check, why: String, answer: Option<Check>| Check {
+            motion: sampled.motion.map(|s| Stepped { left: Some(why), left_answer: answer.map(Box::new), ..s }),
+            ..sampled
         };
-        if opts.ranged_first && !solved && !v.doc.g.has_speed_reads() {
+        if opts.beside && !solved {
             let r = ranged(v, &claim, bound, span, opts, proven);
             v.set_moment(t0)?;
-            let confirm_fail = move |v: &mut ModelView, claim: &Claim, c: Check| -> Result<Check, InkError> {
-                if c.status == Status::Fails {
-                    // Match baseline's earliest sampled witness when a moving pair fails at a
-                    // sampled moment; if sampling misses a between-moments clash, keep `c`.
-                    let sampled = measured(v, claim.clone(), bound, span, ClaimOptions { beside: false, ranged_first: false, ..opts });
-                    v.set_moment(t0)?;
-                    if sampled.status == Status::Fails && sampled.accuracy.is_some() {
-                        return Ok(sampled);
-                    }
-                }
-                Ok(c)
-            };
             let finish_left = move |v: &mut ModelView, claim: Claim, roots: Vec<u32>, why: String, answer: Option<Check>| -> Result<Check, InkError> {
-                let sampled = measured(v, claim.clone(), bound, span, ClaimOptions { beside: false, ranged_first: false, ..opts });
+                // A moment already seen too close to call rules out a yes, not a clash at another: the rest is searched for one.
+                let open = match opts.level {
+                    Some(t) => v.afresh(|v| at_one(v, &claim, t, ClaimOptions { beside: false, ..opts }))?.filter(|c| !c.stopped()),
+                    None => None,
+                };
+                if open.as_ref().is_some_and(|c| c.status == Status::Fails) {
+                    return Ok(open.expect("a failure"));
+                }
+                let at_moments = |v: &mut ModelView| measured(v, claim.clone(), bound, span, ClaimOptions { beside: false, ..opts });
+                let mut sampled = at_moments(v);
+                if sampled.status == Status::Unknown && open.is_none() && !v.known.is_empty() && !ink_kernel::stop::reached() {
+                    sampled = v.afresh(at_moments);
+                }
                 v.set_moment(t0)?;
                 if sampled.status == Status::Fails && sampled.accuracy.is_some() {
                     return Ok(sampled);
                 }
+                if let Some(open) = open {
+                    return Ok(with_moments(open, sampled));
+                }
                 if sampled.status == Status::Holds && sampled.motion.as_ref().is_some_and(|s| s.basis.is_none()) {
                     let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
-                    let c = between(v, &claim, &roots, bound, span, ClaimOptions { beside: false, ranged_first: false, ..opts }, keep(sampled, why, answer), limit, proven);
+                    let c = between(v, &claim, &roots, bound, span, ClaimOptions { beside: false, ..opts }, keep(sampled, why, answer), limit, proven);
                     v.set_moment(t0)?;
                     return c;
                 }
                 Ok(keep(sampled, why, answer))
             };
+            // What one search beside others leaves is asked further only once each of them has had its own: the
+            // rest is searched here, one claim at a time, and a hard one would hold up all that wait for it.
+            let after = move |v: &mut ModelView, claim: Claim, roots: Vec<u32>, why: String, answer: Option<Check>, more: Option<Resolve>| -> Result<Check, InkError> {
+                let m = Motion { stopped: 1, ..Motion::none(ink_kernel::ranged::Status::Unknown, span) };
+                let base = answer.clone().unwrap_or_else(|| checked(Status::Unknown, Evidence::Unproven(why.clone())));
+                let open = Check { status: Status::Unknown, accuracy: None, motion: Some(Stepped { left: Some(why.clone()), ..Stepped::of(m, false, None) }), ..base };
+                v.upgrades.push(Upgrade {
+                    start: Box::new(move |v| {
+                        let c = match more.map_or(Ok(None), |more| more(v))? {
+                            Some(c) => c,
+                            None => finish_left(v, claim.clone(), roots, why, answer)?,
+                        };
+                        Ok(claims::finish_later(v, &claim, bound, c, opts))
+                    }),
+                });
+                Ok(open)
+            };
             return match r? {
-                Ranged::Decided(c) => Ok(Asked::Done(confirm_fail(v, &claim, c)?)),
-                Ranged::Left(why, answer) => Ok(Asked::Done(finish_left(v, claim, roots, why, answer)?)),
+                Ranged::Decided(c) => Ok(Asked::Done(c)),
+                Ranged::Left(why, answer) => Ok(Asked::Done(after(v, claim, roots, why, answer, None)?)),
                 Ranged::Wait(search, whole, read, witness_scope, charged, wait_mode) => {
                     let k_t = v.t_param();
                     let still_exact = charged == 0.0 && !read.iter().any(|&(pk, _)| pk == k_t);
@@ -93,23 +124,34 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
                             let whole = found.whole.unwrap_or(whole);
                             let Some(p) = found.proof else {
                                 let c = claims::checked(Status::Unknown, claims::Evidence::Stopped);
-                                return Ok(Asked::Done(finish_left(v, claim, roots, "the time limit stopped the bounds search".into(), Some(c))?));
+                                return Ok(Asked::Done(after(v, claim, roots, "the time limit stopped the bounds search".into(), Some(c), None)?));
                             };
-                            if let Some(c) = resolve_wait(v, &claim, bound, span, t0, opts, proven, p.clone(), whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact, false)? {
-                                return Ok(Asked::Done(confirm_fail(v, &claim, c)?));
-                            }
                             let why = "with t ranged over the span the search left it undecided".to_string();
-                            let limit_ev = claims::in_window(Status::of(p.status()), whole, witness_scope.undecided(v, Evidence::Empty(p)));
-                            Ok(Asked::Done(finish_left(v, claim, roots, why, Some(limit_ev))?))
+                            use ink_kernel::ranged::Status as S;
+                            if whole && (p.status() == S::Proven || p.status() == S::Disproven && matches!(wait_mode, WaitMode::Normal)) {
+                                if let Some(c) = resolve_wait(v, &claim, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)?
+                                {
+                                    return Ok(Asked::Done(c));
+                                }
+                                return Ok(Asked::Done(after(v, claim, roots, why, None, None)?));
+                            }
+                            let limit_ev = claims::in_window(Status::of(p.status()), whole, witness_scope.undecided(v, Evidence::Empty(p.clone())));
+                            let asked = claim.clone();
+                            let more: Resolve = Box::new(move |v| {
+                                resolve_wait(v, &asked, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact)
+                            });
+                            Ok(Asked::Done(after(v, claim, roots, why, Some(limit_ev), Some(more))?))
                         }),
                     ))
                 }
             };
         }
+        let beside = opts.beside;
+        let opts = ClaimOptions { beside: false, ..opts };
         // Contact and threaded pairs can have a much cheaper proof in the moving
         // frame than at even one world pose. Only change the order of the
         // two searches. Keep the ranged result if we need a witness hunt.
-        let early = if !opts.beside && !solved && (matches!(claim, Claim::Touches(..)) || matches!(claim, Claim::Disjoint(..)) && helical_pair(&v.doc.g, &roots)) {
+        let early = if !solved && (matches!(claim, Claim::Touches(..)) || matches!(claim, Claim::Disjoint(..)) && helical_pair(&v.doc.g, &roots)) {
             let r = ranged(v, &claim, bound, span, opts, proven);
             v.set_moment(t0)?;
             match r? {
@@ -124,90 +166,45 @@ pub(crate) fn over_span(v: &mut ModelView, claim: Claim, bound: Option<u32>, spa
         if sampled.status == Status::Fails && sampled.accuracy.is_some() && !solved {
             return Ok(Asked::Done(sampled));
         }
-        if opts.beside && v.doc.claim_motion_inputs(&claim, None).iter().any(|&f| own_field_moves(v, f)) {
-            let kept = keep(sampled, "a shape's own field reads t (a belt's teeth running round, a chain's links). Beside other pairs, finding its region over the span is a search of its own, so t ranged is tried once every pair has an answer. Where the two mesh on purpose (a belt's teeth in its pulley's grooves, a chain's rollers in its sprocket's seats), declare it: (contact A B ZONE), a band over the teeth, is proven as a band".into(), None);
-            let (asked, first) = (claim.clone(), kept.clone());
-            v.upgrades.push(Upgrade {
-                start: Box::new(move |v| {
-                    let r = ranged(v, &asked, bound, span, opts, proven);
+        let over = move |v: &mut ModelView, claim: &Claim, sampled: Check| -> Result<Check, InkError> {
+            let r = early.map_or_else(|| ranged(v, claim, bound, span, opts, proven), Ok);
+            v.set_moment(t0)?;
+            Ok(match r? {
+                Ranged::Decided(c) => c,
+                Ranged::Left(why, answer) if sampled.status == Status::Holds && sampled.motion.as_ref().is_some_and(|s| s.basis.is_none()) => {
+                    let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
+                    let c = between(v, claim, &roots, bound, span, opts, keep(sampled, why, answer), limit, proven);
                     v.set_moment(t0)?;
-                    Ok(match r? {
-                        Ranged::Decided(c) => Later::Now(Some(claims::finish_later(v, &asked, bound, c, opts))),
-                        Ranged::Left(_, a) => Later::Now(later(v, &asked, &roots, &first, a.is_some_and(|a| at_limit(&a.evidence)), true)?),
-                        Ranged::Wait(search, whole, read, witness_scope, charged, wait_mode) => {
-                            let k_t = v.t_param();
-                            let still_exact = charged == 0.0 && !read.iter().any(|&(pk, _)| pk == k_t);
-                            let asked_in = (search.tape.clone(), search.ctx.clone());
-                            Later::Wait(
-                                search,
-                                Box::new(move |v, found| {
-                                    let whole = found.whole.unwrap_or(whole);
-                                    let Some(p) = found.proof else {
-                                        return later(v, &asked, &roots, &first, false, true);
-                                    };
-                                    let limit = at_limit(&Evidence::Empty(p.clone()));
-                                    match resolve_wait(v, &asked, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact, true)? {
-                                        Some(c) => Ok(Some(c)),
-                                        None => later(v, &asked, &roots, &first, limit, true),
-                                    }
-                                }),
-                            )
-                        }
-                    })
-                }),
-            });
-            return Ok(Asked::Done(kept));
+                    c?
+                }
+                Ranged::Left(why, answer) => keep(sampled, why, answer),
+                Ranged::Wait(..) => unreachable!("only beside other searches is t ranged searched apart"),
+            })
+        };
+        if beside && !ink_kernel::stop::reached() {
+            let first = keep(sampled.clone(), "t ranged is tried once every pair has an answer, with the time left: it did not decide it".into(), None);
+            v.upgrades.push(Upgrade { start: Box::new(move |v| over(v, &claim, sampled).map(|c| claims::finish_later(v, &claim, bound, c, opts))) });
+            return Ok(Asked::Done(first));
         }
-        if opts.beside {
-            let asked = claim.clone();
-            let kept = keep(sampled, "t ranged is tried once every pair has an answer, with the time left: it did not decide it".into(), None);
-            let first = kept.clone();
-            v.upgrades.push(Upgrade {
-                start: Box::new(move |v| {
-                    let r = ranged(v, &asked, bound, span, opts, proven);
-                    v.set_moment(t0)?;
-                    Ok(match r? {
-                        Ranged::Decided(c) => Later::Now(Some(claims::finish_later(v, &asked, bound, c, opts))),
-                        Ranged::Left(_, a) => Later::Now(later(v, &asked, &roots, &first, a.is_some_and(|a| at_limit(&a.evidence)), true)?),
-                        Ranged::Wait(search, whole, read, witness_scope, charged, wait_mode) => {
-                            let k_t = v.t_param();
-                            let still_exact = charged == 0.0 && !read.iter().any(|&(pk, _)| pk == k_t);
-                            let asked_in = (search.tape.clone(), search.ctx.clone());
-                            Later::Wait(
-                                search,
-                                Box::new(move |v: &mut ModelView, found: Found| {
-                                    let whole = found.whole.unwrap_or(whole);
-                                    let Some(p) = found.proof else {
-                                        return later(v, &asked, &roots, &first, false, true);
-                                    };
-                                    let limit = at_limit(&Evidence::Empty(p.clone()));
-                                    match resolve_wait(v, &asked, bound, span, t0, opts, proven, p, whole, read, &witness_scope, charged, &asked_in, wait_mode, still_exact, true)? {
-                                        Some(c) => Ok(Some(c)),
-                                        None => later(v, &asked, &roots, &first, limit, true),
-                                    }
-                                }),
-                            )
-                        }
-                    })
-                }),
-            });
-            return Ok(Asked::Done(kept));
-        }
-        let r = early.map_or_else(|| ranged(v, &claim, bound, span, opts, proven), Ok);
-        v.set_moment(t0)?;
-        Ok(Asked::Done(match r? {
-            Ranged::Decided(c) => c,
-            Ranged::Left(why, answer) if sampled.status == Status::Holds && sampled.motion.as_ref().is_some_and(|s| s.basis.is_none()) => {
-                let limit = answer.as_ref().is_some_and(|a| at_limit(&a.evidence));
-                let c = between(v, &claim, &roots, bound, span, opts, keep(sampled, why, answer), limit, proven);
-                v.set_moment(t0)?;
-                c?
-            }
-            Ranged::Left(why, answer) => keep(sampled, why, answer),
-            Ranged::Wait(..) => unreachable!("only beside other searches is t ranged searched apart"),
-        }))
+        Ok(Asked::Done(over(v, &claim, sampled)?))
     })
 }
+
+/// What `open` says of the moment it was left undecided at, over the moments `sampled` asked as well.
+fn with_moments(mut open: Check, sampled: Check) -> Check {
+    if let (Some(o), Some(s)) = (&mut open.motion, sampled.motion) {
+        o.step = s.step;
+        o.motion.steps += s.motion.steps;
+        o.motion.stopped += s.motion.stopped;
+        o.motion.undecided.extend(s.motion.undecided);
+        o.motion.undecided.sort_by(|a, b| a.0.total_cmp(&b.0));
+        o.motion.undecided.dedup();
+    }
+    open
+}
+
+/// The rest of what a finished search may still settle.
+type Resolve = Box<dyn FnOnce(&mut ModelView) -> Result<Option<Check>, InkError>>;
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_wait(
@@ -226,19 +223,17 @@ fn resolve_wait(
     asked_in: &(std::sync::Arc<Tape>, Ctx),
     wait_mode: WaitMode,
     still_exact: bool,
-    finish_upgrade: bool,
 ) -> Result<Option<Check>, InkError> {
-    let finish = |v: &mut ModelView, c: Check| if finish_upgrade { claims::finish_later(v, asked, bound, c, opts) } else { c };
     match wait_mode {
         WaitMode::Combined { asked: combined_claim, through } => {
             if p.status() == ink_kernel::ranged::Status::Proven && whole {
                 let c =
                     Check { ranged: read, held: Some(claims::Held::ToAccuracy { near: None }), note: Some(COMBINED), ..claims::in_window(Status::Holds, true, Evidence::Empty(p)) };
                 if let Ranged::Decided(c) = decided(c, v.t_param(), span, false) {
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
-            let alone = ClaimOptions { beside: false, ranged_first: false, ..opts };
+            let alone = ClaimOptions { beside: false, ..opts };
             if !ink_kernel::stop::reached() {
                 let r = ranged_as_read(v, &combined_claim, None, span, ClaimOptions { in_pieces: true, through, ..alone }, None);
                 v.set_moment(t0)?;
@@ -246,14 +241,14 @@ fn resolve_wait(
                     && c.status == Status::Holds
                 {
                     let c = Check { held: c.held.map(|_| claims::Held::ToAccuracy { near: None }), note: Some(COMBINED), ..c };
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
             if !ink_kernel::stop::reached() {
                 let r = ranged_as_read(v, asked, bound, span, alone, proven);
                 v.set_moment(t0)?;
                 if let Ranged::Decided(c) = r? {
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
             Ok(None)
@@ -276,15 +271,15 @@ fn resolve_wait(
                 };
                 let c = Check { ranged: read, held, note, ..claims::in_window(Status::Holds, true, Evidence::Empty(p)) };
                 if let Ranged::Decided(c) = decided(c, v.t_param(), span, false) {
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
             if !ink_kernel::stop::reached() {
-                let alone = ClaimOptions { beside: false, ranged_first: false, ..opts };
+                let alone = ClaimOptions { beside: false, ..opts };
                 let r = ranged_as_read(v, asked, bound, span, alone, proven);
                 v.set_moment(t0)?;
                 if let Ranged::Decided(c) = r? {
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
             Ok(None)
@@ -314,7 +309,7 @@ fn resolve_wait(
                 };
                 let c = Check { ranged: read, held, note, ..claims::in_window(Status::of(p.status()), whole, evidence) };
                 match decided(c, v.t_param(), span, false) {
-                    Ranged::Decided(c) => Some(finish(v, c)),
+                    Ranged::Decided(c) => Some(c),
                     _ => None,
                 }
             })();
@@ -322,11 +317,11 @@ fn resolve_wait(
                 return Ok(Some(c));
             }
             if !still_exact && !ink_kernel::stop::reached() {
-                let alone = ClaimOptions { beside: false, ranged_first: false, ..opts };
+                let alone = ClaimOptions { beside: false, ..opts };
                 let near = ranged_near(v, asked, bound, span, alone);
                 v.set_moment(t0)?;
                 if let Ranged::Decided(c) = near? {
-                    return Ok(Some(finish(v, c)));
+                    return Ok(Some(c));
                 }
             }
             Ok(None)
@@ -568,7 +563,7 @@ pub(crate) fn between(
         asks += 1;
         // The search needs only a varying bound, but validation still needs
         // every original input, including the expression for a fixed distance.
-        let asked = if outside && let Some(c) = claims::validate(v, claim, roots, tol, opts.res, Ctx { t_span: Some(s), ..v.ctx.clone() }, Some(s)) {
+        let asked = if outside && let Some(c) = claims::validate(v, claim, roots, tol, opts.res, Ctx { t_span: Some(s), ..v.ctx.clone() }, Some(s), None) {
             match c.evidence {
                 Evidence::Outside(why) => Ok(Ranged::Left(why, None)),
                 _ => {

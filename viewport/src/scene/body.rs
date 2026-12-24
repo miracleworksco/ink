@@ -318,7 +318,9 @@ impl Lay {
         let refs = &refs[..qcount];
         let ops = &d.ops[g.offset as usize..];
         let table = g.qcount <= 5 && ops[0] == 255;
-        let w1 = if table { u32::from_le_bytes(std::array::from_fn(|i| *ops.get(1 + i).unwrap_or(&0))) } else { g.offset as u32 };
+        // (Its own bytes alone: what is stored after it would tell programs alike apart.)
+        let own = (1usize << g.qcount.min(5)).div_ceil(8);
+        let w1 = if table { u32::from_le_bytes(std::array::from_fn(|i| if i < own { *ops.get(1 + i).unwrap_or(&0) } else { 0 })) } else { g.offset as u32 };
         let (w2, w3) = if refs.len() <= 2 {
             (refs.first().copied().unwrap_or(0), refs.get(1).copied().unwrap_or(0))
         } else {

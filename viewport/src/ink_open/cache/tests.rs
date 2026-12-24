@@ -97,39 +97,49 @@ fn a_cancelled_open_leaves_the_cache_alone() {
 
 #[test]
 fn disk_cache_roundtrips_and_self_heals_corrupt_files() {
-    let dir = std::env::temp_dir().join(format!("ink-fit-disk-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch("fit-disk");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ink/solid.ink");
     let o = Options { grid: 50.0, fit_grid: 50.0, fit_seconds: 0.0, ..Options::default() };
+    let open = || open_cached(&file, &o, Some(&BodyCache::with_disk(dir.clone()))).unwrap();
+    let first = open();
+    assert_eq!(first.fit.cache, Counts { made: 1, reused: 0 });
+    let warm = || {
+        let hit = open();
+        assert_eq!(hit.fit.cache, Counts { made: 0, reused: 1 });
+        assert_eq!(hit.fit.boxes, first.fit.boxes);
+    };
+    warm();
 
-    let c1 = BodyCache::with_disk(dir.clone());
-    let first = open_cached(&file, &o, Some(&c1)).unwrap();
-    assert_eq!((first.fit.cache.made, first.fit.cache.reused), (1, 0));
-
-    // Fresh in-memory cache backed by the same disk directory hits the disk cache.
-    let c2 = BodyCache::with_disk(dir.clone());
-    let warm = open_cached(&file, &o, Some(&c2)).unwrap();
-    assert_eq!((warm.fit.cache.made, warm.fit.cache.reused), (0, 1));
-    assert_eq!(warm.fit.boxes, first.fit.boxes);
-
-    // Corrupt the cached file; next load self-heals by deleting it and re-fitting cleanly.
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for d in std::fs::read_dir(&dir).unwrap().flatten() {
-        if d.path().is_dir() {
-            for f in std::fs::read_dir(d.path()).unwrap().flatten() {
-                entries.push(f.path());
-            }
-        }
+    let key = first.keys.bodies[0].unwrap().0;
+    let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).map(|f| f.path()).collect();
+    let [path] = entries.as_slice() else { panic!("expected one fit, got {entries:?}") };
+    let raw = std::fs::read(path).unwrap();
+    assert!(FIT.body(&[0; 32], &raw).is_none(), "wrong key");
+    let body = FIT.body(&key, &raw).unwrap();
+    let header = raw.len() - body.len();
+    let mut bit = raw.clone();
+    // A low bit of the first bound, after the two counts. The fit still passes the structural checks.
+    bit[header + 16] ^= 1;
+    assert!(decode_fitted_disk(&bit[header..]).is_some());
+    // Some runs of 64 bytes already contain only zeros. Check every offset, then take
+    // a changed block near the middle through the full disk read and rebuild.
+    for start in header..=raw.len() - 64 {
+        let mut damaged = raw.clone();
+        damaged[start..start + 64].fill(0);
+        assert_eq!(FIT.body(&key, &damaged).is_some(), damaged == raw, "offset {start}");
     }
-    assert_eq!(entries.len(), 1);
-    std::fs::write(&entries[0], b"corrupt").unwrap();
-    let c3 = BodyCache::with_disk(dir.clone());
-    let healed = open_cached(&file, &o, Some(&c3)).unwrap();
-    assert_eq!((healed.fit.cache.made, healed.fit.cache.reused), (1, 0));
-    let c4 = BodyCache::with_disk(dir.clone());
-    let after_heal = open_cached(&file, &o, Some(&c4)).unwrap();
-    assert_eq!((after_heal.fit.cache.made, after_heal.fit.cache.reused), (0, 1));
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut zeroed = raw.clone();
+    let mid = raw.len() / 2;
+    let start = mid + raw[mid..].iter().position(|&b| b != 0).unwrap();
+    zeroed[start..start + 64].fill(0);
+    assert!(decode_fitted_disk(&zeroed[header..]).is_some());
+    let legacy = [b"INKFIT02".as_slice(), body].concat();
+    for bad in [&bit[..], &zeroed, &legacy, b"corrupt", b"", &raw[..10], &raw[..raw.len() - 1]] {
+        std::fs::write(path, bad).unwrap();
+        assert_eq!(open().fit.cache, Counts { made: 1, reused: 0 });
+        warm();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -140,8 +150,8 @@ fn an_undrawable_cached_surface_is_refitted_and_replaced() {
     let open = || open_cached(&file, &options, Some(&BodyCache::with_disk(dir.clone()))).unwrap();
     let first = open();
     let (key, _) = first.keys.bodies[0].unwrap();
-    let raw = read_disk_raw(&dir, &key, FIT, true).unwrap();
-    let mut fit = decode_fitted_disk(FIT.body(&raw)).unwrap();
+    let raw = std::fs::read(key_path(&dir, &key, FIT)).unwrap();
+    let mut fit = decode_fitted_disk(FIT.body(&key, &raw).unwrap()).unwrap();
     let store = &mut fit.store;
     // p + sqrt(q) with p = q = x² + y². All indices and numbers are valid,
     // but p isn't a plane and q isn't a squared plane.
@@ -405,7 +415,9 @@ fn paint_disk_cache_roundtrips_and_self_heals() {
     // Corrupt the disk file: next load returns None and removes the corrupt file.
     let p = key_path(&dir, &key, PAINT);
     assert!(p.exists());
-    std::fs::write(&p, b"INKPNT01corrupt").unwrap();
+    let mut raw = std::fs::read(&p).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    std::fs::write(&p, raw).unwrap();
     let c3 = BodyCache::with_disk(dir.clone());
     let g3 = c3.begin();
     assert!(c3.paint(&key, g3).is_none());
@@ -691,17 +703,12 @@ fn a_kept_program_with_no_steps_is_a_miss() {
     std::fs::write(&file, "(import \"std\")\n(body block (shape (box 20 10 4)) (attr color (select (- z 1) (vec 1 0 0) (vec 0 0 1))))\n").unwrap();
     let o = Options { grid: 50.0, fit: false, boxes: 0, seconds: 0.0, ..Options::default() };
     let open = || open_cached(&file, &o, Some(&BodyCache::with_disk(dir.join("cache"))));
-    assert_eq!(open().unwrap().fit.cache.made, 1);
-    let made_file = std::fs::read_dir(dir.join("cache"))
-        .unwrap()
-        .flatten()
-        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
-        .map(|f| f.path())
-        .find(|f| f.extension().is_some_and(|e| e == "made"))
-        .expect("the painted body's windows on disk");
-    let raw = std::fs::read(&made_file).unwrap();
-    let (magic, body) = raw.split_at(8);
-    let m = decode_made(body).expect("a made body as it was kept");
+    let first = open().unwrap();
+    assert_eq!(first.fit.cache.made, 1);
+    let key = first.keys.bodies[0].unwrap().0;
+    let cache = dir.join("cache");
+    let raw = std::fs::read(key_path(&cache, &key, MADE)).unwrap();
+    let m = decode_made(MADE.body(&key, &raw).unwrap()).expect("a made body as it was kept");
     assert!(m.paint.as_ref().is_some_and(|p| !p.is_empty()), "a painted body keeps its channels");
     let none = || program::Program { code: vec![] };
     let emptied = [
@@ -709,7 +716,8 @@ fn a_kept_program_with_no_steps_is_a_miss() {
         Made { whole: none(), ..copy_made(&m) },
         Made { own: vec![(7, none(), 1)], ..copy_made(&m) },
     ];
-    std::fs::write(&made_file, [magic, &encode_made(&emptied[0]).unwrap()].concat()).unwrap();
+    std::fs::remove_file(key_path(&cache, &key, MADE)).unwrap();
+    save_disk(&cache, &key, MADE, &encode_made(&emptied[0]).unwrap()).unwrap();
     let healed = open().expect("a model opens whatever its cache holds");
     assert_eq!(healed.fit.cache.made, 1, "the body made again");
     for e in &emptied {

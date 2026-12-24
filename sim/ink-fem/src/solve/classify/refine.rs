@@ -69,7 +69,8 @@ pub(in crate::solve) fn refine(
     };
     let budget = classified.iter().filter(|c| c.frac >= MIN_FRACTION).count().max(1 << 18);
     // A held slab thinner than THIN cells is split like a thin feature: else the free material
-    // on both its sides shares the nodes across it and is held as one. Still parted at the floor: refused.
+    // on both its sides shares the nodes across it and is held as one. Still parted at the floor: a piece
+    // on each side where the cell can be (`solve::parted`), else refused.
     // Deduplicate fixes sharing an identical region tape (e.g. separate x/y/z fixes on the same slab).
     let mut regions: Vec<(usize, &Arc<Tape>)> = Vec::new();
     let mut seen_region_keys: Vec<u128> = Vec::new();
@@ -89,7 +90,34 @@ pub(in crate::solve) fn refine(
             }
         }
     }
-    let parted_cache: std::sync::RwLock<ink_core::hash::FxMap<(usize, [u64; 3], u64), bool>> = std::sync::RwLock::new(ink_core::hash::FxMap::default());
+    let mut regions: Vec<(usize, Vec<&Arc<Tape>>)> = regions.into_iter().map(|(fi, t)| (fi, vec![t])).collect();
+    // Fixes that hold the same axes are asked together too: each half of a slab lets by what the two stop.
+    for (at, fi) in (0..regions.len()).map(|at| (at, regions[at].0)).collect::<Vec<_>>() {
+        let same = |fj: usize| s.fixes[fj].dofs == s.fixes[fi].dofs && !st.distributing[fj];
+        if same(fi) && !regions[..at].iter().any(|x| same(x.0)) {
+            let all: Vec<&Arc<Tape>> = regions[at..].iter().filter(|x| x.1.len() == 1 && same(x.0)).map(|x| x.1[0]).collect();
+            if all.len() > 1 {
+                regions.push((fi, all));
+            }
+        }
+    }
+    // The regions' union, bounded and read.
+    let bound = |rt: &[&Arc<Tape>], b: [interval::I; 3]| -> interval::I {
+        rt.iter().map(|t| eval_interval(t, ctx, b, None)).reduce(|a, b| interval::I::new(a.lo.min(b.lo), a.hi.min(b.hi))).expect("a region")
+    };
+    let read = |rt: &[&Arc<Tape>], pts: &[V3]| -> Vec<f64> {
+        let mut v = Vec::new();
+        eval_points(rt[0], ctx, pts, &mut v);
+        for t in &rt[1..] {
+            let mut u = Vec::new();
+            eval_points(t, ctx, pts, &mut u);
+            v.iter_mut().zip(u).for_each(|(v, u)| *v = v.min(u));
+        }
+        v
+    };
+    let bar = barriers(st);
+    let partable = partable(st) && !bar.fixes.is_empty();
+    let parted_cache: std::sync::RwLock<ink_core::hash::FxMap<(usize, [u64; 3], u64, bool), bool>> = std::sync::RwLock::new(ink_core::hash::FxMap::default());
     let sample_at = sample_xi(K);
     // Whether `rt < 0` occurs anywhere on segment `[a, b]` (interval-pruned 1D search).
     let region_hits_segment = |rt: &Tape, a: V3, b: V3, tol: f64| -> bool {
@@ -136,12 +164,12 @@ pub(in crate::solve) fn refine(
     // Whether the region parts the free material in an n^3 sample box into two pieces. Free samples
     // join only where interval bounds prove the region absent between them (unproven: split for nothing).
     // A free strip between a sample and the part's face (behind a held sample OR a slab lying between a
-    // free sample and the face with no held sample centre) is a piece too.
-    let parted = |fi: usize, ctr: V3, step: f64, n: usize, sliver_floor: f64| -> bool {
-        let RegionSel::Field(rt) = &s.fixes[fi].region else { return false };
+    // free sample and the face with no held sample centre) is a piece too. `cut`: material is not joined
+    // across the sample faces a cell may be parted at (`solve::parted`).
+    let parted = |rt: &[&Arc<Tape>], ctr: V3, step: f64, n: usize, sliver_floor: f64, cut: bool| -> bool {
         let pts: Vec<V3> = (0..n * n * n).map(|k| std::array::from_fn(|a| ctr[a] + step * ([k % n, (k / n) % n, k / (n * n)][a] as f64 + 0.5 - 0.5 * n as f64))).collect();
-        let (mut v, mut m) = (Vec::new(), Vec::new());
-        eval_points(rt, ctx, &pts, &mut v);
+        let v = read(rt, &pts);
+        let mut m = Vec::new();
         eval_points(&s.shape, ctx, &pts, &mut m);
         let free = |k: usize| m[k] < 0.0 && v[k] > 0.0;
         // (material sample, axis, direction to the sample outside the part, point on the part's face)
@@ -160,7 +188,7 @@ pub(in crate::solve) fn refine(
                         continue;
                     }
                     let held_k = v[k] < 0.0;
-                    if !held_k && eval_interval(rt, ctx, seg_box(pts[k], pts[j]), None).lo >= 0.0 {
+                    if !held_k && bound(rt, seg_box(pts[k], pts[j])).lo >= 0.0 {
                         continue;
                     }
                     let along = |t: f64| -> V3 { std::array::from_fn(|a| pts[k][a] + t * (pts[j][a] - pts[k][a])) };
@@ -176,7 +204,7 @@ pub(in crate::solve) fn refine(
                     let face = if fhi > flo { (lo - flo * (hi - lo) / (fhi - flo)).clamp(lo, hi) } else { lo };
                     let face_pt = along(face);
                     // Under a cut cell's material floor it is held with the region.
-                    if face_dist(rt, face_pt) > sliver_floor && (held_k || region_hits_segment(rt, pts[k], face_pt, 1e-6 * step)) {
+                    if rt.iter().all(|t| face_dist(t, face_pt) > sliver_floor) && (held_k || rt.iter().any(|t| region_hits_segment(t, pts[k], face_pt, 1e-6 * step))) {
                         strips.push((k, d, up, face_pt));
                     }
                 }
@@ -189,10 +217,17 @@ pub(in crate::solve) fn refine(
                 if (k / at) % n == n - 1 || !(m[k] < 0.0 && m[j] < 0.0) {
                     continue;
                 }
-                let (a, b) = (find(&mut joined, k as u32), find(&mut joined, j as u32));
-                joined[a as usize] = b;
+                let half = |a: usize| if a == d { 0.0 } else { 0.5 * step };
+                let face = std::array::from_fn(|a| {
+                    let mid = 0.5 * (pts[k][a] + pts[j][a]);
+                    interval::I::new(mid - half(a), mid + half(a))
+                });
+                if !(cut && bar.hold(st, face)) {
+                    let (a, b) = (find(&mut joined, k as u32), find(&mut joined, j as u32));
+                    joined[a as usize] = b;
+                }
                 let segment: [interval::I; 3] = std::array::from_fn(|a| if a == d { interval::I::new(pts[k][a], pts[j][a]) } else { interval::I::point(pts[k][a]) });
-                if free(k) && free(j) && eval_interval(rt, ctx, segment, None).lo > 0.0 {
+                if free(k) && free(j) && bound(rt, segment).lo > 0.0 {
                     let (a, b) = (find(&mut free_joined, k as u32), find(&mut free_joined, j as u32));
                     free_joined[a as usize] = b;
                 }
@@ -206,14 +241,14 @@ pub(in crate::solve) fn refine(
                     }
                     let j = if side { k + at } else { k - at };
                     if let Some(q) = strips.iter().position(|x| (x.0, x.1, x.2) == (j, d, up)) {
-                        if eval_interval(rt, ctx, seg_box(fk, strips[q].3), None).lo > 0.0 {
+                        if bound(rt, seg_box(fk, strips[q].3)).lo > 0.0 {
                             let (a, b) = (find(&mut free_joined, (pts.len() + i) as u32), find(&mut free_joined, (pts.len() + q) as u32));
                             free_joined[a as usize] = b;
                         }
                     } else if free(j) {
                         let mut corner = pts[j];
                         corner[d] = fk[d];
-                        if eval_interval(rt, ctx, seg_box(fk, corner), None).lo > 0.0 && eval_interval(rt, ctx, seg_box(corner, pts[j]), None).lo > 0.0 {
+                        if bound(rt, seg_box(fk, corner)).lo > 0.0 && bound(rt, seg_box(corner, pts[j])).lo > 0.0 {
                             let (a, b) = (find(&mut free_joined, (pts.len() + i) as u32), find(&mut free_joined, j as u32));
                             free_joined[a as usize] = b;
                         }
@@ -228,7 +263,8 @@ pub(in crate::solve) fn refine(
             *piece_of.entry(m).or_insert(f) != f
         })
     };
-    let thin_hold_at = |c: &Classified, ref_size: f64| -> Option<usize> {
+    // `left`: only a slab the cell, split no more, cannot be parted at.
+    let thin_hold_at = |c: &Classified, ref_size: f64, left: bool| -> Option<usize> {
         let (ctr, size) = place(grid, c);
         let proactive = ref_size > size * (1.0 + 1e-9);
         let cell: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(ctr[a] - 0.5 * size, ctr[a] + 0.5 * size));
@@ -236,34 +272,45 @@ pub(in crate::solve) fn refine(
         let sliver_floor = MIN_FRACTION * (judge.min(h) / f64::from(1u32 << MAX_DEPTH));
         let check_ctr: V3 = if proactive { std::array::from_fn(|a| ((ctr[a] / ref_size).floor() + 0.5) * ref_size) } else { ctr };
         let check_box: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(check_ctr[a] - 0.5 * ref_size, check_ctr[a] + 0.5 * ref_size));
-        regions.iter().find_map(|&(fi, rt)| {
-            let r = eval_interval(rt, ctx, cell, None);
+        regions.iter().enumerate().find_map(|(at, (fi, rt))| {
+            let fi = *fi;
+            // `parted` reads twice the cell's width.
+            let around = || std::array::from_fn(|a| interval::I::new(check_ctr[a] - ref_size, check_ctr[a] + ref_size));
+            if rt.len() > 1 && rt.iter().filter(|t| eval_interval(t, ctx, around(), None).lo < 0.0).count() < 2 {
+                return None;
+            }
+            let r = bound(rt, cell);
             if !(r.lo < 0.0 && if proactive { r.hi >= 0.0 } else { r.hi > 0.0 }) {
                 return None;
             }
             if proactive {
-                let rc = eval_interval(rt, ctx, check_box, None);
+                let rc = bound(rt, check_box);
                 if !(rc.lo < 0.0 && rc.hi > 0.0) {
                     return None;
                 }
             }
-            let mut v = Vec::new();
-            eval_points(rt, ctx, &pts, &mut v);
+            let v = read(rt, &pts);
             let held: Vec<V3> = pts.iter().zip(&v).filter(|x| *x.1 < 0.0).map(|x| *x.0).collect();
-            let thin = held.is_empty() || sample_chords(rt, None, None, ctx, &held, size, THIN * ref_size).iter().any(|ch| ch[0].is_some_and(|l| l < THIN * ref_size));
+            let thin = held.is_empty()
+                || rt.iter().any(|t| {
+                    let held: Vec<V3> = if rt.len() == 1 { held.clone() } else { held.iter().copied().filter(|&p| eval::eval_point(t, ctx, p) < 0.0).collect() };
+                    sample_chords(t, None, None, ctx, &held, size, THIN * ref_size).iter().any(|ch| ch[0].is_some_and(|l| l < THIN * ref_size))
+                });
             // A slab within one sample (free half a sample either way along the gradient) traces only
             // one face, leaving a sliver no sample centre sees, which `parted` misses.
             let sub = ref_size / K as f64;
             let hair = (size / K as f64) * f64::EPSILON.sqrt();
-            let within = !proactive
+            let rt0 = rt[0];
+            let within = rt.len() == 1
+                && !proactive
                 && held.iter().any(|&p| {
                     let probe: Vec<V3> = (0..6).map(|q| std::array::from_fn(|a| p[a] + if a == q / 2 { if q % 2 == 0 { hair } else { -hair } } else { 0.0 })).collect();
                     let mut g = Vec::new();
-                    eval_points(rt, ctx, &probe, &mut g);
+                    eval_points(rt0, ctx, &probe, &mut g);
                     let Some(n) = v3::direction(std::array::from_fn(|a| g[2 * a] - g[2 * a + 1])) else { return false };
                     let ends: Vec<V3> = [0.5, -0.5].iter().map(|&t| v3::add(p, v3::scale(n, t * sub))).collect();
                     let (mut r, mut at) = (Vec::new(), Vec::new());
-                    eval_points(rt, ctx, &[p, ends[0], ends[1]], &mut r);
+                    eval_points(rt0, ctx, &[p, ends[0], ends[1]], &mut r);
                     if !(r[1] > 0.0 && r[2] > 0.0) {
                         return false;
                     }
@@ -278,31 +325,31 @@ pub(in crate::solve) fn refine(
                     eval_points(&s.shape, ctx, &mid, &mut at);
                     at.iter().all(|m| *m < 0.0)
                 });
-            let parted_cached = || {
-                let key = (fi, check_ctr.map(f64::to_bits), sub.to_bits());
+            let parted_cached = |cut: bool| {
+                let key = (at, check_ctr.map(f64::to_bits), sub.to_bits(), cut);
                 if let Some(&hit) = parted_cache.read().unwrap().get(&key) {
                     return hit;
                 }
-                let ans = parted(fi, check_ctr, sub, 2 * K, sliver_floor);
+                let ans = parted(rt, check_ctr, sub, 2 * K, sliver_floor, cut);
                 parted_cache.write().unwrap().insert(key, ans);
                 ans
             };
-            (within || (thin && parted_cached())).then_some(fi)
+            let parts = || left && partable && !proactive && !parted_cached(true) && hold_pieces(st, &bar, c).is_some();
+            (within || (thin && parted_cached(false) && !parts())).then_some(fi)
         })
     };
-    let thin_hold = |c: &Classified| -> Option<usize> { thin_hold_at(c, place(grid, c).1) };
     // Check own scale plus coarser ladder scales (1x, 2x of `judge` at level 0 so an unsplit base/x2
     // steps cleanly one grid finer when only x4 splits; 1x, 2x, 4x once split so `finest` grows by >= 2x per step).
-    let thin_hold_split = |c: &Classified| -> Option<usize> {
+    let thin_hold_split = |c: &Classified, left: bool| -> Option<usize> {
         let size = place(grid, c).1;
-        if let Some(fi) = thin_hold_at(c, size) {
+        if let Some(fi) = thin_hold_at(c, size, left) {
             return Some(fi);
         }
         let base_at = judge / f64::from(1u32 << c.level);
         let scales: &[f64] = if c.level == 0 { &[1.0, 2.0] } else { &[1.0, 2.0, 4.0] };
         scales.iter().find_map(|&k| {
             let s = k * base_at;
-            (s > size * (1.0 + 1e-9)).then(|| thin_hold_at(c, s)).flatten()
+            (s > size * (1.0 + 1e-9)).then(|| thin_hold_at(c, s, left)).flatten()
         })
     };
     let wants = |c: &Classified| c.thin & PROPERTY != 0 || c.thinnest.is_some_and(|t| t < THIN * judge / f64::from(1u32 << c.level));
@@ -334,7 +381,7 @@ pub(in crate::solve) fn refine(
         let cells: Vec<&[Classified]> = cur.chunk_by(|a, b| key(a) == key(b)).collect();
         let direct: Vec<bool> = cells
             .par_iter()
-            .map(|cell| halt().map(|()| cell[0].level < MAX_DEPTH && (refine_here(&cell[0]) || cell.iter().any(wants) || cell.iter().any(|c| thin_hold_split(c).is_some()))))
+            .map(|cell| halt().map(|()| cell[0].level < MAX_DEPTH && (refine_here(&cell[0]) || cell.iter().any(wants) || cell.iter().any(|c| thin_hold_split(c, false).is_some()))))
             .collect::<Result<_, _>>()?;
         wanted.extend(cells.iter().zip(&direct).filter(|&(_, &d)| d).map(|(cell, _)| key(&cell[0])));
         let split: Vec<bool> = cells
@@ -373,24 +420,15 @@ pub(in crate::solve) fn refine(
         cur.par_sort_unstable_by_key(|c| st.order(c));
     };
     crate::solve::halt()?;
-    if let Some((c, fi)) = cur
-        .par_iter()
-        .take_any_while(|_| !ink_kernel::stop::reached())
-        .find_map_first(|c| if short && h < judge * (1.0 - 1e-9) { thin_hold_split(c) } else { thin_hold(c) }.map(|fi| (c, fi)))
-    {
-        let (ctr, size) = place(grid, c);
-        return Err(SolveError::named(
-            s,
-            NamedMessage::with_subject(
-                "fix '",
-                Subject::Fix(fi),
-                format!(
-                    "' holds a slab of the part thinner than its cells resolve near {:?} mm: its region leaves free material on both its sides within a cell of {size} mm, {}. Write the hold at least two cells thick; where it leaves a sliver of the part free beyond it, extend the hold to the face; where it stands for a plane of symmetry, model one side and declare the cut (mirror name axis coordinate); or refine (res r)",
-                    ctr.map(|v| (v * 1000.0).round() / 1000.0),
-                    if short { "where the cells' budget stopped their splitting" } else { "the finest they split to" }
-                ),
-            ),
-        ));
+    let slab = |c: &Classified, left: bool| if short && h < judge * (1.0 - 1e-9) { thin_hold_split(c, left) } else { thin_hold_at(c, place(grid, c).1, left) };
+    let refused = cur.par_iter_mut().take_any_while(|_| !ink_kernel::stop::reached()).find_map_first(|c| {
+        slab(c, false)?;
+        let left = slab(c, true);
+        c.resolved |= if left.is_none() { SLAB } else { 0 };
+        left.map(|fi| (place(grid, c), fi))
+    });
+    if let Some((at, fi)) = refused {
+        return Err(crate::solve::thin_slab(s, fi, at, if short { "where the cells' budget stopped their splitting" } else { "the finest they split to" }));
     }
     halt()?;
     // A layer told before material with no point found.

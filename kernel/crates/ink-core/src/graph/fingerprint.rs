@@ -1,4 +1,4 @@
-use super::{Graph, Node, NodeId, Var};
+use super::{BinOp, Graph, Node, NodeId, Var};
 use rustc_hash::FxHashMap as HashMap;
 
 impl Graph {
@@ -104,7 +104,13 @@ impl Graph {
                 _ => 3,
             }),
             Node::Un(op, a) => f.word(4).word(op as u64).key(h(a)),
-            Node::Bin(op, a, b) => f.word(5).word(op as u64).key(h(a)).key(h(b)),
+            Node::Bin(op, a, b) => {
+                let (a, b) = (h(a), h(b));
+                // Two like terms stand as they were made (`tied`), and a + b is b + a to the last bit.
+                let turned = !with_names && b < a && matches!(op, BinOp::Add | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax);
+                let (a, b) = if turned { (b, a) } else { (a, b) };
+                f.word(5).word(op as u64).key(a).key(b)
+            }
             Node::Select(c, a, b) => f.word(6).key(h(c)).key(h(a)).key(h(b)),
             // Whether provenance stops at the name counts too: it changes which names a
             // face reports.

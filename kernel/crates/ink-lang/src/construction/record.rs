@@ -11,8 +11,8 @@ use crate::{Doc, FxMap, Value, Xf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RecipeId(pub(crate) u32);
 
-/// Non-spatial scalar captured during evaluation: constants are stored inline so `par_import`
-/// needs no extra graph root remapping and resolution needs no tape evaluation.
+/// Non-spatial scalar captured during evaluation: constants are stored inline, so resolution
+/// needs no tape evaluation.
 /// Space-varying expressions (reading `x`, `y`, or `z`) are rejected at capture time so the
 /// IR never collapses spatially varying parameters to their origin value.
 #[derive(Clone, Copy, Debug)]
@@ -31,20 +31,6 @@ impl ScalarRef {
             return None;
         }
         Some(Self::Node(id))
-    }
-
-    #[inline]
-    pub(crate) fn push_root(&self, roots: &mut Vec<NodeId>) {
-        if let Self::Node(id) = *self {
-            roots.push(id);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn remap(&mut self, map: &impl Fn(NodeId) -> NodeId) {
-        if let Self::Node(id) = self {
-            *id = map(*id);
-        }
     }
 }
 
@@ -65,28 +51,6 @@ impl RawXf {
         }
         let t = [ScalarRef::from_non_spatial(g, xf.t[0])?, ScalarRef::from_non_spatial(g, xf.t[1])?, ScalarRef::from_non_spatial(g, xf.t[2])?];
         Some(Self { r, t })
-    }
-
-    pub(crate) fn push_roots(&self, roots: &mut Vec<NodeId>) {
-        for row in &self.r {
-            for s in row {
-                s.push_root(roots);
-            }
-        }
-        for s in &self.t {
-            s.push_root(roots);
-        }
-    }
-
-    pub(crate) fn remap(&mut self, map: &impl Fn(NodeId) -> NodeId) {
-        for row in &mut self.r {
-            for s in row {
-                s.remap(map);
-            }
-        }
-        for s in &mut self.t {
-            s.remap(map);
-        }
     }
 }
 
@@ -130,6 +94,9 @@ pub(crate) enum RawNode {
     Polygon { vertices: Vec<[f64; 4]>, draft: Option<(Vec<f64>, f64, f64)> },
 
     // --- 3D Primitives ---
+    VaryingRect { width: NodeId, height: NodeId },
+    ThreadIso { diameter: ScalarRef, pitch: ScalarRef, file: String },
+    CornerFillet { u: NodeId, v: NodeId, radius: ScalarRef },
     Box { size: [ScalarRef; 3], center: [ScalarRef; 3] },
     BoxBounds { x: [ScalarRef; 2], y: [ScalarRef; 2], z: [ScalarRef; 2] },
     RoundedBox { size: [ScalarRef; 3], radius: ScalarRef },
@@ -175,410 +142,6 @@ pub(crate) enum RawNode {
     Opaque { node_id: NodeId, reason: &'static str },
 }
 
-impl RawNode {
-    fn push_scalar_roots(&self, roots: &mut Vec<NodeId>) {
-        fn p3(roots: &mut Vec<NodeId>, a: &[ScalarRef; 3]) {
-            for s in a {
-                s.push_root(roots);
-            }
-        }
-        match self {
-            Self::Rect2d { width, height } => {
-                width.push_root(roots);
-                height.push_root(roots);
-            }
-            Self::Circle2d { radius } | Self::Sphere { radius } | Self::Hexagon2d { across_flats: radius } => radius.push_root(roots),
-            Self::RoundedRect2d { width, height, radius } => {
-                width.push_root(roots);
-                height.push_root(roots);
-                radius.push_root(roots);
-            }
-            Self::Ring2d { inner_radius, outer_radius } => {
-                inner_radius.push_root(roots);
-                outer_radius.push_root(roots);
-            }
-            Self::Slot2d { width, length } => {
-                width.push_root(roots);
-                length.push_root(roots);
-            }
-            Self::Polygon { .. }
-            | Self::Revolve { .. }
-            | Self::Mirror { .. }
-            | Self::Symmetric { .. }
-            | Self::Union(_)
-            | Self::Intersect { .. }
-            | Self::Subtract { .. }
-            | Self::Neg(_)
-            | Self::Tag { .. } => {}
-            Self::Box { size, center } => {
-                p3(roots, size);
-                p3(roots, center);
-            }
-            Self::BoxBounds { x, y, z } => {
-                for s in x.iter().chain(y).chain(z) {
-                    s.push_root(roots);
-                }
-            }
-            Self::RoundedBox { size, radius } => {
-                p3(roots, size);
-                radius.push_root(roots);
-            }
-            Self::Cylinder { radius, height, .. } | Self::Capsule { height, radius, .. } => {
-                radius.push_root(roots);
-                height.push_root(roots);
-            }
-            Self::Cone { r0, r1, z0, z1, .. } => {
-                r0.push_root(roots);
-                r1.push_root(roots);
-                z0.push_root(roots);
-                z1.push_root(roots);
-            }
-            Self::Torus { major_radius, minor_radius, .. } => {
-                major_radius.push_root(roots);
-                minor_radius.push_root(roots);
-            }
-            Self::HalfSpace { normal, offset } => {
-                p3(roots, normal);
-                offset.push_root(roots);
-            }
-            Self::Slab { lo, hi, .. } => {
-                lo.push_root(roots);
-                hi.push_root(roots);
-            }
-            Self::Extrude { start, end, end_treatment, .. } => {
-                start.push_root(roots);
-                end.push_root(roots);
-                match end_treatment {
-                    Some(RawExtrudeEnd::TopRound(r)) | Some(RawExtrudeEnd::TopChamfer(r)) => r.push_root(roots),
-                    Some(RawExtrudeEnd::ChamferEnds(a, b)) => {
-                        a.push_root(roots);
-                        b.push_root(roots);
-                    }
-                    None => {}
-                }
-            }
-            Self::Loft { z0, z1, .. } => {
-                z0.push_root(roots);
-                z1.push_root(roots);
-            }
-            Self::Sweep { path, up, section_kind, .. } => {
-                for pt in path {
-                    p3(roots, pt);
-                }
-                if let Some(u) = up {
-                    p3(roots, u);
-                }
-                match section_kind {
-                    RawSweepKind::Profile => {}
-                    RawSweepKind::Tube(r) => r.push_root(roots),
-                    RawSweepKind::Pipe { outer_radius, wall } => {
-                        outer_radius.push_root(roots);
-                        wall.push_root(roots);
-                    }
-                }
-            }
-            Self::RoutedCable { pieces, section } => {
-                for piece in pieces {
-                    match piece {
-                        RawCablePiece::Line { start, end } => {
-                            p3(roots, start);
-                            p3(roots, end);
-                        }
-                        RawCablePiece::Arc { center, axis, radius, start_dir, sweep_rad } => {
-                            p3(roots, center);
-                            p3(roots, axis);
-                            radius.push_root(roots);
-                            p3(roots, start_dir);
-                            sweep_rad.push_root(roots);
-                        }
-                        RawCablePiece::Helix { center, axis, radius, start_dir, sweep_rad, climb } => {
-                            p3(roots, center);
-                            p3(roots, axis);
-                            radius.push_root(roots);
-                            p3(roots, start_dir);
-                            sweep_rad.push_root(roots);
-                            climb.push_root(roots);
-                        }
-                    }
-                }
-                match section {
-                    RawCableSection::Round { radius } => radius.push_root(roots),
-                    RawCableSection::Ribbon { width, thickness, initial_row, end_row, .. } => {
-                        width.push_root(roots);
-                        thickness.push_root(roots);
-                        p3(roots, initial_row);
-                        if let Some(er) = end_row {
-                            p3(roots, er);
-                        }
-                    }
-                }
-            }
-            Self::Translate { offset, .. } => p3(roots, offset),
-            Self::Rotate { angle_deg, .. } => angle_deg.push_root(roots),
-            Self::Scale { factor, .. } => factor.push_root(roots),
-            Self::TransformXf { xf, .. } => xf.push_roots(roots),
-            Self::TransformMat4 { matrix, .. } => {
-                for row in matrix {
-                    for s in row {
-                        s.push_root(roots);
-                    }
-                }
-            }
-            Self::RepeatLinear { count, step, .. } => {
-                count.push_root(roots);
-                p3(roots, step);
-            }
-            Self::RepeatPolar { count, .. } => count.push_root(roots),
-            Self::SmoothUnion { radius, .. }
-            | Self::SmoothIntersect { radius, .. }
-            | Self::SmoothSubtract { radius, .. }
-            | Self::Offset { radius, .. }
-            | Self::Chamfer { radius, .. } => radius.push_root(roots),
-            Self::FieldShift { delta, .. } => delta.push_root(roots),
-            Self::Opening { radius, cell, .. } => {
-                radius.push_root(roots);
-                if let Some(c) = cell {
-                    c.push_root(roots);
-                }
-            }
-            Self::Shell { thickness, .. } => thickness.push_root(roots),
-            Self::Fillet { radius, angle_deg, .. } => {
-                radius.push_root(roots);
-                angle_deg.push_root(roots);
-            }
-            Self::Opaque { node_id, .. } => roots.push(*node_id),
-        }
-    }
-
-    fn remap(&mut self, recipe_offset: u32, map_node: &impl Fn(NodeId) -> NodeId) {
-        let mr = |r: &mut RecipeId| r.0 += recipe_offset;
-        let m3 = |a: &mut [ScalarRef; 3]| {
-            for s in a {
-                s.remap(map_node);
-            }
-        };
-        match self {
-            Self::Rect2d { width, height } => {
-                width.remap(map_node);
-                height.remap(map_node);
-            }
-            Self::Circle2d { radius } | Self::Sphere { radius } | Self::Hexagon2d { across_flats: radius } => radius.remap(map_node),
-            Self::RoundedRect2d { width, height, radius } => {
-                width.remap(map_node);
-                height.remap(map_node);
-                radius.remap(map_node);
-            }
-            Self::Ring2d { inner_radius, outer_radius } => {
-                inner_radius.remap(map_node);
-                outer_radius.remap(map_node);
-            }
-            Self::Slot2d { width, length } => {
-                width.remap(map_node);
-                length.remap(map_node);
-            }
-            Self::Polygon { .. } => {}
-            Self::Box { size, center } => {
-                m3(size);
-                m3(center);
-            }
-            Self::BoxBounds { x, y, z } => {
-                for s in x.iter_mut().chain(y).chain(z) {
-                    s.remap(map_node);
-                }
-            }
-            Self::RoundedBox { size, radius } => {
-                m3(size);
-                radius.remap(map_node);
-            }
-            Self::Cylinder { radius, height, .. } | Self::Capsule { height, radius, .. } => {
-                radius.remap(map_node);
-                height.remap(map_node);
-            }
-            Self::Cone { r0, r1, z0, z1, .. } => {
-                r0.remap(map_node);
-                r1.remap(map_node);
-                z0.remap(map_node);
-                z1.remap(map_node);
-            }
-            Self::Torus { major_radius, minor_radius, .. } => {
-                major_radius.remap(map_node);
-                minor_radius.remap(map_node);
-            }
-            Self::HalfSpace { normal, offset } => {
-                m3(normal);
-                offset.remap(map_node);
-            }
-            Self::Slab { lo, hi, .. } => {
-                lo.remap(map_node);
-                hi.remap(map_node);
-            }
-            Self::Extrude { profile, start, end, end_treatment, .. } => {
-                mr(profile);
-                start.remap(map_node);
-                end.remap(map_node);
-                match end_treatment {
-                    Some(RawExtrudeEnd::TopRound(r)) | Some(RawExtrudeEnd::TopChamfer(r)) => r.remap(map_node),
-                    Some(RawExtrudeEnd::ChamferEnds(a, b)) => {
-                        a.remap(map_node);
-                        b.remap(map_node);
-                    }
-                    None => {}
-                }
-            }
-            Self::Revolve { profile, .. } => mr(profile),
-            Self::Loft { profile0, profile1, z0, z1 } => {
-                mr(profile0);
-                mr(profile1);
-                z0.remap(map_node);
-                z1.remap(map_node);
-            }
-            Self::Sweep { profile, path, up, section_kind } => {
-                if let Some(p) = profile {
-                    mr(p);
-                }
-                for pt in path {
-                    m3(pt);
-                }
-                if let Some(u) = up {
-                    m3(u);
-                }
-                match section_kind {
-                    RawSweepKind::Profile => {}
-                    RawSweepKind::Tube(r) => r.remap(map_node),
-                    RawSweepKind::Pipe { outer_radius, wall } => {
-                        outer_radius.remap(map_node);
-                        wall.remap(map_node);
-                    }
-                }
-            }
-            Self::RoutedCable { pieces, section } => {
-                for piece in pieces {
-                    match piece {
-                        RawCablePiece::Line { start, end } => {
-                            m3(start);
-                            m3(end);
-                        }
-                        RawCablePiece::Arc { center, axis, radius, start_dir, sweep_rad } => {
-                            m3(center);
-                            m3(axis);
-                            radius.remap(map_node);
-                            m3(start_dir);
-                            sweep_rad.remap(map_node);
-                        }
-                        RawCablePiece::Helix { center, axis, radius, start_dir, sweep_rad, climb } => {
-                            m3(center);
-                            m3(axis);
-                            radius.remap(map_node);
-                            m3(start_dir);
-                            sweep_rad.remap(map_node);
-                            climb.remap(map_node);
-                        }
-                    }
-                }
-                match section {
-                    RawCableSection::Round { radius } => radius.remap(map_node),
-                    RawCableSection::Ribbon { width, thickness, initial_row, end_row, .. } => {
-                        width.remap(map_node);
-                        thickness.remap(map_node);
-                        m3(initial_row);
-                        if let Some(er) = end_row {
-                            m3(er);
-                        }
-                    }
-                }
-            }
-            Self::Translate { child, offset } => {
-                mr(child);
-                m3(offset);
-            }
-            Self::Rotate { child, angle_deg, .. } => {
-                mr(child);
-                angle_deg.remap(map_node);
-            }
-            Self::Scale { child, factor } => {
-                mr(child);
-                factor.remap(map_node);
-            }
-            Self::Mirror { child, .. } | Self::Symmetric { child, .. } => mr(child),
-            Self::TransformXf { child, xf } => {
-                mr(child);
-                xf.remap(map_node);
-            }
-            Self::TransformMat4 { child, matrix } => {
-                mr(child);
-                for row in matrix {
-                    for s in row {
-                        s.remap(map_node);
-                    }
-                }
-            }
-            Self::RepeatLinear { child, count, step } => {
-                mr(child);
-                count.remap(map_node);
-                m3(step);
-            }
-            Self::RepeatPolar { child, count } => {
-                mr(child);
-                count.remap(map_node);
-            }
-            Self::Union(children) | Self::Intersect { children, .. } => {
-                for c in children {
-                    mr(c);
-                }
-            }
-            Self::Subtract { base, tools } => {
-                mr(base);
-                for t in tools {
-                    mr(t);
-                }
-            }
-            Self::SmoothUnion { a, b, radius } | Self::SmoothIntersect { a, b, radius } | Self::SmoothSubtract { a, b, radius } => {
-                mr(a);
-                mr(b);
-                radius.remap(map_node);
-            }
-            Self::Offset { child, radius } => {
-                mr(child);
-                radius.remap(map_node);
-            }
-            Self::FieldShift { child, delta } => {
-                mr(child);
-                delta.remap(map_node);
-            }
-            Self::Opening { child, radius, cell } => {
-                mr(child);
-                radius.remap(map_node);
-                if let Some(c) = cell {
-                    c.remap(map_node);
-                }
-            }
-            Self::Shell { child, thickness } => {
-                mr(child);
-                thickness.remap(map_node);
-            }
-            Self::Fillet { a, b, radius, angle_deg, cap, .. } => {
-                mr(a);
-                mr(b);
-                radius.remap(map_node);
-                angle_deg.remap(map_node);
-                if let Some(c) = cap {
-                    mr(c);
-                }
-            }
-            Self::Chamfer { a, b, radius, cap, .. } => {
-                mr(a);
-                mr(b);
-                radius.remap(map_node);
-                if let Some(c) = cap {
-                    mr(c);
-                }
-            }
-            Self::Neg(child) | Self::Tag { child, .. } => mr(child),
-            Self::Opaque { node_id, .. } => *node_id = map_node(*node_id),
-        }
-    }
-}
-
 /// Per-document opt-in construction recorder.
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
@@ -590,11 +153,6 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.by_node.is_empty()
-    }
-
     #[inline]
     pub(crate) fn active(&self) -> bool {
         self.suppress_depth == 0
@@ -624,32 +182,6 @@ impl Recorder {
     pub(crate) fn recipe_or_opaque(&mut self, graph_node: NodeId, reason: &'static str) -> RecipeId {
         if let Some(&id) = self.by_node.get(&graph_node) { id } else { self.push(RawNode::Opaque { node_id: graph_node, reason }, Some(graph_node)) }
     }
-
-    /// Collect all scalar / opaque `NodeId`s referenced by recorded recipes for `par_import`.
-    pub(crate) fn collect_roots(&self, roots: &mut Vec<NodeId>) {
-        for n in &self.nodes {
-            n.push_scalar_roots(roots);
-        }
-    }
-
-    /// Merge another `Recorder` from a parallel-imported child `Doc` into `self`.
-    pub(crate) fn merge_from(&mut self, child: Recorder, map_node: &impl Fn(NodeId) -> NodeId, is_mapped: &impl Fn(NodeId) -> bool) {
-        let offset = self.nodes.len() as u32;
-        self.nodes.reserve(child.nodes.len());
-        self.graph_nodes.reserve(child.graph_nodes.len());
-        for (mut n, gn) in child.nodes.into_iter().zip(child.graph_nodes) {
-            n.remap(offset, map_node);
-            self.nodes.push(n);
-            self.graph_nodes.push(gn.filter(|&id| is_mapped(id)).map(map_node));
-        }
-        self.by_node.reserve(child.by_node.len());
-        for (old_graph_id, old_recipe) in child.by_node {
-            if is_mapped(old_graph_id) {
-                let new_graph_id = map_node(old_graph_id);
-                self.by_node.entry(new_graph_id).or_insert(RecipeId(old_recipe.0 + offset));
-            }
-        }
-    }
 }
 
 /// Whether `name` (in `Scope::STD`) is a canonical leaf/structural op whose internal
@@ -659,6 +191,8 @@ pub(crate) fn is_canonical_std_op(name: &str) -> bool {
     matches!(
         name,
         "box"
+            | "corner-fillet"
+            | "thread-iso"
             | "rounded-box"
             | "box-bounds"
             | "sphere"
@@ -965,6 +499,15 @@ impl Doc {
         let raw: Option<RawNode> = (|| -> Option<RawNode> {
             match name {
                 // --- 3D primitives ---
+                "thread-iso" => Some(RawNode::ThreadIso {
+                    diameter: scalar_arg(g, args, 0)?,
+                    pitch: scalar_arg(g, args, 1)?,
+                    file: {
+                        let source = &self.files[self.scope.file as usize];
+                        source.member.as_ref().map_or(&source.path, |m| &m.family).to_str()?.to_owned()
+                    },
+                }),
+                "corner-fillet" => Some(RawNode::CornerFillet { u: field_arg(args, 0)?, v: field_arg(args, 1)?, radius: scalar_arg(g, args, 2)? }),
                 "box" => Some(RawNode::Box { size: [scalar_arg(g, args, 0)?, scalar_arg(g, args, 1)?, scalar_arg(g, args, 2)?], center: [zero, zero, zero] }),
                 "box-bounds" => Some(RawNode::BoxBounds {
                     x: [scalar_arg(g, args, 0)?, scalar_arg(g, args, 1)?],
@@ -988,7 +531,10 @@ impl Doc {
 
                 // --- 2D primitives ---
                 "circle-2d" => Some(RawNode::Circle2d { radius: scalar_arg(g, args, 0)? }),
-                "rect-2d" => Some(RawNode::Rect2d { width: scalar_arg(g, args, 0)?, height: scalar_arg(g, args, 1)? }),
+                "rect-2d" => match (scalar_arg(g, args, 0), scalar_arg(g, args, 1)) {
+                    (Some(width), Some(height)) => Some(RawNode::Rect2d { width, height }),
+                    _ => Some(RawNode::VaryingRect { width: field_arg(args, 0)?, height: field_arg(args, 1)? }),
+                },
                 "rounded-rect-2d" => Some(RawNode::RoundedRect2d { width: scalar_arg(g, args, 0)?, height: scalar_arg(g, args, 1)?, radius: scalar_arg(g, args, 2)? }),
                 "ring-2d" => Some(RawNode::Ring2d { inner_radius: scalar_arg(g, args, 0)?, outer_radius: scalar_arg(g, args, 1)? }),
                 "hexagon-2d" => Some(RawNode::Hexagon2d { across_flats: scalar_arg(g, args, 0)? }),
@@ -1212,6 +758,11 @@ impl Doc {
         })();
 
         if let Some(node) = raw {
+            // std's sweeps tag what they draw as a cable: that tag, round the cable.
+            let node = match node {
+                RawNode::RoutedCable { .. } => RawNode::Tag { name: "routed-cable".into(), opaque: false, child: rec.push(node, None) },
+                node => node,
+            };
             rec.bind(out_id, node);
         } else if !identity_passthrough && !rec.by_node.contains_key(&out_id) {
             rec.bind(out_id, RawNode::Opaque { node_id: out_id, reason: "space-varying or non-recordable std op" });

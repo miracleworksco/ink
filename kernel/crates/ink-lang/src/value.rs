@@ -290,6 +290,8 @@ enum DataRepr {
 
 type LazyIndex = crate::FxMap<Box<str>, (usize, usize, usize)>;
 
+type Places = Arc<std::sync::Mutex<crate::FxMap<usize, std::sync::Weak<LazyJson>>>>;
+
 struct LazyJson {
     bytes: Arc<[u8]>,
     start: usize,
@@ -298,6 +300,9 @@ struct LazyJson {
     index: std::sync::OnceLock<Option<LazyIndex>>,
     /// Materialized `serde_json::Value` if `value()` is ever requested for this slice.
     parsed: std::sync::OnceLock<serde_json::Value>,
+    /// The places asked for in this file, by where they start, while anything holds them: each indexed and read
+    /// once, however often it is asked for, so what they take is bounded by the file.
+    places: Places,
 }
 
 impl std::fmt::Debug for Data {
@@ -330,7 +335,7 @@ impl Data {
         {
             let lock = std::sync::OnceLock::new();
             let _ = lock.set(Some(index));
-            return Ok(Data(DataRepr::Lazy(Arc::new(LazyJson { bytes, start, end, index: lock, parsed: std::sync::OnceLock::new() }))));
+            return Ok(Data(DataRepr::Lazy(Arc::new(LazyJson { bytes, start, end, index: lock, parsed: std::sync::OnceLock::new(), places: Places::default() }))));
         }
         let v: serde_json::Value = serde_json::from_slice(&bytes)?;
         Ok(Data::new(v))
@@ -341,6 +346,11 @@ impl Data {
             DataRepr::Eager { .. } => self.value().is_object(),
             DataRepr::Lazy(lazy) => lazy.bytes.get(lazy.start) == Some(&b'{'),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_place(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (DataRepr::Lazy(a), DataRepr::Lazy(b)) if Arc::ptr_eq(a, b))
     }
 
     #[cfg(test)]
@@ -379,17 +389,32 @@ impl Data {
                 };
                 let &(_, vs, ve) = index.get(key)?;
                 if ve - vs >= LAZY_CHILD_MIN_BYTES && lazy.bytes.get(vs) == Some(&b'{') {
-                    return Some(Data(DataRepr::Lazy(Arc::new(LazyJson {
+                    let mut places = lazy.places.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(place) = places.get(&vs).and_then(std::sync::Weak::upgrade) {
+                        return Some(Data(DataRepr::Lazy(place)));
+                    }
+                    let place = Arc::new(LazyJson {
                         bytes: lazy.bytes.clone(),
                         start: vs,
                         end: ve,
                         index: std::sync::OnceLock::new(),
                         parsed: std::sync::OnceLock::new(),
-                    }))));
+                        places: lazy.places.clone(),
+                    });
+                    places.insert(vs, Arc::downgrade(&place));
+                    return Some(Data(DataRepr::Lazy(place)));
                 }
                 let v: serde_json::Value = serde_json::from_slice(&lazy.bytes[vs..ve]).expect("validated JSON slice");
                 Some(Data::new(v))
             }
+        }
+    }
+
+    /// The document it is a place in, where that is read whole: else it is a file's, held once.
+    pub(crate) fn root(&self) -> Option<&Arc<serde_json::Value>> {
+        match &self.0 {
+            DataRepr::Eager { root, .. } => Some(root),
+            DataRepr::Lazy(_) => None,
         }
     }
 

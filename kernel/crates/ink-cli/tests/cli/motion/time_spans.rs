@@ -382,7 +382,7 @@ impl Repro {
         let failing: Vec<&Value> = d["pairs"].as_array().into_iter().flatten().filter(|p| p["status"] == "fails").collect();
         let ok = d["overlapping_pairs"] == self.fails
             && failing.len() as u64 == self.fails
-            && failing.iter().all(|p| num(&p["t"]) > 0.0 && nums(&p["motion"]["span"]) == [0.0, 1.0] && (p["accuracy"] == 0.05) == self.guaranteed);
+            && failing.iter().all(|p| num(&p["t"]) > 0.0 && nums(&p["motion"]["span"]) == [0.0, 1.0] && (p["accuracy"] == 0.001) == self.guaranteed);
         if ok { Ok(()) } else { Err(format!("{}: {}", self.name, pretty(d))) }
     }
 }

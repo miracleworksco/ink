@@ -93,6 +93,20 @@ struct Node {
     covered: Option<Covered>,
 }
 
+impl Node {
+    fn one_value(&self) -> bool {
+        self.fact.held == Some(Verdict::Yes) && self.fact.covers.iter().any(|(_, c)| *c == Covers::One)
+    }
+
+    fn yes(&self) -> bool {
+        self.fact.held == Some(Verdict::Yes) && !self.one_value() && self.covered.as_ref().is_none_or(Covered::whole)
+    }
+
+    fn proven(&self) -> bool {
+        self.yes() && matches!(self.fact.strength, Some(Strength::Proven | Strength::ToAccuracy))
+    }
+}
+
 enum Kind {
     Ordered,
     Ratings,
@@ -138,8 +152,7 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
         let said = node.fact.held.map_or("no answer", verdict);
         counts.insert(said.into(), json!(counts.get(said).and_then(J::as_u64).unwrap_or(0) + 1));
     }
-    let one: Vec<&str> =
-        nodes.iter().filter(|n| n.fact.held == Some(Verdict::Yes) && n.fact.covers.iter().any(|(_, c)| *c == Covers::One)).map(|n| n.asked.what.as_str()).collect();
+    let one: Vec<&str> = nodes.iter().filter(|n| n.one_value()).map(|n| n.asked.what.as_str()).collect();
     let complete = said.get("cases_not_loaded").is_none();
     let covs = || nodes.iter().filter_map(|n| n.covered.as_ref());
     let part: Vec<String> = covs().flat_map(|c| c.unrated.iter().map(|(part, _)| part.clone())).collect();
@@ -159,9 +172,9 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
         Ok(p) => !p.incomplete,
         Err(_) => !ink::stop::reached(),
     });
-    let whole = placement_complete && clashes == 0 && nodes.iter().all(|n| n.covered.as_ref().is_none_or(Covered::whole));
-    let all_yes = complete && whole && unasked.is_empty() && one.is_empty() && nodes.iter().all(|n| n.fact.held == Some(Verdict::Yes));
-    let proven = all_yes && nodes.iter().all(|n| matches!(n.fact.strength, Some(Strength::Proven | Strength::ToAccuracy)));
+    let covered = complete && placement_complete && clashes == 0 && unasked.is_empty();
+    let all_yes = covered && nodes.iter().all(Node::yes);
+    let proven = covered && nodes.iter().all(Node::proven);
     let mut out = if nodes.is_empty() && complete {
         json!({"all_yes": null, "all_proven": null, "counts": counts, "nothing_required": "nothing was asked: the file states no requirement (require forms, limit clauses, relations), or none was asked for"})
     } else {
@@ -278,6 +291,11 @@ pub(crate) fn cmd_require(view: Session, a: &Args, inputs: &mut J) -> Result<J, 
         nodes.iter().for_each(|n| words(&mut text, n, 0, &mut said, &placement_said));
         out["plain"] = json!(text);
     }
-    out["requirements"] = J::Array(Records::new(a).picked(nodes.iter().map(|n| row(n, &placement_said)).collect(), &["name"], &[])?);
+    let rows = nodes.iter().map(|n| {
+        let mut result = row(n, &placement_said);
+        result["proven"] = json!(n.proven());
+        result
+    });
+    out["requirements"] = J::Array(Records::new(a).picked(rows.collect(), &["name"], &[])?);
     Ok(out)
 }

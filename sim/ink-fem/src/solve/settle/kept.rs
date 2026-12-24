@@ -236,8 +236,8 @@ pub(in crate::solve) fn kept(key: u128, st: &Study) -> Option<(Cells, Option<(V3
 
 impl Kept {
     pub(super) fn of(st: &Study, cells: &Cells, missed_at: &Option<(V3, String)>) -> Kept {
-        // Every field named, so one added is kept too (`material_comp` is the holds', empty until them).
-        let Cells { classified, depth, cell_nodes, node_idx, hang, taken_pairs, taken_alone, material_comp: _, counted: n, slivers, missed, unresolved } = cells;
+        // Every field named, so one added is kept too (`material_comp` and `parted` are the holds', empty until them).
+        let Cells { classified, depth, cell_nodes, node_idx, hang, taken_pairs, taken_alone, material_comp: _, parted: _, counted: n, slivers, missed, unresolved } = cells;
         let Slivers { taken, left, volume, unalike, apart } = slivers;
         let Unresolved { stepped, glued, thin_left, material_left, interface_shared } = unresolved;
         let mut taken: Vec<(At, At)> =
@@ -310,6 +310,7 @@ impl Kept {
             taken_pairs: k.taken_pairs.into_iter().map(|[a, b]| (a as usize, b as usize)).collect(),
             taken_alone: k.taken_alone,
             material_comp: Vec::new(),
+            parted: Vec::new(),
             counted: memory::Cells { full, cut, surface },
             slivers: Slivers { taken, left, volume, unalike: k.unalike, apart: said_back(k.apart) },
             missed: said_back(k.missed),

@@ -146,6 +146,23 @@ test('Shift and a wheel pan as a page scrolls, across or down', async () => {
   vp.destroy();
 });
 
+test('asked to, two fingers scrolling pan and a pinch or a mouse wheel still zooms', async () => {
+  const { vp, canvas, moves } = await viewport();
+  const zooms = () => calls.filter((c) => c.startsWith('zoom')).length;
+  canvas.dispatchEvent(at('wheel', { deltaX: 30, deltaY: -12 }));
+  expect([moves(), zooms()]).toEqual([[], 1]);
+  vp.setScrollPans(true);
+  canvas.dispatchEvent(at('wheel', { deltaX: 30, deltaY: -12 }));
+  expect([moves(), zooms()]).toEqual([['pan(-30,12)'], 1]);
+  canvas.dispatchEvent(at('wheel', { deltaY: -5, ctrlKey: true }));
+  canvas.dispatchEvent(at('wheel', { deltaY: -3, deltaMode: 1 }));
+  expect([moves().length, zooms()]).toEqual([1, 3]);
+  vp.setScrollPans(false);
+  canvas.dispatchEvent(at('wheel', { deltaY: -100 }));
+  expect([moves().length, zooms()]).toEqual([1, 4]);
+  vp.destroy();
+});
+
 test('two fingers pinching take over from the first one\'s drag, which then turns nothing', async () => {
   const { vp, canvas, moves } = await viewport();
   canvas.dispatchEvent(pointer('pointerdown', 1, 0, 0));

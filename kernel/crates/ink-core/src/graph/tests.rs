@@ -461,3 +461,27 @@ fn a_large_graph_copy_interns_arithmetic_identically_and_can_grow_independently(
     assert_eq!(g.sub(angle, y), a);
     assert_eq!(g.subst(offset, &[(Var::X, y)]), h.subst(offset, &[(Var::X, y)]));
 }
+
+/// A formula is known by what it says, whatever was made before it: a line added to a model changes no key of the rest.
+#[test]
+fn a_formula_is_known_alike_wherever_in_the_graph_it_is_made() {
+    let known = |before: usize| {
+        let mut g = Graph::new();
+        (0..before).for_each(|i| _ = g.constant(100.5 + i as f64));
+        let angle = g.constant(37.3);
+        let [sin, cos] = g.turn_components(angle);
+        let (x, y) = (g.var(Var::X), g.var(Var::Y));
+        let (a, b) = (g.bin_real(BinOp::Mul, x, cos), g.bin_real(BinOp::Mul, y, sin));
+        let turned = g.bin_real(BinOp::Add, a, b);
+        // Arithmetic on a number that only a varying term leaves: exact, or the band its rounding leaves.
+        let same = g.sub(turned, turned);
+        let third = g.constant(3.0);
+        let shifted = g.add(same, third);
+        let (seventh, root) = (g.constant(7.0), g.un(UnOp::Sqrt, shifted));
+        let ratio = g.bin(BinOp::Div, root, seventh);
+        let f = g.add(turned, ratio);
+        assert!(before > 0 || g.nodes.iter().any(|n| matches!(n, Node::Within(..))));
+        g.fingerprint_roots(&[f], &[], true)[0]
+    };
+    assert_eq!(known(0), known(5));
+}

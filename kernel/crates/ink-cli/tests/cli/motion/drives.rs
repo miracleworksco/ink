@@ -276,7 +276,7 @@ fn a_belts_wrap_turning_with_its_pulley_holds_measured_and_a_slipping_one_fails(
 "#;
     let nothing = "(move (box 1 1 1) 0 0 -50)";
     let [carried, filled, slips] = [("fits", nothing, "1"), ("filled", "(move (box 3 0.8 6) (neg r) 0 0)", "1"), ("slips", nothing, "2")]
-        .map(|(k, f, rate)| row(s.ink(["interfere", &s.model(&format!("wrap-{k}.ink"), &wrap.replace("FILL", f).replace("RATE", rate))])));
+        .map(|(k, f, rate)| row(s.ink(["interfere", &s.model(&format!("wrap-{k}.ink"), &wrap.replace("FILL", f).replace("RATE", rate)), "--accuracy", "0.05"])));
     assert!(verdict(&carried) == "holds" && carried["motion"]["how"] == "t ranged", "{}", pretty(&carried));
     assert!(verdict(&filled) == "fails", "{}", pretty(&filled));
     assert!(verdict(&slips) == "fails", "{}", pretty(&slips));
@@ -562,7 +562,10 @@ fn a_belt_drive_of_real_parts_is_proven_at_both_wheels_and_its_jaw() {
     let all = |a: Value| -> Vec<String> { a["requirements"].as_array().unwrap().iter().map(|r| format!("{} {}", r["name"].as_str().unwrap(), verdict(r))).collect() };
     assert_eq!(all(s.ink(["require", &meshed]).any()), ["near-clear holds", "far-clear holds", "jaw-clear holds"]);
     assert_eq!(all(s.ink(["require", &s.model("out.ink", &made("9", "1", "1.02"))]).any()), ["near-clear holds", "far-clear fails", "jaw-clear fails"]);
-    let p = s.ink(["interfere", &meshed]).ok();
+    // At a micron the teeth overlap both wheels slightly. Compare with require at its 0.05 mm accuracy.
+    let fine = s.ink(["interfere", &meshed]).ok();
+    assert_eq!(fine["overlapping_pairs"], 2, "{}", pretty(&fine));
+    let p = s.ink(["interfere", &meshed, "--accuracy", "0.05"]).ok();
     let pairs: Vec<String> = p["pairs"].as_array().unwrap().iter().filter(|r| r["pair"].to_string().contains("belt")).map(verdict).collect();
     assert_eq!(pairs, ["holds", "holds", "holds"], "{}", pretty(&p));
 }
@@ -604,7 +607,7 @@ fn a_belt_on_its_pulley_repeats_every_tooth_however_far_it_runs() {
     assert!(verdict(&a) == "holds" && a["motion"]["how"] == "t ranged" && a["note"].as_str().is_some_and(|n| n.contains("one period of the drive")), "{}", pretty(&a));
     let a = row(s.ink(["require", &s.model("slips.ink", &src.replace("RATE", "2"))]));
     assert!(verdict(&a).starts_with("fails"), "{}", pretty(&a));
-    let p = row(s.ink(["interfere", &s.model("runs.ink", &src.replace("RATE", "1"))]));
+    let p = row(s.ink(["interfere", &s.model("runs.ink", &src.replace("RATE", "1")), "--accuracy", "0.05"]));
     assert!(verdict(&p) == "holds" && p["motion"]["how"] == "t ranged", "{}", pretty(&p));
 }
 

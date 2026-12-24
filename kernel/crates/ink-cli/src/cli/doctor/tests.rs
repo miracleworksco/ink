@@ -49,6 +49,7 @@ fn doctor_reports_healthy_simulated_windows_install_with_spaces_and_a_manifest_p
         ink_bin: None,
         ink_engine_bin: None,
         ink_path: Some(install.join("catalog").into_os_string()),
+        catalog_server: None,
         ink_plugins: None,
         ink_no_plugins: false,
         ink_skill_path: None,
@@ -107,6 +108,7 @@ fn doctor_flags_broken_plugin_motw_and_unwritable_cache() {
         ink_bin: None,
         ink_engine_bin: None,
         ink_path: None,
+        catalog_server: None,
         ink_plugins: Some(plugins_dir.into_os_string()),
         ink_no_plugins: false,
         ink_skill_path: None,
@@ -151,6 +153,7 @@ fn linux_env(root: &Path, exe: PathBuf) -> DoctorEnv {
         ink_bin: None,
         ink_engine_bin: None,
         ink_path: None,
+        catalog_server: None,
         ink_plugins: None,
         ink_no_plugins: false,
         ink_skill_path: None,
@@ -419,5 +422,25 @@ fn doctor_validates_skill_integrity_and_flags_empty_malformed_or_oversized() {
         assert!(c["summary"].as_str().unwrap().contains(expected), "{expected}: {c}");
         assert!(c["fix"].is_string(), "{expected}: {c}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn with_no_catalog_installed_its_server_is_the_catalog_and_kept_parts_are_not() {
+    let root = mk_temp_root("catalog-server");
+    let exe = root.join("bin").join("ink");
+    let kept = root.join("kept");
+    std::fs::create_dir_all(kept.join("parts").join("m")).unwrap();
+    std::fs::write(kept.join("parts/m/a.ink"), "(body a (shape 1))").unwrap();
+    std::fs::write(kept.join("on-demand.json"), "{}").unwrap();
+    let mut env = linux_env(&root, exe);
+    env.bundled = true;
+    env.ink_path = Some(kept.into_os_string());
+    let c = check(&run_doctor(&env).to_json(), "catalog").clone();
+    assert_eq!((&c["status"], &c["details"]["part_count"]), (&json!("warn"), &json!(0)), "{c}");
+    env.catalog_server = Some("https://parts.example".into());
+    let c = check(&run_doctor(&env).to_json(), "catalog").clone();
+    assert_eq!((&c["status"], &c["details"]["server"]), (&json!("pass"), &json!("https://parts.example")), "{c}");
+    assert!(c["summary"].as_str().unwrap().contains("https://parts.example") && c.get("fix").is_none(), "{c}");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -91,7 +91,7 @@ fn mcp_a_target_path_is_asked_as_its_definition() {
     let contact = s.model("ancestor-contact.ink", crate::assemblies::ANCESTOR_CONTACT);
     for (id, target) in ["root/carried", "root/m/q"].into_iter().enumerate() {
         let (err, c) = srv.answer(100 + id as u64, json!({"command": "interfere", "file": contact, "options": {"target": target}}));
-        assert!(!err && c["overlapping_pairs"] == 0 && c["pairs"].as_array().unwrap().iter().all(|p| p["accuracy"] == 0.05), "{target}: {}", pretty(&c));
+        assert!(!err && c["overlapping_pairs"] == 0 && c["pairs"].as_array().unwrap().iter().all(|p| p["accuracy"] == 0.001), "{target}: {}", pretty(&c));
     }
 }
 

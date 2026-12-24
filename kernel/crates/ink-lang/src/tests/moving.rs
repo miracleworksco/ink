@@ -1,4 +1,4 @@
-//! Routed cables between ports that move (std.ink, routed cables; services/route/moving.rs). What the load says it
+//! Routed cables between ports that move (std.ink, routed cables; ink-route's moving.rs). What the load says it
 //! proved is held here to the shapes and paths it gives, at moments it was not told of.
 use super::*;
 use ink_core::v3::{add, cross, norm, scale, sub, unit};

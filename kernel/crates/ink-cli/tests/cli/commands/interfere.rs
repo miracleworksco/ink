@@ -20,11 +20,11 @@ fn seated_screws_hold_to_the_accuracy_and_threads_are_excused_by_their_zones() {
     assert_eq!(d["all_pairs_proven_clear"], true);
     let rows = pairs(&d);
     assert!(
-        d["overlapping_pairs"] == 0 && !rows.is_empty() && rows.iter().all(|p| verdict(p) == "holds" && p["accuracy"] == 0.05),
+        d["overlapping_pairs"] == 0 && !rows.is_empty() && rows.iter().all(|p| verdict(p) == "holds" && p["accuracy"] == 0.001),
         "screw heads seated on the brackets hold to the accuracy: {:?}",
         summary(rows)
     );
-    assert!(d["accuracy"] == 0.05, "{}", pretty(&d));
+    assert!(d["accuracy"] == 0.001, "{}", pretty(&d));
     let d = ink(["interfere", &shelf]);
     let zoned: Vec<&Value> = pairs(&d).iter().filter(|p| p.get("contact_zones").is_some_and(|z| !z.is_null() && z.as_array().is_none_or(|a| !a.is_empty()))).collect();
     assert!(
@@ -195,11 +195,12 @@ fn nuts(r: f64) -> String {
 #[test]
 fn pairs_placed_alike_are_one_question_wherever_each_lies() {
     let s = Scratch::new("nuts");
-    let d = ink(["interfere", &s.model("nuts.ink", &nuts(1.5))]);
+    let fresh = |m: &str| s.ink(["interfere", m]).env("INK_NO_CACHE", "1").ok();
+    let d = fresh(&s.model("nuts.ink", &nuts(1.5)));
     let rows = pairs(&d);
     assert!(rows.len() == 4 && rows.iter().all(|p| verdict(p) == "holds") && uncached(rows) == 1, "{:?}", summary(rows));
     let fat = s.model("nuts-fat.ink", &nuts(2.4));
-    let d = ink(["interfere", &fat]);
+    let d = fresh(&fat);
     let rows = pairs(&d);
     let inside: Vec<f64> = rows
         .iter()
@@ -222,14 +223,14 @@ fn a_nut_seated_a_third_of_a_turn_round_its_screw_is_one_question() {
                  (assembly root (instance c0 joint (at (rot-y 30) (move 10 0 0))) (instance c1 joint (at (rot-x 50) (rot-z 10) (move -40 7 3))))\n"
             ),
         );
-        let d = ink(["interfere", &m]);
+        let d = s.ink(["interfere", &m]).env("INK_NO_CACHE", "1").ok();
         let rows = pairs(&d);
         assert!(rows.len() == 2 && rows.iter().all(|p| verdict(p) == "holds") && uncached(rows) == 1, "{h}: {:?}", summary(rows));
     }
 }
 
 #[test]
-fn interfere_asks_to_a_claims_default_accuracy_or_the_one_given() {
+fn interfere_asks_to_a_micron_or_the_accuracy_given() {
     let s = Scratch::new("press-fit");
     let m = s.model(
         "fit.ink",
@@ -238,14 +239,14 @@ fn interfere_asks_to_a_claims_default_accuracy_or_the_one_given() {
         (require pressed (disjoint (shape-of bush) (shape-of shaft)))\n",
     );
     let (d, claim) = (ink(["interfere", &m, "--target", "fit"]), &ink(["require", &m])["requirements"][0]);
-    assert!(d["accuracy"] == claim["accuracy"] && d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails" && verdict(claim) == "fails", "{}", pretty(&d));
+    assert!(d["accuracy"] == 0.001 && d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails" && verdict(claim) == "fails", "{}", pretty(&d));
     assert_eq!(d["all_pairs_proven_clear"], false);
     let d = ink(["interfere", &m, "--target", "fit", "--accuracy", "0.25"]);
     assert_eq!(d["all_pairs_proven_clear"], true);
     let p = &d["pairs"][0];
     assert!(d["accuracy"] == 0.25 && p["accuracy"] == 0.25 && verdict(p) == "holds" && p["held"] == "to the accuracy", "{}", pretty(&d));
     assert!(p["near"]["depth"].as_f64().is_some_and(|x| (x - 0.1).abs() <= 0.01) && d["near_pairs"] == 1, "{}", pretty(p));
-    let edit = ink(["check", &m, "--stage", "edit", "--param", "shaft-d=10.1"]);
+    let edit = ink(["check", &m, "--stage", "edit", "--param", "shaft-d=10.003"]);
     let clear = &edit["checks"]["clearance"];
     assert_eq!(clear["verdict"], "passed", "{edit}");
     assert_eq!(clear["near_pairs"], 1);
@@ -319,7 +320,7 @@ fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_
     let (ab, bp, ap) = (pair(&d, "root/a", "root/b"), pair(&d, "root/b", "root/pin"), pair(&d, "root/a", "root/plain"));
     assert!(verdict(&ab) == "holds" && ab["accuracy"] == 0.2 && ab["tolerances"] == json!({"a": 0.2, "b": 0.2}), "{}", pretty(&ab));
     assert!(verdict(&bp) == "fails" && bp["accuracy"] == 0.01 && bp["accuracy_given_by"] == "tolerance", "{}", pretty(&bp));
-    assert!(verdict(&ap) == "fails" && ap["accuracy"] == 0.05 && ap.get("accuracy_given_by").is_none(), "{}", pretty(&ap));
+    assert!(verdict(&ap) == "fails" && ap["accuracy"] == 0.001 && ap.get("accuracy_given_by").is_none(), "{}", pretty(&ap));
     let d = ink(["interfere", &m, "--accuracy", "0.05"]);
     let (ab, bp) = (pair(&d, "root/a", "root/b"), pair(&d, "root/b", "root/pin"));
     assert!(
@@ -361,7 +362,7 @@ fn a_part_inside_another_parts_shape_or_a_tag_still_counts() {
     let m = s.model(
         "nested.ink",
         "(import \"std\")\n(body fine (shape (box 2 2 2)) (attr tolerance 0.01))\n\
-        (body coarse (shape (move (box 1 1 1) 0 20 0)) (attr tolerance 0.2))\n(body wall (shape (move (box 2 2 2) 1.94 0 0)))\n\
+        (body coarse (shape (move (box 1 1 1) 0 20 0)) (attr tolerance 0.2))\n(body wall (shape (move (box 2 2 2) 1.94 0 0)) (attr tolerance 0.05))\n\
         (body wrapper (shape (shape-of fine)) (attr tolerance 0.2))\n\
         (require direct (disjoint (shape-of fine) (shape-of wall)))\n(require wrapped (disjoint (shape-of wrapper) (shape-of wall)))\n\
         (require spoof (disjoint (tag coarse (shape-of fine)) (shape-of wall)))\n\
@@ -373,7 +374,7 @@ fn a_part_inside_another_parts_shape_or_a_tag_still_counts() {
     }
     let d = ink(["interfere", &m, "--target", "root"]);
     let p = &pairs(&d)[0];
-    assert!(verdict(p) == "fails" && p["accuracy"] == 0.01 && p["tolerances"] == json!({"wrapper": 0.2, "fine": 0.01}), "{}", pretty(&d));
+    assert!(verdict(p) == "fails" && p["accuracy"] == 0.01 && p["tolerances"] == json!({"wrapper": 0.2, "fine": 0.01, "wall": 0.05}), "{}", pretty(&d));
 }
 
 #[test]
@@ -533,7 +534,7 @@ fn every_near_point_of_a_pair_in_a_shared_frame_is_inside_both_shapes_as_placed(
 fn how_a_pair_in_a_shared_frame_held_is_said_where_its_placement_reads_a_ranged_param() {
     let s = Scratch::new("held-framed-ranged");
     let m = s.model("ranged.ink", &format!("(param dx 100 (tol -1e-09 1e-09))\n(param r 5.05)\n{FIT}(assembly root (instance unit fit (at (move dx 0 0))))\n"));
-    held_near(&ink(["interfere", &m]), (100.0, 0.0));
+    held_near(&ink(["interfere", &m, "--accuracy", "0.1"]), (100.0, 0.0));
 }
 
 #[test]
@@ -597,4 +598,14 @@ fn a_joint_that_jumps_between_the_moments_searched_is_not_passed() {
     }
     assert_eq!(pair(&format!("(+ 50 {meets})")).0, "holds");
     assert_eq!(pair("(* 100 (abs (- (* 2 (- (* 300 (/ t 1s)) (floor (* 300 (/ t 1s))))) 1)))").0, "holds");
+}
+
+/// A clash a few microns deep is told in microns, not as 0.00 mm.
+#[test]
+fn a_clash_of_microns_says_how_deep() {
+    let s = Scratch::new("interfere-microns");
+    let m = s.model("press.ink", "(import \"std\")\n(body cube (shape (box 10 10 10)))\n(assembly root (instance a cube) (instance b cube (at (move 9.992 0 0))))\n");
+    let d = ink(["interfere", &m]);
+    let said = d["blockers"][0]["detail"].as_str().unwrap();
+    assert!(d["verdict"] == "failed" && said.contains("overlap by 0.004 mm") && said.contains("0.008 mm along"), "{said}");
 }

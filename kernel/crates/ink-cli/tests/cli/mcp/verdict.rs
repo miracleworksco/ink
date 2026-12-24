@@ -22,7 +22,7 @@ fn verdict_matrix() {
     );
     let unknown = r#"(import "std")
 (body bush (shape (subtract (cylinder-z 10 12) (cylinder-z 5 20))))
-(body shaft (shape (min (cylinder-z 5.1 12) (move (cylinder-z 8 2) 0 0 7))))
+(body shaft (shape (min (cylinder-z 5.002 12) (move (cylinder-z 8 2) 0 0 7))))
 (assembly root (instance b bush) (instance s shaft))"#;
     let clashes = r#"(import "std") (body pin (shape (sphere 1)))
 (assembly root (instance a pin) (instance b pin) (instance c pin) (instance d pin))"#;

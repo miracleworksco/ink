@@ -11,7 +11,8 @@
 //!   tap-drill bore (air on the axis, wall all round just outside the major diameter, material inside it
 //!   to thread depth). A plain tap-drill bore stands for a thread all the way down. Where the part models
 //!   the thread's helix, the annulus stops half a pitch below the helix's last groove: the plain pilot
-//!   under a blind thread is not thread.
+//!   under a blind thread is not thread. Where that helix is of another pitch or hand (an M3x0.5 screw in an
+//!   M3x0.35 tap), or too short to tell, there is no such annulus: what the two share is an overlap like any other.
 //!
 //! The zone is hollow, so a screw in undrilled metal, bottoming in a blind hole, in an undersized hole,
 //! driven past the end of a blind thread, tilted, or with its head in a wall still overlaps outside it.
@@ -58,6 +59,8 @@ pub struct FastenerSpec {
     pub has_planar_seat: bool,
     /// Whether a nut has a nylon insert (`nylon-insert` tag or lock-nut family).
     pub has_nylon_insert: bool,
+    /// The strength class its record states ("8.8", "A2-70"), where every offer it lists is of that one.
+    pub property_class: Option<String>,
 }
 
 /// A z-aligned disk (`r_in == 0`) or hollow annulus, in a fastener's frame.
@@ -216,6 +219,7 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
     if !(0..3).all(|a| lo[a].is_finite() && hi[a].is_finite() && lo[a] <= hi[a]) {
         return None;
     }
+    let property_class = stated_class(rec);
     let rec = rec.value();
     let pos = |x: Option<f64>| x.filter(|n| n.is_finite() && *n > 0.0);
     let dim = |keys: &[&str]| -> Option<f64> {
@@ -269,6 +273,7 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
             underhead_fillet_mm: 0.0,
             has_planar_seat: true,
             has_nylon_insert: false,
+            property_class: None,
         });
     }
     let (d, p) = (d?, p?);
@@ -290,6 +295,7 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
             underhead_fillet_mm: 0.0,
             has_planar_seat: has_seat_frame || lo[2].abs() <= 0.05,
             has_nylon_insert: has_nylon_tag || fam.contains("nylon") || fam.contains("lock-nut") || any(&["iso7040", "din985"]) || src.contains("-nln-") || name.contains("nylon"),
+            property_class: None,
         });
     }
     if lo[2] >= -0.5 {
@@ -313,7 +319,18 @@ pub fn extract_fastener_spec(rec: &Data, source_file: Option<&str>, (lo, hi): (V
         underhead_fillet_mm: if flush { 0.0 } else { dim(&["underhead-radius", "r"]).unwrap_or((0.05 * d).clamp(0.12, 0.35)) },
         has_planar_seat: !flush,
         has_nylon_insert: false,
+        property_class,
     })
+}
+
+/// The one strength class a record states: its own, or that of every offer in it.
+fn stated_class(rec: &Data) -> Option<String> {
+    let rec = rec.value();
+    let mut classes = std::iter::once(rec.get("property-class"))
+        .filter(Option::is_some)
+        .chain(rec.get("suppliers").and_then(|o| o.as_array()).into_iter().flatten().map(|o| o.get("property-class")));
+    let first = classes.next()??.as_str()?;
+    classes.all(|c| c.and_then(|c| c.as_str()) == Some(first)).then(|| first.to_string())
 }
 
 /// Perpendicular distance from `p` to the line through `origin` along unit `axis`.
@@ -354,7 +371,7 @@ fn core_radius(d: f64, p: f64) -> f64 {
 }
 
 /// The tapped annulus's inner radius, `max(d/2 - 0.58 p, d/4)`: inside it the screw's core stays unexempt.
-fn tapped_inner(d: f64, p: f64) -> f64 {
+pub fn tapped_inner(d: f64, p: f64) -> f64 {
     (0.5 * d - 0.58 * p).max(0.25 * d)
 }
 
@@ -435,6 +452,9 @@ fn tapped_bore(mate: &dyn Fn(V3) -> f64, s: &FastenerSpec, pose: &Rigid, region:
     tapped.then(|| modelled_thread_end(mate, pose, (z0, z1), d, p).map_or(thread_bottom(s), |end| (end - 0.5 * p).max(thread_bottom(s))))
 }
 
+/// How wide a 60 degree thread is [`GROOVE_IN`] inside its major radius, and its groove, in pitches.
+const THREAD_WIDTH: f64 = 0.25 * 0.5 + 2.0 * 0.15 * 0.577_350_269_189_625_8;
+
 /// The most steps [`modelled_thread_end`] climbs in one direction: 512 pitches.
 const CLIMB: usize = 4096;
 
@@ -489,9 +509,408 @@ fn modelled_thread_end(mate: &dyn Fn(V3) -> f64, pose: &Rigid, (z0, z1): (f64, f
     (ends.len() >= 3).then(|| ends.into_iter().fold(f64::INFINITY, f64::min) - unseen)
 }
 
+/// What a screw's thread clears one drawn to its own size by, on both flanks together along its axis, mm, at the least: the
+/// allowance of an ISO 965-1 6g screw, (15 + 11 p) um on its pitch diameter, along flanks at 30 degrees.
+pub fn thread_play_mm(p: f64) -> f64 {
+    1e-3 * (15.0 + 11.0 * p) * (std::f64::consts::PI / 6.0).tan()
+}
+
+/// How far beside a thread's own axis its screw may be drawn and still go into it, mm: what a hole of ISO 273's fine series, the
+/// tightest a screw is given to pass through, lets it stand off by.
+pub fn thread_off_mm(d: f64) -> f64 {
+    const FINE: [(f64, f64); 7] = [(1.8, 0.05), (3.5, 0.1), (5.5, 0.15), (8.0, 0.2), (10.0, 0.25), (45.0, 0.5), (f64::INFINITY, 1.0)];
+    // The poses of imported assemblies are rounded to about a micron.
+    1e-3 + FINE.iter().find(|(to, _)| d <= *to).map_or(0.0, |f| f.1)
+}
+
+/// How far, and which way, the hole or thread of a part is beside the axis of a screw `d` x `p`, by how far its wall is each way over
+/// the pitch round `z`. `None` where it is open on too many sides, or not round.
+///
+/// A wall `R` round an axis `c` away is `R + e.c` from the screw's in the way `e`. Any three of the eight say what the two are, and
+/// the three are taken that most of the others agree with: the roof of a hole printed lying down, or a hole that grazes it, are no part of the round.
+pub fn thread_axis(solid: &dyn Fn(V3) -> bool, d: f64, p: f64, z: f64) -> Option<[f64; 2]> {
+    const N: usize = 8;
+    const MOST: usize = 6;
+    let reach = 0.5 * d + p;
+    let mut at = [0.0; 2];
+    // Again from the axis found, till that is where it stays: the line is only as straight as `c` is small.
+    for _ in 0..4 {
+        let wall = |dir: [f64; 2]| -> Option<f64> {
+            let mut sum = 0.0;
+            for i in 0..N {
+                let h = z + p * ((i as f64 + 0.5) / N as f64 - 0.5);
+                let is = |r: f64| solid([at[0] + r * dir[0], at[1] + r * dir[1], h]);
+                if is(0.0) || !is(reach) {
+                    return None;
+                }
+                let (mut air, mut mat) = (0.0, reach);
+                for _ in 0..16 {
+                    let mid = 0.5 * (air + mat);
+                    if is(mid) { mat = mid } else { air = mid }
+                }
+                sum += mat;
+            }
+            Some(sum / N as f64)
+        };
+        let walls: Vec<([f64; 2], f64)> = DIRS.iter().filter_map(|&e| Some((e, wall(e)?))).collect();
+        let axis = |(i, j, k): (usize, usize, usize)| {
+            let ((o, r), (e, s), (f, t)) = (walls[i], walls[j], walls[k]);
+            let (a, b) = ([e[0] - o[0], e[1] - o[1], s - r], [f[0] - o[0], f[1] - o[1], t - r]);
+            let det = a[0] * b[1] - a[1] * b[0];
+            let c = [(a[2] * b[1] - a[1] * b[2]) / det, (a[0] * b[2] - a[2] * b[0]) / det];
+            let round = r - o[0] * c[0] - o[1] * c[1];
+            let mut out: Vec<f64> = walls.iter().map(|(e, w)| (w - round - e[0] * c[0] - e[1] * c[1]).abs()).collect();
+            out.sort_by(f64::total_cmp);
+            (out.get(MOST - 1).copied().unwrap_or(f64::INFINITY), c)
+        };
+        let n = walls.len();
+        let threes = (0..n).flat_map(|i| (i + 1..n).flat_map(move |j| (j + 1..n).map(move |k| (i, j, k))));
+        let (out, c) = threes.map(axis).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        // As round as a thread is to fit its screw, but for how far from straight a wall `c` away is.
+        if out > thread_play_mm(p) + c[0].hypot(c[1]).powi(2) / d {
+            return None;
+        }
+        at = [at[0] + c[0], at[1] + c[1]];
+        if f64::hypot(c[0], c[1]) < 1e-4 {
+            break;
+        }
+    }
+    Some(at)
+}
+
+/// What a part models round a screw's axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bore {
+    /// No helix: a bore drawn plain stands for the thread that belongs in it.
+    Plain,
+    /// An internal thread of this pitch, mm, and hand.
+    Thread {
+        pitch: f64,
+        left: bool,
+        /// How far round the screw is to be turned to be in it all along, as a share of one turn, from and to. `None` where no
+        /// turn does that: it is a thread of another pitch, hand or size.
+        turn: Option<(f64, f64)>,
+    },
+    /// It turns, but over under half a turn, or about an axis well beside the screw's: whether it is the screw's cannot be told.
+    Unread,
+}
+
+impl Bore {
+    /// Whether the screw turns into it: `None` where that cannot be told.
+    pub fn takes(self) -> Option<bool> {
+        match self {
+            Bore::Plain => Some(true),
+            Bore::Thread { turn, .. } => Some(turn.is_some()),
+            Bore::Unread => None,
+        }
+    }
+}
+
+/// Where the groove of a modelled thread is open, height by height, round the axis `about`, [`GROOVE_IN`] inside its major radius: each
+/// opening from and to, as shares of a turn.
+#[derive(Clone, Debug, Default)]
+pub struct Groove {
+    r: f64,
+    p: f64,
+    about: [f64; 2],
+    open: Vec<(f64, Vec<(f64, f64)>)>,
+}
+
+/// How far inside the major radius a thread's groove is read, in pitches.
+const GROOVE_IN: f64 = 0.15;
+
+/// Where a screw is to be put, from where it is drawn, to be in its thread: a turn, as shares of one, from and to, and a shift across.
+/// (Along its axis is the same as a turn.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThreadPose {
+    pub turn: (f64, f64),
+    pub shift: [f64; 2],
+}
+
+/// How wide a screw's own thread is at the radius a [`Groove`] is read at, along its axis, mm, at the most: what [`thread_play_mm`] leaves of it.
+pub fn thread_width_mm(p: f64) -> f64 {
+    THREAD_WIDTH * p - thread_play_mm(p)
+}
+
+/// How wide a screw's own thread is drawn there, `solid` its shape and `z` a height of its thread; no wider than a standard one is made.
+pub fn drawn_width_mm(solid: &dyn Fn(V3) -> bool, d: f64, p: f64, z: f64) -> f64 {
+    const N: usize = 1024;
+    let r = 0.5 * d - GROOVE_IN * p;
+    let at = |k: usize| (std::f64::consts::TAU * k as f64 / N as f64).sin_cos();
+    let width = p / N as f64 * (0..N).filter(|&k| solid([r * at(k).1, r * at(k).0, z])).count() as f64;
+    if width > 0.0 { width.min(thread_width_mm(p)) } else { thread_width_mm(p) }
+}
+
+/// The one pose that puts a screw, a rigid body whose thread is `width` mm wide, in all of `threads` at once.
+///
+/// At each edge of an opening the screw's flank must not have reached it. How near it is goes in a straight line with the turn and with
+/// the shift: a flank at 30 degrees stands out by tan 30 of what the screw is moved that way. So each edge is a half space of poses, and
+/// what is asked is a point in all of them.
+pub fn thread_pose(threads: &[&Groove], width: f64) -> Option<ThreadPose> {
+    use std::f64::consts::TAU;
+    // An edge: the turn it bounds with no shift, and what each mm of shift adds to that.
+    type Edge = (f64, [f64; 2]);
+    let first = threads.first()?;
+    let half = 0.5 * width / first.p;
+    let edge = |g: &Groove, z: f64, at: f64, side: f64| -> Edge {
+        let (s, c) = (TAU * at).sin_cos();
+        let (out, round) = (side * (std::f64::consts::PI / 6.0).tan() / g.p, 1.0 / (TAU * g.r));
+        let by = [out * c + round * s, out * s - round * c];
+        (at + side * half - z / g.p - by[0] * g.about[0] - by[1] * g.about[1], by)
+    };
+    let rings: Vec<Vec<(Edge, Edge)>> =
+        threads.iter().flat_map(|g| g.open.iter().map(|(z, opens)| opens.iter().map(|o| (edge(g, *z, o.0, 1.0), edge(g, *z, o.1, -1.0))).collect())).collect();
+    let at = |e: &Edge, c: [f64; 2]| e.0 + e.1[0] * c[0] + e.1[1] * c[1];
+    let most = 1.0 / first.open.len().max(1) as f64;
+    // The opening of each ring the screw's thread is in, or nearest to, once it is turned by `turn`, and that turn on its own round.
+    let taken = |turn: f64| -> Vec<(Edge, Edge)> {
+        let near = |(low, high): &(Edge, Edge)| {
+            let k = (turn - 0.5 * (low.0 + high.0)).round();
+            ((low.0 + k, low.1), (high.0 + k, high.1))
+        };
+        let room = |o: &(Edge, Edge)| (turn - o.0.0).min(o.1.0 - turn);
+        rings.iter().filter_map(|opens| opens.iter().map(near).max_by(|a, b| room(a).total_cmp(&room(b)))).collect()
+    };
+    // The turn most rings agree on, from sixteen of them.
+    let (few, close) = ((rings.len() / 16).max(1), 0.05);
+    let tries = rings.iter().step_by(few).flatten().map(|(low, high)| 0.5 * (low.0 + high.0));
+    let agree = |turn: f64| {
+        taken(turn)
+            .iter()
+            .map(|(low, high)| (turn - low.0).min(high.0 - turn))
+            .fold((0, 0.0), |(n, sum): (usize, f64), room| (n + usize::from(room > -close), sum + room.min(0.0) * most))
+    };
+    let best = tries.map(|t| (agree(t), t)).max_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)))?.1;
+    let edges = taken(best);
+    // The turns left at a shift, and how many.
+    let turns = |c: [f64; 2]| edges.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(from, to), (low, high)| (f64::max(from, at(low, c)), f64::min(to, at(high, c))));
+    let room = |c: [f64; 2]| turns(c).1 - turns(c).0;
+    let n = threads.len() as f64;
+    let mean = [0, 1].map(|a| threads.iter().map(|g| g.about[a]).sum::<f64>() / n);
+    let found = |shift: [f64; 2]| (room(shift) >= 0.0).then(|| ThreadPose { turn: turns(shift), shift });
+    // As it is drawn, on the first one's axis, or between them; else where the most room is. That is a hill with one top.
+    if let Some(pose) = [[0.0; 2], first.about, mean].into_iter().find_map(found) {
+        return Some(pose);
+    }
+    let reach = threads.iter().map(|g| f64::hypot(g.about[0] - mean[0], g.about[1] - mean[1])).fold(0.05 * first.p, f64::max);
+    let top = |f: &dyn Fn(f64) -> f64, mid: f64| {
+        let (mut a, mut b) = (mid - reach, mid + reach);
+        for _ in 0..24 {
+            let (x, y) = (a + 0.382 * (b - a), b - 0.382 * (b - a));
+            if f(x) < f(y) { a = x } else { b = y }
+        }
+        0.5 * (a + b)
+    };
+    let along = |x: f64| top(&|y| room([x, y]), mean[1]);
+    let x = top(&|x| room([x, along(x)]), mean[0]);
+    found([x, along(x)])
+}
+
+/// The thread a part models round the axis of a screw `d` x `p` over `z0..z1` of the screw's frame; `solid` samples the part there.
+///
+/// [`GROOVE_IN`] inside the major radius a modelled internal thread is one groove, air over a third of the way round. Climbing, a
+/// helix's groove turns once a pitch, anticlockwise for a right-hand one. A plain bore, a chamfer or a ring is the same all
+/// round; a slot, a cross hole or a bore off the axis is open on a side that does not turn.
+///
+/// The screw, whose own thread is as wide there as its groove, turns into it if one pose puts it in every groove met, within
+/// [`thread_play_mm`] ([`thread_pose`]): every catalog screw is right-hand. One drawn beside it by no more than [`thread_off_mm`] is
+/// taken to stand on its axis; further off than that, whether it goes in cannot be told.
+pub fn read_bore(solid: &dyn Fn(V3) -> bool, d: f64, p: f64, span: (f64, f64)) -> Bore {
+    read_groove(solid, d, p, span, thread_width_mm(p)).0
+}
+
+/// [`read_bore`] for a screw whose thread is `width` mm wide, and the groove it read.
+pub fn read_groove(solid: &dyn Fn(V3) -> bool, d: f64, p: f64, span: (f64, f64), width: f64) -> (Bore, Groove) {
+    let (bore, groove) = read_round(solid, d, p, span, width);
+    let (Bore::Thread { turn: None, .. }, Some(middle)) = (bore, groove.open.get(groove.open.len() / 2)) else { return (bore, groove) };
+    let Some([x, y]) = thread_axis(solid, d, p, middle.0) else { return (bore, groove) };
+    let (on_axis, there) = read_round(&|q| solid([q[0] + x, q[1] + y, q[2]]), d, p, span, width);
+    match on_axis {
+        Bore::Thread { turn: Some(_), .. } if f64::hypot(x, y) > thread_off_mm(d) => (Bore::Unread, groove),
+        _ => (on_axis, there.about([x, y])),
+    }
+}
+
+impl Groove {
+    /// The same, read round an axis that is `by` beside the screw's.
+    pub fn about(mut self, by: [f64; 2]) -> Self {
+        self.about = [self.about[0] + by[0], self.about[1] + by[1]];
+        self
+    }
+}
+
+/// The points a ring round a bore is read at.
+const N: usize = 32;
+
+/// Each stretch over which one side of a bore stands open and turns one way: how far it turns, and from which of the `n` steps of
+/// `h` up from `z0` to which.
+fn climbs(ring: &dyn Fn(f64) -> [bool; N], z0: f64, h: f64, n: usize) -> Vec<(f64, usize, usize)> {
+    use std::f64::consts::{PI, TAU};
+    // Which way round the bore is open, if on one side.
+    let open = |ring: &[bool; N]| {
+        let air = (0..N).filter(|&k| !ring[k]).map(|k| (TAU * k as f64 / N as f64).sin_cos());
+        let (n, x, y) = air.fold((0.0, 0.0, 0.0), |(n, x, y), (s, c)| (n + 1.0, x + c, y + s));
+        (n > 0.0 && f64::hypot(x, y) > 0.5 * n).then(|| f64::atan2(y, x))
+    };
+    let mut climbs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut below = open(&ring(z0));
+    let mut on = false;
+    for i in 1..=n {
+        let here = open(&ring(z0 + i as f64 * h));
+        let step = below.zip(here).map(|(a, b)| (b - a + PI).rem_euclid(TAU) - PI).filter(|s| s.abs() > 0.05);
+        match (step, climbs.last_mut()) {
+            // Turning on as it was, or not turning yet.
+            (Some(s), Some(climb)) if on && s * climb.0 >= 0.0 => (climb.0, climb.2) = (climb.0 + s, i),
+            (Some(s), _) => climbs.push((s, i - 1, i)),
+            (None, _) => {}
+        }
+        on = step.is_some();
+        below = here;
+    }
+    climbs
+}
+
+/// [`read_groove`] about the screw's own axis.
+fn read_round(solid: &dyn Fn(V3) -> bool, d: f64, p: f64, (z0, z1): (f64, f64), width: f64) -> (Bore, Groove) {
+    use std::f64::consts::{PI, TAU};
+    let (r, h) = (0.5 * d - GROOVE_IN * p, (0.125 * p).max((z1 - z0) / CLIMB as f64));
+    if !(r > 0.0 && h > 0.0 && z1 > z0 && (z1 - z0).is_finite()) {
+        return (Bore::Plain, Groove::default());
+    }
+    let at = |turn: f64, z: f64| {
+        let (s, c) = (TAU * turn).sin_cos();
+        solid([r * c, r * s, z])
+    };
+    let ring = |z: f64| -> [bool; N] { std::array::from_fn(|k| at(k as f64 / N as f64, z)) };
+    let climbs = climbs(&ring, z0, h, ((z1 - z0) / h) as usize);
+    let turned = climbs.iter().map(|c| c.0).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+    if turned.abs() < PI / 4.0 {
+        return (Bore::Plain, Groove::default());
+    } else if turned.abs() < PI {
+        return (Bore::Unread, Groove::default());
+    }
+    let (_, from, to) = *climbs.iter().find(|c| c.0 == turned).expect("the climb it turns furthest over");
+    // Where the ring at `z` is open.
+    let opens = |z: f64| -> Vec<(f64, f64)> {
+        let ring = ring(z);
+        let edge = |k: usize| {
+            let (mut a, mut b) = (k as f64, k as f64 + 1.0);
+            for _ in 0..10 {
+                let mid = 0.5 * (a + b);
+                if at(mid / N as f64, z) == ring[k] { a = mid } else { b = mid }
+            }
+            0.5 * (a + b) / N as f64
+        };
+        let open = |k: usize| {
+            let end = (k + 1..k + N).find(|&e| ring[(e + 1) % N]).unwrap_or(k + N - 1);
+            (edge(k), edge(end % N) + if end >= N { 1.0 } else { 0.0 })
+        };
+        (0..N).filter(|&k| ring[k] && !ring[(k + 1) % N]).map(open).collect()
+    };
+    // But for its two ends, where it may be a face's own plane that is read.
+    let grooved = climbs.iter().filter(|c| c.0.abs() >= PI / 4.0).flat_map(|c| c.1 + 1..c.2).map(|i| z0 + i as f64 * h);
+    let groove = Groove { r, p, about: [0.0; 2], open: grooved.map(|z| (z, opens(z))).collect() };
+    let turn = thread_pose(&[&groove], width).map(|pose| pose.turn);
+    (Bore::Thread { pitch: TAU * (to - from) as f64 * h / turned.abs(), left: turned < 0.0, turn }, groove)
+}
+
+/// A screw and a part, each by its field: the screw's in its own frame.
+#[derive(Clone, Copy)]
+pub struct Meeting<'a> {
+    pub spec: &'a FastenerSpec,
+    pub screw: &'a dyn Fn(V3) -> f64,
+    pub mate: &'a dyn Fn(V3) -> f64,
+}
+
+impl Meeting<'_> {
+    /// [`read_bore`] for this very screw, `solid` the part in its frame.
+    fn bore(&self, solid: &dyn Fn(V3) -> bool, d: f64, p: f64, span: (f64, f64)) -> Bore {
+        let bore = read_bore(solid, d, p, span);
+        if bore.takes() != Some(false) {
+            return bore;
+        }
+        // A thread drawn narrower than the widest one made goes in further.
+        let middle = 0.5 * (thread_bottom(self.spec) + thread_top(self.spec, 0.0, 0.0));
+        read_groove(solid, d, p, span, drawn_width_mm(&|q| (self.screw)(q) < 0.0, d, p, middle)).0
+    }
+}
+
+/// Does a part model a thread round this screw's threaded stem that the screw does not turn into ([`read_bore`])? The screw
+/// stands at `pose` (mirrored, it is left-hand). No contact makes an M3x0.5 screw go into an M3x0.35 tap.
+pub fn other_thread(m: Meeting, pose: &Rigid) -> bool {
+    let s = m.spec;
+    let (FastenerKind::Screw, Some(d), Some(p)) = (s.kind, s.thread_diameter_mm, s.thread_pitch_mm) else { return false };
+    m.bore(&inside(pose, m.mate), d, p, (thread_bottom(s), thread_top(s, p, 0.0))).takes() == Some(false)
+}
+
+fn inside<'a>(pose: &'a Rigid, mate: &'a dyn Fn(V3) -> f64) -> impl Fn(V3) -> bool + 'a {
+    move |q| {
+        let f = mate(pose.apply(q));
+        f.is_finite() && f < 0.0
+    }
+}
+
+/// A screw's thread: its diameter and pitch, and where it is on the screw, from its tip up.
+pub fn thread_of(s: &FastenerSpec) -> Option<(f64, f64, (f64, f64))> {
+    let (FastenerKind::Screw, Some(d), Some(p)) = (s.kind, s.thread_diameter_mm, s.thread_pitch_mm) else { return None };
+    (d > 0.0 && p > 0.0 && 0.5 * d > GROOVE_IN * p).then(|| (d, p, (thread_bottom(s), thread_top(s, p, 0.0))))
+}
+
+/// How far from its axis a thread `d` x `p` is told from a plain bore, mm.
+pub fn groove_radius(d: f64, p: f64) -> f64 {
+    0.5 * d - GROOVE_IN * p
+}
+
+/// Each thread a part models about the z axis of `axis`, over `z0..z1` of it: where it is, as wide as the screw's own, and
+/// whether the screw turns into it (`None` where that cannot be told). No matter where the screw stands: `axis` is mirrored if
+/// the two parts are of different hands.
+pub fn threads_about(m: Meeting, axis: &Rigid, (z0, z1): (f64, f64)) -> Vec<(AnnularCylZ, Option<bool>)> {
+    use std::f64::consts::{PI, TAU};
+    let Some((d, p, (tip, top))) = thread_of(m.spec) else { return vec![] };
+    if !((z1 - z0).is_finite() && z1 > z0) {
+        return vec![];
+    }
+    let solid = inside(axis, m.mate);
+    let r = groove_radius(d, p);
+    let ring = |z: f64| -> [bool; N] {
+        std::array::from_fn(|k| {
+            let (s, c) = (TAU * k as f64 / N as f64).sin_cos();
+            solid([r * c, r * s, z])
+        })
+    };
+    let h = 0.125 * p;
+    let mut turns = climbs(&ring, z0, h, ((z1 - z0) / h) as usize);
+    turns.retain(|c| c.0.abs() >= PI / 4.0);
+    turns.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+    let mut out: Vec<(AnnularCylZ, Option<bool>)> = Vec::new();
+    for (turn, from, to) in turns {
+        let (lo, hi) = (z0 + (from as f64 - 1.0) * h, z0 + (to as f64 + 1.0) * h);
+        // The run-out or the chamfer a longer thread ends in turns as it likes, but not half round.
+        if turn.abs() < PI && out.iter().any(|(t, _)| lo <= t.z_hi && t.z_lo <= hi) {
+            continue;
+        }
+        // The screw is never in more of it than it has itself: a stretch as long as that at a time, each half in the last.
+        let (long, past) = (top - tip, (hi - lo - (top - tip)).max(0.0));
+        let parts = (2.0 * past / long).ceil();
+        let read: Vec<Option<bool>> = (0..=parts as usize).map(|k| lo + past * k as f64 / parts.max(1.0)).map(|a| m.bore(&solid, d, p, (a, hi.min(a + long))).takes()).collect();
+        let takes = if read.contains(&Some(false)) { Some(false) } else { (!read.contains(&None)).then_some(true) };
+        out.push((AnnularCylZ { r_in: 0.0, r_out: 0.5 * d + 0.5 * p, z_lo: lo - p, z_hi: hi + p }, takes));
+    }
+    out
+}
+
+/// How near a nut's recorded diameter and pitch are to its screw's, mm.
+const NUT_TOL: f64 = 0.06;
+
+/// Whether a nut's recorded thread is none that a screw turns into; `mirrored` if the two are of different hands.
+pub fn other_nut(s: &FastenerSpec, nut: &FastenerSpec, mirrored: bool) -> bool {
+    let (FastenerKind::Screw, FastenerKind::Nut, Some(p), Some(q)) = (s.kind, nut.kind, s.thread_pitch_mm, nut.thread_pitch_mm) else { return false };
+    mirrored || (p - q).abs() > NUT_TOL
+}
+
 fn screw_nut(s: &FastenerPart, ss: &FastenerSpec, n: &FastenerPart, ns: &FastenerSpec, band: f64) -> Option<AutoFastenerZone> {
     let (d, p) = (ss.thread_diameter_mm?, ss.thread_pitch_mm?);
-    if (d - ns.thread_diameter_mm?).abs() > 0.06 || (p - ns.thread_pitch_mm?).abs() > 0.06 || !coaxial(&s.pose, &n.pose, 0.08) {
+    if (d - ns.thread_diameter_mm?).abs() > NUT_TOL || (p - ns.thread_pitch_mm?).abs() > NUT_TOL || !coaxial(&s.pose, &n.pose, 0.08) {
         return None;
     }
     // Along the stem, not buried in the head.
@@ -532,7 +951,16 @@ fn in_part(f: &FastenerPart, s: &FastenerSpec, m: &FastenerPart, mate: &dyn Fn(u
             let (d, p) = (s.thread_diameter_mm?, s.thread_pitch_mm?);
             let mut v = if s.has_planar_seat { screw_seat(s, r, band)? } else { Vec::new() };
             if let Some(z_lo) = tapped_bore(&|x| mate(m.index, x), s, &f.pose, region, witness, d, p, band) {
-                v.push(thread(s, tapped_inner(d, p), d, p, band, z_lo));
+                let engaged = thread(s, tapped_inner(d, p), d, p, band, z_lo);
+                let solid = |q: V3| {
+                    let f = mate(m.index, f.pose.apply(q));
+                    f.is_finite() && f < 0.0
+                };
+                let (lo, hi) = local_box(&f.pose, region);
+                let pair = Meeting { spec: s, screw: &|q| mate(f.index, f.pose.apply(q)), mate: &|x| mate(m.index, x) };
+                if pair.bore(&solid, d, p, (engaged.z_lo.max(lo[2]), engaged.z_hi.min(hi[2]))).takes() == Some(true) {
+                    v.push(engaged);
+                }
             }
             v
         }
@@ -566,5 +994,105 @@ pub fn contact_zone(
         },
         (Some(s), None) => in_part(a, s, b, eval_mate, overlap_region, witness_world, seat_band),
         (None, Some(s)) => in_part(b, s, a, eval_mate, overlap_region, witness_world, seat_band),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A groove of `pitch` and hand, `turned` from the screw's own and `wide` (in pitches) in a bore round an M3x0.5 screw, over `z`
+    /// in `span`; `air` opens more of it.
+    fn groove(pitch: f64, left: bool, turned: f64, wide: f64, span: (f64, f64), air: impl Fn(V3) -> bool) -> Bore {
+        let solid = |q: V3| {
+            let turn = f64::atan2(q[1], q[0]) / std::f64::consts::TAU * if left { -1.0 } else { 1.0 };
+            let groove = pitch > 0.0 && span.0 <= q[2] && q[2] <= span.1 && (turn - q[2] / pitch - turned + 0.5 * wide).rem_euclid(1.0) < wide;
+            !groove && !air(q)
+        };
+        read_bore(&solid, 3.0, 0.5, (-10.0, 0.5))
+    }
+
+    fn read(pitch: f64, left: bool, span: (f64, f64), air: impl Fn(V3) -> bool) -> Bore {
+        groove(pitch, left, 0.0, THREAD_WIDTH, span, air)
+    }
+
+    /// The groove tells its pitch and hand from half a turn up; less than that is not known, and what does not turn is no thread.
+    #[test]
+    fn a_bore_says_whose_thread_it_models() {
+        let none = |_: V3| false;
+        for (pitch, left, takes) in [(0.5, false, true), (0.35, false, false), (0.7, false, false), (0.5, true, false)] {
+            for depth in [0.6, 1.3, 8.0] {
+                let bore = read(pitch, left, (-depth, 0.0), none);
+                let Bore::Thread { pitch: q, left: l, .. } = bore else { panic!("{pitch} {left} {depth}: {bore:?}") };
+                assert!((q - pitch).abs() < 0.05 * pitch && l == left && bore.takes() == Some(takes), "{pitch} {left} {depth}: {bore:?}");
+            }
+        }
+        assert_eq!(read(0.5, false, (-0.2, 0.0), none), Bore::Unread);
+        assert_eq!(Bore::Unread.takes(), None);
+        // A pilot, one with a chamfer, a ring for a seal, a slot along it, a cross hole, a hole off the axis.
+        assert_eq!(read(0.0, false, (0.0, 0.0), none), Bore::Plain);
+        assert_eq!(read(0.0, false, (0.0, 0.0), |q| q[2] > -0.5), Bore::Plain);
+        assert_eq!(read(0.0, false, (0.0, 0.0), |q| (-4.0..-3.0).contains(&q[2])), Bore::Plain);
+        assert_eq!(read(0.0, false, (0.0, 0.0), |q| q[0] > 0.0 && q[1].abs() < 0.6), Bore::Plain);
+        assert_eq!(read(0.0, false, (0.0, 0.0), |q| q[1] > 0.0 && f64::hypot(q[0], q[2] + 5.0) < 1.0), Bore::Plain);
+        assert_eq!(read(0.0, false, (0.0, 0.0), |q| f64::hypot(q[0] - 0.3, q[1]) < 1.3), Bore::Plain);
+    }
+
+    /// However it is turned in the drawing, one turn puts a screw into its own thread all along. None does where the lead runs off
+    /// by more than the two clear each other by, or where the groove is too shallow for the screw's crests.
+    #[test]
+    fn one_turn_puts_a_screw_in_its_own_thread_and_in_no_other() {
+        let none = |_: V3| false;
+        for turned in [0.0, 0.1, 0.5, 0.93] {
+            let Bore::Thread { turn: Some((from, to)), .. } = groove(0.5, false, turned, THREAD_WIDTH, (-8.0, 0.0), none) else { panic!("{turned}") };
+            assert!((to - from - thread_play_mm(0.5) / 0.5).abs() < 2e-3 && ((0.5 * (from + to) - turned + 0.5).rem_euclid(1.0) - 0.5).abs() < 1e-3, "{turned}: {from} {to}");
+        }
+        // 0.005 mm a turn: within the 0.012 mm the two clear for two turns, not for sixteen.
+        assert_eq!([1.0, 8.0].map(|deep| read(0.505, false, (-deep, 0.0), none).takes()), [Some(true), Some(false)]);
+        assert_eq!(groove(0.5, false, 0.0, 0.5 * THREAD_WIDTH, (-8.0, 0.0), none).takes(), Some(false));
+        // Drawn beside it by what a clearance hole gives, and by more.
+        let beside = |x: f64| {
+            let solid = |q: V3| {
+                let (turn, r) = (f64::atan2(q[1], q[0] - x) / std::f64::consts::TAU, f64::hypot(q[0] - x, q[1]));
+                let off = ((turn - q[2] / 0.5 + 0.5).rem_euclid(1.0) - 0.5).abs() * 0.5;
+                // The groove of a 60 degree thread: 0.4375 mm wide at the minor radius of 1.23 mm, 0.0625 mm at the major, 1.5 mm.
+                r > 1.23 && (r > 1.5 || off > 0.031 + (1.5 - r) * 0.577)
+            };
+            read_bore(&solid, 3.0, 0.5, (-8.0, 0.0)).takes()
+        };
+        assert_eq!([0.0, 0.1, 0.13].map(beside), [Some(true), Some(true), None]);
+        // Two stretches a relief parts, in line and not.
+        let bands = |shift: f64| {
+            let solid = |q: V3| {
+                let z = if q[2] < -4.0 { q[2] + shift } else { q[2] };
+                let turn = f64::atan2(q[1], q[0]) / std::f64::consts::TAU;
+                !(-4.0..-3.0).contains(&q[2]) && (turn - z / 0.5 + 0.5 * THREAD_WIDTH).rem_euclid(1.0) >= THREAD_WIDTH
+            };
+            read_bore(&solid, 3.0, 0.5, (-8.0, 0.0)).takes()
+        };
+        assert_eq!([bands(0.0), bands(0.1)], [Some(true), Some(false)]);
+    }
+
+    /// A screw drawn narrower than the widest one made has the room it is drawn with, wherever its thread is asked about.
+    #[test]
+    fn a_screw_goes_as_far_as_it_is_drawn_narrow() {
+        let groove = |wide: f64, pitch: f64| {
+            move |q: V3| {
+                let turn = f64::atan2(q[1], q[0]) / std::f64::consts::TAU;
+                (turn - q[2] / pitch + 0.5 * wide).rem_euclid(1.0) < wide
+            }
+        };
+        let rec = Data::new(serde_json::json!({"family": "iso4762", "dimensions": {"d": 3.0, "p": 0.5, "length": 8.0, "dk": 5.5, "k": 3.0}}));
+        let spec = extract_fastener_spec(&rec, None, ([-2.75, -2.75, -8.0], [2.75, 2.75, 3.0]), false, true).expect("a screw");
+        assert_eq!((spec.kind, spec.thread_diameter_mm, spec.thread_pitch_mm), (FastenerKind::Screw, Some(3.0), Some(0.5)));
+        // 0.03 mm off over eight millimetres.
+        let mate = |q: V3| if groove(THREAD_WIDTH, 0.502)(q) { 1.0 } else { -1.0 };
+        for (wide, goes) in [(THREAD_WIDTH, false), (THREAD_WIDTH - 0.1, true)] {
+            let screw = |q: V3| if groove(wide, 0.5)(q) { -1.0 } else { 1.0 };
+            let pair = Meeting { spec: &spec, screw: &screw, mate: &mate };
+            assert_eq!(other_thread(pair, &Rigid::IDENTITY), !goes, "{wide}");
+            let read: Vec<_> = threads_about(pair, &Rigid::IDENTITY, (-9.0, 1.0)).iter().map(|t| t.1).collect();
+            assert_eq!(read, [Some(goes)], "{wide}");
+        }
     }
 }

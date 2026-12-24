@@ -1,5 +1,5 @@
 use super::region::bent_stray;
-use super::triangulate::{incircle_sign, orient_sign, relax};
+use super::triangulate::{ear_clip, incircle_sign, orient_sign, relax};
 use super::*;
 use crate::mesh::report::Ran;
 use crate::octree::Grid;
@@ -111,6 +111,58 @@ fn near_cocircular_ring_has_consistent_exact_incircle_and_does_not_cycle() {
     for t in &out {
         assert!(orient_sign(pts[t[0]], pts[t[1]], pts[t[2]]) > 0.0, "degenerate or flipped triangle {t:?}");
     }
+}
+
+/// A plus of cells on a grid of thirds: its rounded coordinates leave runs of points a rounding off one line, whose
+/// rounded signs contradict each other and stranded the last corners. On exact signs its ears tile it.
+#[test]
+fn ears_of_a_ring_of_nearly_straight_runs_are_cut_to_the_last_corner() {
+    let ring = [[0, 0], [1, 0], [1, 1], [2, 1], [2, 2], [1, 2], [1, 3], [0, 3], [0, 2], [-1, 2], [-1, 1], [0, 1]];
+    let p: Vec<[f64; 2]> = ring.iter().map(|c| c.map(|k| -0.5 + k as f64 * (1.0 / 3.0))).collect();
+    let tris = ear_clip(&p, &(0..p.len()).collect::<Vec<_>>(), 1.0).unwrap();
+    assert!(tris.len() == p.len() - 2 && tris.iter().all(|t| orient_sign(p[t[0]], p[t[1]], p[t[2]]) > 0.0), "{tris:?}");
+}
+
+/// The rounded area's sign is taken only past its rounding: against exact integers, over points a few roundings
+/// either side of one line and points sharing a row or a column, it is never wrong.
+#[test]
+fn orientation_signs_match_exact_integers_beside_a_line() {
+    let whole = 1i64 << 52;
+    let mut at = Vec::new();
+    for k in [0i64, 1, 2, 3, 5, 8] {
+        for (x, y) in [(k, k), (k + 1, k), (k, k + 1)] {
+            at.push([whole + x, whole + y]);
+            at.push([whole / 4 * (k + 1) / 4 + x, whole / 4 * (k + 1) / 4 + y]);
+        }
+    }
+    for a in &at {
+        for b in &at {
+            for c in &at {
+                let d = |p: &[i64; 2], k: usize| (p[k] - a[k]) as i128;
+                let exact = (d(b, 0) * d(c, 1) - d(b, 1) * d(c, 0)).signum() as f64;
+                let f = |p: &[i64; 2]| p.map(|x| x as f64);
+                assert_eq!(orient_sign(f(a), f(b), f(c)), exact, "{a:?} {b:?} {c:?}");
+            }
+        }
+    }
+}
+
+/// Exponents too far apart to share one scale: the fallback once rescaled by the largest coordinate, rounded the
+/// smallest, and cut this ring's first ear reversed.
+#[test]
+fn signs_hold_where_coordinates_are_far_apart_in_scale() {
+    let (s, t) = (2f64.powi(60), 2f64.powi(-1014));
+    let (a, b, c) = ([0.0, 0.0], [s, 0.6666666666666669 * s], [2.25 * t, 1.5 * t]);
+    assert_eq!(orient_sign(a, b, c), -1.0);
+    assert_eq!(orient_sign(b, a, c), 1.0);
+    let p = [b, c, [2.0 * s, 0.0], [0.0, 2.0 * s], a];
+    let tris = ear_clip(&p, &[0, 1, 2, 3, 4], 1.0).unwrap();
+    assert!(tris.len() == 3 && tris.iter().all(|t| orient_sign(p[t[0]], p[t[1]], p[t[2]]) > 0.0), "{tris:?}");
+    // On the circle through 0, s and i·s (centre (s + i·s) / 2), then the least float inside it and outside.
+    let (o, x, y, e) = ([0.0, 0.0], [s, 0.0], [0.0, s], f64::from_bits(1));
+    assert_eq!([[s, s], [e, e], [-e, -e]].map(|d| incircle_sign(o, x, y, d)), [0.0, 1.0, -1.0]);
+    assert_eq!(orient_sign([f64::NAN, 0.0], x, y), 0.0);
+    assert_eq!(orient_sign([f64::INFINITY, 0.0], x, y), 0.0);
 }
 
 #[test]

@@ -157,14 +157,24 @@ fn a_screw_resting_on_the_carrier_through_other_parts_rides_it() {
 }
 
 #[test]
-fn equal_transforms_on_separate_instances_are_not_riding() {
+fn a_screw_and_its_plate_each_on_the_same_slide_ride_it_and_on_two_do_not() {
     let s = Scratch::new("riders-separate");
-    let m = model(&s, "separate.ink", &format!("{TAPPED}(def d (* 40 u))\n(assembly root (instance plate plate (at (move d 0 0))) (instance screw m4.part (at (move d 0 0))))\n"));
-    assert_eq!(ink(["interfere", &m, "--t", "0"])["auto_fastener_contact_pairs"], 1);
-    let over = span(&m);
-    let p = either(&over, "root/plate", "root/screw");
-    assert!(p["status"] == "fails" && has(p, "motion") && !has(p, "auto_fastener_contact") && !has(p, "rigid_carrier_proof"), "{}", pretty(&over));
-    assert!(over["auto_fastener_contact_pairs"] == 0 && over["all_pairs_proven_clear"] == false, "{}", pretty(&over));
+    for (k, (plate, screw, rides)) in [
+        ("(at (move (* 40 u) 0 0))", "(at (move (* 40 u) 0 0))", true),
+        ("(at) (slide x (* 40 u))", "(at) (slide x (* 40 u))", true),
+        ("(at) (slide x (* 40 u))", "(at) (slide x (* 40.001 u))", false),
+        ("(at) (slide x (* 40 u))", "(at (rot-z 1e-3)) (slide x (* 40 u))", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = model(&s, &format!("separate-{k}.ink"), &format!("{TAPPED}(assembly root (instance plate plate {plate}) (instance screw m4.part {screw}))\n"));
+        assert_eq!(ink(["interfere", &m, "--t", "0"])["auto_fastener_contact_pairs"], 1);
+        let over = span(&m);
+        let p = either(&over, "root/plate", "root/screw");
+        assert_eq!((has(p, "auto_fastener_contact"), has(p, "rigid_carrier_proof")), (rides, rides), "{}", pretty(&over));
+        assert_eq!((p["status"] == "holds", &over["all_pairs_proven_clear"]), (rides, &rides.into()), "{}", pretty(&over));
+    }
 }
 
 #[test]

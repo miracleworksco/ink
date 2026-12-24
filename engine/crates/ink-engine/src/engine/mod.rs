@@ -15,7 +15,7 @@ use crate::model_mass::MassStatus;
 use crate::viewer_mcp::CameraPose;
 use crate::{catalog, model_checks, model_mass};
 
-mod loader;
+pub(crate) mod loader;
 mod viewer;
 pub(crate) use loader::{ArmSweep, Armed, OpenRequest};
 pub(crate) use viewer::SWEEP_HOLDS_TIMELINE;

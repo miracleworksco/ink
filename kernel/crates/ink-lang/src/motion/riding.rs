@@ -39,7 +39,8 @@ const RESTS: usize = 16;
 
 /// Two moving links can be the same instance, one resting on the other, or both resting on a third: each
 /// directly or through instances that rest in turn (a screw on a plate on a sliding block, with the block).
-/// The frame is the nearest instance both rest on. The path only selects a candidate.
+/// The frame is the nearest instance both rest on. Two that rest on nothing can still be driven by one law, each
+/// written with it: `(slide x q)` on a carriage and again on the screw in it. The path only selects a candidate.
 /// Both offsets must still reconstruct the world placements in `carried`.
 pub(crate) fn common_frame(doc: &mut crate::Doc, a: &Link, b: &Link) -> Option<Xf> {
     if a.path == b.path {
@@ -55,7 +56,7 @@ pub(crate) fn common_frame(doc: &mut crate::Doc, a: &Link, b: &Link) -> Option<X
         return None;
     }
     match (rest(&a.on), rest(&b.on)) {
-        (None, None) => return None,
+        (None, None) => return doc.common_drive(&a.at, &b.at),
         (Some(p), _) if p == y => return Some(b.at),
         (_, Some(q)) if q == x => return Some(a.at),
         _ => {}
@@ -70,7 +71,7 @@ pub(crate) fn common_frame(doc: &mut crate::Doc, a: &Link, b: &Link) -> Option<X
 
 /// The frame both `a` and `b` ride over the motion asked, if every condition for answering in it holds:
 ///
-/// - the same instance carries both, by assembly membership or an explicit frame reference;
+/// - the same instance carries both, by assembly membership or an explicit frame reference, or one law drives both;
 /// - those links, composed, keep distances at every moment of the span, read no coordinate, no stepped solve
 ///   and nothing unsolved;
 /// - past them each part's placement and shape read neither the clock nor a ranged param, and recompose to the
@@ -143,52 +144,6 @@ pub fn carried(v: &mut ModelView, a: &Item, b: &Item) -> Option<Carried> {
         poses[k] = v.numbers(&q)?;
     }
     Some(Carried { fields, at: local, poses, carrier, links: m, span })
-}
-
-/// Carrier-local fields `(a, b, zone)` for two parts riding one rigid moving carrier
-/// alongside optional local contact zones attached at or below that same carrier.
-/// Every soundness condition of [`carried`] holds for the carrier, both parts, and every zone;
-/// allowances on the parts' own shapes/local placements/zones remain in the returned fields
-/// for the ordinary claim checker to range. Returns `None` if any condition declines.
-pub(crate) fn carried_with_zones(v: &mut ModelView, a: &Item, b: &Item, zones: &[(u32, &str)]) -> Option<(u32, u32, Option<u32>)> {
-    let c = carried(v, a, b)?;
-    if zones.is_empty() {
-        return Some((c.fields[0], c.fields[1], None));
-    }
-    let m = c.links;
-    let (left, _) = a.links[..m].split_last()?;
-    let (right, _) = b.links[..m].split_last()?;
-    let last = common_frame(&mut v.doc, left, right)?;
-    let over = crate::validity::scope(v);
-    let varies = |v: &ModelView, roots: &[u32]| {
-        claims::reads_t(v, roots) || !v.ranged_reads(roots).is_empty() || v.doc.params_read(roots).iter().any(|k| v.doc.ranged.iter().any(|r| r.0 == *k))
-    };
-    let mut zone: Option<u32> = None;
-    for &(z_shape, end) in zones {
-        if v.refusal(&[z_shape]).is_some() || varies(v, &[z_shape]) {
-            return None;
-        }
-        let (it, link, m_z) = [(a, left), (b, right)].into_iter().find_map(|(it, link)| it.links.iter().position(|l| l.path == end).map(|idx| (it, link, idx + 1)))?;
-        if m_z < m {
-            return None;
-        }
-        let mut q = fold(&mut v.doc, &it.links[m..m_z]);
-        if link.at != last {
-            let offset = v.doc.frame_offset(&last, &link.at)?;
-            q = v.doc.compose(&q, &offset);
-        }
-        let w = fold(&mut v.doc, &it.links[..m_z]);
-        let entries = q.entries();
-        if varies(v, &entries) || entries.iter().any(|&n| v.doc.g.depends_on_spatial(n)) || !factors_over(&mut v.doc, z_shape, &q, &c.carrier, w, &over) {
-            return None;
-        }
-        let local = v.doc.warped(z_shape, &q);
-        if varies(v, &[local]) {
-            return None;
-        }
-        zone = Some(zone.map_or(local, |u| v.doc.g.min(u, local)));
-    }
-    Some((c.fields[0], c.fields[1], zone))
 }
 
 impl Carried {

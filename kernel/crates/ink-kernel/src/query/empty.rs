@@ -26,8 +26,9 @@ pub struct Proof {
     pub tol: f64,
     pub exact: bool,
     pub loose: Vec<Loose>,
+    /// The deepest point the walk from the witness reached, if deeper than it, and how deep: the field there.
     #[serde(default)]
-    pub deepest: Option<f64>,
+    pub deepest: Option<(V3, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -147,17 +148,50 @@ fn empty_within(tape: &Arc<Tape>, except: Option<&Except>, ctx: &Ctx, lo: V3, hi
                 .collect();
         }
     }
-    let (mut searched, s) = empty_run(&q, roots, finest, boxes, probe);
+    let (mut searched, mut s) = empty_run(&q, roots, finest, boxes, probe);
     if s.limited() && probe {
         return (searched, s.tested() + tested, true);
+    }
+    // A few cells left open at the finest size say where the grid fell, not what the parts do: those alone are halved on.
+    let mut finer = finest;
+    let mut unfinished = None;
+    for _ in 0..FINER {
+        let Verdict::Unknown { cells: 1..=FEW, ended: Ended::Finest, .. } = searched.verdict else { break };
+        let used = tested + s.tested();
+        if tol <= 0.0 {
+            break;
+        }
+        // Where the budget or the time ends it, that is what the answer says.
+        if limit.reached() || used >= boxes {
+            unfinished = Some(if used >= boxes { Ended::Limit } else { Ended::Stopped });
+            break;
+        }
+        finer *= 0.5;
+        let near = Empty::new(tol, (blo, bhi), (lo, hi), &ctx, tape, finer);
+        let left: Vec<search::Node<Pieces>> = s.left().map(|n| search::Node { b: n.b, ctx: n.ctx.clone(), state: n.state.clone() }).collect();
+        let (mut next, t) = empty_run(&near, left, finer, boxes - used, probe);
+        let stopped = matches!(next.verdict, Verdict::Unknown { ended: Ended::Stopped, .. });
+        if t.limited() || stopped {
+            tested += t.tested();
+            unfinished = Some(if t.limited() { Ended::Limit } else { Ended::Stopped });
+            break;
+        }
+        next.loose.splice(0..0, std::mem::take(&mut searched.loose));
+        next.loose.truncate(LOOSE);
+        next.exact &= searched.exact;
+        tested = used;
+        (searched, s) = (next, t);
+    }
+    if let (Some(by), Verdict::Unknown { ended, .. }) = (unfinished, &mut searched.verdict) {
+        *ended = by;
     }
     if let Verdict::Disproven { witness, t, value, params } = &searched.verdict {
         let (mut at, mut deepest) = (*witness, *value);
         deepen(tape, &ctx, (*t, params), &q, &mut at, &mut deepest, &|| limit.reached());
-        searched.deepest = (deepest < *value).then_some(deepest);
+        searched.deepest = (deepest < *value).then_some((at, deepest));
     }
     let sections: usize = q.sections.lock().unwrap().values().flatten().map(|x| x.tested).sum();
-    (searched, s.tested() + tested + sections, s.limited())
+    (searched, s.tested() + tested + sections, s.limited() || unfinished == Some(Ended::Limit))
 }
 
 /// A folded profile sweeping many pitches through one point loses its phase
@@ -327,6 +361,10 @@ pub(super) fn lattice(lo: V3, hi: V3, h: f64) -> Option<[I; 3]> {
 }
 
 pub const BOXES: usize = 1 << 22;
+
+/// How often the cells left open at the finest size are halved once more, and how many at most.
+const FINER: usize = 4;
+const FEW: usize = 1 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Allowed {

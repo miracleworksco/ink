@@ -221,7 +221,7 @@ pub enum Event {
     /// A save was seen; the model shown stays until it is read.
     Reloading,
     Reloaded(ModelInfo),
-    /// The same revision with more of its bodies fitted: all of them once `ModelInfo::fit_pending` is 0.
+    /// The same revision with more of its bodies fitted, or its loose wires settled: all of it once `ModelInfo::whole`.
     Refined(ModelInfo),
     /// The last model that opened is still shown.
     ReloadFailed(LoadError),

@@ -931,41 +931,16 @@
   (let ((rho (if (== (len rest) 0) r (nth rest 0))))
     (vec 1 (* rho (abs sweep)) c u r f sweep rho)))
 (fn path-helix (c u r f sweep climb) (vec 2 (* (len2 r climb) (abs sweep)) c u r f sweep climb))
-; The angle an arc has turned u mm along it, signed as its sweep.
-(fn path-arc-angle (p u) (/ (* u (nth p 6)) (nth p 1)))
-; A piece's displacement from its start u mm along it, and its tangent there.
-(fn path-piece-move (p u)
-  (if (== (nth p 0) 0)
-    (* (/ (- (nth p 3) (nth p 2)) (nth p 1)) u)
-    (let ((r (nth p 4)) (f (nth p 5)) (th (path-arc-angle p u))
-          (round (* (+ (* f (- (cos th) 1)) (* (cross (nth p 3) f) (sin th))) r)))
-      (if (== (nth p 0) 1) round (+ round (* (nth p 3) (* (nth p 7) th)))))))
-(fn path-piece-tangent (p u)
-  (if (== (nth p 0) 0)
-    (/ (- (nth p 3) (nth p 2)) (nth p 1))
-    (let ((f (nth p 5)) (th (path-arc-angle p u)) (sense (/ (nth p 6) (abs (nth p 6))))
-          (round (* (- (* (cross (nth p 3) f) (cos th)) (* f (sin th))) sense)))
-      (if (== (nth p 0) 1) round (unit (+ (* round (nth p 4)) (* (nth p 3) (* sense (nth p 7)))))))))
-(fn path-piece-start (p) (if (== (nth p 0) 0) (nth p 2) (+ (nth p 2) (* (nth p 5) (nth p 4)))))
+; Where a piece starts, how far from there it is u mm along it, and its tangent there.
+(fn path-piece-start (p) (path-piece "start" p))
+(fn path-piece-move (p u) (path-piece "move" p u))
+(fn path-piece-tangent (p u) (path-piece "tangent" p u))
+; The pieces as a path, each to start where the one before ends and go on its way.
 (fn path-of (pieces up closed)
-  (let ((n (len pieces))
-        (lens (map (lambda (p) (nth p 1)) pieces))
-        (next (lambda (i) (nth pieces (if (== i (- n 1)) 0 (+ i 1)))))
-        ; How far each piece's end is from the next's start, in place and
-        ; direction. A loop's last piece joins its first.
-        (pos-gaps (map (lambda (i)
-                         (let ((p (nth pieces i)) (q (next i)))
-                           (norm (- (+ (path-piece-start p) (path-piece-move p (nth p 1))) (path-piece-start q)))))
-                       (range (if (== closed 1) n (- n 1)))))
-        (tan-gaps (map (lambda (i)
-                         (let ((p (nth pieces i)) (q (next i)))
-                           (norm (- (path-piece-tangent p (nth p 1)) (path-piece-tangent q 0)))))
-                       (range (if (== closed 1) n (- n 1))))))
-    (check (value (if (== (len pos-gaps) 0) 0 (reduce max pos-gaps)) < 1e-6)
-      (check (value (if (== (len tan-gaps) 0) 0 (reduce max tan-gaps)) < 1e-6)
-        (vec pieces (unit up) closed
-             (fold (lambda (acc l) (concat acc (vec (+ (nth acc -1) l)))) (vec 0) (slice lens 0 -1))
-             (reduce + lens))))))
+  (let ((j (path-piece "joints" pieces closed)))
+    (check (value (nth j 0) < 1e-6)
+      (check (value (nth j 1) < 1e-6)
+        (vec pieces (unit up) closed (nth j 2) (nth j 3))))))
 (fn path (pieces up) (path-of pieces up 0))
 (fn path-loop (pieces up) (path-of pieces up 1))
 (fn path-length (P) (nth P 4))
@@ -998,7 +973,7 @@
                        (let ((p (nth pieces i)))
                          (if (== (nth p 0) 0) acc
                            (let ((u (nth p 3)))
-                             (concat acc (vec (at (rot (nth u 0) (nth u 1) (nth u 2) (* (/ 180 pi) (path-arc-angle p (path-along P i s)))))))))))
+                             (concat acc (vec (at (rot (nth u 0) (nth u 1) (nth u 2) (* (/ 180 pi) (/ (* (path-along P i s) (nth p 6)) (nth p 1)))))))))))
                      (vec) (range (len pieces)))))
     (at (fold (lambda (f g) (at f g))
               (at (rot-y (neg (* (/ 180 pi) (atan2 h (len2 a b))))) (rot-z (* (/ 180 pi) (atan2 b a))) base)
@@ -1263,6 +1238,29 @@
                        (- (abs z) (* 0.5 width)))))
     (carried straight P (path-length P) (- shift phase))))
 
+; What a belt or a chain is made of along its path, for (attr rigid-pieces
+; ...) beside its shape: the same solid, said as pieces a viewer draws once
+; and places. Every number may read t but each piece's shape.
+;   P        its path; pitches the stations a pitch p of it takes along each
+;            piece of P (belt-along-pieces); shift how far it is moved along
+;            itself, mm
+;   SECTION  what is the same all along it (a belt's band), a field of y
+;            across the path, left of travel, and z along up; or (vec)
+;   REPEATS  (vec SHAPE EVERY OFF CHORD) each: SHAPE a rigid solid, its
+;            origin on the path, x along it, y left of travel and z up, at
+;            every OFF + k EVERY mm of material. CHORD 1: a link p long
+;            about its middle, which a wrap takes as a chord between its ends.
+; An open path cuts what stands past its ends, as a belt is cut; with no
+; SECTION it is whole links, each whole.
+(fn rigid-pieces (P pitches p shift section repeats) (vec "rigid-pieces" P pitches p shift section repeats))
+(fn belt-rigid-pieces (b pitches P width side shift)
+  (let ((p (get b "pitch")) (pld (get b "pitch-line-differential")) (n (* side y)) (wide (- (abs z) (* 0.5 width))))
+    (rigid-pieces P pitches p shift (max (- n pld) (- (- pld (get b "back")) n) wide)
+                  (vec (vec (max (warp (belt-tooth b) x (- n pld) z) wide) p (* 0.5 p) 0)))))
+; ... of belt-along's belt, whose teeth are its pitch apart.
+(fn belt-along-rigid-pieces (b P width side shift)
+  (belt-rigid-pieces b (map (lambda (i) (get b "pitch")) (range (len (nth P 0)))) P width side shift))
+
 ;; ---------------------------------------------------------------- a closed belt on two pulleys
 
 ; A closed belt on two pulleys, p its pitch: A (ta teeth) centred at the
@@ -1348,6 +1346,8 @@
       ; A whole number of teeth gives the same cut at the end as at zero.
       (belt-parts b (sync-belt-around-pitches b circles teeth) (belt-loop-path circles) width 1
                   (mod shift (get b "pitch")) (vec (* (get b "pitch") (mod teeth 1)))))))
+(fn sync-belt-around-rigid-pieces (b circles teeth width shift)
+  (belt-rigid-pieces b (sync-belt-around-pitches b circles teeth) (belt-loop-path circles) width 1 shift))
 ; The station along its path (belt-loop-path circles) of the point u mm of
 ; belt from where sync-belt-around's belt starts at shift 0 (u + shift at
 ; shift): a tooth's land at k pitch + shift, for its frame.
@@ -1377,6 +1377,10 @@
 ;          (idler PATH RADIUS)   a smooth wheel of that radius on its back
 ;          (clamp PATH POINT)    the belt held on PATH at POINT, one of its
 ;                                frames or (vec x y z) in its coordinates
+;          Which way round is worked out, the way the belt does not cross
+;          itself, its teeth into its loop or out of it (a CoreXY's). Where
+;          both ways run, cw or ccw last at one wheel, (pulley motor 20 cw),
+;          says how the belt runs round it about its z.
 ;          A wheel turns about its frame's z through its origin. The
 ;          belt's plane is where a clamp holds it, else through its first
 ;          pulley's origin; each pulley's origin is within half the belt's
@@ -1423,6 +1427,13 @@
 ;          (sprocket PATH TEETH idler)  one that passes no power
 ;          (sprocket PATH TEETH back)   an idler on the chain's back
 ;          (idler PATH RADIUS)          a smooth roller on its plates' edges
+;          Which way round, as a belt's: worked out, or cw or ccw last.
+;          (clamp PATH POINT)           what the chain moves, held at one of
+;                                       its pins; (clamp PATH POINT link) at
+;                                       a link's middle. One holds a loop; a
+;                                       clamp first and last, an open chain
+;                                       of N whole links from pin to pin
+;          (sprocket PATH TEETH FRAME)  its teeth at that frame of its part
 ; OPTION   (links N)                    the loop's links, a whole even number
 ;          (slack MM)                   how much shorter than them it may be
 ;          (connecting-link PART)       the link that closes it, placed on it
@@ -1553,12 +1564,15 @@
 ; Adjacent circles need a nondegenerate common tangent, and direction *
 ; (2 face - 1) must be the same on every circle: a belt in one plane keeps
 ; its teeth on one edge. Ends and centres may read t, but direction and
-; face must be fixed when the model loads.
+; face must be fixed when the model loads. A sixth number is the stations a
+; radian round it where they are not its radius (a chain's sprocket).
 (fn belt-route-node (b c)
   (vec (nth c 0) (nth c 1)
        (+ (nth c 2) (if (== (nth c 4) 0) (- (get b "back") (get b "pitch-line-differential")) 0))
-       (nth c 3) (nth c 4) (nth c 2)))
-(fn belt-route-end-node (p) (vec (nth p 0) (nth p 1) 0 0 0 0))
+       (nth c 3) (nth c 4) (nth c 2) (if (> (len c) 5) (nth c 5) 0)))
+(fn belt-route-end-node (p) (vec (nth p 0) (nth p 1) 0 0 0 0 0))
+; The stations a radian round a node: its radius, or what its circle says.
+(fn belt-route-rho (node) (if (> (nth node 6) 0) (nth node 6) (nth node 2)))
 (fn belt-route-nodes (b start circles end)
   (concat (vec (belt-route-end-node start)) (map (lambda (c) (belt-route-node b c)) circles)
           (vec (belt-route-end-node end))))
@@ -1601,7 +1615,7 @@
   (let ((nodes (belt-route-nodes b start circles end)) (segs (belt-route-segments nodes)))
     (* (/ 180 pi) (belt-route-sweep (nth nodes (+ i 1)) (nth segs i) (nth segs (+ i 1))))))
 (fn belt-route-arc-length (node prev next)
-  (* (nth node 2) (belt-route-sweep node prev next)))
+  (* (belt-route-rho node) (belt-route-sweep node prev next)))
 (fn belt-route-station (nodes segs i)
   (fold (lambda (acc j)
           (+ acc (nth (nth segs j) 6)
@@ -1620,7 +1634,7 @@
         (node (nth nodes (+ i 1))) (prev (nth segs i))
         (station (+ (belt-route-station nodes segs i) (nth prev 6))))
     (* (/ 180 pi) (+ (belt-route-entry-angle node prev)
-                     (/ (* (nth node 3) (- shift station)) (nth node 2))))))
+                     (/ (* (nth node 3) (- shift station)) (belt-route-rho node))))))
 
 ; The pitch path as points: the ends, and each wrap in k segments from
 ; entry to exit tangent point, within rp (1 - cos (a / 2 k)) of an arc of
@@ -1646,7 +1660,7 @@
                (let ((node (nth nodes (+ i 1))) (prev (nth segs i)) (next (nth segs (+ i 1))) (r (nth node 2)))
                  (path-arc (vec (nth node 0) (nth node 1) 0) (vec 0 0 (nth node 3)) r
                            (vec (/ (- (nth prev 2) (nth node 0)) r) (/ (- (nth prev 3) (nth node 1)) r) 0)
-                           (belt-route-sweep node prev next))))))
+                           (belt-route-sweep node prev next) (belt-route-rho node))))))
     (path (concat (fold (lambda (acc i) (concat acc (vec (line (nth segs i)) (arc i)))) (vec) (range (len circles)))
                   (vec (line (nth segs -1))))
           (vec 0 0 1))))
@@ -1664,6 +1678,8 @@
 ; The same as a std carried profile, for (attr carried ...) beside its shape.
 (fn belt-route-carried (b start circles end width shift)
   (belt-carried b (belt-route-path b start circles end) width (belt-route-side start circles end) shift))
+(fn belt-route-rigid-pieces (b start circles end width shift)
+  (belt-along-rigid-pieces b (belt-route-path b start circles end) width (belt-route-side start circles end) shift))
 
 ;; ---------------------------------------------------------------- a roller chain on two sprockets
 
@@ -1816,6 +1832,36 @@
           c0 (range 8))))
 (fn roller-chain-around (r circles links shift)
   (roller-chain-parts r (roller-chain-pitches r circles links) (belt-loop-path circles) (mod shift (* 2 (get r "pitch"))) 0))
+; What it is made of (rigid-pieces): its links' plates, and a joint a pin.
+(fn roller-chain-around-rigid-pieces (r circles links shift)
+  (roller-chain-rigid-pieces r (belt-loop-path circles) (roller-chain-pitches r circles links) shift))
+(fn roller-chain-rigid-pieces (r P pitches shift)
+  (let ((p (get r "pitch")))
+    (rigid-pieces P pitches p shift (vec)
+                  (vec (vec (roller-chain-plates r 0) (* 2 p) (* 0.5 p) 1) (vec (roller-chain-plates r 1) (* 2 p) (* 1.5 p) 1)
+                       (vec (roller-chain-joint r) p 0 0)))))
+; A loop of chain held at a point along mm into its run k (from circle k):
+; the mm of chain from its first pin, at shift 0, that is there.
+(fn roller-chain-run-material (r circles links k along)
+  (let ((p (get r "pitch")) (P (belt-loop-path circles)) (pitches (roller-chain-pitches r circles links)) (i (+ (* 2 k) 1)))
+    (+ (nth (belt-pieces-material p pitches P) i) (* along (/ p (nth pitches i))))))
+; An open chain of links whole links, its first pin at start and its last at
+; end, round circles (belt-route's, face 1, with their stations a radian). An
+; inner link is first. Each end is drawn as the link it is, whole; the chain
+; along the path between the middles of those two.
+(fn roller-chain-link (r outer)                  ; about its middle, both its joints
+  (let ((h (* 0.5 (get r "pitch"))) (j (roller-chain-joint r)))
+    (min (roller-chain-plates r outer) (move j h 0 0) (move j (neg h) 0 0))))
+(fn roller-chain-route (r start circles end links)
+  (let ((p (get r "pitch")) (h (* 0.5 p)) (P (belt-route-path r start circles end))
+        (segs (belt-route-segments (belt-route-nodes r start circles end))) (a (nth segs 0)) (b (nth segs -1))
+        (Q (belt-route-path r (vec (+ (nth start 0) (* h (nth a 4))) (+ (nth start 1) (* h (nth a 5)))) circles
+                              (vec (- (nth end 0) (* h (nth b 4))) (- (nth end 1) (* h (nth b 5))))))
+        (link (lambda (k) (place (move (roller-chain-link r (mod k 2)) h 0 0) (path-link-at P (* k p) p)))))
+    (min (roller-chain-along r (map (lambda (i) p) (range (len (nth Q 0)))) Q (neg h)) (link 0) (link (- links 1)))))
+(fn roller-chain-route-rigid-pieces (r start circles end)
+  (let ((P (belt-route-path r start circles end)))
+    (roller-chain-rigid-pieces r P (map (lambda (i) (get r "pitch")) (range (len (nth P 0)))) 0)))
 ; The station along the loop of the chain's point u mm of chain from its
 ; first pin at shift 0, and link j's frame (path-link-at's: its first pin
 ; at the origin, x to its second) on a chain moved shift: pin j to pin
@@ -1956,22 +2002,10 @@
 (fn cable-turn (e a b)
   (let ((d1 (unit (- e a))) (d2 (unit (- b e)))) (atan2 (norm (cross d1 d2)) (dot d1 d2))))
 (fn cable-path (pieces up closed)
-  (let ((lens (map (lambda (p) (nth p 1)) pieces)))
-    (vec pieces (unit up) closed
-         (fold (lambda (acc l) (concat acc (vec (+ (nth acc -1) l)))) (vec 0) (slice lens 0 -1))
-         (reduce + lens))))
+  (let ((j (path-piece "joints" pieces closed))) (vec pieces (unit up) closed (nth j 2) (nth j 3))))
 ; One piece's cable: a line's a capsule, an arc's a torus between the
 ; radial planes through its ends (the lines either side round them off).
-(fn cable-piece (p rc)
-  (if (== (nth p 0) 0)
-    (- (segment-distance-at here (nth p 2) (nth p 3)) rc)
-    (let ((q (- here (nth p 2))) (u (nth p 3)) (sweep (nth p 6)) (h (* 0.5 (abs sweep)))
-          (mid (+ (* (nth p 5) (cos (* 0.5 sweep))) (* (cross u (nth p 5)) (sin (* 0.5 sweep)))))
-          (side (cross u mid))
-          (h1 (+ (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side))))
-          (h2 (- (* (neg (sin h)) (dot q mid)) (* (cos h) (dot q side)))))
-      (max (- (len2 (- (nth p 4) (len2 (dot q mid) (dot q side))) (dot q u)) rc)
-           (select (- h (* 0.5 pi)) (max h1 h2) (min h1 h2))))))
+(fn cable-piece (p rc) (path-piece "solid" p rc))
 (fn cable-along (d P)
   (lipschitz 1 (reduce min (map (lambda (p) (cable-piece p (* 0.5 d))) (nth P 0)))))
 (fn cable-carried (d P length shift) (carried (- (len2 y z) (* 0.5 d)) P length shift))
@@ -1999,6 +2033,9 @@
 (fn cable-port (point exit lead row) (vec point (unit exit) lead (unit row)))
 ; A placed connector frame has local +z out and +x along the pin row.
 (fn port-at (frame lead) (cable-port (get frame "origin") (get frame "z") lead (get frame "x")))
+; A port with a name, where a loose wire ends: "J2 pin 3". The bill says it.
+; Take FRAME from the part that carries it, so that it is where the pin is.
+(fn terminal (name frame lead) (concat (port-at frame lead) (vec name)))
 
 ; Load-time, like bounds. Change the pose and reload to reroute. A path is
 ; tangent lines and arcs of radius at least bend. Try straight, then detours
@@ -2095,7 +2132,7 @@
 ; over t asks where its sides meet, at every bow.) The whole's promise bounds
 ; a wide box at once; a bow's own, kept by the 1e-12 as a viewer prunes the
 ; union's faces, bounds what is left.
-(fn moving-wire (P radius)
+(fn moving-wire (P radius) (tag routed-cable
   (let ((head (nth (nth P 0) 0)) (tail (nth (nth P 0) -1)) (bend (nth (nth P 7) 0)) (cap (* 0.25 (- bend radius))))
     (lipschitz 1 (reduce min (concat
       (vec (max (cable-piece head radius) (dot (- (nth head 2) here) (path-piece-tangent head 0)))
@@ -2104,7 +2141,7 @@
         (let ((n (bow-near b)))
           (lipschitz 1 (- (max (min cap (- (norm (nth n 3)) radius)) (- (nth n 4) bow-lap) (bow-axis n bend cap)
                                 (- (nth n 6) radius bow-lap)) 1e-12))))
-        (nth P 6)))))))
+        (nth P 6))))))))
 ; A ribbon. Its row and the direction off its face turn evenly along each
 ; bow, square to it at its ends and within a part in a thousand between. Its
 ; field is bounded as a wire's, its slope by what the section's is within
@@ -2112,7 +2149,7 @@
 ; reach TURN, and the bend brings it closer to the axis by 1 - reach / BEND.
 ; (A row blended between its ends leans off square a little: 0.2 / BEND per
 ; mm more.)
-(fn moving-ribbon (P end-row width thickness)
+(fn moving-ribbon (P end-row width thickness) (tag routed-cable
   (let ((hw (* 0.5 width)) (ht (* 0.5 thickness)) (lap bow-lap) (bend (nth (nth P 7) 0)) (turn (nth (nth P 7) 1))
         (cap (min 0.5 (* 0.25 (- bend (len2 hw ht))))) (reach (len2 (+ hw cap) (+ ht cap)))
         (steep (len2 1 (/ (* reach (+ (/ 0.2 bend) (* 1.2 turn))) (max (- 1 (/ (+ reach cap) bend)) 0.05))))
@@ -2131,45 +2168,228 @@
           (lipschitz steep (- (max (min cap (max (across w0 w1 hw) (across f0 f1 ht)))
                                    (- (nth n 4) lap) (bow-axis n bend cap)
                                    (- (nth n 6) (len2 hw ht) lap)) 1e-12))))
-        (nth P 6)))))))
-
-; A shallow arc can have a kilometre-wide supporting circle. Bound its
-; tube by the chord box plus the sagitta and the section radius. This
-; keeps the viewer and interference search local even on long drapes.
-(fn routed-arc (p radius f)
-  (let ((a (path-piece-start p)) (b (+ a (path-piece-move p (nth p 1))))
-        (s (sin (* 0.25 (nth p 6)))) (pad (+ radius (* 2 (nth p 4) s s)))
-        (lo (- (map min a b) pad)) (hi (+ (map max a b) pad)))
-    (max f (reduce max (concat (- lo here) (- here hi))))))
+        (nth P 6))))))))
 
 ; Keep the section with the paths so exporters can replay the same sweep.
-; Clip only the free ends of each wire, square at the two pin centres.
-(fn routed-wire (p radius)
-  (let ((pieces (nth p 0)) (last (- (len pieces) 1)))
-    (lipschitz 1 (reduce min (map (lambda (s i)
-      (let ((f (cable-piece s radius)))
-        ; Two adjacent torus sectors share an internal zero disc. Include
-        ; its ball, already inside the sweep, to keep the field negative
-        ; across the joint. A neighbouring capsule already does this.
-        (if (== (nth s 0) 1)
-          (routed-arc s radius
-            (if (== (nth (nth pieces (- i 1)) 0) 1)
-              (min f (- (norm (- here (path-piece-start s))) radius)) f))
-          (let ((tangent (path-piece-tangent s 0)))
-            (max f (if (== i 0) (dot (- (nth s 2) here) tangent) (neg inf))
-                   (if (== i last) (dot (- here (nth s 3)) tangent) (neg inf)))))))
-      pieces (range (len pieces)))))))
+; Only the free ends of each wire are cut, square at the two pin centres.
+(fn routed-wire (p radius) (tag routed-cable (lipschitz 1 (path-piece "wire" (nth p 0) radius))))
 
-; Paths, solids and colours are in pin order.
+; What each word below gives is a cable: (vec PATHS SHAPES COLORS SECTION), in
+; pin order, SECTION a wire's radius, one for all or one each, or a ribbon's
+; width, thickness and twist. Loose wires add their ties; what is known of
+; each, (vec NAME STOCK FROM TO ALSO-MM ALSO-WHERE STRETCH-OF K N), "" or 0
+; where it is not said; and their holds. `ink bom` cuts wire for whatever has this
+; form. Whatever these sweep is tagged routed-cable, by which the bill, STEP
+; and the cable checks know it.
 (fn cable-paths (cable) (nth cable 0))
 (fn cable-shapes (cable) (nth cable 1))
 (fn cable-colors (cable) (nth cable 2))
 (fn cable-shape (cable) (reduce min (cable-shapes cable)))
-(fn cut-lengths (cable) (map path-length (cable-paths cable)))
+(fn cut-lengths (cable)
+  (let ((also (if (> (len cable) 5) (map (lambda (w) (if (> (len w) 4) (nth w 4) 0)) (nth cable 5)) (map (lambda (p) 0) (cable-paths cable)))))
+    (map (lambda (p more) (+ (path-length p) more)) (cable-paths cable) also)))
 ; One colour per pin, pitch centre-to-centre. Gap also applies between wires.
 (fn wire-bundle (a b obstacles pitch radius gap bend colors opts ...)
   (let ((paths (map (lambda (p) (nth p 0)) (routing a b obstacles radius gap bend (len colors) pitch opts))))
-    (vec paths (map (lambda (p) (tag routed-cable (if (moving? p) (moving-wire p radius) (routed-wire p radius)))) paths) colors (vec radius))))
+    (vec paths (map (lambda (p) (if (moving? p) (moving-wire p radius) (routed-wire p radius))) paths) colors (vec radius))))
+
+; ---- loose wires, let go and settled together ----
+; What a wire is made of: outside radius, the tightest its middle may bend
+; (mm), its weight (g/m), and its bending stiffness (N mm^2) at least and at
+; most. Measured one? Give the number twice. STOCK, last and if you like, is
+; what it is cut from, for the bill: a text ("H07V-K 1.5 mm2"), or its AWG and
+; one (24 "FEP").
+(fn wire-make (radius bend weight least most stock ...) (concat (vec radius bend weight least most) stock))
+; The last four worked out, not measured, for N strands of D mm copper in a
+; jacket OD across of a plastic of MODULUS MPa and DENSITY g/cm^3. The strands
+; fill a circle 1.155 sqrt(N) D across; copper is 8.89 g/cm^3 and 110 GPa. At
+; least, they slide on each other and each bends about its own middle; at
+; most, they are stuck and bend as one: 3 to 50 times stiffer, hundreds for the
+; fine strands of silicone wire, which slide and lie near the least. The
+; jacket bends as a tube. A wire lies between, nearer the least the more it
+; bends. BENDS is the tightest bend by its size: 3 lying still is a rule of
+; thumb; ask the maker where it flexes. STOCK as above.
+(fn stranded-wire (n d od modulus density bends stock ...)
+  (let ((area (* n 0.25 pi d d)) (dc (* 1.155 (sqrt n) d)) (own (* n (/ pi 64) (pow d 4)))
+        (jacket (* modulus (/ pi 64) (- (pow od 4) (pow dc 4)))))
+    (concat (wire-make (* 0.5 od) (* bends od) (+ (* 8.89 area) (* density 0.25 pi (- (* od od) (* dc dc))))
+      (+ (* 110000 own) jacket) (+ (* 110000 (+ own (* area dc dc 0.0625))) jacket)) stock)))
+; Hook-up wire by AWG: (vec AWG STRANDS STRAND OD) from makers' sheets, CNC
+; Tech's for FEP (UL1332; Qifurui's for 30), Foshan Lesun's for PVC (UL1007, whose weights these
+; come within 8% of), an "ultra soft" 0.08-strand wire's for silicone. FEP is
+; 586 MPa in bending and 2.15 g/cm^3 (Teflon FEP 100); soft PVC is taken as
+; 30 MPa and 1.4, silicone rubber as 3 MPa and 1.2, typical and no maker's.
+(def FEP-WIRE (vec (vec 14 19 0.373 2.51) (vec 16 19 0.3 2.17) (vec 18 19 0.24 1.86) (vec 20 19 0.2 1.66) (vec 22 19 0.16 1.46) (vec 24 19 0.12 1.26) (vec 26 7 0.16 1.16) (vec 28 7 0.12 1.03) (vec 30 7 0.1 0.96)))
+(def PVC-WIRE (vec (vec 16 26 0.254 2.35) (vec 18 41 0.16 2.05) (vec 20 26 0.16 1.8) (vec 22 17 0.16 1.6) (vec 24 11 0.16 1.4) (vec 26 7 0.16 1.3) (vec 28 7 0.127 1.2)))
+(def SILICONE-WIRE (vec (vec 12 680 0.08 4.5) (vec 14 400 0.08 3.5) (vec 16 252 0.08 3) (vec 18 150 0.08 2.3) (vec 20 100 0.08 1.8) (vec 22 60 0.08 1.7) (vec 24 40 0.08 1.6) (vec 26 30 0.08 1.5) (vec 28 16 0.08 1.2) (vec 30 11 0.08 0.8)))
+(fn wire-of (table awg modulus density plastic)
+  (let ((rows (fold (lambda (acc r) (if (== (nth r 0) awg) (concat acc (vec r)) acc)) (vec) table)))
+    (if (== (len rows) 1) (let ((r (nth rows 0))) (stranded-wire (nth r 1) (nth r 2) (nth r 3) modulus density 3 awg plastic))
+      (error "no such AWG here: give the wire with stranded-wire. These are" (map (lambda (r) (nth r 0)) table)))))
+(fn fep-wire (awg) (wire-of FEP-WIRE awg 586 2.15 "FEP"))
+(fn pvc-wire (awg) (wire-of PVC-WIRE awg 30 1.4 "PVC"))
+(fn silicone-wire (awg) (wire-of SILICONE-WIRE awg 3 1.2 "silicone"))
+; One wire from port a to port b, of a make: it hangs free between the ends of
+; its leads. Options, any of them in lists so that a model can work them out:
+;   (length MM), or (spare MM): that much over the way it is laid, to a whole mm
+;   (called NAME), (coloured COLOR)
+;   (via X Y Z)     laid through here, then let go: which side of a thing it
+;                   goes, or where its spare length lies. Without it the
+;                   straight way, or where parts stop that the shortest round them
+;   (clipped FRAME) held at the frame's origin along its z, free to slide.
+;                   Vias and clips go in the order given, from a
+;   (out-of SHAPE MM), (into SHAPE MM)   it may be inside that part of the
+;                   obstacles for its first, or last, MM: its socket. What its
+;                   very end touches it may touch along its lead, unsaid
+;   (stiffness SHARE)   0 its make's least, 1 its most, else midway, as ratios go
+;   (also MM WHERE)  MM more of it lie elsewhere, drawn or not by something
+;                   else: "through the x chain". cut-lengths and the bill add it
+;   (stretch-of NAME K N)   it is the K-th of N stretches of wire NAME, the
+;                   others in other cables, on parts that move apart: where all
+;                   are placed, the bill makes them one
+(fn loose-wire (a b make opts ...) (vec "loose-wire" a b make opts))
+; One for each colour between two rows of pins PITCH apart, as wire-bundle.
+(fn loose-wires (a b pitch make colors opts ...)
+  (let ((n (len colors)) (pin (lambda (p i) (cable-port (+ (nth p 0) (* (* pitch (- i (* 0.5 (- n 1)))) (nth p 3))) (nth p 1) (nth p 2) (nth p 3)))))
+    (map (lambda (c i) (vec "loose-wire" (pin a i) (pin b i) make (concat (vec (coloured c)) opts))) colors (range n))))
+(fn spare (mm) (vec "spare" mm))
+(fn called (name) (vec "called" name))
+(fn coloured (color) (vec "coloured" color))
+(fn via (x y z) (vec "via" (vec x y z)))
+(fn clipped (frame) (vec "clipped" (get frame "origin") (get frame "z")))
+(fn stiffness (share) (vec "stiffness" share))
+(fn also (mm where) (vec "also" mm where))
+(fn stretch-of (name k n) (vec "stretch-of" name k n))
+; A hold clamps wires where they meet it: write it among a wire's options, in
+; its order from a. It is not `clipped`, an eyelet a wire slides through, nor
+; `tied`, which only draws wires together. FRAME's z runs along the wires, x
+; across them and y off the face it is on; GRIP mm of each are held straight.
+; It parts a wire: each stretch is settled by itself, on those laid before, and
+; the wire is its stretches end to end. So options go by where they stand:
+;   (spare MM), (via X Y Z)   for that stretch. Between two holds a stretch
+;                   without a spare is drawn tight, as a builder pulls it
+;                   through: the least it comes to rest in, from 0.02 mm;
+;                   at either end of a wire say it
+;   (length MM)     the whole wire's: its stretch takes what the others leave
+; Every wire through a hold has a place in it, clear of the rest. Options:
+;   (rows ROW ...)  from the face out, each a list of wires' names across; a
+;                   list in a row is a round bundle of up to 7, a number room
+;                   kept that wide. Else on a face they lie side by side as
+;                   they come and go, a new row when full, the first written
+;                   next to the face; and about a point, as one round bundle
+;   (seat NAME X Y) this one's place, by hand
+;   (on-face MM)    the wires stand on a face MM off the origin, else about it
+;   (wide MM)       how wide a row may be, else no limit
+;   (called NAME)
+; Wires between the same two holds settle together, as a loom is laid in one
+; pull; where that finds no rest, row by row from the first, each on those
+; before it.
+(fn hold (frame grip opts ...)
+  (vec "hold" (vec (get frame "origin") (get frame "x") (get frame "y") (get frame "z")) grip opts))
+; Bought holds, which a harness draws round the wires in them, y off the face:
+;   (tie-mount FRAME option ...)   the common 19 mm adhesive mount, 4.6 high
+;                   (Panduit ABMM-AT-C is one), and the 2.5 mm tie through it
+;   (tie FRAME option ...)         a tie by itself. One that goes round a bar
+;                   of the model too keeps room for it: a number in its rows
+; They are parts: one that would stand in a part, a wire or another is refused,
+; and two holds in one place are too. Where two cables share a mount, settle
+; them together, or give one the mount, with room for the other's wires, and the
+; other a (hold ...) there.
+(fn tie-mount (frame opts ...) (hold frame 9.2 (on-face 4.6) (wide 9.2) (drawn "tie-mount") opts))
+(fn tie (frame opts ...) (hold frame 4 (drawn "tie") opts))
+(fn drawn (kind) (vec "drawn" kind))
+(fn rows (row ...) (concat (vec "rows") row))
+(fn seat (name x y) (vec "seat" name x y))
+(fn on-face (mm) (vec "on-face" mm))
+(fn wide (mm) (vec "wide" mm))
+(fn out-of (shape mm) (vec "out-of" shape mm))
+(fn into (shape mm) (vec "into" shape mm))
+; Load-time. Let wires go among the obstacles and find where they come to rest
+; together: at their lengths exactly, where bending, weight and contact
+; balance, none through a part or another wire, which is proven of the arcs
+; they are drawn in. No twist, and no set from earlier bending; friction only
+; stops what it would hold. A wire alone moves as much as what moves it. A
+; crowded bundle has several rests, as a real one does, and the least change of
+; the model can tip it to another, some mm over: tie it, or lay its wires by
+; vias, where which one matters. Options:
+;   (tied WIRES MM)      wires, by name or place in the list, drawn into a
+;                        bundle MM along the first, from its first end and past
+;                        its holds, wherever that comes to rest
+;   (tied-at WIRES FRAME)   the same at a frame's origin
+;   (hangs X Y Z)        the way weight pulls, else -z
+;   (clearance MM)       kept from parts and between wires, else 0: resting
+; Gives a cable, as wire-bundle does: cable-paths, cable-shapes, cable-colors
+; and cut-lengths read it, and (cable-ties cable) gives each tie's middle, the
+; way the wires run through it, the radius it closes on and where its lock is. `ink bom` lists the
+; wires by name, stock and colour.
+(fn tied (wires mm) (vec "tied" wires mm))
+(fn tied-at (wires frame) (tied wires (get frame "origin")))
+(fn hangs (x y z) (vec "hangs" (vec x y z)))
+(fn clearance (mm) (vec "clearance" mm))
+(fn settle-wires (wires obstacles opts ...)
+  (let ((laid (route-loose wires obstacles opts)) (runs (nth laid 0))
+        (paths (map (lambda (r) (cable-path (nth (nth r 0) 2) (nth (nth r 0) 0) 0)) runs)))
+    (vec paths (nth laid 3) (map (lambda (r) (nth r 2)) runs) (map (lambda (r) (nth r 1)) runs) (nth laid 1)
+      (map (lambda (r) (slice r 3)) runs) (nth laid 2))))
+(fn cable-ties (cable) (nth cable 4))
+; Loose wires' names, in order.
+(fn cable-names (cable) (map (lambda (w) (nth w 0)) (nth cable 5)))
+; Each hold as it is: its frame, then (vec X Y RADIUS NAME) for each wire in it, and each room kept, named "".
+(fn cable-holds (cable)
+  (map (lambda (h) (let ((f (nth h 0)) (o (nth f 0)) (a (nth f 1)) (c (nth f 3)))
+         (vec (axes (origin (nth o 0) (nth o 1) (nth o 2)) (x (nth a 0) (nth a 1) (nth a 2)) (z (nth c 0) (nth c 1) (nth c 2))) (nth h 1) (nth h 2))))
+       (nth cable 6)))
+
+; ---- harness: cables as parts ----
+; In an assembly, (harness NAME CABLE ... [(attr KEY VALUE)]) makes an instance
+; NAME of cables: a body for each wire, NAME/WIRE, with its colour, its stock
+; and its cut length, and one for each tie and mount, drawn round the wires that
+; lie in it. A CABLE is what settle-wires, wire-bundle or ribbon-cable gives. An
+; attr is on every wire. `ink pcb harness` writes the same thing from a list of
+; pins, routed and not settled; `ink bom` reads both.
+; Ties are nylon, 2.5 wide and 1.1 thick, their outline tight on circles (vec X
+; Y RADIUS ...): the furthest of 24 sides from any. The lock is on the +x side.
+(def TIE-T 1.1) (def TIE-W 2.5)
+(fn tie-wide () TIE-W)
+(fn tie-round (circles)
+  (reduce max (map (lambda (k) (let ((g (deg->rad (* 15 k))) (c (cos g)) (s (sin g)))
+    (- (+ (* c x) (* s y)) (reduce max (map (lambda (q) (+ (* c (nth q 0)) (* s (nth q 1)) (nth q 2) 0.06)) circles))))) (range 24))))
+(fn tie-shape (circles)
+  (let ((o (tie-round circles)) (w (reduce max (map (lambda (q) (+ (nth q 0) (nth q 2))) circles))) (m (nth (nth circles 0) 1)))
+    (min (max (- o TIE-T) (neg o) (- (abs z) (/ TIE-W 2))) (box-bounds (+ w 0.2) (+ w 2.6) (- m 2.1) (+ m 2.1) -2.1 2.1))))
+; A 19 mm pad with a bridge over it, 9.2 square. The tie goes through under the
+; bridge's deck and round it, so the deck's corners are in what it is tight on.
+(def tie-mount-shape
+  (min (box-bounds -9.55 9.55 0 1.7 -9.55 9.55) (subtract (box-bounds -4.6 4.6 1 4.6 -4.6 4.6) (box-bounds -5 5 1.7 3.4 -1.6 1.6))))
+(def TIE-DECK (vec (vec -4.6 3.4 0) (vec 4.6 3.4 0) (vec -4.6 4.6 0) (vec 4.6 4.6 0)))
+(fn vecs-frame (f)
+  (let ((o (nth f 0)) (a (nth f 1)) (c (nth f 3)))
+    (axes (origin (nth o 0) (nth o 1) (nth o 2)) (x (nth a 0) (nth a 1) (nth a 2)) (z (nth c 0) (nth c 1) (nth c 2)))))
+; What a hold (vec FRAME PACK NAME KIND) and a loose tie (vec AT ALONG RADIUS
+; ACROSS) are made of, each in its own frame: (vec KIND FRAME SHAPE). This is
+; what a harness draws, and what the wires go round.
+(fn hold-solids (h)
+  (if (== (nth h 3) "tie-mount")
+    (vec (vec "mount" (nth h 0) tie-mount-shape) (vec "tie" (nth h 0) (tie-shape (concat (nth h 1) TIE-DECK))))
+    (if (== (nth h 3) "tie") (vec (vec "tie" (nth h 0) (tie-shape (nth h 1)))) (vec))))
+(fn loose-tie-solids (t)
+  (vec (vec "tie" (vec (nth t 0) (nth t 3) (cross (nth t 1) (nth t 3)) (nth t 1)) (tie-shape (vec (vec 0 0 (nth t 2)))))))
+(fn stand-solids (solids) (map (lambda (s) (vec (nth s 0) (place (nth s 2) (vecs-frame (nth s 1))))) solids))
+; The parts of a cable, for a harness: (vec KIND NAME FRAME SHAPE COLOR ROUGHNESS WHAT) and, for a wire, whose FRAME is
+; none, LENGTH, its SECTION and what is known of it.
+(fn harness-parts (cable)
+  (let ((list (lambda (k) (if (> (len cable) k) (nth cable k) (vec)))) (section (nth cable 3))
+        (part (lambda (s) (if (== (nth s 0) "mount")
+          (vec "mount" "" (nth s 1) (nth s 2) (vec 0.62 0.62 0.59) 0.5 "adhesive cable tie mount, 19 x 19 mm")
+          (vec "tie" "" (nth s 1) (nth s 2) (vec 0.032 0.032 0.036) 0.45 "cable tie, 2.5 mm, nylon")))))
+    (concat
+      (map (lambda (p s c i cut)
+          (let ((facts (if (> (len cable) 5) (nth (nth cable 5) i) (vec "" "" "" "" 0 "" "" 0 0))))
+            (vec "wire" (nth facts 0) 0 s c 0.45 (nth facts 1) cut
+              (if (== (len section) (len (nth cable 0))) (vec (nth section i)) section) facts)))
+        (nth cable 0) (nth cable 1) (nth cable 2) (range (len (nth cable 0))) (cut-lengths cable))
+      (reduce concat (concat (vec (vec)) (map (lambda (h) (map part (hold-solids h))) (list 6))))
+      (reduce concat (concat (vec (vec)) (map (lambda (t) (map part (loose-tie-solids t))) (list 4)))))))
 
 ; A connector holds its lead flat. Give each lead its own first and last
 ; piece, a port's lead long, so the twist can run only between them.
@@ -2205,7 +2425,7 @@
         (rate (if (> run 0) (/ twist run)
                 (if (< (abs twist) 1e-9) 0
                   (error "a ribbon turned between its sockets needs a straight between its leads to twist along: give it a (length MM), whose slack has straights")))))
-    (vec twist (reduce min (map (lambda (p i)
+    (vec twist (tag routed-cable (reduce min (map (lambda (p i)
       (let ((f (nth frames i)) (w (nth f 0)) (line (== (nth p 0) 0))
             (u (if line w (nth p 3))) (t0 (path-piece-tangent p 0))
             (c (path-piece-coords (vec pieces u 1 (nth P 3)) i))
@@ -2215,7 +2435,7 @@
             (across (- (* (cos angle) (nth c 2)) (* (sin angle) (nth c 1))))
             (high (+ (* (sin angle) (nth c 2)) (* (cos angle) (nth c 1)))))
         (max (- (abs across) (* 0.5 width)) (- (abs high) (* 0.5 thickness)) (nth c 3))))
-      pieces (range (len pieces)))))))
+      pieces (range (len pieces))))))))
 ; Given (folded R) a ribbon never twists. It bends only about its width, at
 ; bend or gentler, and turns in its own plane by folding flat over a crease
 ; at 45 degrees, rolled at radius R: a quarter turn to the side, 2 R up, its
@@ -2251,7 +2471,7 @@
 ; Runs overlap this much where they meet, so no zero shows inside the ribbon:
 ; a flat leaves the bend or fold it runs into by its square over 2 R.
 (def fold-lap 1e-6)
-(fn folded-sweep (P width thickness)
+(fn folded-sweep (P width thickness) (tag routed-cable
   (let ((pieces (nth P 0)) (last (- (len pieces) 1)) (hw (* 0.5 width)) (ht (* 0.5 thickness))
         (rows (fold (lambda (acc p) (concat acc (vec (fold-row p (nth acc -1))))) (vec (nth P 1)) pieces))
         (fold? (lambda (i) (if (< i 0) 0 (if (> i last) 0 (== (nth (nth pieces i) 0) 2))))))
@@ -2260,7 +2480,7 @@
         (if (== (nth p 0) 2) (fold-strip p hw ht)
           (if (== (nth p 0) 1)
             (let ((q (- here (nth p 2))) (c (path-piece-coords (vec pieces (nth p 3) 1 (nth P 3)) i)))
-              (routed-arc p (len2 hw ht)
+              (path-piece "within" p (len2 hw ht)
                 (max (- (abs (dot q w)) hw) (- (abs (nth c 1)) ht) (- (nth c 3) fold-lap))))
             (let ((along (path-piece-tangent p 0)) (q (- here (nth p 2)))
                   (end (lambda (j k at out)
@@ -2268,7 +2488,7 @@
                            (- (dot (- here at) out) (if (== i k) 0 fold-lap))))))
               (max (- (abs (dot q w)) hw) (- (abs (dot q (cross along w))) ht)
                    (end (- i 1) 0 (nth p 2) (neg along)) (end (+ i 1) last (nth p 3) along)))))))
-      pieces (range (len pieces)))))))
+      pieces (range (len pieces))))))))
 ; The half diagonal bounds all orientations, including during a twist.
 (fn ribbon-cable (a b obstacles width thickness gap bend color opts ...)
   (if (<= (min width thickness) 0) (error "ribbon width and thickness must be positive")
@@ -2278,12 +2498,12 @@
           (let ((l (routing-length opts)) (bias (routing-bias opts)) (r (fold-radius (nth creases 0)))
                 (p (if (== (len l) 0) (folded-path a b obstacles width thickness gap bend r bias)
                      (folded-path a b obstacles width thickness gap bend r bias (nth l 0)))))
-            (vec (vec p) (vec (tag routed-cable (folded-sweep p width thickness))) (vec color) (vec width thickness 0)))
+            (vec (vec p) (vec (folded-sweep p width thickness)) (vec color) (vec width thickness 0)))
           (let ((run (nth (routing a b obstacles (* 0.5 (len2 width thickness)) gap bend 1 0 opts) 0)) (r (nth run 0)) (end (nth run 1))
                 (p (if (moving? r) r (ribbon-leads r (nth a 2) (nth b 2))))
                 (sweep (if (moving? r) (vec (nth r 5) (moving-ribbon r end width thickness))
                          (ribbon-sweep p end width thickness))))
-            (vec (vec p) (vec (tag routed-cable (nth sweep 1))) (vec color) (vec width thickness (nth sweep 0)))))))))
+            (vec (vec p) (vec (nth sweep 1)) (vec color) (vec width thickness (nth sweep 0)))))))))
 
 ;; ---------------------------------------------------------------- patterns
 

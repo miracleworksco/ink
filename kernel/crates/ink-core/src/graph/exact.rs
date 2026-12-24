@@ -262,9 +262,22 @@ impl Graph {
         if !(b.is_finite() && b.contains(v)) {
             return None;
         }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (Self::key_of(made), v.to_bits()).hash(&mut h);
-        Some(self.within(b.lo, b.hi, v, h.finish() | 1 << 63))
+        // By the numbers it is made of, as each is kept apart, not by their places in the graph: it is the same number
+        // in a model with a line more, and what was found of a formula that reads it is found again.
+        let (op, args) = match made {
+            Node::Un(op, a) => (op as u64, vec![a]),
+            Node::Bin(op, a, b) => (1 << 32 | op as u64, vec![a, b]),
+            _ => return None,
+        };
+        let mut id = Fingerprint::default();
+        id.str("exact band").word(op).f64(v);
+        for n in args {
+            id.f64(self.constant_value(n)?).word(self.flagged(n, EXACT) as u64);
+            if let Some(RealConstant { exact: Exact { ratio, band }, folded_ratio }) = self.real_of(n) {
+                let (n, d) = ratio.map_or((0, 0), |r| (r.n, r.d));
+                id.key(n as u128).key(d as u128).f64(band.lo).f64(band.hi).word(folded_ratio as u64);
+            }
+        }
+        Some(self.within(b.lo, b.hi, v, id.value() as u64 | 1 << 63))
     }
 }

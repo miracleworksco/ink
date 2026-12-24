@@ -6,10 +6,10 @@ mod published;
 mod stdlib;
 
 pub use measure::weighed;
-pub(crate) use published::{Allocation, PublishedMass};
+pub(crate) use published::Allocation;
 #[cfg(test)]
 use stdlib::library;
-pub use stdlib::{LIB, fluids, instead, lookup, names, refused, which};
+pub use stdlib::{LIB, Stock, Strength, fluids, instead, lookup, names, refused, stock_class, stocks, strength, which};
 
 pub const UNUSED_MASS: &str = "gives no body a density: every body it places has its own (a material, a density, or an inner assembly's mass), \
     so they weigh what those say and this mass is not used";
@@ -147,6 +147,7 @@ mod evidence_tests {
         let materials = manifest["materials"].as_object().unwrap();
         assert_eq!(materials.len(), library().entries.len());
         for (name, value) in &library().entries {
+            assert!(value["class"].as_str().is_some_and(|c| !c.is_empty()), "{name}");
             let record = &materials[name];
             assert_eq!(record["condition"], value["condition"], "{name}");
             let properties = record["properties"].as_object().unwrap();
@@ -175,6 +176,40 @@ mod evidence_tests {
             a["name"] = c["name"].clone();
             assert_eq!(a, c, "{alias}");
             assert!(materials[canonical]["aliases"].as_array().unwrap().contains(&serde_json::json!(alias)));
+        }
+    }
+
+    #[test]
+    fn stock_identification_does_not_supply_grade_properties() {
+        for (name, class) in [("aluminum", "metal"), ("carbon steel", "metal"), ("steel-1018", "metal"), ("Perspex", "plastic")] {
+            assert_eq!(stock_class(name), Some(class));
+            assert!(lookup(name).is_none());
+        }
+        assert_eq!(stock_class("steel-filled plastic"), None);
+        assert_eq!(stock_class("copper-plated ABS"), Some("plastic"));
+        assert_eq!(stock_class("zinc-plated steel"), Some("metal"));
+    }
+
+    #[test]
+    fn a_strength_is_the_weakest_that_fits_the_description() {
+        for (said, mpa, name) in [
+            ("aluminum-6061", 260.0, "aluminum-6061-t6-extrusion"),
+            ("anodized 6061 aluminum plates", 260.0, "aluminum-6061-t6-extrusion"),
+            ("aluminum-6063", 160.0, "aluminum-6063-t5-extrusion"),
+            ("aluminum-6063-t6", 195.0, "aluminum-6063-t6-extrusion"),
+            ("Aluminium alloy / laminated silicon steel", 160.0, "aluminum-6063-t5-extrusion"),
+            ("aluminum-mic6", 160.0, "aluminum-6063-t5-extrusion"),
+            ("carbon steel / trivalent chromate", 399.0, "steel-a36-hot-rolled-plate"),
+            ("Martensitic stainless steel", 485.0, "stainless-316l-ati"),
+            ("abs", 32.0, "abs-tecaran-stock"),
+            ("nylon-pa66", 84.0, "pa66-tecamid66-stock"),
+            ("Nylon", 54.0, "pa12-tecamid12-stock"),
+        ] {
+            let s = strength(said).unwrap_or_else(|| panic!("{said}"));
+            assert_eq!((s.mpa, s.name), (mpa, name), "{said}");
+        }
+        for unknown in ["", "titanium", "steel and NBR"] {
+            assert_eq!(strength(unknown), None, "{unknown}");
         }
     }
 

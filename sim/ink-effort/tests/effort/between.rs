@@ -83,7 +83,7 @@ fn a_zero_rate_does_not_certify_a_negative_base_power() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("power");
     std::fs::create_dir_all(&dir).unwrap();
     let flick = include_str!("../data/flick.ink");
-    let drive = flick.replace("(* 90deg (* (s t) (s t) (- 3 (* 2 (s t)))))", "(pow -90 t)");
+    let drive = flick.replace("(* 90deg (* (s t) (s t) (- 3 (* 2 (s t)))))", "(pow -90 (/ t 1s))");
     assert_ne!(drive, flick);
     std::fs::write(dir.join("flick.json"), include_str!("../data/flick.json")).unwrap();
     std::fs::write(dir.join("power.ink"), drive).unwrap();

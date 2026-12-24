@@ -233,6 +233,22 @@ fn a_body_made_on_many_threads_is_the_body_made_on_one() {
 }
 
 #[test]
+fn a_truth_table_is_packed_without_what_is_stored_after_it() {
+    // One half space, stored twice: a table of one byte, then another program's first bytes.
+    let mut d = body_of(2.0, &[([0.0; 3], [1.0; 3]), ([1.0; 3], [2.0; 3])]);
+    d.quads.push(Quad { c: [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] });
+    d.atoms.push(Atom { p: 0, q: -1, k: 0.0 });
+    d.atom_idx = vec![0, 0];
+    d.ops = vec![255, 0b10, 254, 7, 255, 0b10, 255, 1];
+    d.programs = [0, 4].map(|offset| Program { offset, count: 2, slots: 0, root: 0, qoffset: offset / 4, qcount: 1, closed: 3 }).to_vec();
+    d.cells[1].program = 1;
+    let b = build_body(&d, &d.bodies[0], Anchor::Block(3)).expect("packed");
+    assert_eq!(b.progs.len(), 2);
+    assert_eq!(b.progs[0], b.progs[1]);
+    assert_eq!(b.progs[0][1], 0b10);
+}
+
+#[test]
 fn boxes_a_halving_apart_take_the_levels_their_halvings_need() {
     let side = (1u32 << 14) as f32;
     let d = body_of(side, &[([0.0; 3], [2.0; 3]), ([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]), ([side - 1.0; 3], [side; 3])]);

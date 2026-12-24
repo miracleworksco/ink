@@ -2,9 +2,12 @@
 //! (`name`, `altitude`, `capabilities`). `~/.ink/profiles/<id>.md` holds one profile each,
 //! `~/.ink/active-profile` names the active one, a project's `.ink/shop.md` overrides it, and a
 //! legacy `~/.ink/bench.json` migrates once into `profiles/default.md` (and stays as a backup).
-//! The legacy `ink-bench` spelling uses this same command with its original options and replies.
+//! `ink bench` is an old name of it (`bench`).
 
+mod bench;
 pub mod store;
+
+pub use bench::run_bench;
 
 use serde_json::{Map, Value as J, json};
 use std::env;
@@ -29,16 +32,12 @@ pub const READS: [&str; 3] = ["read", "list", "presets"];
 /// One call: an action, its words, and its options by name (`section`, `add-capability`, ...).
 #[derive(Default)]
 struct Req {
-    bench: bool,
     action: String,
     words: Vec<String>,
     opts: Map<String, J>,
 }
 
 impl Req {
-    fn action(&self) -> &str {
-        if self.bench && self.action == "show" { "read" } else { &self.action }
-    }
     fn get(&self, k: &str) -> Option<String> {
         self.opts.get(k).and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.is_number().then(|| v.to_string())))
     }
@@ -47,67 +46,61 @@ impl Req {
             Some(J::Array(l)) => l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
             _ => self.get(k).into_iter().collect(),
         };
-        // The store splits commas too. Bench counted even an empty tag list as an edit.
-        if self.bench {
-            return all;
-        }
         all.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect()
     }
 }
 
+/// What a call answers: its document, the same in words, and the profile it saved, if it saved one.
+struct Answer {
+    doc: J,
+    text: String,
+    saved: Option<ShopProfile>,
+}
+
 const OPTIONS: [&str; 10] = ["profile", "section", "name", "altitude", "add-capability", "remove-capability", "as", "force", "json", "note"];
 
-// Validate before accessing the store. Bench distinguishes usage errors (2) from failed operations (1).
+/// Those that say what to remember.
+const REMEMBERED: [&str; 5] = ["note", "section", "altitude", "add-capability", "remove-capability"];
+
+/// Checked before the store is touched.
 fn validate(r: &Req) -> Result<(), String> {
     if let Some(k) = r.opts.keys().find(|k| !OPTIONS.contains(&k.as_str())) {
         return Err(format!("unknown option --{k} for 'shop'; it takes --{}", OPTIONS.join(" --")));
     }
     let n = r.words.len();
-    let arity = match r.action() {
+    let arity = match r.action.as_str() {
         "read" => n <= 1,
         "list" | "presets" => n == 0,
         "init" | "use" => n == 1,
         "remember" => true,
-        other if r.bench => return Err(format!("unknown action {other:?}; expected one of: read, show, list, presets, init, use, remember, help")),
         other => return Err(format!("unknown action '{other}' for 'shop'; one of: {}, {}", READS.join(", "), WRITES.join(", "))),
     };
-    if !arity && r.bench {
-        let takes = if matches!(r.action(), "init" | "use") { "exactly one id" } else { "no more words" };
-        return Err(format!("{} takes {takes}; got {:?}", r.action, r.words));
-    }
     if !arity {
         return Err(format!("ink shop {} takes {}, given {:?}", r.action, if n == 0 { "one id" } else { "fewer words" }, r.words));
     }
-    if r.bench && r.action != "remember" && ["section", "altitude", "add-capability", "remove-capability"].iter().any(|k| r.opts.contains_key(*k)) {
-        return Err(format!("{} takes none of --section, --altitude, --add-capability, --remove-capability", r.action));
+    if let Some(k) = REMEMBERED.iter().find(|k| r.action != "remember" && r.opts.contains_key(**k)) {
+        return Err(format!("ink shop {} takes no --{k}: it goes with remember", r.action));
     }
     Ok(())
 }
 
-/// Execute one validated command for both CLI spellings and MCP.
-fn run(r: &Req, cwd: Option<&Path>) -> Result<(J, String), String> {
-    let command = if r.bench { "bench" } else { "shop" };
-    let saved = |p: &ShopProfile, verb: &str| {
+/// Execute one validated command, for the CLI and MCP.
+fn run(r: &Req, cwd: Option<&Path>) -> Result<Answer, String> {
+    let saved = |p: ShopProfile, verb: &str| {
         let path = p.path.as_ref().map_or_else(String::new, |x| x.display().to_string());
-        if r.bench {
-            let verb = if r.action == "use" { "Active profile is now" } else { verb };
-            return (json!({"action": r.action, "profile": p.to_json(), "files": {"profile": path}}), format!("{verb} {} ({path}). Applies to future sessions.", p.id));
-        }
         let text = format!("{verb} shop profile '{}' ({path}). The file is updated for future sessions; this session's context is unchanged.", p.id);
-        (json!({"action": r.action, "profile": p.id, "path": path, "saved": true}), text)
+        Answer { doc: json!({"action": r.action, "profile": p.id, "path": path, "saved": true}), text, saved: Some(p) }
     };
-    let explicit = r.words.first().filter(|_| r.action() == "read").cloned().or(r.get("profile"));
-    match r.action() {
+    let read = |doc: J, text: String| Answer { doc, text, saved: None };
+    let explicit = r.words.first().filter(|_| r.action == "read").cloned().or(r.get("profile"));
+    match r.action.as_str() {
         "read" => {
             let p = store::load_active_shop_profile(explicit.as_deref(), cwd)?;
             let text = match p.is_empty() {
-                true => {
-                    let id = if r.bench { p.id.clone() } else { format!("'{}'", p.id) };
-                    format!("No shop profile yet ({id}). Start one: ink {command} presets, then ink {command} init <preset>; or ink {command} remember <note>.")
-                }
+                true => format!("No shop profile yet ('{}'). Start one: ink shop presets, then ink shop init <preset>; or ink shop remember <note>.", p.id),
                 false => store::render_shop_markdown(&p).trim_end().to_owned(),
             };
-            Ok((json!({"action": r.action, "exists": p.path.as_ref().is_some_and(|x| x.exists()), "profile": p.to_json()}), text))
+            Ok(read(json!({"action": "read", "exists": p.path.as_ref().is_some_and(|x| x.exists()), "profile": p.to_json()}), text))
         }
         "list" => {
             let (all, active) = (store::list_shop_profiles()?, store::active_profile_id());
@@ -115,134 +108,91 @@ fn run(r: &Req, cwd: Option<&Path>) -> Result<(J, String), String> {
                 .iter()
                 .map(|p| format!("{} {:<14} {} · {} · [{}]", if Some(&p.id) == active.as_ref() { "*" } else { " " }, p.id, p.name, p.altitude, p.capabilities.join(", ")))
                 .collect();
-            let text = if rows.is_empty() { format!("No saved profiles yet: ink {command} init <preset>, or ink {command} remember <note>.") } else { rows.join("\n") };
+            let text = if rows.is_empty() { "No saved profiles yet: ink shop init <preset>, or ink shop remember <note>.".to_string() } else { rows.join("\n") };
             let profiles: Vec<J> = all.iter().map(|p| json!({"id": p.id, "name": p.name, "altitude": p.altitude, "capabilities": p.capabilities, "path": p.path})).collect();
-            let mut doc = json!({"action": "list", "active": active});
-            if r.bench {
-                doc["count"] = json!(profiles.len());
-            }
-            doc["profiles"] = J::Array(profiles);
-            Ok((doc, text))
+            Ok(read(json!({"action": "list", "active": active, "count": profiles.len(), "profiles": profiles}), text))
         }
         "presets" => {
             let all: Vec<ShopProfile> = SHOP_PRESETS.iter().map(|p| p.profile()).collect();
             let rows: Vec<String> = all.iter().map(|p| format!("{:<13} {} · {} · [{}]", p.id, p.name, p.altitude, p.capabilities.join(", "))).collect();
-            Ok((
+            Ok(read(
                 json!({"action": "presets", "presets": all.iter().map(ShopProfile::to_json).collect::<Vec<_>>()}),
-                format!("{}\n\nStart one: ink {command} init <preset> [--as <id>]", rows.join("\n")),
+                format!("{}\n\nStart one: ink shop init <preset> [--as <id>]", rows.join("\n")),
             ))
         }
         "init" => {
             let force = r.opts.get("force").is_some_and(|f| f != &json!(false));
-            Ok(saved(&store::init_profile_from_preset(&r.words[0], r.get("as").as_deref(), r.get("name").as_deref(), force)?, "Saved and activated"))
+            Ok(saved(store::init_profile_from_preset(&r.words[0], r.get("as").as_deref(), r.get("name").as_deref(), force)?, "Saved and activated"))
         }
-        "use" => Ok(saved(&store::set_active_profile(&r.words[0])?, "Activated")),
+        "use" => Ok(saved(store::set_active_profile(&r.words[0])?, "Activated")),
         "remember" => {
             let note = Some(r.words.join(" ")).filter(|n| !n.trim().is_empty()).or(r.get("note"));
             let (section, name, altitude) = (r.get("section"), r.get("name"), r.get("altitude"));
             let m = Remember { note, section, name, altitude, add_capabilities: r.list("add-capability"), remove_capabilities: r.list("remove-capability") };
-            Ok(saved(&store::remember_in_profile(explicit.as_deref(), cwd, &m)?, "Remembered in"))
+            Ok(saved(store::remember_in_profile(explicit.as_deref(), cwd, &m)?, "Remembered in"))
         }
         _ => unreachable!("validated action"),
     }
 }
 
-/// `ink shop ...` on the command line.
-pub fn main(args: &[String]) -> i32 {
-    cli(args, USAGE, None)
-}
-
-/// Compatibility entry point for distributions that ship `ink-bench`. Its package
-/// supplies the original help and version, independent of the kernel version.
-pub fn run_bench(args: &[String], usage: &str, version: &str) -> i32 {
-    cli(args, usage, Some(version))
-}
-
-fn cli(args: &[String], usage: &str, bench_version: Option<&str>) -> i32 {
-    let bench = bench_version.is_some();
-    let mut r = Req { bench, ..Req::default() };
-    let output = |text: &str| if bench { print!("{text}") } else { crate::out(text) };
-    // Even errors before a trailing --json have a JSON reply in bench.
-    let fail = |e: String, code: i32, as_json: bool| {
-        if bench {
-            if args.iter().any(|a| a == "--json" || a.starts_with("--json=")) {
-                println!("{}", json!({"command": "bench", "passed": false, "error": e, "exit_code": code}));
-            } else {
-                eprintln!("error: {e}");
-            }
-            return code;
-        }
-        if as_json {
-            crate::out(&format!("{}\n", json!({"ok": false, "error": {"message": e}})));
-        } else {
-            eprintln!("ink shop: {e}");
-        }
-        1
-    };
+/// A command line as a call and whether it wants JSON. None: it asks for help.
+fn parsed(args: &[String]) -> Result<Option<(Req, bool)>, String> {
+    let mut r = Req::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if let Some(version) = bench_version.filter(|_| matches!(a.as_str(), "-V" | "--version")) {
-            println!("ink-bench {version}");
-            return 0;
-        }
         if matches!(a.as_str(), "-h" | "--help") || (a == "help" && r.action.is_empty()) {
-            r.action = "help".into();
-            if bench {
-                break;
-            }
-            continue;
+            return Ok(None);
         }
         match a.strip_prefix("--").map(|f| f.split_once('=').map_or((f, None), |(k, v)| (k, Some(v)))) {
-            Some(("help", _)) if !bench => r.action = "help".into(),
             Some((k @ ("force" | "json"), None)) => _ = r.opts.insert(k.into(), json!(true)),
-            Some((key, inline)) => {
-                let k = if bench && key == "bench" { "profile" } else { key };
-                if bench && (!OPTIONS.contains(&k) || matches!(k, "force" | "json" | "note")) {
-                    let msg = if inline.is_some() { format!("--{key} takes no value, got {a:?}") } else { format!("unexpected option {a:?}") };
-                    return fail(msg, 2, false);
-                }
-                let value = inline.or_else(|| it.next().map(String::as_str));
-                let Some(v) = value.filter(|v| !bench || (!v.is_empty() && !v.starts_with("--"))) else {
-                    return fail(format!("--{key} {} a value", if bench { "requires" } else { "needs" }), 2, false);
-                };
+            Some((k @ ("force" | "json"), Some(_))) => return Err(format!("--{k} takes no value, given {a}")),
+            Some(("note", _)) => return Err("a note is the words after remember, with no --note".into()),
+            Some((k, inline)) => {
+                let Some(v) = inline.or_else(|| it.next().map(String::as_str)) else { return Err(format!("--{k} needs a value")) };
                 match r.opts.get_mut(k) {
-                    Some(prev) if bench && !matches!(k, "add-capability" | "remove-capability") => *prev = json!(v),
                     Some(J::Array(l)) => l.push(json!(v)),
                     Some(prev) => *prev = json!([prev.clone(), v]),
                     None => _ = r.opts.insert(k.into(), json!(v)),
                 }
             }
-            None if bench && a.starts_with('-') && a.len() > 1 => return fail(format!("unexpected option {a:?}"), 2, false),
+            None if a.strip_prefix('-').is_some_and(|w| w.starts_with(char::is_alphabetic) && !w.contains(' ')) => return Err(format!("unknown option {a} for 'shop'")),
             None if r.action.is_empty() => r.action = a.clone(),
             None => r.words.push(a.clone()),
         }
     }
-    if matches!(r.action.as_str(), "help" | "") {
-        output(usage);
-        return 0;
+    if r.action.is_empty() {
+        return Ok(None);
     }
     let as_json = r.opts.remove("json").is_some();
-    for k in ["profile", "section", "name", "altitude", "as"] {
-        if let Some(J::Array(_)) = r.opts.get(k) {
-            return fail(format!("--{k} takes one value"), 2, as_json);
+    if let Some(k) = ["profile", "section", "name", "altitude", "as"].iter().find(|k| r.opts.get(**k).is_some_and(J::is_array)) {
+        return Err(format!("--{k} takes one value"));
+    }
+    validate(&r)?;
+    Ok(Some((r, as_json)))
+}
+
+/// `ink shop ...` on the command line.
+pub fn main(args: &[String]) -> i32 {
+    let answered = parsed(args).and_then(|call| match call {
+        None => Ok((USAGE.to_owned(), None)),
+        Some((r, as_json)) => run(&r, env::current_dir().ok().as_deref()).map(|a| (format!("{}\n", a.text), as_json.then_some(a.doc))),
+    });
+    match answered {
+        Ok((text, None)) => crate::out(&text),
+        Ok((_, Some(mut doc))) => {
+            let mut out = json!({"ok": true});
+            out.as_object_mut().unwrap().append(doc.as_object_mut().unwrap());
+            crate::out(&format!("{out:#}\n"));
         }
-    }
-    if let Err(e) = validate(&r) {
-        return fail(e, 2, as_json);
-    }
-    match run(&r, env::current_dir().ok().as_deref()) {
-        Ok((mut v, text)) => {
-            if as_json {
-                let mut out = if bench { json!({"command": "bench", "passed": true}) } else { json!({"ok": true}) };
-                out.as_object_mut().unwrap().append(v.as_object_mut().unwrap());
-                output(&format!("{out:#}\n"));
-            } else {
-                output(&format!("{text}\n"));
+        Err(e) => {
+            match args.iter().any(|a| a == "--json") {
+                true => crate::out(&format!("{}\n", json!({"ok": false, "error": {"message": e}}))),
+                false => eprintln!("ink shop: {e}"),
             }
-            0
+            return 1;
         }
-        Err(e) => fail(e, 1, as_json),
     }
+    0
 }
 
 /// The `ink`/`ink_write` tools' `{"command": "shop", "query": "ACTION WORDS", "options": {...}}`,
@@ -263,10 +213,10 @@ pub fn mcp(args: &J, write: Option<bool>) -> Result<String, String> {
         _ => {}
     }
     let as_json = opts.remove("json").is_some_and(|v| v != json!(false));
-    let req = Req { action, words, opts, bench: false };
+    let req = Req { action, words, opts };
     validate(&req)?;
-    let (v, text) = run(&req, env::current_dir().ok().as_deref())?;
-    Ok(if as_json { v.to_string() } else { text })
+    let a = run(&req, env::current_dir().ok().as_deref())?;
+    Ok(if as_json { a.doc.to_string() } else { a.text })
 }
 
 /// The typed memory tools listed beside `ink` and `ink_write`: lean, as every tool listed costs

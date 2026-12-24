@@ -13,11 +13,14 @@ mod cable;
 const USAGE: &str = "usage: (drive NAME MEMBER STATION ... OPTION ...), its stations instances placed above, in the order the member meets them. \
                      MEMBER (timing-belt PROFILE WIDTH), (chain STANDARD) or (cable DIAMETER ROPE). `ink spec --section Drives`";
 const USAGE_BELT: &str = "usage: (drive NAME (timing-belt PROFILE WIDTH) STATION ... OPTION ...): STATION (pulley PATH TEETH), (idler PATH RADIUS) or \
-                     (clamp PATH POINT), instances placed above, in the order the belt meets them; OPTION (teeth N) for a loop, (length MM) for an \
+                     (clamp PATH POINT), instances placed above, in the order the belt meets them, a wheel with (pulley PATH TEETH FRAME) at a frame of its \
+                     part, and cw or ccw last where it says which way the belt runs round its z; OPTION (teeth N) for a loop, (length MM) for an \
                      open belt, (fit MM), (tension T0 MORE ...), (advance MM), (phase MM), (attr KEY VALUE). `ink spec --section Drives`";
 const USAGE_CHAIN: &str = "usage: (drive NAME (chain STANDARD) STATION ... OPTION ...): STANDARD a chain standard (ANSI-25, ANSI-35, ANSI-40, ISO-06B, a \
                      catalog's); STATION (sprocket PATH TEETH), one that idles (sprocket PATH TEETH idler) or on the chain's back (sprocket PATH TEETH \
-                     back), or (idler PATH RADIUS), a smooth roller on its back, instances placed above, in the order the chain meets them; OPTION \
+                     back), (idler PATH RADIUS), a smooth roller on its back, each at (sprocket PATH TEETH FRAME) a frame of its part, with cw or ccw \
+                     last where it says which way the chain runs round its z, or (clamp PATH POINT), what holds a pin of the chain, (clamp PATH POINT link) a link by its middle; instances placed \
+                     above, in the order the chain meets them, a clamp first and last for an open chain; OPTION \
                      (links N), (slack MM), (connecting-link PART), (fit MM), (tension T0 MORE ...), (advance MM), (phase MM), (attr KEY VALUE). `ink \
                      spec --section Drives`";
 /// The fewest teeth a sprocket is cut with (Martin's sprocket catalog: "17 teeth are recommended as a minimum
@@ -28,6 +31,9 @@ const FEWEST_TEETH: f64 = 7.0;
 const LEAST_WRAP: f64 = 120.0;
 /// How far a wheel the design turns may be from meshing, mm of belt: the kinematics agree or they do not.
 const MESH: f64 = 1e-6;
+
+/// How far a clamp that holds a chain may be from the pin, or the link's middle, it says it holds, mm.
+const AT_PIN: f64 = 0.01;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -55,10 +61,97 @@ struct Station {
     back: bool,
     /// A sprocket that passes no power (a tensioner's, a guide's): its wrap is not claimed.
     idle: bool,
+    /// Where on its part a wheel's teeth or drum are, where it says: their middle, about z.
+    groove: Option<Xf>,
+    /// A clamp that holds a link of the chain by its middle, not a pin.
+    link: bool,
+    /// The way the member is said to run round it, about its own z: 1 counter-clockwise, -1 clockwise.
+    said: Option<f64>,
     /// A clamp's point, or a wheel's origin, in the assembly's coordinates.
     o: [NodeId; 3],
     /// The same in the belt's plane.
     c: [NodeId; 2],
+}
+
+impl Station {
+    /// Which face of the member is on it, 1 the front (a belt's teeth, the inside of a chain) or -1 the back. A
+    /// member in one plane keeps its front to one side, so it runs one way round every wheel on its front and the
+    /// other way round every wheel on its back.
+    fn face(&self) -> f64 {
+        if self.kind == Kind::Pulley && !self.back { 1.0 } else { -1.0 }
+    }
+}
+
+/// A place on the member's path as the model loads: a wheel, or an open belt's end (radius 0).
+#[derive(Clone, Copy)]
+struct Turn {
+    station: usize,
+    c: [f64; 2],
+    /// Its pitch path's radius, and the mm of member that pass a radian (the same but on a chain's sprocket).
+    r: f64,
+    rho: f64,
+    /// 1 counter-clockwise, -1 clockwise.
+    way: f64,
+}
+
+/// The straight run from wheel a to b as each is wrapped, where it leaves a and meets b: None where they share no such
+/// tangent, one on the other.
+fn run_between(a: &Turn, b: &Turn) -> Option<([f64; 2], [f64; 2])> {
+    let (dx, dy, q) = (b.c[0] - a.c[0], b.c[1] - a.c[1], b.r * b.way - a.r * a.way);
+    let (d2, l) = (dx * dx + dy * dy, (dx * dx + dy * dy - q * q).sqrt());
+    let (tx, ty) = ((l * dx + q * dy) / d2, (l * dy - q * dx) / d2);
+    let on = |w: &Turn| [w.c[0] + w.r * w.way * ty, w.c[1] - w.r * w.way * tx];
+    l.is_finite().then(|| (on(a), on(b)))
+}
+
+/// The length of the path round `turns` in order: None where it crosses itself, as no member in one plane can, or two
+/// that follow each other share no tangent.
+fn runs_round(turns: &[Turn], closed: bool) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let n = turns.len();
+    let hops = (0..if closed { n } else { n - 1 }).map(|i| run_between(&turns[i], &turns[(i + 1) % n])).collect::<Option<Vec<_>>>()?;
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    let mut length = 0.0;
+    for (i, (leave, meet)) in hops.iter().enumerate() {
+        let Turn { c, r, rho, way, .. } = turns[i];
+        if closed || i > 0 {
+            let (left, entry) = hops[(i + hops.len() - 1) % hops.len()];
+            let from = (entry[1] - c[1]).atan2(entry[0] - c[0]);
+            let turn = (way * ((leave[1] - c[1]).atan2(leave[0] - c[0]) - from)).rem_euclid(TAU);
+            let turn = if turn > TAU - 1e-9 { 0.0 } else { turn };
+            // Wrapped past half round, a wheel's own two runs meet this far from it, if either is that long.
+            let (run_in, run_out) = ((entry[0] - left[0]).hypot(entry[1] - left[1]), (meet[0] - leave[0]).hypot(meet[1] - leave[1]));
+            if turn > 0.5 * TAU && r * (0.5 * (TAU - turn)).tan() < run_in.min(run_out) {
+                return None;
+            }
+            let steps = (turn / 0.1).ceil();
+            points.extend((0..steps as usize).map(|k| from + way * turn * k as f64 / steps).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]));
+            length += rho * turn;
+        }
+        points.push(*leave);
+        if !closed && i + 1 == hops.len() {
+            points.push(*meet);
+        }
+        length += (meet[0] - leave[0]).hypot(meet[1] - leave[1]);
+    }
+    let m = points.len();
+    let sides: Vec<_> = (0..if closed { m } else { m - 1 }).map(|k| (points[k], points[(k + 1) % m])).collect();
+    // Which side of the line p to q a point is, 0 within a nanometre of it.
+    let side = |(p, q): ([f64; 2], [f64; 2]), x: [f64; 2]| {
+        let off = (q[0] - p[0]) * (x[1] - p[1]) - (q[1] - p[1]) * (x[0] - p[0]);
+        if off.abs() <= 1e-6 * (q[0] - p[0]).hypot(q[1] - p[1]) { 0.0 } else { off.signum() }
+    };
+    let cross = |a, b: ([f64; 2], [f64; 2])| side(a, b.0) * side(a, b.1) < 0.0;
+    let crossed = sides.iter().enumerate().any(|(i, &a)| sides[i + 1..].iter().any(|&b| cross(a, b) && cross(b, a)));
+    (!crossed).then_some(length)
+}
+
+/// A wheel's row as a loop's path reads it: centre, radius, way round.
+fn first_four(row: &Value) -> Value {
+    match row {
+        Value::Vec(v) => Value::list(v[..4].to_vec()),
+        v => v.clone(),
+    }
 }
 
 /// The belt's plane in its assembly: unit axes (x, y in it, z its normal), all fixed at load.
@@ -115,7 +208,7 @@ impl Doc {
         }
     }
 
-    fn std_call(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
+    pub(crate) fn std_call(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<Value> {
         let Some(BoundName::Function(f)) = self.files[0].bindings.get(name).map(|b| &b.value) else {
             return Err(self.err(at, format!("std has no '{name}', which a drive is built from")));
         };
@@ -123,7 +216,7 @@ impl Doc {
         self.call(&f, args, at)
     }
 
-    fn std_field(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<NodeId> {
+    pub(crate) fn std_field(&mut self, name: &str, args: Vec<Value>, at: &Sexp) -> R<NodeId> {
         let v = self.std_call(name, args, at)?;
         self.as_field(v, at)
     }
@@ -230,6 +323,27 @@ impl Doc {
             (lo, hi) = (lo.min(i.lo), hi.max(i.hi));
         }
         Some((lo, hi))
+    }
+
+    /// The first of 256 moments of the file's motion, evenly apart, at which the member cannot run round its wheels as
+    /// it does as the model loads (`turns`, each `sense` about the plane): it would cross itself, a wheel having lifted
+    /// off it or gone through it, or two wheels are on each other. The numbers of the drive follow it there without a
+    /// word: a wrap that has shrunk to nothing is, a moment on, a whole turn.
+    fn goes_wrong(&mut self, stations: &[Station], turns: &[Turn], sense: f64, closed: bool) -> Option<f64> {
+        let centres: Vec<NodeId> = turns.iter().flat_map(|w| stations[w.station].c).collect();
+        if !centres.iter().any(|&f| self.g.depends_on_t(f)) {
+            return None;
+        }
+        let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
+        let (a, b) = self.span_of(file)?;
+        let ctx = self.load_ctx_for(&centres);
+        let times: Vec<f64> = (0..256).map(|k| a + (b - a) * k as f64 / 255.0).collect();
+        let mut at = Vec::new();
+        eval::eval_times_many(&Tape::from_roots(&self.g, &centres), &ctx, [0.0; 3], &times, &mut at);
+        times.into_iter().zip(at.chunks(centres.len())).find_map(|(t, c)| {
+            let now: Vec<Turn> = turns.iter().zip(c.chunks(2)).map(|(w, c)| Turn { c: [c[0], c[1]], way: sense * w.way, ..*w }).collect();
+            (c.iter().all(|v| v.is_finite()) && runs_round(&now, closed).is_none()).then_some(t)
+        })
     }
 
     /// Where round a wheel its member lies at some moment of the motion: the arc (lo, hi), radians about the z of
@@ -414,25 +528,43 @@ impl Doc {
     }
 
     fn drive_station(&mut self, kind: Kind, s: &Sexp, args: &[Sexp], usage: &str) -> R<Station> {
+        let (args, said) = match args {
+            [rest @ .., last] if kind != Kind::Clamp && rest.len() >= 2 && matches!(last.sym(), Some("cw" | "ccw")) => {
+                (rest, Some(if last.sym() == Some("cw") { -1.0 } else { 1.0 }))
+            }
+            _ => (args, None),
+        };
         // A chain's sprocket may say it idles, inside the loop or on the chain's back.
         let (args, back, idle) = match args {
-            [rest @ .., last] if kind == Kind::Pulley && usage == USAGE_CHAIN && rest.len() == 2 && matches!(last.sym(), Some("back" | "idler")) => {
+            [rest @ .., last] if kind == Kind::Pulley && usage == USAGE_CHAIN && rest.len() >= 2 && matches!(last.sym(), Some("back" | "idler")) => {
                 (rest, last.sym() == Some("back"), true)
             }
             _ => (args, false, false),
         };
+        let (args, link) = match args {
+            [rest @ .., last] if kind == Kind::Clamp && usage == USAGE_CHAIN && rest.len() == 2 && last.sym() == Some("link") => (rest, true),
+            _ => (args, false),
+        };
+        let (args, groove) = match args {
+            [rest @ .., last] if kind != Kind::Clamp && rest.len() == 2 => (rest, Some(last)),
+            _ => (args, None),
+        };
         let [path_at, size] = args else {
             let forms = if usage == USAGE_CHAIN {
-                "(sprocket PATH TEETH), (sprocket PATH TEETH idler), (sprocket PATH TEETH back) or (idler PATH RADIUS)"
+                "(sprocket PATH TEETH), (sprocket PATH TEETH idler), (sprocket PATH TEETH back) or (idler PATH RADIUS), after its number a frame of its part if its \
+                 teeth are not at its origin, cw or ccw last where it says which way round, (clamp PATH POINT) or (clamp PATH POINT link)"
             } else {
-                "(pulley PATH TEETH), (idler PATH RADIUS) or (clamp PATH POINT)"
+                "(pulley PATH TEETH) or (idler PATH RADIUS), after its number a frame of its part if its teeth or drum are not at its origin, cw or ccw last where it \
+                 says which way round, or (clamp PATH POINT)"
             };
             return Err(self.err_hint(s, format!("a station is {forms}"), Some(usage.into())));
         };
         let path = self.name_of(path_at)?;
         let asm = &self.building.as_ref().unwrap().asm;
         self.check_contact_path(asm, &path).map_err(|m| self.err_hint(path_at, m, Some("a drive's stations are instances placed above it".into())))?;
-        let (xf, _) = self.frame_of(&path, None).map_err(|m| self.err(path_at, m))?;
+        let (part, _) = self.frame_of(&path, None).map_err(|m| self.err(path_at, m))?;
+        let groove = groove.map(|g| self.groove_at(&path, g)).transpose()?;
+        let xf = groove.map_or(part, |g| self.compose(&g, &part));
         let zero = self.g.constant(0.0);
         if kind != Kind::Clamp {
             let what = match (kind, usage == USAGE_CHAIN) {
@@ -444,10 +576,36 @@ impl Doc {
             if !self.g.as_const(size).is_some_and(|v| v > 0.0 && v.is_finite()) {
                 return Err(self.err(&args[1], format!("{what} is a number above 0 fixed when the model loads")));
             }
-            return Ok(Station { kind, path, at: path_at.clone(), xf, size, back, idle, o: xf.t.map(|f| self.still(f)), c: [zero; 2] });
+            return Ok(Station { kind, path, at: path_at.clone(), xf, size, back, idle, groove, link, said, o: xf.t.map(|f| self.still(f)), c: [zero; 2] });
         }
         let o = self.station_point(&path, path_at, &xf, size, "a clamp's POINT", usage)?;
-        Ok(Station { kind, path, at: path_at.clone(), xf, size: zero, back: false, idle: false, o: o.map(|f| self.still(f)), c: [zero; 2] })
+        Ok(Station { kind, path, at: path_at.clone(), xf, size: zero, back: false, idle: false, groove: None, link, said: None, o: o.map(|f| self.still(f)), c: [zero; 2] })
+    }
+
+    /// The shape of the wheel at `path` in its own coordinates, or in those of the place on it `groove`.
+    fn wheel_shape(&mut self, path: &str, groove: Option<&Xf>) -> Result<NodeId, String> {
+        let wheel = self.end_shape(path)?;
+        let Some(local) = groove else { return Ok(wheel) };
+        let back = self.inverse(local);
+        let Value::Field(w, _) = self.to_world(&Value::Field(wheel, None), &back) else { unreachable!("a placed field is a field") };
+        Ok(w)
+    }
+
+    /// Where on the wheel at `path` a station's FRAME is: a frame its part names, or one in the part's coordinates.
+    fn groove_at(&mut self, path: &str, e: &Sexp) -> R<Xf> {
+        let child = self.end_child(path).map_err(|m| self.err(e, m))?;
+        if let Some(n) = e.sym()
+            && let Some((_, xf)) = self.frames_of(&child).iter().find(|(m, _)| m == n)
+        {
+            return Ok(*xf);
+        }
+        let hint = "a wheel's FRAME is where its teeth, drum or groove are on its part, their middle and their axis its z: a frame the part names, or (at ...) in its coordinates";
+        match self.eval(e, &mut self.arg_env()) {
+            Ok(Value::Frame(xf, _)) => Ok(xf),
+            Ok(_) => Err(self.err_hint(e, format!("no frame of '{path}' and no frame"), Some(hint.into()))),
+            Err(_) if e.sym().is_some() => Err(self.err_hint(e, format!("'{path}' has no frame '{}'", e.sym().unwrap()), Some(hint.into()))),
+            Err(e) => Err(e),
+        }
     }
 
     /// The turn (degrees) of the joint that carries the instance `name` of the assembly being built, where it is
@@ -470,21 +628,26 @@ impl Doc {
         })
     }
 
-    /// The member's body from its clauses, which read its shape and what it carries as `drive.shape` and `drive.carried`.
-    fn drive_body(&mut self, body: &str, shape: Value, carried: Value, clauses: &[Sexp], c: &Sexp) -> R<Body> {
+    /// A body the kernel makes, from its clauses, which read what it is given by name.
+    pub(super) fn made_body(&mut self, body: &str, given: Vec<(String, Value)>, clauses: &[Sexp], c: &Sexp) -> R<Body> {
         let kept = self.args.len();
-        self.args.push(("drive.shape".into(), shape));
-        self.args.push(("drive.carried".into(), carried));
+        self.args.extend(given);
         let built = self.body_clauses(body.to_string(), None, Vec::new(), clauses, c);
         self.args.truncate(kept);
         built
     }
 
-    /// The member's instance, placed on no part: its material's push is on what its runs and wraps lie on.
-    fn drive_instance(&mut self, name: &str, body: &str, at: Xf) {
+    pub(super) fn made_kept(&mut self, built: Body) {
+        self.body_index.insert(built.name.clone(), self.bodies.len());
+        self.bodies.push(built);
+    }
+
+    /// An instance the kernel makes, placed on no part: a drive's member, whose material's push is on what its runs
+    /// and wraps lie on, or a harness.
+    pub(super) fn made_instance(&mut self, name: &str, child: &str, at: Xf) {
         let b = self.building.as_mut().unwrap();
         b.later.retain(|l| l != name);
-        b.asm.instances.push(Instance { name: name.to_string(), child: body.to_string(), at, joint: None, on: Vec::new(), reads: Vec::new(), met: None, facts: Vec::new() });
+        b.asm.instances.push(Instance::of(name.to_string(), child.to_string(), at));
     }
 
     /// Refuses to turn a wheel that another instance is already placed on.
@@ -570,6 +733,7 @@ impl Doc {
             }
         };
         let chain = flex == Flex::Chain;
+        let member = if chain { "chain" } else { "belt" };
         let usage = if chain { USAGE_CHAIN } else { USAGE_BELT };
         let bad = |me: &Self, at: &Sexp, msg: &str| me.err_hint(at, msg, Some(usage.into()));
         let fld = |f: NodeId| Value::Field(f, None);
@@ -597,8 +761,7 @@ impl Doc {
                 "pulley" => return Err(bad(self, s, "a chain's toothed wheel is (sprocket PATH TEETH): a pulley is a belt's")),
                 "sprocket" => return Err(bad(self, s, "a belt's toothed wheel is (pulley PATH TEETH): a sprocket is a chain's")),
                 "idler" => stations.push(self.drive_station(Kind::Idler, s, args, usage)?),
-                "clamp" if !chain => stations.push(self.drive_station(Kind::Clamp, s, args, usage)?),
-                "clamp" => return Err(bad(self, s, "a chain drive is a loop round its sprockets: a chain held by a (clamp ...) is not built")),
+                "clamp" => stations.push(self.drive_station(Kind::Clamp, s, args, usage)?),
                 "teeth" if !chain => one(self, &mut teeth, "a belt's teeth")?,
                 "links" if chain => one(self, &mut teeth, "a chain's links")?,
                 "teeth" | "length" if chain => return Err(bad(self, s, "a chain is bought by its links: (links N)")),
@@ -626,34 +789,36 @@ impl Doc {
                 self,
                 c,
                 if chain {
-                    "a chain runs round wheels: a loop round two or more"
+                    "a chain runs round wheels: a loop round two or more, an open chain from a clamp round one or more to a clamp"
                 } else {
                     "a drive runs round wheels: a loop round two or more, an open belt from a clamp round one or more to a clamp"
                 },
             ));
         }
         if open && clamps.len() != 2 {
-            return Err(bad(self, c, "an open belt is held at its two ends only: (clamp ...) first and last"));
+            return Err(bad(self, c, &format!("an open {member} is held at its two ends only: (clamp ...) first and last")));
         }
         if !open && clamps.len() > 1 {
-            return Err(bad(self, c, "one clamp holds a loop (a carriage on a strand); two clamps are an open belt's ends, written first and last"));
+            return Err(bad(self, c, &format!("one clamp holds a loop (a carriage on a strand); two clamps are an open {member}'s ends, written first and last")));
         }
         if let Some((_, w)) = stations.iter().enumerate().find(|(i, s)| stations[..*i].iter().any(|e| e.path == s.path && !(open && e.kind == Kind::Clamp))) {
             return Err(self.err(&w.at, format!("'{}' is a station of this drive twice", w.path)));
         }
         match (open, teeth, length) {
             (true, None, Some(_)) | (false, Some(_), None) => {}
+            (true, Some(_), None) if chain => {}
+            _ if chain => return Err(bad(self, c, "a chain is bought by its links: give (links N)")),
             (true, ..) => return Err(bad(self, c, "an open belt is cut to length: give (length MM), clamp to clamp along its pitch line, and no (teeth N)")),
-            (false, ..) if chain => return Err(bad(self, c, "a chain is bought by its links: give (links N)")),
             (false, ..) => return Err(bad(self, c, "a loop is bought by its teeth: give (teeth N), and no (length MM)")),
         }
         if chain {
-            // A chain is whole links, inner and pin links in turn: a loop of an odd number needs an offset link, which is not drawn.
+            // A chain is whole links, inner and pin links in turn: a loop of an odd number needs an offset link, which is not
+            // drawn. An open one, from a pin to a pin, is any number.
             let n = self.g.as_const(teeth.unwrap());
-            if !n.is_some_and(|n| n >= 4.0 && n.fract() == 0.0) {
+            if !n.is_some_and(|n| n >= if open { 2.0 } else { 4.0 } && n.fract() == 0.0) {
                 return Err(self.err_hint(c, "a chain's (links N) is a whole number fixed when the model loads", Some(usage.into())));
             }
-            if n.unwrap() % 2.0 != 0.0 {
+            if !open && n.unwrap() % 2.0 != 0.0 {
                 let hint = "move a sprocket to (roller-chain-center-distance ...), or add an idler sprocket, so an even count closes it";
                 return Err(self.err_hint(
                     c,
@@ -694,7 +859,19 @@ impl Doc {
             self.drive_claim(c, format!("drive:{asm}/{name}/teeth"), "a belt has a positive whole number of teeth".into(), value, vec![("teeth".into(), t)])?;
         }
         if advance.is_some() && !clamps.is_empty() {
-            return Err(bad(self, c, "a clamp holds the belt's material, so it has no (advance ...): it follows the clamp"));
+            return Err(bad(self, c, &format!("a clamp holds the {member}'s material, so it has no (advance ...): it follows the clamp")));
+        }
+        if chain && !clamps.is_empty() {
+            // The clamp holds a pin, or a link's middle: that says where the pins are.
+            if phase.is_some() {
+                return Err(bad(self, c, "a clamp holds a chain by a pin, or by a link's middle, (clamp PATH POINT link), so it has no (phase ...)"));
+            }
+            if open && let Some(&j) = clamps.iter().find(|&&j| stations[j].link) {
+                return Err(bad(self, &stations[j].at.clone(), "an open chain ends at its pins: (clamp PATH POINT), with no 'link'"));
+            }
+            if open && (slack.is_some() || connecting.is_some()) {
+                return Err(bad(self, c, "an open chain is its links from clamp to clamp: (slack ...) and (connecting-link ...) are a loop's"));
+            }
         }
 
         // The plane: square to the first wheel's axis, through its origin. Every wheel turns square to it.
@@ -739,23 +916,84 @@ impl Doc {
                 )?;
             }
         }
-        // Which way round: the stations' own order, counter-clockwise about the plane's normal (a loop's
-        // normal is turned so it is; an open belt's wheels take the side its ends put them on).
+        // Which way round. Every wheel on the member's front is wrapped one way and every wheel on its back the other
+        // (`face`), so one sign says it all: `sense`, the way round a wheel on its front, about the plane's normal.
+        // The wheels say it (cw, ccw), or it is known where only one way runs without the member crossing itself: a
+        // CoreXY's toothed wheels stand outside its loop, and its teeth face out. Where both do, its front faces into
+        // its stations' own order. A loop's normal is then turned so that sense is 1.
         let at_load: Vec<[f64; 3]> = stations.iter().map(|s| s.o.map(|f| self.load_eval(f))).collect();
-        let area = |pl: &Plane| -> f64 {
-            let q: Vec<[f64; 2]> = at_load.iter().map(|o| [dot(*o, pl.x), dot(*o, pl.y)]).collect();
-            (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>() * 0.5
-        };
         let mut plane = Plane::square_to(n0);
-        let mut sense = 1.0;
-        let a = area(&plane);
-        if a < -1e-9 {
-            if open {
-                sense = -1.0;
-            } else {
-                plane = Plane::square_to(n0.map(|v| -v));
-                signs.iter_mut().for_each(|s| *s = -*s);
+        let q: Vec<[f64; 2]> = at_load.iter().map(|o| [dot(*o, plane.x), dot(*o, plane.y)]).collect();
+        let area = (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>() * 0.5;
+        let mut turns: Vec<Turn> = Vec::new();
+        for (i, s) in stations.iter().enumerate() {
+            if s.kind == Kind::Clamp {
+                if open {
+                    turns.push(Turn { station: i, c: q[i], r: 0.0, rho: 0.0, way: 1.0 });
+                }
+                continue;
             }
+            let size = self.g.as_const(s.size).unwrap();
+            let r = match (chain, s.kind == Kind::Pulley) {
+                (true, true) => 0.5 * pitch / (std::f64::consts::PI / size).sin(),
+                (true, false) => size + 0.5 * self.record_number(&b, "plate-height").unwrap(),
+                (false, true) => pitch * size / std::f64::consts::TAU,
+                (false, false) => {
+                    let r = self.std_field("belt-back-pitch-r", vec![b.clone(), fld(s.size)], &s.at)?;
+                    self.load_eval(r)
+                }
+            };
+            let rho = if s.kind == Kind::Pulley { pitch * size / std::f64::consts::TAU } else { r };
+            turns.push(Turn { station: i, c: q[i], r, rho, way: s.face() });
+        }
+        // Two wheels that share no tangent share none the other way round either.
+        for k in 0..if open { turns.len() - 1 } else { turns.len() } {
+            let (a, b) = (&turns[k], &turns[(k + 1) % turns.len()]);
+            if run_between(a, b).is_none() {
+                let (from, to) = (&stations[a.station], &stations[b.station]);
+                let apart = (b.c[0] - a.c[0]).hypot(b.c[1] - a.c[1]);
+                let msg = format!(
+                    "the {member} has no straight run from '{}' to '{}': one is on the other, {apart:.3} mm apart where the {member}'s line is {:.3} and {:.3} mm from their centres",
+                    from.path, to.path, a.r, b.r
+                );
+                return Err(self.err_hint(&to.at, msg, Some("move them apart, or change the order the stations are written in".into())));
+            }
+        }
+        let round = |sense: f64| runs_round(&turns.iter().map(|w| Turn { way: sense * w.way, ..*w }).collect::<Vec<_>>(), !open);
+        let told: Vec<(usize, f64)> = wheels.iter().filter_map(|&i| Some((i, stations[i].said? * signs[i] * stations[i].face()))).collect();
+        let by_order = if area < -1e-9 { -1.0 } else { 1.0 };
+        let (mut sense, other) = match told[..] {
+            [(i, sense), ref rest @ ..] => {
+                let at = &stations[i];
+                if let Some(&(j, _)) = rest.iter().find(|r| r.1 != sense) {
+                    let msg = format!("the {member} cannot run both ways said round '{}' and '{}'", at.path, stations[j].path);
+                    let hint = "a member in one plane runs one way round every wheel on its front (a belt's teeth) and the other way round every wheel on its back, about \
+                                parallel z's: say it at one wheel, the rest follow";
+                    return Err(self.err_hint(&stations[j].at, msg, Some(hint.into())));
+                }
+                if round(sense).is_none() {
+                    let (is, not) = if at.said == Some(1.0) { ("ccw", "cw") } else { ("cw", "ccw") };
+                    return Err(self.err_hint(
+                        &at.at,
+                        format!("run {is} round '{}', the {member} crosses itself", at.path),
+                        Some(format!("say {not}, or leave it to be worked out")),
+                    ));
+                }
+                (sense, None)
+            }
+            [] => match (round(by_order), round(-by_order)) {
+                (Some(_), other) => (by_order, other),
+                (None, Some(_)) => (-by_order, None),
+                (None, None) => {
+                    let hint = "a wheel out of its order, or a wheel on the wrong face: a toothed wheel is on the front, an (idler ...) on the back";
+                    return Err(self.err_hint(c, format!("the {member} crosses itself whichever way it runs round these wheels, in the order written"), Some(hint.into())));
+                }
+            },
+        };
+        if !open && sense < 0.0 {
+            plane = Plane::square_to(n0.map(|v| -v));
+            signs.iter_mut().for_each(|s| *s = -*s);
+            sense = 1.0;
         }
         // The plane is where a clamp holds the belt; with no clamp, through the first pulley's origin (a wheel
         // may sit a little off it, the belt between its flanges).
@@ -765,6 +1003,14 @@ impl Doc {
             s.c = [self.along(s.o, plane.x), self.along(s.o, plane.y)];
         }
         let fit = fit.unwrap_or_else(|| self.g.constant(0.01));
+        if let Some(t) = self.goes_wrong(&stations, &turns, sense, !open) {
+            let text = format!(
+                "the {member} runs the way it does as the model loads all through the motion: at {t:.4} s it cannot, for it would cross itself, a wheel having lifted off \
+                 it or gone through it. What the drive says of it from then on is of no {member}"
+            );
+            let no = self.g.constant(-1.0);
+            self.drive_claim(c, format!("drive:{asm}/{name}/way"), text, no, vec![])?;
+        }
 
         // std's arguments.
         let pt = |s: &Station| Value::list(vec![Value::Field(s.c[0], None), Value::Field(s.c[1], None)]);
@@ -774,7 +1020,7 @@ impl Doc {
         let (mut circles, mut mean) = (Vec::new(), Vec::new());
         for &i in &wheels {
             let s = &stations[i];
-            let (toothed, size, back) = (s.kind == Kind::Pulley, s.size, s.back);
+            let (toothed, size) = (s.kind == Kind::Pulley, s.size);
             let r = match (chain, toothed, open) {
                 (true, true, _) => self.std_field("roller-chain-r", vec![fld(p), fld(size)], &s.at)?,
                 (true, false, _) => {
@@ -787,18 +1033,19 @@ impl Doc {
             };
             let rho = if chain && toothed { self.std_field("sync-pitch-r", vec![fld(p), fld(size)], &s.at)? } else { r };
             let s = &stations[i];
-            let dir = if toothed && !back { sense } else { -sense };
+            let dir = sense * s.face();
             let mut row = vec![Value::Field(s.c[0], None), Value::Field(s.c[1], None), Value::Field(r, None), num(self, dir)];
-            mean.push(Value::list(vec![Value::Field(s.c[0], None), Value::Field(s.c[1], None), Value::Field(rho, None), num(self, dir)]));
+            mean.push(Value::list(vec![Value::Field(s.c[0], None), Value::Field(s.c[1], None), Value::Field(rho, None), num(self, dir), num(self, 1.0)]));
             if open {
-                row.push(num(self, if toothed { 1.0 } else { 0.0 }));
+                // (A chain's radius is its pins' on either face.)
+                row.push(num(self, if toothed || chain { 1.0 } else { 0.0 }));
             }
             if chain {
                 row.extend([Value::Field(rho, None), num(self, if toothed { 1.0 } else { 0.0 })]);
             }
             circles.push(Value::list(row));
         }
-        let (circles, mean) = (Value::list(circles), Value::list(mean));
+        let circles = Value::list(circles);
         let (start, end) = (pt(&stations[0]), pt(&stations[last]));
         let n = wheels.len();
         // A loop's clamp: on the run from the wheel before it to the one after.
@@ -817,7 +1064,12 @@ impl Doc {
             Some((j, k)) => {
                 let mut rows = Vec::new();
                 for step in 1..=n {
-                    let s = &stations[wheels[(k + step) % n]];
+                    let w = (k + step) % n;
+                    if chain {
+                        rows.push(mean[w].clone());
+                        continue;
+                    }
+                    let s = &stations[wheels[w]];
                     let (toothed, size) = (s.kind == Kind::Pulley, s.size);
                     let r = if toothed { self.std_field("sync-pitch-r", vec![fld(p), fld(size)], &s.at)? } else { size };
                     let s = &stations[wheels[(k + step) % n]];
@@ -833,11 +1085,13 @@ impl Doc {
             Some((grip, rows, _)) => (grip.clone(), rows.clone(), grip.clone()),
             None => (start, circles.clone(), end),
         };
+        // The same route on the line a chain's material passes at its own speed.
+        let mean_route = if held.is_some() { route_circles.clone() } else { Value::list(mean.clone()) };
         let turn_of = |me: &mut Self, w: usize, shift: NodeId, datum: f64| -> R<NodeId> {
             let (i, s) = (num(me, w as f64), fld(shift));
             let at = match (chain, open) {
-                (true, _) => me.std_field("roller-chain-phase", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), i, s], c)?,
-                (false, true) => me.std_field("belt-route-phase", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), i, s], c)?,
+                (true, false) => me.std_field("roller-chain-phase", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), i, s], c)?,
+                (_, true) => me.std_field("belt-route-phase", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), i, s], c)?,
                 (false, false) => me.std_field("belt-loop-phase", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), i, s], c)?,
             };
             if datum == 0.0 {
@@ -879,7 +1133,7 @@ impl Doc {
                 continue;
             }
             let teeth_n = self.g.as_const(s.size).unwrap();
-            let shape = self.end_shape(&s.path).map_err(|m| self.err(&s.at, m))?;
+            let shape = self.wheel_shape(&s.path, s.groove.as_ref()).map_err(|m| self.err(&s.at, m))?;
             let s = &stations[i];
             // Half a belt tooth inside the tip circle, on the belt's plane; a sprocket on its pitch circle.
             let r = match chain {
@@ -995,11 +1249,23 @@ impl Doc {
         // whatever pose the model loads in. With no such joint, from where the model loads.
         let base = match &run {
             Some(r) => {
-                let at = self.g.add(r[3], r[0]);
+                let at = match held {
+                    // The chain that is at the clamp, a pin there or half a link on from one.
+                    Some((j, k)) if chain => {
+                        let k = num(self, k as f64);
+                        let u = self.std_field("roller-chain-run-material", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), k, fld(r[0])], c)?;
+                        let half = self.g.constant(if stations[j].link { 0.5 * pitch } else { 0.0 });
+                        self.g.sub(u, half)
+                    }
+                    _ => self.g.add(r[3], r[0]),
+                };
                 let driver = wheels.iter().find_map(|&i| Some((i, self.rides_a_turn(&stations[i].path, 0).filter(|_| stations[i].kind == Kind::Pulley)?)));
-                let since =
-                    driver.map_or(0.0, |(i, turn)| signs[i] * self.load_eval(turn).to_radians() * pitch * self.g.as_const(stations[i].size).unwrap() / std::f64::consts::TAU);
-                let whole = ((self.load_eval(at) - since) / pitch).round() * pitch;
+                let since = driver.map_or(0.0, |(i, turn)| {
+                    signs[i] * stations[i].face() * self.load_eval(turn).to_radians() * pitch * self.g.as_const(stations[i].size).unwrap() / std::f64::consts::TAU
+                });
+                // (A chain's inner and pin links come round every other pitch.)
+                let turn = if chain { 2.0 * pitch } else { pitch };
+                let whole = ((self.load_eval(at) - since) / turn).round() * turn;
                 let whole = self.g.constant(whole);
                 Some(self.g.sub(at, whole))
             }
@@ -1016,7 +1282,8 @@ impl Doc {
             let own = asm_now.instances.iter().position(|x| x.name == s.path).filter(|&k| asm_now.instances[k].joint.is_none())?;
             (me.rides_a_turn(&s.path, 0).is_none() && !heading(me, s).1).then_some(own)
         };
-        if phase.is_none() {
+        // (An open chain's pins are where its clamps hold them.)
+        if phase.is_none() && !(chain && open) {
             // The first pulley the design holds, turning or still (one with a joint of its own at a fixed angle).
             let driven = wheels.iter().enumerate().find(|&(_, &i)| stations[i].kind == Kind::Pulley && free_of(self, &stations[i]).is_none());
             if let Some((w, &i)) = driven {
@@ -1028,13 +1295,7 @@ impl Doc {
                 let step = 360.0 / teeth_n;
                 let off = (have - want) - ((have - want) / step).round() * step;
                 // A turn of the wheel passes its pitch radius of belt, the way the belt runs round it.
-                let direction = if open {
-                    sense
-                } else if stations[i].back {
-                    -1.0
-                } else {
-                    1.0
-                };
+                let direction = sense * stations[i].face();
                 let mm = off.to_radians() * pitch * teeth_n / std::f64::consts::TAU * direction;
                 let mm = mm - (mm / pitch).round() * pitch;
                 if mm.abs() > 1e-9 {
@@ -1050,21 +1311,36 @@ impl Doc {
             (None, _) => shift,
         };
         // The body: its shape and what a viewer bends along its path, the same belt.
-        let (shape, carried, path_length) = if open {
+        let (shape, mut carried, pieces, path_length) = if open && chain {
+            let ends = [b.clone(), start.clone(), route_circles.clone(), end.clone()];
+            let mean_path = self.std_call("belt-route-path", vec![b.clone(), start.clone(), mean_route.clone(), end.clone()], c)?;
+            (
+                self.std_call("roller-chain-route", [&ends[..], &[fld(teeth.unwrap())]].concat(), c)?,
+                self.std_call("roller-chain-carried", vec![b.clone(), mean_path, fld(shift)], c)?,
+                self.std_call("roller-chain-route-rigid-pieces", ends.to_vec(), c)?,
+                self.std_field("belt-route-length", ends.to_vec(), c)?,
+            )
+        } else if open {
             let args = |_: &mut Self| vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), width.clone(), fld(shift)];
-            let (a, a2) = (args(self), args(self));
+            let (a, a2, a3) = (args(self), args(self), args(self));
             (
                 self.std_call("belt-route", a, c)?,
                 self.std_call("belt-route-carried", a2, c)?,
+                self.std_call("belt-route-rigid-pieces", a3, c)?,
                 self.std_field("belt-route-length", vec![b.clone(), start.clone(), route_circles.clone(), end.clone()], c)?,
             )
         } else if chain {
             // Its links, each rigid and whole. What it carries is along its mean line, where its runs' couplings are.
             let path = self.std_call("belt-loop-path", vec![circles.clone()], c)?;
-            let mean_path = self.std_call("belt-loop-path", vec![mean.clone()], c)?;
+            // (A held loop carries its chain from the clamp round to the clamp, still there.)
+            let mean_path = match routed {
+                true => self.std_call("belt-route-path", vec![b.clone(), start.clone(), mean_route.clone(), end.clone()], c)?,
+                false => self.std_call("belt-loop-path", vec![Value::list(mean.iter().map(first_four).collect())], c)?,
+            };
             (
                 self.std_call("roller-chain-around", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), fld(shift)], c)?,
-                self.std_call("roller-chain-carried", vec![b.clone(), mean_path, fld(shift)], c)?,
+                self.std_call("roller-chain-carried", vec![b.clone(), mean_path, fld(carried_shift)], c)?,
+                self.std_call("roller-chain-around-rigid-pieces", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), fld(shift)], c)?,
                 self.std_field("path-length", vec![path], c)?,
             )
         } else {
@@ -1079,11 +1355,25 @@ impl Doc {
                 },
                 match routed {
                     true => self.std_call("belt-route-carried", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), width.clone(), fld(carried_shift)], c)?,
-                    false => self.std_call("belt-carried", vec![b.clone(), path.clone(), width.clone(), one, fld(carried_shift)], c)?,
+                    false => self.std_call("belt-carried", vec![b.clone(), path.clone(), width.clone(), one.clone(), fld(carried_shift)], c)?,
+                },
+                match run.is_some() {
+                    true => self.std_call("belt-along-rigid-pieces", vec![b.clone(), path.clone(), width.clone(), one, fld(shift)], c)?,
+                    false => self.std_call("sync-belt-around-rigid-pieces", vec![b.clone(), circles.clone(), fld(teeth.unwrap()), width.clone(), fld(shift)], c)?,
                 },
                 self.std_field("path-length", vec![path], c)?,
             )
         };
+        // What it is bought as, N teeth or links of its pitch or a length.
+        let nominal = match (teeth, length) {
+            (Some(t), _) => self.g.mul(p, t),
+            (None, l) => l.unwrap(),
+        };
+        // Held, it is that much material whatever its path: a carriage a hair out of line with its run changes the path's
+        // length as it goes, and no belt enters or leaves.
+        if let (true, Value::Vec(v)) = (routed, &mut carried) {
+            std::sync::Arc::make_mut(v)[2] = fld(nominal);
+        }
         let body = format!("{asm}/{name}");
         let sym = |k: &str| Sexp { k: SK::Sym(k.to_string()), line: c.line, col: c.col };
         let list = |items: Vec<Sexp>| Sexp { k: SK::List(items.into()), line: c.line, col: c.col };
@@ -1093,6 +1383,8 @@ impl Doc {
             // stock broken a link short of the loop, which a connecting link closes.
             let says = |k: &[&str]| attrs.iter().any(|a| a.list().is_some_and(|l| l.get(1).and_then(Sexp::sym).is_some_and(|key| k.contains(&key))));
             let links = self.g.as_const(teeth.unwrap()).unwrap();
+            // (An open chain is all its links; a loop is bought a link short.)
+            let stock = if open { links } else { links - 1.0 };
             let mut ours = Vec::new();
             if let (false, Some(per_m)) = (says(&["mass", "density", "material"]), self.record_number(&b, "mass-kg-per-m")) {
                 // A connecting link placed as a part weighs for itself.
@@ -1104,7 +1396,7 @@ impl Doc {
                 ours.push("(attr color (vec .40 .43 .47)) (attr metallic .85) (attr roughness .3)".to_string());
             }
             if !says(&["links"]) {
-                ours.push(format!("(attr links {})", links - 1.0));
+                ours.push(format!("(attr links {stock})"));
             }
             if !says(&["process", "fabrication"]) {
                 ours.push("(attr process \"buy\")".to_string());
@@ -1115,13 +1407,14 @@ impl Doc {
                     _ => None,
                 };
                 let standard = standard.unwrap_or_else(|| format!("{pitch} mm pitch"));
-                let description = format!("{standard} roller chain, {} links and a connecting link ({links} pitches, {:.1} mm)", links - 1.0, pitch * links);
+                let and = if open { "" } else { " and a connecting link" };
+                let description = format!("{standard} roller chain, {stock} links{and} ({links} pitches, {:.1} mm)", pitch * links);
                 clauses.push(list(vec![sym("attr"), sym("description"), Sexp { k: SK::Str(description), line: c.line, col: c.col }]));
             }
             clauses.extend(crate::sexp::parse(&ours.join("\n")).expect("the chain's attributes parse"));
         }
         clauses.extend(attrs);
-        let mut built = self.drive_body(&body, shape, carried, &clauses, c)?;
+        let mut built = self.made_body(&body, vec![("drive.shape".into(), shape), ("drive.carried".into(), carried)], &clauses, c)?;
 
         // Its instance, on the plane.
         let zero = self.g.constant(0.0);
@@ -1136,7 +1429,8 @@ impl Doc {
         let span = |me: &mut Self, k: usize| -> R<[[NodeId; 2]; 2]> {
             let (k_at, flat) = (num(me, k as f64), num(me, 0.0));
             let v = match (chain, routed) {
-                (true, _) => me.std_call("belt-loop-span", vec![mean.clone(), k_at], c)?,
+                (true, true) => me.std_call("belt-route-span", vec![b.clone(), start.clone(), mean_route.clone(), end.clone(), k_at, flat], c)?,
+                (true, false) => me.std_call("belt-loop-span", vec![Value::list(mean.iter().map(first_four).collect()), k_at], c)?,
                 (false, true) => me.std_call("belt-route-span", vec![b.clone(), start.clone(), route_circles.clone(), end.clone(), k_at, flat], c)?,
                 (false, false) => me.std_call("belt-loop-span", vec![circles.clone(), k_at], c)?,
             };
@@ -1169,7 +1463,7 @@ impl Doc {
             }
         }
         // On the plane.
-        self.drive_instance(&name, &body, place);
+        self.made_instance(&name, &body, place);
         // The wheels: one the design leaves still is turned; one it turns is claimed to mesh.
         let (mut record, mut turned) = (Vec::new(), Vec::new());
         for (w, &i) in wheels.iter().enumerate() {
@@ -1181,6 +1475,13 @@ impl Doc {
             let free = own.is_some();
             if let Some(k) = own {
                 self.drive_unridden(&name, &path, &at)?;
+                if let Some(local) = stations[i].groove {
+                    let [x, y, up] = [local.t[0], local.t[1], local.r[2][2]].map(|f| self.load_eval(f));
+                    if x.hypot(y) > 1e-9 || up < 1.0 - 1e-12 {
+                        let hint = "turn it yourself, (turn z ...) on an instance whose z is its shaft's, or name a frame on the wheel's own z";
+                        return Err(self.err_hint(&at, format!("the drive turns '{path}' about its own z, which its frame's is not"), Some(hint.into())));
+                    }
+                }
                 let rest = self.load_eval(e[1]).atan2(self.load_eval(e[0])).to_degrees();
                 let mut deg = want;
                 if rest.abs() > 1e-12 {
@@ -1295,7 +1596,7 @@ impl Doc {
             // tooth, proves no other there.
             let seats = format!("drive:{asm}/{name}/seats-{path}");
             {
-                let wheel = self.end_shape(&path).map_err(|m| self.err(&at, m))?;
+                let wheel = self.wheel_shape(&path, stations[i].groove.as_ref()).map_err(|m| self.err(&at, m))?;
                 let n_or_r = self.g.as_const(size).unwrap();
                 let shift = num(self, datum[i] / 360.0 * n_or_r * pitch);
                 let ring = match (chain, toothed) {
@@ -1327,10 +1628,11 @@ impl Doc {
                         let lift = |me: &mut Self, q: [NodeId; 2]| -> [NodeId; 3] { std::array::from_fn(|k| me.along([q[0], q[1], d], [plane.x[k], plane.y[k], plane.n[k]])) };
                         let (into, out) = (runs.iter().find(|r| r.1 == i).map(|r| r.2), runs.iter().find(|r| r.0 == i).map(|r| r.2));
                         let placed = self.frame_of(&path, None).ok().map(|f| f.0);
+                        let placed = placed.map(|xf| stations[i].groove.map_or(xf, |g| self.compose(&g, &xf)));
                         let arc = match (into, out, placed) {
                             (Some([p0, q0]), Some([p1, _]), Some(xf)) => {
                                 let (before, entry, exit) = (lift(self, p0), lift(self, q0), lift(self, p1));
-                                let along = if toothed && !stations[i].back { sense } else { -sense };
+                                let along = sense * stations[i].face();
                                 let wrap = self.load_eval(deg).to_radians();
                                 self.loaded_arc(&xf, before, entry, exit, along * sign > 0.0, wrap)
                             }
@@ -1360,7 +1662,14 @@ impl Doc {
             // or hub outside this band still fails `ink interfere`. What the band leaves unchecked is the member's
             // teeth entering and leaving the wheel.
             if let Some(zone) = zone {
-                let member = if chain { "chain" } else { "belt" };
+                // (In the wheel's own coordinates, where a contact's zone is.)
+                let zone = match &stations[i].groove {
+                    Some(local) => {
+                        let Value::Field(z, _) = self.to_world(&Value::Field(zone, None), local) else { unreachable!("a placed field is a field") };
+                        z
+                    }
+                    None => zone,
+                };
                 let kind = crate::model::Kind {
                     name: "drive-mesh".into(),
                     skipped: Some(format!("the {member}'s teeth entering and leaving the wheel (how they seat in it is {seats})")),
@@ -1387,7 +1696,7 @@ impl Doc {
                 "kind": if !toothed { "idler" } else if chain { "sprocket" } else { "pulley" }, "part": s.path,
                 (if toothed { "teeth" } else { "radius" }): self.g.as_const(s.size),
                 "turned_by": if free { "drive" } else if moves { "design" } else { "none" },
-                "wrap_deg": wrap,
+                "wrap_deg": wrap, "wraps": if sense * s.face() * sign > 0.0 { "ccw" } else { "cw" },
             });
             if toothed {
                 row["teeth_engaged"] = serde_json::json!(self.g.as_const(s.size).map(|n| wrap / 360.0 * n));
@@ -1414,10 +1723,6 @@ impl Doc {
         }
 
         // It closes: a loop on its teeth, an open belt on its cut length.
-        let nominal = match (teeth, length) {
-            (Some(t), _) => self.g.mul(p, t),
-            (None, l) => l.unwrap(),
-        };
         let gap = self.g.sub(path_length, nominal);
         // A chain may hang slack: its loop up to (slack MM) shorter than its links.
         let lo = match slack {
@@ -1427,7 +1732,8 @@ impl Doc {
         let (lo, hi) = (self.g.neg(lo), fit);
         let says = match chain {
             true => {
-                "gap = path - chain, mm: the pins' path round the sprockets as placed, less the chain's own length (its links times its pitch). Above hi the path is too \
+                "gap = path - chain, mm: the pins' path round the sprockets as placed (an open chain's, from clamp to clamp), less the chain's own length (its links times \
+                     its pitch). Above hi the path is too \
                      long for the chain: bring a sprocket in, or two more links. Below lo it is too short, by more than its (slack MM): move a sprocket out, or two fewer \
                      links. Two sprockets close at (roller-chain-center-distance STANDARD TA TB LINKS)"
             }
@@ -1437,23 +1743,61 @@ impl Doc {
                       pulleys close at (sync-belt-center-distance PITCH TA TB TEETH)"
             }
         };
+        // Two ways round, neither said: the other, for a design that meant it, and which of them closes.
+        let says = match other {
+            Some(l) => {
+                let closes = |path: f64| (self.load_eval(lo)..=self.load_eval(hi)).contains(&(path - self.load_eval(nominal)));
+                let first = wheels[0];
+                let say = if sense * stations[first].face() * signs[first] > 0.0 { "cw" } else { "ccw" };
+                let it = match (closes(self.load_eval(path_length)), closes(l)) {
+                    (false, true) => format!("the other way closes: say {say} at '{}'", stations[first].path),
+                    (true, false) => "only the way it runs closes".to_string(),
+                    (true, true) => "both ways close: say cw or ccw at one".to_string(),
+                    (false, false) => "neither way closes: say cw or ccw at one".to_string(),
+                };
+                format!("{says}. It could run the other way round every wheel too, {l:.3} mm: {it}")
+            }
+            None => says.to_string(),
+        };
         let more = vec![("path".into(), path_length), (if chain { "chain" } else { "belt" }.into(), nominal)];
-        self.drive_within_said(c, format!("drive:{asm}/{name}/closure"), "gap", says, gap, lo, hi, more)?;
+        self.drive_within_said(c, format!("drive:{asm}/{name}/closure"), "gap", &says, gap, lo, hi, more)?;
         if let (Some(r), Some((j, _))) = (&run, held) {
             // The clamp stays on its run, between the wheels, within the belt's thickness of its pitch line.
             let reach = self.g.constant(reach);
             let (off, ahead) = (self.g.un(UnOp::Abs, r[1]), self.g.sub(r[2], r[0]));
             let within = self.g.sub(reach, off);
             let both = self.g.min(r[0], ahead);
-            let value = self.g.min(both, within);
-            let text = "the clamp on its run: value = min(along, length - along, thickness - |off|) >= 0".to_string();
-            self.drive_claim(
-                c,
-                format!("drive:{asm}/{name}/clamp-{}", stations[j].path),
-                text,
-                value,
-                vec![("along".into(), r[0]), ("length".into(), r[2]), ("off".into(), r[1])],
-            )?;
+            let mut value = self.g.min(both, within);
+            let mut text = format!("the clamp on its run: value = min(along, length - along, {} - |off|) >= 0", if chain { "half the plates' height" } else { "thickness" });
+            let mut terms = vec![("along".into(), r[0]), ("length".into(), r[2]), ("off".into(), r[1])];
+            if chain {
+                // Its pins stand where the sprocket the design turns has them: the clamp has to be at one.
+                let (from, most) = (phase.unwrap_or_else(|| self.g.constant(0.0)), self.g.constant(AT_PIN));
+                let near = self.g.un(UnOp::Abs, from);
+                let near = self.g.sub(most, near);
+                value = self.g.min(value, near);
+                let what = if stations[j].link { "the middle of a link" } else { "a pin" };
+                text = format!(
+                    "the clamp on its run and at {what} of the chain: value = min(along, length - along, half the plates' height - |off|, {AT_PIN} - |past|) >= 0, past its mm from {what}"
+                );
+                terms.push(("past".into(), from));
+            }
+            self.drive_claim(c, format!("drive:{asm}/{name}/clamp-{}", stations[j].path), text, value, terms)?;
+        }
+
+        if chain && open {
+            // The link at each end is held straight: it is off the sprocket.
+            let mut free = Vec::new();
+            for (_, _, [p0, q0]) in [&runs[0], &runs[n]] {
+                let (dx, dy) = (self.g.sub(q0[0], p0[0]), self.g.sub(q0[1], p0[1]));
+                let (xx, yy) = (self.g.mul(dx, dx), self.g.mul(dy, dy));
+                let l2 = self.g.add(xx, yy);
+                free.push(self.g.un(UnOp::Sqrt, l2));
+            }
+            let least = self.g.min(free[0], free[1]);
+            let value = self.g.bin_real(BinOp::Sub, least, p);
+            let text = "each clamp's link is straight, off the wheel beside it: value = min(first, last) - pitch >= 0, the runs at the clamps".to_string();
+            self.drive_claim(c, format!("drive:{asm}/{name}/clamps"), text, value, vec![("first".into(), free[0]), ("last".into(), free[1]), ("pitch".into(), p)])?;
         }
 
         // The solved drive, as data on the belt's body: what later proofs (contact bands, the load path) read.
@@ -1475,7 +1819,7 @@ impl Doc {
                 _ => None,
             };
             let more = serde_json::json!({
-                "standard": standard, "links": links, "connecting_links": 1, "roller_diameter": roller,
+                "standard": standard, "links": links, "connecting_links": if open { 0 } else { 1 }, "roller_diameter": roller,
                 "tensile_strength_N": self.record_number(&b, "tensile-strength-min-N"), "mass_kg_per_m": self.record_number(&b, "mass-kg-per-m"),
             });
             data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -1489,11 +1833,10 @@ impl Doc {
             return Err(self.err(c, "a drive's belt has its own (attr drive ...): the solved drive"));
         }
         all.push(("drive".into(), Value::Data(Data::new(data))));
+        all.push(("rigid-pieces".into(), pieces));
         built.attrs = Attrs::new(all);
-        let idx = self.bodies.len();
         let drawn = built.shape;
-        self.body_index.insert(body, idx);
-        self.bodies.push(built);
+        self.made_kept(built);
         if let Some(part) = connecting {
             // The link that closes the loop: the part given, riding the chain as its first pin link, which it is.
             let one = num(self, 1.0);

@@ -6,6 +6,7 @@ use crate::element::{element_basis, traction};
 use crate::hold;
 use crate::occupancy::at_xi;
 use crate::solve::holds::{HeldPart, material_of};
+use crate::solve::parted::{barriers, parted_from};
 use crate::solve::settle::shares_material;
 use crate::solve::study::Study;
 use ink_core::{V3, eval, v3};
@@ -20,6 +21,7 @@ pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Ve
     let classified = &cells.classified;
     let classified_at = |idx: [i64; 3]| cells.classified_at(st, idx);
     let basis = element_basis(s.physics);
+    let bar = barriers(st);
     type TractionFn = Box<dyn Fn(V3, V3) -> Vec<f64> + Sync>;
     let parts_out: Vec<(Vec<Lent>, Vec<(usize, usize, hold::Trace)>)> = held_parts
         .par_iter_mut()
@@ -49,10 +51,10 @@ pub(super) fn lend(reads: &Reads, held_parts: &mut [HeldPart]) -> (Vec<Lent>, Ve
             };
             let free = |k: usize| reads.share(k, [true; 3]);
             // Only a touching cell sharing its material, not a held laminate: across a gap or into another
-            // material, the lent traction moved with the wrong body.
+            // material, or across a hold that parts them, the lent traction moved with the wrong body.
             let beside: Vec<(usize, V3, f64, f64)> = parents(2)
                 .flat_map(|z| parents(1).flat_map(move |y| parents(0).flat_map(move |x| classified_at([x, y, z]))))
-                .filter(|&k| k != p.cell && touching(c, &classified[k]))
+                .filter(|&k| k != p.cell && touching(c, &classified[k]) && !parted_from(st, &bar, cells, p.cell, k))
                 .map(|k| {
                     let (kc, sk) = place(grid, &classified[k]);
                     (k, kc, sk, free(k))

@@ -168,3 +168,37 @@ fn a_part_bolted_to_a_belted_carriage_has_its_own_load() {
     assert!(line(&said, "seat:").starts_with("seat: YES"), "{said}");
     assert!(said.contains("value 1.962"), "{said}");
 }
+
+#[test]
+fn a_held_loop_weighs_on_its_motor_however_true_its_carriage_runs() {
+    // A 172.8 g carriage hung on a belt's or a chain's run, square with it and 3 um out of line over 190 mm: the path from
+    // clamp to clamp then changes by nothing to speak of as it goes, and the loop, as much of it either side, weighs on neither.
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    let wheel = |teeth: &str| format!("(shape (subtract (extrude-z {teeth} -1.397 1.397) (cylinder-z 2.5 10))) (attr density 2.7g/cm3)");
+    for (name, r, teeth, member, stations) in [
+        ("chain", "(sync-pitch-r 6.35 16)", "(roller-sprocket-2d ANSI-25 16)", "(chain ANSI-25)", "(sprocket motor 16) (sprocket far 16) (clamp car (vec 0 0 0)) (links 76)"),
+        (
+            "belt",
+            "(sync-pitch-r 2 20)",
+            "(gt-pulley-teeth-2d 20 2 0)",
+            "(timing-belt gt2-2mm 2.5)",
+            "(pulley motor 20) (pulley far 20) (clamp car (vec 0 0 0)) (teeth 210) (fit 2) (attr density 1.31g/cm3)",
+        ),
+    ] {
+        for out in ["0", "0.003"] {
+            let at = if name == "chain" { "(roller-chain-r 6.35 16)" } else { r };
+            let src = format!(
+                "(import \"std\") (gravity 0 -9.81m/s2 0)\n(def r {r})\n(body wheel {})\n(body block (shape (box 40 40 40)) (attr density 2.7g/cm3))\n\
+                 (assembly (lift (up 0))\n  (instance motor wheel (at (rot-z 90)) (turn z (* (/ 180 pi) (/ up r))) (effort-limits -1N*m 1N*m))\n  \
+                 (instance far wheel (at (rot-z 90) (move {out} 190.5 0)))\n  (instance car block (at (move {at} 63.5 0)) (slide y up))\n  \
+                 (drive loop {member} {stations}))\n(assembly root (instance l (lift 0)))\n",
+                wheel(teeth)
+            );
+            let path = format!("{dir}/held-{name}-{out}.ink");
+            std::fs::write(&path, src).unwrap();
+            let (_, said) = asked(&[&path]);
+            let l = line(&said, "effort-limits:root/l/motor:");
+            assert!(l.starts_with("effort-limits:root/l/motor: YES") && !said.contains("leaves out"), "{name} {out}: {said}");
+        }
+    }
+}

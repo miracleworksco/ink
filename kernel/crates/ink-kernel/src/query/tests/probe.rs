@@ -31,7 +31,26 @@ fn pairs() -> Vec<(&'static str, Arc<Tape>, V3, V3)> {
         let plate = b.bin(BinOp::Max, block, hole);
         b.bin(BinOp::Max, pin, plate)
     };
-    let built: [(&str, &dyn Fn(&mut B) -> NodeId, V3, V3); 4] = [
+    // Two round bars that cross, let into each other by all but as much as the accuracy: a few cells are left at the finest size, and
+    // halved on.
+    let bars = |b: &mut B| {
+        let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| b.v(v));
+        let mut bar = |along: NodeId, across: NodeId, up: f64| {
+            let c = b.c(up);
+            let up = b.bin(BinOp::Sub, z, c);
+            let (aa, uu) = (b.un(UnOp::Square, across), b.un(UnOp::Square, up));
+            let rr = b.bin(BinOp::Add, aa, uu);
+            let (q, r) = (b.un(UnOp::Sqrt, rr), b.c(0.2));
+            let round = b.bin(BinOp::Sub, q, r);
+            let (len, half) = (b.un(UnOp::Abs, along), b.c(0.5));
+            let ends = b.bin(BinOp::Sub, len, half);
+            b.bin(BinOp::Max, round, ends)
+        };
+        let (low, over) = (bar(x, y, 0.0), bar(y, x, 0.4 - 2.0 * 0.0097));
+        b.bin(BinOp::Max, low, over)
+    };
+    let built: [(&str, &dyn Fn(&mut B) -> NodeId, V3, V3); 5] = [
+        ("crossed bars", &bars, [-0.6; 3], [0.6; 3]),
         ("near", &balls(10.003), [-6.0; 3], [16.0, 6.0, 6.0]),
         ("pin under its bore", &pin, [-7.0; 3], [7.0; 3]),
         ("shallow", &balls(9.98), [-6.0; 3], [16.0, 6.0, 6.0]),
@@ -54,7 +73,7 @@ fn a_probe_that_ends_on_its_own_gives_the_full_budgets_answer_bit_for_bit() {
     for (name, tape, lo, hi) in pairs() {
         let whole = prove_empty_within(&tape, None, &ctx, lo, hi, None, 0.5 * tol, tol, full);
         let mut answered = false;
-        for probe in [1, 4, 16, 64, 256, 1024, full] {
+        for probe in [1, 4, 16, 64, 256, 384, 512, 640, 1024, full] {
             match prove_empty_unlimited_within(&tape, &ctx, lo, hi, None, 0.5 * tol, tol, probe) {
                 Some(p) => {
                     assert_eq!(p, whole, "{name}: a probe of {probe} boxes answered unlike the full budget");

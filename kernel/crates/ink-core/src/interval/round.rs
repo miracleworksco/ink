@@ -161,6 +161,55 @@ fn mul_o_straddling(a: I, b: I) -> I {
     I::new(down(p0, e0).min(down(p1, e1)), up(p2, e2).max(up(p3, e3)))
 }
 
+// AVX-512 can round a single operation outward without changing the thread's
+// rounding mode. Keep the residual path for exceptional endpoints: it defines
+// signed zero on cancellation, 0 × infinity, and extra widening near underflow.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+mod directed {
+    use super::I;
+    use std::arch::x86_64::*;
+
+    const DOWN: i32 = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC;
+    const UP: i32 = _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC;
+
+    #[inline(always)]
+    pub(super) fn add(a: I, b: I) -> I {
+        // SAFETY: this module is compiled only for targets with AVX-512F.
+        unsafe {
+            let lo = _mm_cvtsd_f64(_mm_add_round_sd::<DOWN>(_mm_set_sd(a.lo), _mm_set_sd(b.lo)));
+            let hi = _mm_cvtsd_f64(_mm_add_round_sd::<UP>(_mm_set_sd(a.hi), _mm_set_sd(b.hi)));
+            I { lo, hi }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn products(x: f64, y: f64, z: f64, w: f64) -> I {
+        // SAFETY: as above.
+        unsafe {
+            let lo = _mm_cvtsd_f64(_mm_mul_round_sd::<DOWN>(_mm_set_sd(x), _mm_set_sd(y)));
+            let hi = _mm_cvtsd_f64(_mm_mul_round_sd::<UP>(_mm_set_sd(z), _mm_set_sd(w)));
+            I { lo, hi }
+        }
+    }
+}
+
+#[inline(always)]
+fn extremes(x: f64, y: f64, z: f64, w: f64) -> I {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        let r = directed::products(x, y, z, w);
+        // Strictly past TINY even with directed rounding implies the nearest
+        // product is at least TINY in magnitude, so its residual is exact.
+        if r.is_finite() && r.lo.abs() > TINY && r.hi.abs() > TINY {
+            return r;
+        }
+        std::hint::cold_path();
+    }
+    let (p, ep) = prod_err(x, y);
+    let (q, eq) = prod_err(z, w);
+    I::new(down(p, ep), up(q, eq))
+}
+
 /// Every endpoint pair that ties for an end is rounded by its own error: equal
 /// rounded products can err either way.
 #[inline]
@@ -181,16 +230,10 @@ pub(crate) fn mul_o_inline(a: I, b: I) -> I {
             return r;
         }
         let (x, y) = if c > 0.0 { (r.lo, r.hi) } else { (r.hi, r.lo) };
-        let ((p, ep), (q, eq)) = (prod_err(c, x), prod_err(c, y));
-        return I::new(down(p, ep), up(q, eq));
+        return extremes(c, x, c, y);
     }
     // A constant turn coefficient usually has one sign: monotonicity picks the
     // extreme corners before multiplying.
-    let extremes = |x, y, z, w| {
-        let (p, ep) = prod_err(x, y);
-        let (q, eq) = prod_err(z, w);
-        I::new(down(p, ep), up(q, eq))
-    };
     let (s, r) = if a.lo >= 0.0 || a.hi <= 0.0 { (a, b) } else { (b, a) };
     if s.lo >= 0.0 {
         return extremes(if r.lo < 0.0 { s.hi } else { s.lo }, r.lo, if r.hi < 0.0 { s.lo } else { s.hi }, r.hi);
@@ -303,6 +346,14 @@ pub fn add_o(a: I, b: I) -> I {
     }
     if a == I::point(0.0) {
         return b;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        let r = directed::add(a, b);
+        if r.is_finite() && r.lo != 0.0 && r.hi != 0.0 {
+            return r;
+        }
+        std::hint::cold_path();
     }
     let ((lo, el), (hi, eh)) = (sum_err(a.lo, b.lo), sum_err(a.hi, b.hi));
     I::new(down(lo, el), up(hi, eh))

@@ -168,6 +168,16 @@ pub(crate) mod vec {
     }
 }
 
+/// Same cache format for immutable arrays shared by solutions.
+pub(crate) mod shared {
+    use super::*;
+    pub(crate) use vec::serialize;
+
+    pub(crate) fn deserialize<'de, T: Bits, D: Deserializer<'de>>(d: D) -> Result<std::sync::Arc<Vec<T>>, D::Error> {
+        vec::deserialize(d).map(std::sync::Arc::new)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Packed<T: Bits>(#[serde(with = "vec")] Vec<T>);
 

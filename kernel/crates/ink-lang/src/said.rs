@@ -11,7 +11,7 @@ impl Doc {
         let Value::Field(f, Some(s)) = &*v else { return Ok(()) };
         let (q, what, unit, rate) = if turn { (Quantity::Angle, "a turn's drive", "deg", "deg/s") } else { (Quantity::Length, "a slide's drive", "mm", "mm/s") };
         let own = s.unit.quantity;
-        let like = s.dims().is_some_and(|(d, _)| d[..4] == units::dimension(q).0[..4]);
+        let like = s.dims().is_some_and(|(d, _)| units::but_angle(d) == units::but_angle(units::dimension(q).0));
         if own == q || (own == Quantity::Other && like) {
             let times = s.read_as(q, what).map_err(|m| self.err(e, m))?;
             if times != 1.0 {
@@ -62,11 +62,12 @@ impl Doc {
                 }
             }
             Value::Vec(items) if !items.is_empty() => {
-                let mut items = (**items).clone();
-                for item in &mut items {
-                    self.fits(item, e, q, what)?;
-                }
-                *v = Value::list(items);
+                let items = items.clone();
+                *v = self.list_from(items.len(), what, e, |d, i| {
+                    let mut item = d.copy(&items[i], e)?;
+                    d.fits(&mut item, e, q, what)?;
+                    Ok(item)
+                })?;
             }
             _ => {}
         }
@@ -114,28 +115,28 @@ impl Doc {
         self.as_field(v, e)
     }
 
-    pub(super) fn said_of(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, f64)> {
+    pub(super) fn said_of(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, i32)> {
         if !args.iter().any(|a| matches!(a, Value::Field(_, Some(_)))) {
-            return Ok((None, 1.0));
+            return Ok((None, 0));
         }
-        let dims: Vec<Option<Option<([i32; 5], f64)>>> = args.iter().map(|a| if let Value::Field(_, Some(s)) = a { Some(s.dims()) } else { None }).collect();
+        let dims: Vec<Option<Option<(units::Dimension, i32)>>> = args.iter().map(|a| if let Value::Field(_, Some(s)) = a { Some(s.dims()) } else { None }).collect();
         let (file, line) = (self.file.clone(), at.line);
         let lost = || Some(Arc::new(units::Said::worked(&units::OTHER, None, None, &file, line)));
         Ok(match name {
             "*" | "/" | "square" | "sqrt" | "pow" => return self.product_said(name, args, at),
-            "+" | "-" | "neg" | "abs" | "min" | "max" | "emax" | "floor" => (self.one_said(name, args, at)?, 1.0),
+            "+" | "-" | "neg" | "abs" | "min" | "max" | "emax" | "floor" => (self.one_said(name, args, at)?, 0),
             "select" if args.len() == 3 => {
                 let said = self.one_said(name, &args[1..], at)?;
                 if let (Some(s), [Value::Field(condition, _), a, b]) = (&said, args) {
                     let (left, right) = (self.explicit_unit(a), self.explicit_unit(b));
                     let which = if left == right { left } else { self.g.select(*condition, left, right) };
                     let explicit_when = (self.g.as_const(which) != Some(-1.0)).then_some(which);
-                    (Some(Arc::new(units::Said { explicit_when, ..(**s).clone() })), 1.0)
+                    (Some(Arc::new(units::Said { explicit_when, ..(**s).clone() })), 0)
                 } else {
-                    (said, 1.0)
+                    (said, 0)
                 }
             }
-            "sin" | "cos" | "tan" | "deg->rad" | "rad->deg" if matches!(dims[0], Some(Some((d, _))) if d == [0, 0, 0, 0, 1]) => (None, 1.0),
+            "sin" | "cos" | "tan" | "deg->rad" | "rad->deg" if matches!(dims[0], Some(Some((d, _))) if d == units::dimension(Quantity::Angle).0) => (None, 0),
             "deg->rad" | "rad->deg" if let Some(Some(Some(_))) = dims.first() => {
                 let Value::Field(_, Some(s)) = &args[0] else { unreachable!("it has a dimension") };
                 let x = at.list().and_then(|l| l.get(1)).map_or_else(|| "its value".to_string(), |x| x.to_string());
@@ -148,7 +149,7 @@ impl Doc {
                     Some("an angle is a bare number of degrees, or a number with deg or rad; a rate times t is one, (* 90deg/s t)".into()),
                 ));
             }
-            "sin" | "cos" | "tan" if matches!(dims[0], Some(Some((d, _))) if d == [0, 0, 1, 0, 0]) => {
+            "sin" | "cos" | "tan" if matches!(dims[0], Some(Some((d, _))) if d == units::dimension(Quantity::Time).0) => {
                 let x = at.list().and_then(|l| l.get(1)).map_or_else(|| "X".to_string(), |x| x.to_string());
                 return Err(self.err_hint(
                     at,
@@ -156,12 +157,22 @@ impl Doc {
                     Some(format!("write the rate with its unit, ({name} (* 180deg/s t)) or ({name} (* 2rad/s t)); a bare number here was radians a second")),
                 ));
             }
-            "atan2" if matches!((dims[0], dims[1]), (Some(Some((a, _))), Some(Some((b, _)))) if a == b) => (None, 1.0),
-            _ => (lost(), 1.0),
+            "atan2" if matches!((dims[0], dims[1]), (Some(Some((a, _))), Some(Some((b, _)))) if a == b) => (None, 0),
+            _ => (lost(), 0),
         })
     }
 
-    pub(super) fn product_said(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, f64)> {
+    /// What a product is, and the power of ten that puts its number in that quantity's unit.
+    pub(super) fn product_said(&mut self, name: &str, args: &[Value], at: &Sexp) -> R<(Option<Arc<units::Said>>, i32)> {
+        if let ("pow", [_, Value::Field(_, Some(power))]) = (name, args) {
+            let is = if power.dims().is_some() { power.unit.quantity.name() } else { "a value that lost its unit in a function" };
+            let is = if power.unit.quantity == Quantity::Other { is.to_string() } else { format!("{is} ({})", power.cite()) };
+            return Err(self.err_hint(
+                at,
+                format!("'pow' raises to a pure number, but its power is {is}"),
+                Some("take the power's unit out by dividing by one of it: (pow 2 (/ t 1s))".into()),
+            ));
+        }
         let operands = if name == "pow" { &args[..1] } else { args };
         let saids: Vec<Option<&Arc<units::Said>>> = operands.iter().map(|a| if let Value::Field(_, s) = a { s.as_ref() } else { None }).collect();
         if let Some(t) = saids.iter().flatten().find(|s| s.is_point()) {
@@ -191,32 +202,34 @@ impl Doc {
                 _ => (whole?, 1),
             })
         };
-        let (mut dim, mut si) = ([0i32; 5], 1.0f64);
+        let past = |d: &Doc| d.err(at, format!("'{name}' makes a unit whose power is past counting (over {})", i32::MAX));
+        let (mut dim, mut ten) = (units::Dimension::default(), 0i32);
         for (k, said) in saids.iter().enumerate() {
             let Some(said) = said else { continue };
-            let (Some((d, f)), Some((up, under))) = (said.dims(), power(k)) else { return Ok((Some(other(self, None)), 1.0)) };
-            for i in 0..5 {
-                if (d[i] * up) % under != 0 {
-                    return Ok((Some(other(self, None)), 1.0));
+            let (Some((d, k)), Some((up, under))) = (said.dims(), power(k)) else { return Ok((Some(other(self, None)), 0)) };
+            for (sum, p) in dim.iter_mut().chain([&mut ten]).zip(d.into_iter().chain([k])) {
+                let raised = p.checked_mul(up).ok_or_else(|| past(self))?;
+                if raised % under != 0 {
+                    return Ok((Some(other(self, None)), 0));
                 }
-                dim[i] = dim[i].saturating_add(d[i] * up / under);
+                *sum = sum.checked_add(raised / under).ok_or_else(|| past(self))?;
             }
-            si *= f.powf(f64::from(up) / f64::from(under));
         }
         let carriers: Vec<&Arc<units::Said>> = saids.iter().flatten().copied().collect();
-        let Some(first) = carriers.first() else { return Ok((None, 1.0)) };
+        let Some(first) = carriers.first() else { return Ok((None, 0)) };
         if carriers.len() == 1 && first.unit.quantity != Quantity::Other && Some(dim) == first.dims().map(|d| d.0) && matches!(name, "*" | "/") {
-            return Ok((Some((*first).clone()), 1.0));
+            return Ok((Some((*first).clone()), 0));
         }
-        if dim == [0; 5] {
-            return Ok((None, si));
+        if dim == units::Dimension::default() {
+            return Ok((None, ten));
         }
         let Some(quantity) = units::quantity_of(dim) else {
-            let base = 1e-3f64.powi(dim[0].saturating_add(dim[1]));
-            return Ok((Some(other(self, Some((dim, base)))), si / base));
+            let base = dim[0].checked_add(dim[1]).and_then(|p| p.checked_mul(-3)).ok_or_else(|| past(self))?;
+            let scale = ten.checked_sub(base).ok_or_else(|| past(self))?;
+            return Ok((Some(other(self, Some((dim, base)))), scale));
         };
         let unit = if quantity == Quantity::Temperature { &units::DIFFERENCE } else { units::unit(quantity.unit()).expect("a quantity's unit is a unit") };
-        Ok((Some(Arc::new(units::Said::worked(unit, None, explicit_when, &self.file, at.line))), si / units::dimension(quantity).1))
+        Ok((Some(Arc::new(units::Said::worked(unit, None, explicit_when, &self.file, at.line))), ten.checked_sub(units::dimension(quantity).1).ok_or_else(|| past(self))?))
     }
 
     pub(super) fn explicit_unit(&mut self, v: &Value) -> NodeId {
@@ -224,6 +237,22 @@ impl Doc {
             Value::Field(_, Some(s)) => s.explicit_when.unwrap_or_else(|| self.g.constant(-1.0)),
             _ => self.g.constant(0.0),
         }
+    }
+
+    /// Two values are compared only where they are known to be one quantity: a value whose unit was lost is not.
+    pub(super) fn compared(&mut self, what: &str, terms: [&Value; 2], at: &Sexp) -> R<()> {
+        self.one_said(what, &terms.map(Value::clone), at)?;
+        if let [Value::Field(_, Some(a)), Value::Field(_, Some(b))] = terms
+            && let Some((lost, other)) = [(a, b), (b, a)].into_iter().find(|(s, _)| s.dims().is_none())
+        {
+            let beside = if other.dims().is_some() { format!("{} is {}", other.cite(), other.unit.quantity.name()) } else { "so did the other".to_string() };
+            return Err(self.err_hint(
+                at,
+                format!("'{what}' takes values of one quantity, but the value worked out at {}:{} lost its unit in a root or a function, and {beside}", lost.file, lost.line),
+                Some("divide what goes in by its unit first, and compare pure numbers: (> (sqrt (/ v 1V)) 3)".into()),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn one_said(&mut self, what: &str, terms: &[Value], at: &Sexp) -> R<Option<Arc<units::Said>>> {
@@ -234,7 +263,7 @@ impl Doc {
             && let Some(s) = known.iter().find(|s| s.dims().map(|d| d.0) != first.dims().map(|d| d.0))
         {
             let m = format!("'{what}' takes values of one quantity, but {} is {} and {} is {}", first.cite(), first.unit.quantity.name(), s.cite(), s.unit.quantity.name());
-            let angle = first.dims().zip(s.dims()).is_some_and(|(a, b)| a.0[..4] == b.0[..4]);
+            let angle = first.dims().zip(s.dims()).is_some_and(|(a, b)| units::but_angle(a.0) == units::but_angle(b.0));
             let time = [first, s].iter().any(|x| x.unit.quantity == Quantity::Time) && [first, s].iter().any(|x| x.unit.quantity == Quantity::Other);
             let hint = if angle {
                 Some("they differ by an angle: divide the one that has it by 1rad to take the angle in radians".to_string())

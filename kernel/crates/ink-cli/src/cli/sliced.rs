@@ -139,7 +139,7 @@ pub(crate) fn slice_undecided(s: &mut Session, pairs: &[Pair], rows: &mut [J], a
         };
         let row = &mut rows[k];
         if let Some(mut r) = merged {
-            for key in ["pair", "relations", "contact_zones"] {
+            for key in ["pair", "relations", "contact_zones", "contact_set_aside"] {
                 match was.get(key) {
                     Some(v) => r[key] = v.clone(),
                     None => _ = r.as_object_mut().map(|o| o.remove(key)),

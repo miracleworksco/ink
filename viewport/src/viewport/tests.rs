@@ -86,8 +86,8 @@ fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
     let Some((_lock, gpu)) = test_gpu() else { return };
     let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
     let (stopped, cancellations) = mpsc::channel();
-    let worker = |id| {
-        let (resume, paused) = mpsc::channel();
+    fn worker<T: Send + 'static>(id: usize, stopped: &mpsc::Sender<usize>) -> (Pending<T>, mpsc::Sender<()>) {
+        let (resume, paused) = mpsc::channel::<()>();
         let (entered, ready) = mpsc::channel();
         let stopped = stopped.clone();
         let pending = Pending::spawn(false, move |stop, in_gpu| {
@@ -102,15 +102,15 @@ fn dropping_a_viewport_stops_and_joins_active_and_retired_opens() {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         (pending, resume)
-    };
-    let (retired, resume_retired) = worker(0);
+    }
+    let (retired, resume_retired) = worker(0, &stopped);
     vp.pending = Some(retired);
     vp.retire_opens();
     assert_eq!(cancellations.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
     assert_eq!(vp.retired.len(), 1, "live cancellation leaves the worker to exit off-thread");
-    let (pending, resume_open) = worker(1);
+    let (pending, resume_open) = worker(1, &stopped);
     vp.pending = Some(pending);
-    let (refine, resume_refine) = worker(2);
+    let (refine, resume_refine) = worker(2, &stopped);
     vp.refine = Some((refine, load::Revision::empty_for_test()));
     let (dropped, done) = mpsc::channel();
     let dropper = std::thread::spawn(move || {
@@ -267,6 +267,101 @@ fn a_background_fit_finishes_whatever_the_budget() {
     // (`fit_seconds` holds an open that waits for its fits, not the ones after the first picture.)
     let last = last.expect("the fitted model shown");
     assert_eq!((last.fitted_bodies, last.fit_pending, last.unfit.len()), (last.bodies, 0, 0));
+}
+
+/// The last picture is shown at once, said to be unchecked until the load behind it comes to the same; and never to
+/// who waits for the model itself (a snapshot, an export).
+#[test]
+fn a_kept_picture_is_checked_and_answers_for_nothing_meanwhile() {
+    let Some((_lock, gpu)) = test_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("ink-viewport-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    std::fs::write(&file, "(import \"std\")\n(body block (shape (box 10 8 6)))\n(assembly root (instance a block) (instance b block (at (move 20 0 0))))\n").unwrap();
+    let opts = |fit_in_background| OpenOptions { fit_in_background, grid: 40.0, fit_grid: 40.0, ..Default::default() };
+    let open = |background: bool| {
+        let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+        vp.cache = Arc::new(ink_open::BodyCache::with_disk(dir.join("cache").join("fit-v2")));
+        let info = vp.load_ink_with(&file, opts(background)).unwrap();
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while vp.refining() {
+            assert!(Instant::now() < deadline, "the picture was never checked");
+            events.extend(vp.poll_watch());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (info, events, vp.model().unwrap().clone())
+    };
+    let (first, ..) = open(false);
+    assert!(!first.checking);
+    let (kept, events, last) = open(true);
+    assert!(kept.checking && kept.fit_pending == 0 && kept.fitted_bodies == first.fitted_bodies && kept.parts == first.parts);
+    assert!(matches!(&events[..], [Event::Refined(i)] if !i.checking) && !last.checking);
+    let (waited, ..) = open(false);
+    assert!(!waited.checking, "a caller that waits for the model was given the picture kept of it");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Loose wires nobody has settled are a guess at first, said to be one, kept as nothing and in no snapshot, till they have.
+#[test]
+fn loose_wires_are_a_guess_until_they_settle() {
+    let Some((_lock, gpu)) = test_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("ink-viewport-guess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    // (A length no other run has settled: what is kept of wires is every model's.)
+    let spare = 9. + std::process::id() as f64 / 1e7;
+    let text = |spare: f64| {
+        format!(
+            "(import \"std\")\n(fn end (x e) (cable-port (vec x 0 0) (vec e 0 0) 3 (vec 0 1 0)))\n\
+             (def leads (settle-wires (vec (loose-wire (end 0 1) (end 60 -1) (pvc-wire 16) (called \"a\") (spare {spare}))) (box-bounds -20 80 -20 20 -8 -5)))\n\
+             (body wire (shape (cable-shape leads)))\n(body floor (shape (box-bounds -20 80 -20 20 -8 -5)))\n(assembly root (instance a wire) (instance b floor))\n"
+        )
+    };
+    std::fs::write(&file, text(spare)).unwrap();
+    let open = |background: bool| {
+        let mut vp = Viewport::new_in_memory(gpu.clone(), wgpu::TextureFormat::Rgba8Unorm, (64, 64), 1.0);
+        vp.cache = Arc::new(ink_open::BodyCache::with_disk(dir.join("cache").join("fit-v2")));
+        let options = OpenOptions { fit_in_background: background, grid: 40.0, fit_grid: 40.0, ..Default::default() };
+        let info = vp.load_ink_with(&file, options).unwrap();
+        (vp, info)
+    };
+    let (mut vp, first) = open(true);
+    assert!(first.guessed == 1 && first.checking && vp.refining() && vp.v.guessed, "{first:?}");
+    assert!(vp.snapshot(1).is_err());
+    let mut last = first.clone();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while vp.refining() {
+        assert!(Instant::now() < deadline, "they never settled");
+        if let Some(Event::Refined(i)) = vp.poll_watch() {
+            last = i;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(last.whole() && last.guessed == 0 && !vp.v.guessed && vp.snapshot(1).is_ok(), "{last:?}");
+    let low = |i: &ModelInfo| i.parts[0].lo[2];
+    // (A part's box is an outer one, and a wire's a little more than the wire.)
+    assert!(low(&last) > -7. && low(&first) < -12., "through the floor as a guess, on it when settled: {} {}", low(&first), low(&last));
+    // (Settled once, there is nothing to guess; and who waits for the model never is given one.)
+    std::fs::write(&file, text(spare + 1.)).unwrap();
+    let (_, waited) = open(false);
+    let (_, again) = open(true);
+    assert!(waited.guessed == 0 && again.guessed == 0 && low(&waited) > -7.);
+    // Wires that cannot be laid are a failure, as they were with no picture to show: here through a wall.
+    std::fs::write(&file, text(spare).replace("(box-bounds -20 80 -20 20 -8 -5)))\n(body wire", "(box-bounds 28 32 -900 900 -900 900)))\n(body wire")).unwrap();
+    let (mut vp, first) = open(true);
+    assert_eq!(first.guessed, 1);
+    vp.start_snapshot(1).unwrap();
+    let mut failed = None;
+    while vp.refining() {
+        failed = vp.poll_watch().or(failed);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(&failed, Some(Event::ReloadFailed(e)) if e.message.contains("wire 'a'")), "{failed:?}");
+    assert!(vp.v.guessed && !vp.refining() && vp.poll_snapshot().unwrap().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

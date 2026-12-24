@@ -49,25 +49,6 @@ pub(super) struct Guard {
     at: InkError,
 }
 
-impl Guard {
-    pub(super) fn push_nodes(&self, out: &mut Vec<NodeId>) {
-        out.extend([self.field, self.margin]);
-        if let Some((a, b)) = self.material {
-            out.extend([a, b]);
-        }
-        if let Some((a, b)) = self.density_regions {
-            out.extend([a, b]);
-        }
-    }
-
-    pub(super) fn remap(&mut self, f: impl Fn(NodeId) -> NodeId) {
-        self.field = f(self.field);
-        self.margin = f(self.margin);
-        self.material = self.material.map(|(a, b)| (f(a), f(b)));
-        self.density_regions = self.density_regions.map(|(a, b)| (f(a), f(b)));
-    }
-}
-
 impl Doc {
     pub(super) fn guard_magnitude(&mut self, at: &Sexp, field: NodeId, shape: Option<NodeId>, rule: Magnitude) -> R<()> {
         if let Some(guard) = self.make_guard(self.err(at, ""), field, shape, rule)? {
@@ -655,14 +636,14 @@ mod tests {
             let b = g.add(xy, x);
             g.sub(a, b)
         });
-        let (t0, checks) = (std::time::Instant::now(), std::cell::Cell::new(0));
+        let checks = std::cell::Cell::new(0);
         let count = || {
             checks.set(checks.get() + 1);
             false
         };
         assert_eq!(witness_by_rays(&tape, &CTX, query::REACH, &[[0.0; 3], [-3.0, 2.0, 1.0]], &count), Ray::Missed);
-        // Two checks per evaluation; at most 52 rays x 51 shells x 256.
-        assert!(checks.get() / 2 > 100_000 && t0.elapsed().as_secs_f64() < 2.0, "{} evaluations in {:?}", checks.get() / 2, t0.elapsed());
+        // Two checks per evaluation; 328,032 of them on 2026-12-22. The work is what is bounded: its time is the machine's.
+        assert!((100_001..400_000).contains(&(checks.get() / 2)), "{} evaluations", checks.get() / 2);
     }
 
     #[test]

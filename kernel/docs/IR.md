@@ -109,8 +109,9 @@ A wrong placement passes check, so claim where each part must be
 overlap, at rest or moving) and `mesh --out FILE.stl` (or .3mf, .glb). A parts catalog,
 installed apart from ink, adds parts: `(import "parts/FAMILY/NAME.ink" as
 b)` names its bodies `b.NAME` and its record `b.spec` (Top-level forms: Libraries).
-Point `INK_PATH` at the directory that holds the catalog's `parts/`, not
-at `parts/` itself, then load a model that imports one of its parts:
+With none installed, ink asks [ink.parts](https://ink.parts) for each part as
+a model first names it (Libraries). To use one you have, point `INK_PATH` at
+the directory that holds the catalog's `parts/`, not at `parts/` itself, then load a model that imports one of its parts:
 
 <!-- not run: it needs a parts catalog, which ink does not ship -->
 ```sh
@@ -158,7 +159,8 @@ The unit a form's answers are in, and `(* 1UNIT x)` reads x in: masses
 g, densities g/mm³, forces N, pressures and stresses MPa, torques N mm,
 temperatures °C, times s, frequencies Hz, powers W, speeds mm/s, turning
 rates deg/s, gravity m/s², conductivity W/(m K), specific heat J/(kg K),
-convection W/(m² K).
+convection W/(m² K), currents A, voltages V, resistances ohm, charges C,
+capacitances F, inductances H.
 
 A number that names another unit is converted: `(box 4in 2in
 0.25in)`, `(param tq 12lbf*in)`, `(attr density 7.85g/cm3)`, `(* 3000rpm
@@ -178,7 +180,10 @@ acceleration m/s2 mm/s2 ft/s2 in/s2       flow     mm3/s mL/s mL/min L/s L/min i
 viscosity    Pa*s mPa*s cP                conductivity  W/m/K BTU/h/ft/degF
 specific heat J/kg/K BTU/lb/degF          convection    W/m2/K BTU/h/ft2/degF
 heat flux    W/mm2 W/in2                  stiffness     N/mm lbf/in
-inertia      g*mm2 kg*m2 lb*in2
+inertia      g*mm2 kg*m2 lb*in2           energy        J kJ Wh mWh kWh
+current      A mA uA kA                   voltage       V mV uV kV
+resistance   ohm mohm kohm Mohm           charge        C Ah mAh
+capacitance  F mF uF nF pF                inductance    H mH uH nH
 ```
 
 - A power-of-ten conversion is exact (`2.7g/cm3` is exactly 0.0027);
@@ -187,6 +192,12 @@ inertia      g*mm2 kg*m2 lb*in2
 - `68degF` is the temperature 20 °C. A temperature difference has no
   literal: write it in °C. An accuracy or tolerance in degF or K, alone
   or in a sum, is an error.
+- An energy is a force times a length, as a torque is, so the two are one
+  quantity: `1J` is `1N*m`, 1000 N mm. A form that takes a torque takes a
+  number in J, and an answer that is an energy is in N mm.
+- Case tells units apart: `mohm` is a thousandth and `Mohm` a million,
+  `C` a charge (a temperature is `degC`), `F` a capacitance (`degF`), `H`
+  an inductance (an hour is `h`), `A` a current.
 - Only numbers carry units. Give a bare number its unit by multiplying:
   `(* n 1in)`.
 - Where a form takes a known quantity (a package form's forces and
@@ -200,13 +211,14 @@ inertia      g*mm2 kg*m2 lb*in2
 - A product, a quotient, `square`, `sqrt` and a whole-number `pow` are
   the quantity their operands make: bare operands are pure numbers and
   only scale (`(* 2 p)`, `(* n 1in)`), and operands with units combine,
-  so `(* 50lbf 15mm)` is a torque, `(/ 10N 2mm2)` a pressure and `(* 10kg
-  9.81m/s2)` a force, 98.1 N (the number is put in the quantity's unit:
-  ink's grams and m/s² alone would make it 98100). Units that cancel
+  so `(* 50lbf 15mm)` is a torque, `(/ 10N 2mm2)` a pressure, `(* 12V
+  2A)` a power, `(/ 12V 2A)` a resistance and `(* 10kg 9.81m/s2)` a
+  force, 98.1 N (the number is put in the quantity's unit: ink's grams
+  and m/s² alone would make it 98100). Units that cancel
   leave a pure number (`(/ 2in 4mm)` is 12.7, `(* 1mm (/ 1 1mm))` is 1).
   What they make that is no quantity above (a force times a time, four
   lengths) has no unit and is taken wherever a bare number is, its
-  number in the base units g, mm, s, K and deg whatever its operands
+  number in the base units g, mm, s, K, deg and A whatever its operands
   were said in and however they were grouped (`(* 2N 3s)` is 6000000
   g mm/s), and its powers are kept: it is never a pure number to be given a unit again,
   and is a quantity again when what is left is one (`(/ (* 2N 3s) 1s)` is
@@ -222,6 +234,12 @@ inertia      g*mm2 kg*m2 lb*in2
   never takes another term's unit. (A bare term in a sum is taken in the
   other's unit, as it always was: every shape subtracts a length from a
   bare x.)
+- A comparison, `(< a b)` or a value claim's, is of one quantity: `(< 5V
+  2A)` is an error. So is a value whose unit was lost, by a root that is
+  no quantity (`(sqrt 9V)`) or a function, beside one with a unit: divide
+  by the unit first, `(> (sqrt (/ v 1V)) 3)`. In an expression a bare
+  number is taken in the other's unit. A power is a pure number: `(pow 2
+  t)` is an error, `(pow 2 (/ t 1s))` is not.
 - An angle is a quantity, in degrees (`90deg`, `1.5708rad`); a form that
   takes an angle reads a bare number as it always did (degrees; radians
   for `sin`, `cos`, `tan`), and one said with its unit as the angle it
@@ -596,7 +614,8 @@ builds it is small and functional:
 (len l) (concat l ...) (slice l a [b]) (flatten l) (nth l i)    negative indices count from the end;
                                concat of strings is a string; counts and indices are whole numbers,
                                never rounded; a list made here has at most 1e6 elements, a string
-                               1e6 bytes
+                               1e6 bytes; a load holds at most 2.25e6 values in lists and 5e7 bytes
+                               of text and records at once, and lists nest at most 512 deep
 (char-codes "text")            a string's characters as their Unicode code points
 (if c then else)               c must be known at load time; use select for spatial choice
 (< a b) (<= a b) (> a b) (>= a b) (== a b)                    1 or 0 (as fields)
@@ -840,11 +859,28 @@ imports. A parts catalog is `parts/` in such a directory. Every file a
 model names is found so: `(read-json "parts/DIR/PART.json")` is that
 part's record wherever the design is.
 
+Where none of these holds a parts catalog, a `parts/...` file is asked of
+the catalog's server, https://ink.parts (`INK_PARTS_URL`), with all it
+loads, and kept in `~/.ink/catalog` (`INK_CATALOG_CACHE`, a directory). Kept
+parts load with no network. Once a day the first load to use one asks
+whether the catalog changed, and if so every kept part is replaced together;
+a server that does not answer, or not in full, changes nothing. One load
+reads one state of the catalog, and loads again if that changes under it. A part the
+catalog has no more stays as it was. `INK_OFFLINE=1` or
+`INK_NO_REMOTE_CATALOG=1` asks no server and uses what is kept. Asking needs
+`curl`. A kept part reads only the files kept with it.
+
+With a catalog installed no server is asked, even for a part it lacks,
+unless `INK_REMOTE_CATALOG=1` says to. A model in a catalog's checkout, or
+in a project that holds one, is the same: a `parts/` or `catalog/parts/`
+above it with the catalog's `LICENSE.txt`. Without that notice, a `parts/`
+above a model is its project's own.
+
 **What a model may read.** A file it names must be a regular file, not a
 folder, device or pipe, of at most 16 MiB (a mesh or a font, 256 MiB). A
 folder that holds `.ink/origin.json` is a published project, maybe a
 stranger's: a model in it, at any depth, reads only what is inside that
-folder and `$INK_PATH`'s directories, and so do the files it imports. An
+folder, `$INK_PATH`'s directories and kept catalog parts, and so do the files it imports. An
 absolute or network path, a `..` or a link that leads elsewhere is an
 error, and nothing at the other end is touched. (Of an `$INK_PATH`
 directory the project itself lies in, only `parts/` counts.) Any other
@@ -1127,7 +1163,24 @@ typed twice. MEMBER says which:
 - `(cable DIAMETER ROPE)` (or `tendon`), a wire rope or cord on sheaves
   and capstans, whose axes need not be parallel.
 
-A belt and a chain run in one plane, every wheel square to it. Never draw
+A belt and a chain run in one plane, every wheel square to it. Such a
+member keeps one face to one side, so it runs one way round every wheel on
+its front (a belt's teeth: its pulleys; a chain's sprockets) and the other
+way round every wheel on its back (an `idler`, a sprocket marked `back`).
+Which way is worked out: a belt cannot cross itself, and mostly only one
+way does not. So nothing says that a CoreXY's teeth face out of its loop:
+its toothed wheels stand outside it. Where both ways run (a belt weaving
+between two wheels, clamp to clamp), the front faces into the stations'
+own order, `closure` says that there is another way, how long it is and
+whether it closes, and
+`cw` or `ccw` last in one wheel's station picks: the way the member runs
+round that wheel, about its z, going from the first station to the last,
+`(pulley motor 20 cw)`. The rest follow. A member that crosses itself both
+ways is an error. The way is settled as the model loads; a wheel that lifts off
+its belt or goes through it later in the motion fails `way`, which says
+when. The solved drive says each wheel's way (`wraps`). A cable
+leaves the plane, so each of its wheels says its own (the sign of RADIUS).
+Never draw
 any of them as a slab, a ring or a tube laid where it should run: the
 drive makes the body and proves it fits.
 
@@ -1176,7 +1229,7 @@ runs: a rim without TEETH lands at the belt's pitch (a slab, a wrong
 count) is an error; `(idler PATH RADIUS)`, a smooth wheel on the belt's
 back; `(clamp PATH POINT)`, the belt held on PATH at POINT, a frame of
 PATH's or `(vec x y z)` in its coordinates. A wheel turns about its
-frame's z. An open belt runs from a clamp to a clamp and states
+frame's z, or with `(pulley PATH TEETH FRAME)` that of a frame on it. An open belt runs from a clamp to a clamp and states
 `(length MM)`; any other is a loop and states `(teeth N)`, a positive whole number.
 A parameterized count gets its own requirement, independent of the fit
 allowance. The count cannot read time. One clamp may hold the loop
@@ -1226,6 +1279,7 @@ What stays the design's to write:
   (sprocket motor-sprocket 16)                  ; a sprocket and its teeth
   (sprocket driven 32)
   (sprocket tensioner 13 idler)                 ; one that passes no power; (... back) on the chain's back
+  (clamp carriage pin)                          ; what it moves, held at one of the chain's pins
   (links 54)                                    ; the loop bought: it must close on them
   (tension 0N 0.98)                             ; each run a coupling: slack side none, 98% efficient
   (connecting-link master.part)                 ; the link that closes it, as a part on the chain
@@ -1280,7 +1334,27 @@ Stations: `(sprocket PATH TEETH)`, inside the loop; `(sprocket PATH TEETH
 idler)`, one that passes no power (its wrap is not claimed); `(sprocket
 PATH TEETH back)`, an idler on the chain's back, outside the loop;
 `(idler PATH RADIUS)`, a smooth roller on the plates' edges, outside. A
-sprocket's tooth plane is its frame's z = 0, as the catalog's are.
+sprocket's tooth plane is its frame's z = 0 and its axis z; one whose
+teeth are elsewhere on it, a hub's length up, says where after TEETH:
+`(sprocket PATH TEETH FRAME)`, FRAME a frame of its part or `(at ...)` in
+its coordinates. A belt's wheels take one too.
+
+A chain that lifts or pulls is clamped to what it moves, `(clamp PATH
+POINT)`, and its links then go with that part:
+
+- **a loop held by one**, on the run where it is written. A clamp grips a
+  chain by a pin (an extended pin, a plate bolted on), or by a link's
+  middle with `(clamp PATH POINT link)` (an attachment link's tab). The
+  chain stands where the first sprocket the design turns has its pins, and
+  `clamp-PATH` claims that the clamp is at one, within 0.01 mm, and stays
+  on its run; with no such sprocket, its pins stand where the clamp is.
+- **an open chain**, a clamp first and last, both on one part where the
+  loop is closed through what it carries. It is `(links N)` whole links
+  from a pin at the one to a pin at the other, any whole number, its
+  first an inner link and none to close it. `clamps` claims that the link
+  at each end is straight, clear of the sprocket beside it.
+
+Either follows its clamps, so it takes no `(advance ...)` or `(phase ...)`.
 `(roller-sprocket-2d STANDARD TEETH)` is a sprocket's teeth for a body of
 the design's own.
 
@@ -1603,7 +1677,7 @@ B's local frame instead.
 
 `interfere` (and any plugin that reads contact zones) leaves overlap of A
 with B inside ZONE out of their pair's proof, as for a screw's thread in a
-nut or a press-fit pinion on a splined shaft. A zone that is A's own feature (a
+nut or a bearing pressed into its bore. A zone that is A's own feature (a
 tag, or an offset of one) leaves out exactly that feature, at no cost.
 Any other zone must hold all of the overlap with margin: use a simple
 bounded shape clearly larger than the overlap, clipped to it.
@@ -1700,14 +1774,17 @@ bodies with such a relation, not one.
 #### Interference
 
 `ink interfere` claims that no two instances overlap outside declared or
-automatic contact zones, each pair a `disjoint` claim to its
-parts' accuracy as a claim's (Claims), or to `--accuracy x`, the
-answer's `accuracy`. A pair passing only by that allowance says how deep
-it came (`held`, `near`). Without root it checks every body, unless an
+automatic contact zones, each pair a `disjoint` claim to a micron at
+rest and over a motion, or finer where its parts ask for it, or to
+`--accuracy x`: the answer's `accuracy`. `overlap_passed`, twice that, is
+how far one flat face may be pushed into another and still pass. A pair
+passing only by that allowance says how deep it came (`held`, `near`). Without root it checks every body, unless an
 assembly places one: then it refuses; name one with `--target`.
 
-**Read `all_pairs_proven_clear` for the result.** Exit 0 and `ok: true`
-mean Ink answered. Only `all_pairs_proven_clear: true` means every pair
+**Read `verdict` for the result, or the exit code.** `passed`, exit 0,
+means everything asked was proven. `failed` and `incomplete`, exit 3,
+mean something fails or was not settled, and an error exits 1. `ok: true` only says
+that Ink answered. `all_pairs_proven_clear: true` means every pair
 in `verification_scope` was proven clear outside declared and automatic
 contact zones, to the accuracy asked for that pair. Check the selected
 `target`, `instances`, `at_time` or `t_span`, and any `param_spans`.
@@ -1731,12 +1808,46 @@ has `planning_incomplete: true`, an empty `pairs` list and no summary counts.
 After planning, pairs left unchecked by the deadline are listed as unknown
 and included in `undecided_pairs`.
 
-`depth` is how far inside both solids the deepest point is: half of how
-far one flat face is pushed into another. `parted_by` on a failing row is
+`depth` is how far inside both solids the deepest point is, at `depth_at`
+(at `witness` where that is absent): half of how far one flat face is
+pushed into another. `parted_by` on a failing row is
 a straight move of one part proven to part the two (`move`, `by` mm,
 `along`), left out where none was found: a thread, a pin in a hole. It is
 not always the shortest, and only these two were checked. An unknown row with an `overlap` is no failed
 search: the parts overlap by about the accuracy asked, by `overlap.depth`.
+
+`--min-clearance MM` asks more: that every two parts keep that far apart,
+over the same pose or motion, as `(clearance A B MM)` claims it. Where the
+file says two parts meet, in the zone of a `(contact ...)` or of a kind they
+`(relate ...)` by, they may, and so may what lies within twice MM of that zone
+(write its field as a distance: a steeper one is read short, a flatter one by
+the slope it is proven to have); everywhere else the gap counts. A relation with no zone says no place and
+excuses none: two pulleys on one belt still keep apart. A catalog fastener
+in its hole is left out. Two that touch and say nothing are too close.
+Each pair within it has the claim's answer under `clearance` (its `gap`
+where it fails), and `min_clearance` counts those `too_close` and
+`undecided`, and apart from those `on_limit`: pairs drawn exactly MM apart,
+which are neither proven nor too close. A gap within about the accuracy of MM may stay undecided.
+Undecided is never clear: `all_pairs_proven_clear` is then false. To state
+a gap for good, write the requirement.
+
+`--keepout-box NAME:X,Y,Z:X,Y,Z[:MM]` and `--keepout-cyl
+NAME:X,Y,Z:DX,DY,DZ:R:LENGTH[:MM]` name a volume that every part must stay out of, by
+MM if given: a hand, a cable's path, a wall. It stands in the whole design's
+coordinates, where the parts are placed, whatever `--target` picks.
+`keepouts` gives each a `status` and the `parts` that come too near, are not
+shown to stay out, or are in it by less than the accuracy (`near`).
+
+`near_note` says when pairs, or parts and a keep-out, pass only by the
+accuracy: they overlap, by less. A smaller `--accuracy` is stricter.
+
+No contact, declared or automatic, lets a catalog screw into a modelled thread of
+another pitch or hand, wherever the motion has them. The pair is asked as if none
+were declared, and its row says why in `contact_set_aside`.
+
+`--no-contact-zones` asks of the solids alone: what the file declares and what
+Ink allows a fastener both excuse nothing. `sources` is the fingerprint of the
+files the answer was read from, as `ink check` gives it.
 
 A row a declared contact holds has `allowed_overlap`, the deepest point
 found of what the zone hides (`depth` 0: nothing), or `{"status":
@@ -1756,7 +1867,8 @@ and has no `allowed_overlap`: none was found. Declared contacts do
 not count. Over a `--t-span`, a pair keeps its allowance only where both
 parts ride one rigid carrier: the same moving instances, or one an
 instance the other rests on directly or through others (a screw on a
-plate on a sliding block rides the block), with nothing
+plate on a sliding block rides the block), or two that each name the same
+`(slide AXIS DRIVE)` along one line, with nothing
 between them that reads `t`. The overlap is then shown inside the zone
 once, in the carrier's frame, and the row carries `rigid_carrier_proof`,
 a number for everything that proof depends on. A pair that moves any
@@ -1949,7 +2061,11 @@ neither, and is never a wrong `holds` or `fails`. The rule, by claim:
   of b is within d of a, and fails on a pair of points closer than d. The
   accuracy is how fine the search goes, so a gap within about it of d may
   be `unknown`: at 0.05, `(clearance a b 0.09)` fails with a gap of 0.06,
-  holds with 0.2, and may hold or be unknown at 0.095.
+  holds with 0.2, and may hold or be unknown at 0.095. Two parts drawn d
+  apart are `unknown` whatever the accuracy. The same claim is then asked of
+  a hair less and a hair more: where the first holds and the second fails,
+  `on_limit` gives the one `proven` and the gap found, and the hint says to
+  ask the first or draw more room.
 - `disjoint`, `subset`, `within`, `empty` and `touches`' overlap allow a
   violation no deeper than the accuracy. Parts touching, or overlapping by
   less, are disjoint; across two flat faces that is an interference up to
@@ -2117,13 +2233,14 @@ Its other fields say what the answer rests on:
 | `at_witness` | a shape claim or a probe fails at a point | Instance paths of bodies containing the witness, in operand order. Compare these paths when the exact point can move. For clearance, each side uses its own point at the reported time. A side can be empty, as when a subset witness lies outside the second body. |
 | `value` | fails; a number claim | a positive clearance's witness distance rounded up for a conservative upper bound, a shape claim's field at the witness, negative (`-depth`), or a value, volume, metric, integral or mean claim's number (a mass is an integral). Of several fields, each is under `integrals` or `means`, with its status |
 | `gap`, `gap_note` | a positive clearance fails | `gap` estimates the distance between the points in `witness_pair` and can round down. The search stops as soon as one pair violates the clearance. Only `value` rounds up to bound the minimum separation from above. Even a positive gap can occur during overlap. Neither `gap` nor `value` measures penetration depth. `gap_note` explains how to get distance bounds at the witness pose. |
-| `depth` | an emptiness claim fails (`empty`, `disjoint`, `subset`, `range`, a clearance of 0) | how deep `witness` lies in what violates the claim (inside both shapes for disjoint; inside a and outside b for subset), as the fields measure distance, walked down the field as deep as it leads: the overlap is at least this deep (two blocks overlapping 2.5 mm: 1.25) |
+| `depth` | an emptiness claim fails (`empty`, `disjoint`, `subset`, `range`, a clearance of 0) | how deep the deepest point found lies in what violates the claim (inside both shapes for disjoint; inside a and outside b for subset), as the fields measure distance: the field walked down from `witness` as far as it leads. The overlap is at least this deep (two blocks overlapping 2.5 mm: 1.25). `depth_at` is that point, where it is deeper than `witness` |
 | `held`, `near` | an emptiness claim holds, guaranteed (over a motion, with t ranged; an `interfere` pair as placed, with its zones) | `held`: `outright` (nothing violates it) or `to the accuracy` (some cells held only by its allowance). Then `near`, where measured: `depth`, the deepest violating point found in those cells, by bounds of the field as placed there at one moment and value of the ranged params (to a µm: seated faces read 0), and where above 0 `at` and `params`, those values (t's over a motion) |
 | `params`, `t` | fails over ranged params or a motion | the params' values and the moment there |
 | `hint` | unknown, where it can say; measured over a motion | what would decide it: a smaller `(accuracy x)`, a finer `(res r)`, a probe. Over a motion, why ranging t did not, and that search's hint (`motion.t_ranged`) |
 | `undecided_cells`, `undecided_volume`, `undecided_cell` | unknown, by a search that kept them | how many cells it left undecided, their total volume, and one of them (the cell that ended the proof, where one did): `centre` and `size` |
 | `hunt` | unknown, after a hunt | the cells (a value's pieces) searched for a violation once the proof ended, none found (`cells`), and what stopped it (`stopped_by`): `cap` (as many as the proof tested), `budget`, `time limit`, or `refinement limit` (every cell left at it) |
 | `on_limit` | unknown, a value claim over ranged params | `params` and `value` where the claim's numbers as written meet its limit and only their floats miss it: it sits on its limit there |
+| `on_limit` | unknown, a clearance | the two are as far apart as asked, as near as can be told: `proven`, a hair less, is a gap this claim holds at, and `gap` is between the points of `witness_pair`, found at `t` and `params` where it moves or is ranged |
 | `accuracy_asked` | unknown | the accuracy it was undecided at |
 | `accuracy_attained` | unknown shape claim, where found | the accuracy it does hold to: `(clearance a b 0.29)` unknown with 0.003 means `(clearance a b 0.287)` holds. `accuracy_attained_in_window` where only the window was examined |
 | `unbounded`, `in_window` | a shape not proven bounded | only the window was examined, and what was settled there |
@@ -2191,7 +2308,8 @@ it. Given again, each named def's, in `values`. Warnings cover every body, impor
 not. `ink check --load` skips surveying the bodies' surfaces: a quick
 look at a large model. `--stage edit` checks one pose (`--pose`, alias
 `--t`, default 0; default budget `--deadline-ms 2000`, optional
-`--dfm-process sheet-metal|3dp` and `--min-bend-radius MM`); `--stage
+`--dfm-process PROCESS`, which also asks what `ink verify dfm --process`
+asks, and `--min-bend-radius MM`); `--stage
 proof` runs the declared motion, requirements, loose-part and (with the
 verify plugin) screw checks, and lists in `not_checked` what it leaves to
 ask, with the command for each that one settles (adding `--readiness` runs offline attachment, sheet-bend and order
@@ -2200,7 +2318,9 @@ preflight and reports scope in `coverage` and `coverage_line`).
 `ink inspect FILE` inspects named bodies, assemblies and instance paths
 (`--targets`, repeatable or comma-separated) at one pose (`--pose`,
 default 0): `--frames` includes local frames, `--world` adds world
-frames, and `--bounds` adds placed outer bounds in mm.
+frames, and `--bounds` adds placed outer bounds in mm. Each instance
+says its `material`, the `catalog` part it is and that it `moves`, where
+that is so.
 
 For interactive motion, `ink check --load --imports` also reports when
 an instance's placement follows a joint through `frame-of`. On the
@@ -2260,7 +2380,7 @@ operations, plus catalog lookup tools when a parts package is installed).
 `--tools=full` lists the generic pair (`ink` for reads and
 `ink_write` for file-writing calls, each refusing the other's), Shop
 Profile tools, and a typed `ink_` tool for each command of ink's and its
-packages' (not a plugin's: `ink_require`, `ink_print_check`), taking
+packages' (not a plugin's: `ink_require`, `ink_mesh`), taking
 `file` and the command's options as typed arguments beside it
 (`{"file": "plate.ink", "param": ["hole=6.2"]}`). `--tools=minimal` lists
 only `ink` and `ink_write` while still routing `ink_*` calls. On `2025-06-18` and newer, JSON answers
@@ -2412,7 +2532,7 @@ fake a proof or a witness (CORE.md).
 
 ## Geometric queries
 
-Each but `ink distance` (which takes `--a` and `--b`) takes `--target`:
+Each but `ink distance` (which takes two names) takes `--target`:
 a body, assembly, def or instance path. The default is root, else the
 first top-level assembly with instances, else every body. `ink help`
 gives each command's options.
@@ -2444,14 +2564,19 @@ gives each command's options.
   so start outside the material and inside the window (Where analysis
   looks). `--points`, `--from`,
   `--dir` and `--rays` also take `@file.json`, or `-` for stdin.
-- `ink distance --a T --b T`: the minimum distance as a bracket, to the
-  model's accuracy, by the clearance search. `upper_witness` is the
+- `ink distance FILE A B` (or `--a A --b B`): the minimum distance as a
+  bracket, to `--accuracy` or else the model's, by the clearance search. `upper_witness` is the
   distance between a witness pair of points, each confirmed inside its
   target, with the names there (`name_a`, `name_b`); null where no pair
   is confirmed (a target with no inside). `lower_proven` is what the
   search proves: 0 where neither target is proven bounded, or they read
   inexact inputs. Overlapping targets report distance 0 with an overlap
-  witness. To investigate a failed clearance, use the same two shapes as
+  witness, its `depth` (at least that) and an `overlap_volume` estimate.
+  `--min-clearance MM` adds `clearance`: whether the two keep that far
+  apart, decided as `(clearance A B MM)` is (Claims), so a gap within about
+  the accuracy of MM may stay `unknown`, never clear, and so does one to a
+  sampled shape. At 0 it asks for no
+  overlap deeper than the accuracy, and `note` says when one passes. To investigate a failed clearance, use the same two shapes as
   targets (give inline expressions names with `def`). Match the witness
   time with `--t T` and each named input with `--param NAME=VALUE`.
   This measures one configuration. Other moments or parameter values
@@ -2720,6 +2845,17 @@ answer may be.
 
 examples/machining-access.ink, mould-undercut.ink, print-checks.ink and
 sls-hollow.ink show each holding and failing.
+
+Can a part be made? `ink verify dfm FILE --process 3d-print` (or `cnc`,
+`sheet-metal`, `molded-plastic`) is the check, on the exact surface. A wall
+under one line of the nozzle fails. One under two lines warns: it prints as
+a single line, and is weak. A bridge past `--max-bridge` warns: it prints,
+and may sag.
+`ink print-check` is an older name for the print case, and `ink mesh
+--print-check` asks it of the file it writes. Both answer with that check's
+verdict where `ink` has verify, and with their mesh's numbers either way. What
+only a mesh shows stays an issue: a fold, or material that is detached. An `ink` without verify judges by the mesh alone, which
+measures no wall and fails a long bridge.
 
 `ink print-check` makes its own unrounded mesh for each target, as
 placed, +z up. Its FDM checks give advice, not proof
@@ -3745,6 +3881,167 @@ Twisting costs it, so it keeps away from a half turn of the row, where
 which way to twist is a toss-up.
 Run `ink interfere --require-proven` and `ink require` at each pose.
 
+#### Loose wires
+
+`wire-bundle` and `ribbon-cable` lay out a cable and know nothing of its
+weight. `settle-wires` lets wires go. Each is an elastic rod with a weight,
+a bending stiffness and a length, held by its leads, and it rests on the
+parts and on the others.
+
+```lisp
+(import "std")
+(def bench (box-bounds -10 90 -30 30 -4 0))
+(def post (rod-z 6 0 20 40 0))
+(def pins (cable-port (vec 0 0 12) (vec 1 0 0) 4 (vec 0 1 0)))
+(def plug (cable-port (vec 80 0 12) (vec -1 0 0) 4 (vec 0 1 0)))
+(def leads (settle-wires
+  (vec (loose-wire pins plug (fep-wire 24) (length 130) (called "sense"))
+       (loose-wires (cable-port (vec 0 10 12) (vec 1 0 0) 4 (vec 0 1 0)) (cable-port (vec 80 10 12) (vec -1 0 0) 4 (vec 0 1 0))
+         2.5 (silicone-wire 20) (vec "#C82D26" "#1E2024") (spare 15)))
+  (min bench post)))
+(body wires (shape (cable-shape leads)))
+(body stand (shape (min bench post)))
+(def cuts (cut-lengths leads))
+(assembly root (instance stand stand) (instance wires wires))
+```
+
+A wire's make is its radius, tightest bend, weight and stiffness.
+`(fep-wire AWG)` runs from 14 to 30, `(pvc-wire AWG)` from 16 to 28 and
+`(silicone-wire AWG)` from 12 to 30. `stranded-wire` works one out from its
+strands and jacket, and `(wire-make RADIUS BEND GRAMS-PER-METRE LEAST MOST)`
+takes measured numbers. Both take last the stock the wire is cut from, a text (`"H07V-K 1.5 mm2"`) or its AWG and a text
+(`24 "FEP"`), for `ink bom`'s cut list; the AWG makes say theirs. Weights come within 8% of one maker's sheet for PVC.
+**The stiffness is calculated, not measured.** Strands may slide on each other
+or stick, and hook-up wire is 3 to 50 times stiffer stuck. A wire is taken
+midway, and `(stiffness 0)` to `(stiffness 1)` runs over the range. Lay a wire
+at both when it matters. In the example no wire moves over 0.5 mm; hung
+level between two clamps, from 60 mm to 1.5 m of wire, each make sags within 2%
+of the same at its least and its most.
+
+Each wire has a `(length MM)`, exact by construction, or `(spare MM)` over the
+way it is laid. It finds its own way round the parts. `(via X Y Z)` says
+another, and is let go of. `(clipped FRAME)` is an eyelet it slides through, and a `hold` clamps it (below).
+`(tied WIRES MM)` and `(tied-at WIRES FRAME)`, options of `settle-wires`, draw
+wires into a bundle. The part a wire's very end is in or on, to 0.05 mm, is its
+terminal, and it may touch it along its lead. What stands nearer than its
+clearance and is not touched is no terminal. Name what else it comes out of or
+goes into, or is in for longer, with `(out-of SHAPE MM)` and `(into SHAPE MM)`:
+MM over 0, and less than the whole wire. `ink std --section "loose wires"`
+lists every option. The result is a cable, so `cable-shape`, `cable-paths` and
+`cut-lengths` read it, and `ink check --cable-clearance` sees it.
+
+What is shown is what is proven. The shape is drawn as tangent arcs within a
+tenth of the wire's radius of where it rests, and those arcs are proven to be
+within the bend, clear of the parts by the sign of their fields, and clear of
+each other to a nanometre. Clips and ties are measured on them, and each must
+be passed through, in the order given. At rest means that a full step to where
+the forces left would balance is under a twentieth of the wire's radius, by any
+wire that friction does not hold, and that a wire on end, which a knock of its
+own radius tips over, has fallen. A set of wires that comes to no such rest is
+refused, with the wire, the place and what might help. So is a model too large
+to lay out: over 100,000 points along the wires, or 4 million cells near them.
+
+What it is not:
+
+- A crowded bundle has several rests, which friction holds it in, as a real one
+  does. Two found for eighteen wires, four deep, lie 2.5 mm apart at most and
+  0.5% in energy. Moving the plug 0.1 mm moves a wire up to 2.4 mm. Tie it, or
+  lay its wires by vias, where which one matters.
+- No twist and no set from earlier bending. Friction only stops a slide that
+  would gain less than rubbing takes.
+- It is settled once, where the model loads. A port that reads `t` is refused:
+  use `wire-bundle` there.
+- A few wires settle in under a second, eighteen in contact in some seconds.
+  The shape is kept, so the next load is quick.
+
+#### Holds: clamps, mounts and tied places
+
+A wire in a machine is clamped every so often. Say where with a **hold**, written among the wire's options where
+the wire meets it:
+
+```lisp
+(import "std")
+(def deck (box-bounds -10 210 -40 40 -3 0))
+; Where a wire ends: a name, a frame whose z points the way the wire leaves, and how far it is held straight, here 4 mm.
+(fn end (name px py faces) (terminal name (axes (origin px py 12) (x 0 1 0) (z faces 0 0)) 4))
+; Two tie mounts stuck on the deck. The frame's z runs along the wires and its y points off the deck; its x is then across them.
+(fn mount (px) (tie-mount (axes (origin px 0 0) (x 0 1 0) (z 1 0 0))
+                 (rows (vec "0V" "24V") (vec (vec "m1" "m2" "m3" "m4")))))
+(def way (vec (mount 60) (mount 140)))
+(def loom (settle-wires
+  (vec
+    ; from, to, what of, then its options: name, colour, and its way in order from the first end
+    (loose-wire (end "supply -" 0 -9 1) (end "board GND" 200 -9 -1) (pvc-wire 18) (called "0V") (coloured "#1C1D20") (spare 4) way (spare 4))
+    (loose-wire (end "supply +" 0 -5 1) (end "board 24V" 200 -5 -1) (pvc-wire 18) (called "24V") (coloured "#C42A1E") (spare 4) way (spare 4))
+    (map (lambda (name k) (loose-wire (end name 0 (* 2.5 k) 1) (end name 200 (* 2.5 k) -1) (fep-wire 24) (called name) (spare 4) way (spare 4)))
+      (vec "m1" "m2" "m3" "m4") (range 4)))
+  deck))                                                     ; what they lie on and go round: (min PART PART ...)
+(body deck (shape deck))
+(assembly root (instance deck deck) (harness wiring loom))
+```
+
+**The kinds.** `(tie-mount FRAME)` is the common 19 mm adhesive mount, its frame on the face it sticks to, with a 2.5 mm
+tie through it. `(tie FRAME)` is a tie alone, about its frame, through a slot or round a bar. Both are drawn for you, and
+have to have room where they stand: one that would be in a part, a wire or another is refused, with what is in its way.
+`(hold FRAME GRIP)` is any other clamp, drawn as a part of your own; GRIP mm of each wire are held straight in it.
+
+What each word does to a wire:
+
+- `(hold FRAME GRIP ...)` clamps it. What it does on one side is nothing to the other.
+- `(clipped FRAME)` is an eyelet: it passes through, and slides.
+- `(tied WIRES MM)`, an option of `settle-wires`, draws wires together MM along the first of them, from its first end and on
+  past its holds, wherever they hang. Its lock turns to where there is room.
+- `(tied-at WIRES FRAME)` does so at a place, and they still slide and turn there.
+- `held` is no word for wires: it is a relation, one part gripped by another.
+
+**It parts a wire.** Each stretch is settled by itself on the wires laid before it, and the wire is its stretches
+end to end, one path of one length. Settling is quicker and surer so, and moving a hold changes the two stretches
+beside it and what lies on them. Stretches between the same two holds, in the same row, settle together; the rest
+in the order they are written, so write first what a builder lays first, against the deck.
+
+**A hold needs a clear way for its wires.** Only a wire's own two ends may be in a part, the terminals they go into. What a
+hold grips has to be clear of everything, so cut the part there, or move the hold.
+
+**Wires share a hold** by naming the same `(def ...)`. Two different holds in one place are refused, and so are two mounts
+that two cables each bring: settle those wires together, or give one cable the mount, with a number in its rows for the
+other's wires, and the other cable a plain `(hold ...)` there. Write the holds in the order the wire meets them; one that comes from
+the other end writes them the other way round, and runs through them backwards by itself.
+
+**Options go by where they stand** among the holds. `(spare MM)` and `(via X Y Z)` are for that stretch. From a wire's end
+to its first hold you must say a spare, since a wire pulled tight there pulls on its terminal: 4 mm is a neat one, more where
+the wire turns. Between two holds say none: it is drawn tight, as a builder pulls it through, with the least it comes to rest in, from
+0.02 mm. One mm more over 55 already sags 4.5.
+`(length MM)` is the whole wire's, and the stretch it stands in takes what the others leave.
+
+**Every wire has a place in a hold**, clear of the others by a fortieth of its size and 0.05 mm at least. `(rows ROW ...)` says it, from the
+face out: each row lists wires by name across the hold, along its x. A list within a row is a round bundle of up
+to seven, and a number keeps room that wide, for wires another cable brings. A bundle is turned to lead each wire on from
+where it comes, and keeps that turn in every hold. A row wider than the mount is refused with both widths; `(wide MM)` lets one hang over its edges. Without rows they lie side by side as they come to it and go on, so that none cross,
+with a new row when the mount is full. `(seat NAME X Y)` gives one its place by hand. For a `hold` of your own, `(on-face MM)`
+is how far off its origin the wires begin and `(wide MM)` how wide a row may be; without a face they lie about the origin, up
+to seven as one round bundle. `(cable-holds CABLE)` gives each hold's frame with `(vec X Y RADIUS NAME)` for every wire in it.
+
+**A wire's ends.** `(terminal NAME FRAME LEAD)` is `(port-at FRAME LEAD)` with a name. Take the frame from the part that
+carries the terminal, `(terminal "J2 pin 3" (frame-of board/j2 pin-3) 4)`, and the end is where the pin is, wherever the
+part goes. `ink bom` lists each wire from its one terminal to its other, so that the pin meant can be read against the
+maker's pinout.
+
+**A wire that runs on through a drag chain** is drawn in stretches, in a cable on each part. `(stretch-of NAME K N)` says it
+is the K-th of the N stretches of wire NAME, and `(also MM "through the x chain")` what lies in the chain, so that the bill has one wire as long as
+all of it. Where a stretch is not placed, or two are not of the same stock, thickness and colour, the bill keeps them apart and says so.
+
+#### Harness: cables as parts
+
+`(harness NAME CABLE ... [(attr KEY VALUE)])`, in an assembly, makes parts of what `settle-wires`, `wire-bundle` or
+`ribbon-cable` gives: `NAME/0V`, a body for each wire by its name, with its colour, stock and cut length, and a body for
+each mount and tie, drawn round the wires that lie in it. An attribute is put on every wire,
+and none may say again what is known of it: its length, section, make, terminals or stretch. So `ink bom` lists the wires
+with their lengths and counts the mounts and ties, `ink interfere` asks each wire of each part, and a claim can name one:
+`(require mains-apart (clearance (shape-of root/mains) (shape-of root/signals) 6))`.
+
+`ink pcb harness SPEC.json` makes a harness too, from a list of pins: it routes wires tidily, checks current and voltage,
+and knows no weight. Both are cut from one bill.
+
 #### Cables between ports that move
 
 Where a port of a `wire-bundle`, `ribbon-cable` or `route-path` reads `t`,
@@ -3762,7 +4059,10 @@ that cover the motion, never sampled, as the model loads: each conductor
 within 0.02 mm of its length, no bend under the radius, every piece clear
 of the obstacles and of the other wires. The first is a claim,
 `cable:FILE:LINE/length`, with the bound found. `cut-lengths` gives the
-length it is cut to.
+length it is cut to. Give each wire a body of its own: `ink interfere`
+and the viewer then ask less at once. Where cables run close together,
+`interfere` over the motion can need a longer `--timeout`, and says it is
+incomplete until it has it.
 
 With no `(length MM)` it is cut to the longest of its routes over the
 motion plus 3%, to a whole millimetre, or more where that does not lay

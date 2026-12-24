@@ -584,6 +584,8 @@ fn a_part_works_out_facts_from_the_facts_about_it() {
     };
     let e = made("(vec (vec \"work\" (lambda (load reach) (+ load reach)) 1N 1mm))");
     assert!(e.starts_with("a/p: 'work' (") && e.contains(".ink:4): '+' takes values of one quantity"), "{e}");
+    let e = made("(vec (vec \"work\" (lambda (load) (vec load (<= load 12A) \"over 12 N\")) 1N))");
+    assert!(e.starts_with("a/p: 'work' (") && e.contains(".ink:4): '<=' takes values of one quantity"), "{e}");
     let e = made("(vec (vec \"work\" (lambda (load) (if (> load 5N) load 0N)) 1N))");
     assert!(e.contains("a/p: 'work' (") && e.contains("decides on 'load' at load, before any fact is stated"), "{e}");
     for bad in [
@@ -778,4 +780,36 @@ fn what_a_duty_reads_that_is_no_number_reads_nothing() {
         let fact = duty_of(asked, vec![[(1.0, Some((0.5, 1e200))); 3], [(1.0, fine); 3], [(1.0, fine); 3]], estimated, vec![0.0, 1.0, 0.0]);
         assert_eq!((fact.held, fact.value, fact.band), (None, Some(1.0), fine), "{asked}");
     }
+}
+
+#[test]
+fn electrical_ratings_are_held_in_volts_amps_and_ohms() {
+    let derives = "(vec (vec \"watts\" (lambda (supply-voltage current) (* supply-voltage current)) 1V 1A))";
+    let asked = |facts: &str, params: &[&str]| {
+        let src = format!(
+            "(def spec (read-json \"cases.json\"))\n(param supply 12V)\n(param draw 2A)\n(body driver {BALL} (attr ratings (get spec \"board\")) (attr derives {derives}))\n\
+             (assembly a (instance p driver {facts}))\n(require ok (within-ratings a))"
+        );
+        let mut view = load_with(&src, params).unwrap_or_else(|e| panic!("{facts}: {}", e.message));
+        let (design, formulas) = design(&mut view).unwrap();
+        let view = std::cell::RefCell::new(view);
+        let derived = Derived::new(&view).unwrap();
+        let tools: &[&dyn Tool] = &[&formulas, &derived];
+        let mut claims = Claims::new(&design, tools);
+        let held =
+            ["supply-window", "current-limit", "winding-limit", "power-limit", "pack-limit", "energy-limit"].map(|rating| claims.answer(&about(rating, "a/p")).held.unwrap());
+        (held, claims.answer(&about("watts", "a/p")), design.facts.iter().map(|f| (f.value.unwrap(), f.unit.clone())).collect::<Vec<_>>())
+    };
+    const FACTS: &str = "(fact supply-voltage supply) (fact current draw) (fact winding (/ supply draw)) (fact used (* draw 1h)) (fact energy (* supply draw 1h))";
+    let (yes, no) = (Verdict::Yes, Verdict::No);
+    let (held, watts, facts) = asked(FACTS, &[]);
+    assert_eq!(held, [yes; 6]);
+    assert_eq!((watts.value, watts.unit.as_str()), (Some(24.0), "W"));
+    assert_eq!(facts, [(12.0, "V"), (2.0, "A"), (6.0, "ohm"), (7200.0, "C"), (24.0 * 3.6e6, "N*mm")].map(|(x, unit)| (x, unit.to_string())));
+    // At 36 V the driver gives 1.6 A, and 72 W is past its 30.
+    assert_eq!(asked(FACTS, &["supply=36000mV"]).0, [yes, no, yes, no, yes, no]);
+    assert_eq!(asked(FACTS, &["supply=5V"]).0[0], no);
+    assert_eq!(asked(FACTS, &["draw=2600mA"]).0, [yes, yes, yes, no, no, no]);
+    let (held, _, _) = asked("(fact supply-voltage 2A) (fact current 500mV) (fact winding 6V) (fact used 24Wh) (fact energy 2Ah)", &[]);
+    assert_eq!(held, [UNITS; 6]);
 }

@@ -24,6 +24,7 @@ pub fn shorten(text: &str, answer: &J, structured: bool, max: usize, dir: &Path)
         }
         return summary.to_string();
     }
+    let original = answer;
     let mut answer = answer.clone();
     let full = file(dir, "txt");
     let saved = match std::fs::write(&full, text) {
@@ -49,8 +50,22 @@ pub fn shorten(text: &str, answer: &J, structured: bool, max: usize, dir: &Path)
         }
         let note = format!("over {max} characters, so its longest lists are summarized as [{{items, first, rest}}]; {saved}");
         if answer.to_string().len() > room {
-            let keys: Vec<&String> = answer.as_object().map(|o| o.keys().collect()).unwrap_or_default();
-            return json!({"ok": answer["ok"], "keys": keys, "shortened": note}).to_string();
+            // A large object (e.g. BOM quantities) cannot be shortened by
+            // trimming arrays. Keep the decision even for text-only clients.
+            let mut summary = json!({"ok": original["ok"], "shortened": note});
+            for key in ["verdict", "execution_status", "stopped", "passed", "all_proven", "all_pairs_proven_clear", "release_clear"] {
+                if let Some(value) = original.get(key) {
+                    summary[key] = value.clone();
+                }
+            }
+            if let Some(blockers) = original["blockers"].as_array() {
+                summary["blockers"] = json!(blockers.iter().map(|b| json!({"check":b["check"], "reason":b["reason"], "count":b["count"]})).collect::<Vec<_>>());
+            }
+            let keys: Vec<_> = original.as_object().unwrap().keys().collect();
+            if summary.to_string().len() + json!(keys).to_string().len() < room {
+                summary["keys"] = json!(keys);
+            }
+            return summary.to_string();
         }
         answer["shortened"] = json!(note);
         return answer.to_string();

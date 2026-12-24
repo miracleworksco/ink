@@ -119,6 +119,17 @@ pub struct Check {
     pub motion: Option<crate::motion::Stepped>,
     pub one_moment: Option<f64>,
     pub held: Option<Held>,
+    pub at_gap: Option<Box<AtGap>>,
+}
+
+/// A gap that is the one asked as nearly as can be told: the same question, asked of a little less, holds, and of a hair
+/// more, fails.
+#[derive(Clone, Debug)]
+pub struct AtGap {
+    pub asked: f64,
+    pub proven: f64,
+    /// What it fails by: two points hardly farther apart than asked, when, and at which values of what is ranged.
+    pub found: Check,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,14 +216,47 @@ impl Check {
         Check { asked, accuracy: asked.filter(|_| self.status != Status::Unknown), ..self }
     }
 
+    /// The hair by which a search stopped short, where the gap it was asked for seems to be the shapes' own. It says nothing
+    /// of the claim: [`at_the_gap`] asks that.
+    pub(crate) fn stuck(&self) -> Option<f64> {
+        match &self.evidence {
+            Evidence::ClearanceSearch { verdict: Verdict::Unknown { attained: Some(hair), .. }, pair: Some(_), .. } if self.status == Status::Unknown => Some(*hair),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn without_attained(mut self) -> Check {
+        if let (None, Evidence::ClearanceSearch { verdict: Verdict::Unknown { attained, .. }, .. }) = (self.stuck(), &mut self.evidence) {
+            *attained = None;
+        }
+        self
+    }
+
     pub fn attained(&self) -> Option<(f64, bool)> {
-        let own = self.status == Status::Unknown && self.asked.is_some() && self.quantity == Some(crate::units::Quantity::Length) && self.motion.is_none();
+        let own = self.status == Status::Unknown
+            && self.asked.is_some()
+            && self.quantity == Some(crate::units::Quantity::Length)
+            && self.motion.is_none()
+            && self.stuck().is_none()
+            && !self.inexact.any();
         match &self.evidence {
             Evidence::ClearanceSearch { verdict: Verdict::Unknown { attained: Some(a), .. }, .. } if own => Some((*a, self.unbounded)),
             Evidence::Empty(Proof { verdict: ink_kernel::query::Verdict::Unknown { attained: Some(a), .. }, .. }) if own => Some((*a, self.unbounded)),
             _ => None,
         }
     }
+}
+
+/// What a search does whose gap seems to be the one asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LevelGap {
+    /// Says so, once [`at_the_gap`] shows it.
+    #[default]
+    Say,
+    /// Stops there, for its caller to say.
+    Stop,
+    /// Goes on, as one of them did not hold.
+    Pass,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -224,10 +268,10 @@ pub struct ClaimOptions {
     /// When set (by `ink interfere` time-slice children), skip sampled-moment
     /// stepping and run the ranged search directly over the slice.
     pub ranged_only: bool,
-    /// When set (by `ink interfere` without a tight deadline), launch ranged
-    /// searches directly and only fall back to sampled moments + between-moments
-    /// when a ranged search does not decide the claim.
-    pub ranged_first: bool,
+    /// A moment the claim is already seen to be too close to call at: it cannot hold over the motion, and may still
+    /// fail at another moment.
+    pub level: Option<f64>,
+    pub level_gap: LevelGap,
     /// A node every read of t passes through, to try as the drive before any found.
     pub through: Option<u32>,
 }

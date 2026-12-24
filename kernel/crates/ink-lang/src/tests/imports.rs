@@ -390,3 +390,66 @@ fn drawing_imports_keep_swaps_separate_from_the_default_build() {
         assert_eq!(children, ["a", "b", "c"].map(|s| format!("{ns}.{s}")));
     }
 }
+
+/// A file imported by several is evaluated once for a drawing, however deep its importers: its bodies are each
+/// importer's under its own name, at the same field.
+#[test]
+fn a_drawing_evaluates_a_file_once_for_all_its_importers() {
+    let dir = Scratch::new("once");
+    std::fs::write(dir.join("part.ink"), "(import \"std\")\n(def size 5.25)\n(body part (shape (box size 6 7)))\n(assembly root (instance part part))\n").unwrap();
+    for name in ["left", "right"] {
+        std::fs::write(dir.join(format!("{name}.ink")), format!("(import \"std\")\n(import \"part.ink\" as p)\n(assembly root (instance {name} p.root))\n")).unwrap();
+    }
+    let main = "(import \"std\")\n(import \"left.ink\" as l)\n(import \"right.ink\" as r)\n(assembly root (instance a l.root) (instance b r.root (at (move 20 0 0))))\n";
+    std::fs::write(dir.join("main.ink"), main).unwrap();
+    let mut d = Doc::load_drawing(&CORE, &dir.join("main.ink"), &[]).unwrap();
+    let mut names: Vec<_> = d.bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["l.p.part", "r.p.part"]);
+    assert_eq!(d.defs.iter().filter(|(n, _)| n.ends_with(".size")).count(), 1, "its forms ran more than once");
+    let whole = Doc::load_file_in(&CORE, &dir.join("main.ink"), &[]).unwrap();
+    assert_eq!((d.sources(), d.files_read()), (whole.sources(), whole.files_read()));
+    assert_eq!(d.items("root").unwrap().iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["root/a/left/part", "root/b/right/part"]);
+}
+
+/// A drawing makes a file imported twice once, but where one copy's param is given a value or swept: that copy moves
+/// and the other stays, as in a load that shares nothing.
+#[test]
+fn a_value_given_one_import_of_a_file_moves_that_one_alone() {
+    let dir = Scratch::new("one-copy");
+    std::fs::write(dir.join("part.ink"), "(import \"std\")\n(param d 5)\n(body part (shape (box d 60 70)))\n(assembly root (instance part part))\n").unwrap();
+    std::fs::write(dir.join("side.ink"), "(import \"std\")\n(import \"part.ink\" as p)\n(assembly root (instance p p.root))\n").unwrap();
+    let main = "(import \"std\")\n(import \"side.ink\" as a)\n(import \"side.ink\" as b)\n(assembly root (instance a a.root) (instance b b.root (at (move 90 0 0))))\n";
+    std::fs::write(dir.join("main.ink"), main).unwrap();
+    // How far inside each part's middle is: half its d.
+    let deep = |given: &[(String, Given)], drawn: bool| -> Vec<f64> {
+        let path = dir.join("main.ink");
+        let mut d = if drawn {
+            Doc::load_drawing_reads_given(&CORE, &path, &[], true, given).unwrap_or_else(|(e, _)| panic!("{e:?}"))
+        } else {
+            Doc::load_file_in(&CORE, &path, given).unwrap()
+        };
+        let ctx = d.ctx(given, 0.0).unwrap();
+        d.items("root").unwrap().iter().map(|i| eval_point(&Tape::new(&d.g, i.shape), &ctx, [0.0; 3])).collect()
+    };
+    for (given, want) in [(vec![], [-2.5, -2.5]), (vec![("b.p.d".to_string(), Given::from(9.0))], [-2.5, -4.5]), (vec![("a.p.d".to_string(), Given::from(9.0))], [-4.5, -2.5])] {
+        assert_eq!(deep(&given, false), want);
+        assert_eq!(deep(&given, true), want, "drawn, {:?}", given.first().map(|g| &g.0));
+    }
+}
+
+/// What an import may be found in counts before any file there does: who keeps what a load came to asks this too.
+#[test]
+fn where_imports_are_found_is_told_apart_by_its_folders_and_its_project() {
+    let dir = Scratch::new("imports-rest");
+    std::fs::create_dir_all(dir.join("design/deep")).unwrap();
+    let file = dir.join("design/deep/model.ink");
+    let bare = crate::imports_rest_on(&file);
+    assert_eq!(bare, crate::imports_rest_on(&file));
+    std::fs::create_dir(dir.join("design/parts")).unwrap();
+    let with_parts = crate::imports_rest_on(&file);
+    assert_ne!(with_parts, bare);
+    std::fs::create_dir(dir.join("design/.ink")).unwrap();
+    std::fs::write(dir.join("design/.ink/origin.json"), "{}").unwrap();
+    assert_ne!(crate::imports_rest_on(&file), with_parts);
+}

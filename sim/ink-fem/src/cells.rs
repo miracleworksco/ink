@@ -12,7 +12,7 @@ mod tests;
 
 pub use chords::variation_resolved;
 pub(crate) use chords::{
-    AIR, MATERIAL, PROPERTY, PROPERTY_ROUNDING, PROPERTY_SHRINK, PROPERTY_STEEP, PROPERTY_UNSEEN, THIN, sample_chords, sample_chords_with_grads, thin_and_resolved,
+    AIR, MATERIAL, PROPERTY, PROPERTY_ROUNDING, PROPERTY_SHRINK, PROPERTY_STEEP, PROPERTY_UNSEEN, SLAB, THIN, sample_chords, sample_chords_with_grads, thin_and_resolved,
 };
 use numbering::sample_at;
 pub(crate) use numbering::{MAX_DEPTH, Numbering, masked, nearest_piece, number, number_with_barriers, pieces, touch, touching};

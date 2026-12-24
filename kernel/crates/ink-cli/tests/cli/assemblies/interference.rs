@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 fn pairs(d: &Value) -> BTreeMap<String, String> {
     d["pairs"].as_array().unwrap().iter().map(|p| (strs(&p["pair"]).iter().map(|q| q.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>().join("~"), verdict(p))).collect()
@@ -135,6 +136,283 @@ fn distance_finds_pieces_far_outside_the_window_and_a_press_fit_overlaps() {
     assert_eq!(o, [Value::Bool(true), Value::Bool(false)]);
 }
 
+/// Two targets are named after the file as well as by `--a` and `--b`, and `--min-clearance` asks what `(require (clearance ...))`
+/// asks: past the gap fails, short of it holds, and at it, which no search settles, stays unknown.
+#[test]
+fn distance_takes_two_names_an_accuracy_and_a_least_gap() {
+    let s = sc("distance-asked");
+    let at = |z: f64| format!("(import \"std\")\n(body block (shape (box 20 20 10)))\n(assembly root (instance a block) (instance b block (at (move 0 0 {z}))))\n");
+    let (gap, pressed) = (s.model("gap.ink", &at(10.3)), s.model("pressed.ink", &at(9.992)));
+    let same = |mut v: Value| {
+        v.as_object_mut().unwrap().remove("ms");
+        v
+    };
+    let named = same(run(&s, &["distance", &gap, "root/a", "root/b"]));
+    assert_eq!(named, same(run(&s, &["distance", &gap, "--a", "root/a", "--b", "root/b"])));
+    for args in [&["root/a"][..], &["root/a", "root/b", "root/a"], &["root/a", "root/b", "--a", "root/a", "--b", "root/b"]] {
+        assert!(!s.ink([&["distance", gap.as_str()], args].concat()).err()["error"]["message"].is_null());
+    }
+    let width = |d: &Value| f(&d["distance"]["upper_witness"]) - f(&d["distance"]["lower_proven"]);
+    let finer = run(&s, &["distance", &gap, "root/a", "root/b", "--accuracy", "0.01"]);
+    assert!(width(&named) > 0.02 && width(&finer) <= 0.01 + 1e-9, "{}{}", pretty(&named), pretty(&finer));
+
+    let asked = |m: &str, more: &[&str]| run(&s, &[&["distance", m, "root/a", "root/b"], more].concat())["clearance"].clone();
+    for (least, status) in [("0.2", "holds"), ("0.31", "fails"), ("0.3", "unknown")] {
+        let c = asked(&gap, &["--min-clearance", least]);
+        assert_eq!((c["status"].as_str(), f(&c["required"])), (Some(status), least.parse().unwrap()), "{}", pretty(&c));
+    }
+    // Samples prove no gap, however wide.
+    let baked = s.model(
+        "baked.ink",
+        "(import \"std\")\n(body a (shape (grid-bake (box 10 10 10) (res 0.5))))\n(body b (shape (box 10 10 10)))\n(assembly root (instance a a) (instance b b (at (move 50 0 0))))\n",
+    );
+    let c = asked(&baked, &["--min-clearance", "0.5"]);
+    assert!(c["status"] == "unknown" && c["accuracy"].is_null() && c["note"].as_str().unwrap_or_default().contains("samples"), "{}", pretty(&c));
+    // 8 um into each other: passes at the default accuracy, and says so; a stricter one fails it.
+    let c = asked(&pressed, &["--min-clearance", "0"]);
+    let note = c["note"].as_str().unwrap_or_default();
+    assert!(c["status"] == "holds" && note.starts_with("They overlap, by at least 0.00") && note.contains("0.05 mm") && note.contains("--accuracy"), "{}", pretty(&c));
+    let c = asked(&pressed, &["--min-clearance", "0", "--accuracy", "0.001"]);
+    assert!(c["status"] == "fails" && c["note"].is_null(), "{}", pretty(&c));
+}
+
+/// A block sliding 0.3 mm over another, and a third far above. `--min-clearance` is asked of the whole motion: held at 0.2,
+/// failed at 0.31 with the moment's own gap, and at the gap itself, which no search settles, counted apart and never clear.
+#[test]
+fn interfere_asks_for_a_gap_over_the_motion() {
+    let s = sc("spacing");
+    let slide = s.model(
+        "slide.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body block (shape (box 20 20 10)))\n(assembly root (instance a block)\n\
+         (instance b block (at (move (* 60 (- (/ t 1s) 0.5)) 0 10.3))) (instance c block (at (move 0 0 40))))\n",
+    );
+    let ask = |least: &str| run(&s, &["interfere", &slide, "--min-clearance", least]);
+    for (least, close, level) in [("0.2", 0, 0), ("0.31", 1, 0), ("0.3", 0, 1)] {
+        let d = ask(least);
+        let m = &d["min_clearance"];
+        assert_eq!(
+            (&m["too_close"], &m["undecided"], m["on_limit"].as_u64().unwrap_or(0), &d["overlapping_pairs"]),
+            (&json!(close), &json!(0), level, &json!(0)),
+            "{least}: {}",
+            pretty(&d)
+        );
+        let clear = close + level == 0;
+        assert_eq!((&m["all_pairs_proven"], &d["all_pairs_proven_clear"]), (&json!(clear), &json!(clear)), "{least}: {}", pretty(&d));
+        assert_eq!(
+            d["verdict"],
+            if clear {
+                "passed"
+            } else if close > 0 {
+                "failed"
+            } else {
+                "incomplete"
+            },
+            "{least}: {}",
+            pretty(&d)
+        );
+    }
+    let d = ask("0.31");
+    let row = &d["pairs"][0]["clearance"];
+    assert!(d["pairs"][0]["pair"] == json!(["root/a", "root/b"]) && row["status"] == "fails" && (0.29..0.31).contains(&f(&row["gap"])), "{}", pretty(&d));
+    let said = d["blockers"][0]["detail"].as_str().unwrap();
+    assert!(said.contains("root/a and root/b come within 0.3") && said.contains("(contact A B ZONE)"), "{said}");
+    for bad in ["0", "-1", "wide"] {
+        s.ink(["interfere", &slide, "--min-clearance", bad]).err();
+    }
+}
+
+/// A block that slides on a rail with bolt holes, drawn 0.2 mm clear of it, and a pin in a bore cut 0.1 past its face. Asked
+/// for what it was drawn with, the block's answer is the gap itself, the least that is proven and where it was seen. Nothing
+/// here is near: a hair less is proven over the whole slide, and a hair nearer fails.
+#[test]
+fn a_gap_drawn_as_asked_is_said_to_be_that() {
+    let s = sc("as-drawn");
+    let ask = |gap: f64, least: &str| {
+        let m = s.model(
+            &format!("drawn-{gap}.ink"),
+            &format!(
+                "(import \"std\")\n(t-span 0 1s)\n\
+                 (body rail (shape (max (box 120 8 6) (reduce max (map (lambda (i) (- 1.8 (len2 (- x (- (* i 9) 54)) y))) (range 13))))))\n\
+                 (body block (shape (max (box 20 14 10) (neg (box 30 (+ 8 (* 2 {gap})) (+ 6 (* 2 {gap})))))))\n\
+                 (assembly root (instance rail rail) (instance block block (at (move (* 30 (- (/ t 1s) 0.5)) 0 0))))\n"
+            ),
+        );
+        let d = run(&s, &["interfere", &m, "--min-clearance", least]);
+        let row = d["pairs"][0]["clearance"].clone();
+        if row["status"] == "unknown" {
+            // Not a pass, and the reason stands where the verdict is read.
+            assert!(d["verdict"] == "incomplete" && d["blockers"][0]["detail"].as_str().unwrap().contains(row["hint"].as_str().unwrap()), "{}", pretty(&d["blockers"]));
+        }
+        (row, d["min_clearance"].clone())
+    };
+    let (row, sum) = ask(0.2, "0.2");
+    let hint = row["hint"].as_str().unwrap_or_default();
+    assert!(
+        row["status"] == "unknown"
+            && (f(&row["on_limit"]["proven"]) - 0.199).abs() < 1e-9
+            && (0.2..0.2001).contains(&f(&row["on_limit"]["gap"]))
+            && row["on_limit"].get("t").is_some(),
+        "{}",
+        pretty(&row)
+    );
+    assert!(
+        hint.contains("exactly at the 0.2 mm asked") && hint.contains("never under 0.199, and 0.2000") && hint.contains(" found at t = ") && hint.contains("Ask 0.199"),
+        "{hint}"
+    );
+    assert!(sum["on_limit"] == 1 && sum["undecided"] == 0 && sum["all_pairs_proven"] == false, "{}", pretty(&sum));
+    assert_eq!(ask(0.2, "0.199").0["status"], "holds");
+    assert_eq!(ask(0.1999, "0.2").0["status"], "fails");
+
+    let bore = s.model(
+        "bore.ink",
+        "(import \"std\")\n(body nose (shape (max (extrude-z (circle-2d 9) -35 0) (neg (extrude-z (circle-2d 3.5) -35.1 -9)))))\n\
+         (body pin (shape (extrude-z (circle-2d 3) -60 -15)))\n(assembly root (instance nose nose) (instance pin pin))\n",
+    );
+    for (least, status) in [("0.2", "holds"), ("0.45", "holds"), ("0.51", "fails")] {
+        assert_eq!(run(&s, &["interfere", &bore, "--min-clearance", least])["pairs"][0]["clearance"]["status"], status, "{least}");
+    }
+}
+
+/// A row that says a gap is proven is asked for that gap, and holds. Where the claim at it would not hold, nothing is said to
+/// be proven: with a contact, where one of its two sides comes nearer at one value of a tolerance, and for an offset known
+/// only roughly. The number is the one to ask for, not rounded, and what was found says at which value of a tolerance.
+#[test]
+fn a_gap_said_to_be_proven_holds_when_asked_for() {
+    let s = sc("said-proven");
+    let two = |name: &str, src: &str| s.model(name, &format!("(import \"std\")\n{src}"));
+    let ask = |m: &str, least: &str| run(&s, &["interfere", m, "--min-clearance", least])["pairs"][0]["clearance"].clone();
+    let apart = "(body a (shape (box 1 1 1)))\n(body b (shape (box 1 1 1)))\n(assembly root (instance a a) (instance b b (at (move AT 0 0))))\n";
+    let left = two(
+        "left.ink",
+        "(param k 0 (tol -1 1))\n(def x0 (select (- (abs (- k 0.72815)) 0.001) 0.8 0.56))\n(body a (shape (move (box 5 1 1) -2 0 0)))\n\
+         (body b (shape (min (move (box 0.05 1 1) x0 0 0) (move (box 1 1 1) -5.5 0 0))))\n\
+         (assembly root (instance a a) (instance b b) (contact a b (move (box 2 2 2) -1.4 0 0)))\n",
+    );
+    let rough =
+        two("rough.ink", "(body a (shape (offset-shape (* 2 (box 2 2 2)) 1)))\n(body b (shape (box 1 1 1)))\n(assembly root (instance a a) (instance b b (at (move 2.5 0 0))))\n");
+    for m in [&left, &rough] {
+        let row = ask(m, "0.5");
+        assert!(
+            row["status"] == "unknown" && row.get("on_limit").is_none() && row.get("accuracy_attained").is_none() && !row["hint"].as_str().unwrap().contains("never under"),
+            "{}",
+            pretty(&row)
+        );
+    }
+    let fine = two("fine.ink", &apart.replace("AT", "13.347"));
+    let loose = two("loose.ink", &format!("(param extra 0 (tol -0.125 0.125))\n{}", apart.replace("AT", "(+ 1.625 extra)")));
+    for (m, asked, least, at) in [(&fine, "12.347", "12.346", " found. Ask"), (&loose, "0.5", "0.499", " found at extra = -0.125. Ask")] {
+        let row = ask(m, asked);
+        let hint = row["hint"].as_str().unwrap();
+        assert!(hint.contains(&format!("never under {least}, ")) && hint.contains(at) && hint.contains(&format!("Ask {least} to")), "{hint}");
+        assert_eq!(ask(m, least)["status"], "holds", "{}", pretty(&row));
+    }
+    assert_eq!(ask(&loose, "0.5")["on_limit"]["params"]["extra"], -0.125);
+}
+
+/// Where the file says two parts meet, they may. Two that touch and say nothing are too close, and so are two that meet
+/// in one place and come close in another, or that are related with no place said.
+#[test]
+fn a_stated_contact_is_not_too_close() {
+    let s = sc("spacing-contact");
+    let at = |said: &str| {
+        s.model("stack.ink", &format!("(import \"std\")\n(body block (shape (box 20 20 10)))\n(assembly root (instance a block) (instance b block (at (move 0 0 10))){said})\n"))
+    };
+    let ask = |file: &str| run(&s, &["interfere", file, "--min-clearance", "0.5"])["min_clearance"].clone();
+    let touching = ask(&at(""));
+    assert!(touching["too_close"] == 1 && touching["note"].as_str().unwrap().contains("(contact A B ZONE)"), "{touching}");
+    let stated = ask(&at("\n(contact a b (box-bounds -11 11 -11 11 4 6))"));
+    assert!(stated["too_close"] == 0 && stated["meet_by_design"] == 1 && stated["all_pairs_proven"] == true, "{stated}");
+    // A zone that ends with the face is the gap away from the part beside it, exactly.
+    let plate = |zone: &str| {
+        let file = format!(
+            "(import \"std\")\n(body block (shape (box 20 20 10)))\n(body plate (shape (box 60 60 10)))\n(assembly root (instance a plate) (instance b block (at (move 0 0 10)))\n(contact a b {zone}))\n"
+        );
+        ask(&s.model("plate.ink", &file))
+    };
+    let d = plate("(box-bounds -10 10 -10 10 5 5.001)");
+    assert!(d["too_close"] == 0 && d["all_pairs_proven"] == true, "{d}");
+    let d = plate("(box-bounds -10 5 -10 10 4 6)");
+    assert!(d["too_close"] == 1 && d["all_pairs_proven"] == false, "half a face outside the zone: {d}");
+    // They meet at x = 0, where the file says, and their flanges at x = 50 come within 0.05 mm.
+    // However slowly the zone's own field climbs: scaled flat, or no distance at all.
+    for zone in ["(box-bounds -6 6 -6 6 4 6)", "(* 0.01 (box-bounds -6 6 -6 6 4 6))", "(let ((far (box-bounds -6 6 -6 6 4 6))) (* 0.0001 far (abs far)))"] {
+        let flanges = s.model(
+            "flanges.ink",
+            &format!(
+                "(import \"std\")\n(body a (shape (min (box 10 10 10) (move (box 10 10 10) 50 0 0) (move (box 60 10 2) 25 0 -4))))\n\
+                 (body b (shape (min (move (box 10 10 10) 0 0 10) (move (box 10 10 10) 50 0 10.05) (move (box 60 10 2) 25 0 14))))\n\
+                 (assembly root (instance a a) (instance b b) (contact a b {zone}))\n"
+            ),
+        );
+        let d = run(&s, &["interfere", &flanges, "--min-clearance", "0.5"]);
+        assert!(d["verdict"] == "failed" && d["min_clearance"]["too_close"] == 1 && d["min_clearance"]["meet_by_design"] == 1, "{zone}: {}", pretty(&d));
+        assert!(f(&d["pairs"][0]["clearance"]["witness"][0]) > 40.0, "{zone}, at the flanges: {}", pretty(&d["pairs"]));
+    }
+    let pulleys = s.model(
+        "pulleys.ink",
+        "(import \"std\")\n(body pulley (shape (cylinder-z 10 10)))\n(assembly root (instance p pulley) (instance q pulley (at (move 20.05 0 0)))\n\
+         (relate p q (lambda (fa fb sa sb) (relation span (data kind \"belt-span\")))))\n",
+    );
+    let d = ask(&pulleys);
+    assert!(d["too_close"] == 1 && d["meet_by_design"] == 0, "a belt says no place they meet: {d}");
+}
+
+/// Keep-outs are asked of every part over the motion, each to its own distance.
+#[test]
+fn interfere_keeps_parts_out_of_a_named_volume() {
+    let s = sc("keep-out");
+    let slide = s.model(
+        "slide.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body block (shape (box 10 10 10)))\n(assembly root (instance still block (at (move 0 50 0)))\n\
+         (instance mover block (at (move (* 40 (/ t 1s)) 0 0))))\n",
+    );
+    let ask = |more: &[&str]| run(&s, &[&["interfere", slide.as_str()], more].concat());
+    // The mover's face ends at x = 45, 5 mm short of the box and 2 mm short of the rod.
+    let d = ask(&["--keepout-box", "hand:50,-5,-5:60,5,5:4", "--keepout-cyl", "rod:48,0,-20:0,0,1:1:40"]);
+    assert_eq!(
+        (&d["keepouts"][0]["status"], &d["keepouts"][1]["status"], &d["all_pairs_proven_clear"], &d["verdict"]),
+        (&json!("holds"), &json!("holds"), &json!(true), &json!("passed")),
+        "{}",
+        pretty(&d)
+    );
+    for (option, given) in [("--keepout-box", "hand:50,-5,-5:60,5,5:6"), ("--keepout-box", "hand:40,-5,-5:60,5,5"), ("--keepout-cyl", "hand:46,0,-20:0,0,1:2:40")] {
+        let d = ask(&[option, given]);
+        let k = &d["keepouts"][0];
+        assert_eq!((&k["status"], &k["parts"][0]["part"], &d["verdict"]), (&json!("fails"), &json!("root/mover"), &json!("failed")), "{given}: {}", pretty(&d));
+        assert!(d["blockers"][0]["detail"].as_str().unwrap().contains("root/mover is in the keep-out hand"), "{}", pretty(&d["blockers"]));
+        assert_eq!(d["all_pairs_proven_clear"], false, "a part in a keep-out is not clear: {}", pretty(&d));
+    }
+    // In it by less than the accuracy: it passes, and says so.
+    let near = s.model("near.ink", "(import \"std\")\n(body block (shape (box 10 10 10)))\n(assembly root (instance a block) (instance b block (at (move 0 50 0))))\n");
+    let d = run(&s, &["interfere", &near, "--accuracy", "0.05", "--keepout-box", "hand:4.97,-5,-5:20,5,5"]);
+    let k = &d["keepouts"][0];
+    assert_eq!((&k["status"], &k["parts"][0]["part"], &k["parts"][1]), (&json!("holds"), &json!("root/a"), &Value::Null), "{}", pretty(&d));
+    assert!(k["parts"][0]["near"]["depth"].as_f64().unwrap() > 0.0 && d["near_note"].as_str().unwrap().starts_with("Parts enter a keep-out"), "{}", pretty(&d));
+    let alone = s.model("alone.ink", "(import \"std\")\n(body root (shape (box 10 10 10)))\n");
+    for (given, verdict) in [("hand:6,-5,-5:9,5,5", "passed"), ("hand:4,-5,-5:9,5,5", "failed")] {
+        let d = run(&s, &["interfere", &alone, "--keepout-box", given]);
+        assert_eq!((&d["verdict"], &d["all_pairs_proven_clear"]), (&json!(verdict), &json!(verdict == "passed")), "one part alone, {given}: {}", pretty(&d));
+    }
+    for bad in ["hand", "hand:0,0,0", "hand:0,0,0:0,0,0", "hand:0,0,0:1,1,x", "hand:0,0,0:1,1,1:-2", ":0,0,0:1,1,1"] {
+        s.ink(["interfere", &slide, "--keepout-box", bad]).err();
+    }
+}
+
+/// An overlap within the accuracy passes, and the answer says that it does and why.
+#[test]
+fn interfere_says_when_an_overlap_passes_by_its_accuracy() {
+    let s = sc("near-note");
+    let m = s.model("pressed.ink", "(import \"std\")\n(body block (shape (box 20 20 10)))\n(assembly root (instance a block) (instance b block (at (move 0 0 9.992))))\n");
+    let d = run(&s, &["interfere", &m, "--accuracy", "0.05"]);
+    let note = d["near_note"].as_str().unwrap_or_default();
+    assert!(d["all_pairs_proven_clear"] == true && note.contains("0.05 mm") && note.contains("0.1 mm") && note.contains("smaller --accuracy is stricter"), "{}", pretty(&d));
+    assert_eq!(d["overlap_passed"], 0.1, "flat faces pass twice as far: {}", pretty(&d));
+    // A micron where none is given.
+    let strict = run(&s, &["interfere", &m]);
+    assert_eq!((&strict["accuracy"], &strict["overlap_passed"]), (&json!(0.001), &json!(0.002)), "{}", pretty(&strict));
+    assert!(strict["overlapping_pairs"] == 1 && strict["near_note"].is_null(), "{}", pretty(&strict));
+}
+
 const STUCK: &str = r#"(import "std")
 (body fork (shape (min (move (extrude-z (rounded-rect-2d 45 10 2) -38 -35.2) 22.5 0 0) (emax (slab-x 33 45) (slab-y -5 5) (slab-z -38 9.2)))))
 (body wall (shape (move (box 6 150 52) 0 0 26)))
@@ -220,6 +498,128 @@ fn an_overlaps_depth_is_its_middles() {
     assert!(depth <= 1.25 && depth > 1.249, "{}", pretty(pair));
 }
 
+/// A ball that comes within 0.3 mm of another for a few thousandths of the motion, and two that ride one arm 0.3 mm
+/// apart: too close at 0.5 mm, with the moment, and held at 0.2 mm.
+#[test]
+fn a_gap_kept_but_for_a_moment_is_not_kept() {
+    let s = sc("near-miss");
+    let m = s.model(
+        "near-miss.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body ball (shape (sphere 2)))\n(assembly arm (instance c ball) (instance d ball (at (move 0 0 4.3))))\n\
+         (assembly root (instance a ball) (instance b ball (at (move (+ 4.3 (* 9 (- 1 (exp (neg (square (/ (- (/ t 1s) 0.531) 0.004))))))) 0 0)))\n\
+           (instance arm arm (at (move 60 0 0) (rot-z (* 200 (/ t 1s))))))\n",
+    );
+    for (least, status) in [("0.5", "fails"), ("0.2", "holds")] {
+        let d = run(&s, &["interfere", &m, "--min-clearance", least]);
+        let kept = |a: &str| d["pairs"].as_array().unwrap().iter().find(|p| p["pair"][0] == a).map(|p| &p["clearance"]).unwrap_or_else(|| panic!("no row for {a}: {}", pretty(&d)));
+        let (near, ride) = (kept("root/a"), kept("root/arm/c"));
+        assert!(near["status"] == status && ride["status"] == status && near["ms"].is_number(), "{least}: {}", pretty(&d));
+        if status == "fails" {
+            assert!((near["t"].as_f64().unwrap() - 0.531).abs() < 0.004 && (near["gap"].as_f64().unwrap() - 0.3).abs() < 0.2, "{}", pretty(near));
+        }
+    }
+}
+
+/// A gap rests on everything its proof reads. An arc of a hair's sagitta is drawn as its chord, give or take an allowance
+/// that leaves less than the gap; an offset of a scaled box is a contact zone whose size is only roughly known.
+#[test]
+fn a_gap_is_not_proven_past_an_allowance_or_a_contact_zone_known_only_roughly() {
+    let s = sc("gap-context");
+    let plate = "(body plate (shape (max (polygon (vec (vec 0 0) (vec 100 0 4.5e-9) (vec 100 40) (vec 1 40))) (- (abs z) 1))))\n";
+    let arc = |head: &str, at: &str| {
+        format!("(import \"std\")\n{head}{plate}(body block (shape (move (box 5 0.01 0.01) 102.60000004 20 0)))\n(assembly root (instance a plate) (instance b block{at}))\n")
+    };
+    let zone = |head: &str, x: f64, z: &str, by: f64| {
+        format!(
+            "(import \"std\")\n{head}(body part (shape (move (box 0.5 0.5 0.5) {x} 0 0)))\n\
+             (assembly root (instance a part) (instance b part (at (move 0 0 {z}))) (contact a b (offset-shape (* {by} (box 2 2 2)) 1)))\n"
+        )
+    };
+    let (moving, near) = ("(t-span 0 1s)\n", "(+ 0.75 (square (- (/ t 1s) 0.5)))");
+    let gap = |least| ["--min-clearance", least];
+    let stop = ["--keepout-box", "stop:100.10000004,19.995,-0.005:105,20.005,0.005:0.1"];
+    let cases = [
+        ("arc", arc("", ""), gap("0.1"), "unknown"),
+        ("moving-arc", arc(moving, " (at (move (* 0.1 (square (- (/ t 1s) 0.5))) 0 0))"), gap("0.1"), "unknown"),
+        ("keepout", format!("(import \"std\")\n{plate}"), stop, "unknown"),
+        ("outside-the-zone", zone(moving, 5.0, near, 0.2), gap("0.5"), "unknown"),
+        // Too close by an estimate, which has no accuracy.
+        ("inside-the-zone", zone("", 1.6, "0.75", 10.0), gap("0.5"), "fails"),
+        ("inside-the-moving-zone", zone(moving, 1.6, near, 10.0), gap("0.5"), "fails"),
+    ];
+    for (name, src, ask, status) in cases {
+        let d = run(&s, &["interfere", &s.model(&format!("{name}.ink"), &src), ask[0], ask[1]]);
+        let row = if name == "keepout" { &d["keepouts"][0] } else { &d["pairs"][0]["clearance"] };
+        assert!(row["status"] == status && row["accuracy"].is_null(), "{name}: {}", pretty(&d));
+    }
+}
+
+/// A motion only one value of an allowance has: the arc's chord passes through (100, 20), and the arc, a hair past it,
+/// sets the part moving. What rides together or stands still does at every value, or is asked over the motion. Written
+/// as the motion itself, each fails.
+#[test]
+fn a_motion_an_allowance_sets_going_is_not_missed() {
+    let s = sc("allowed-motion");
+    let gap = ["--min-clearance", "0.5"];
+    let stop = ["--keepout-box", "stop:-0.5,-0.5,-0.5:0.5,0.5,0.5:0.5"];
+    let away = "(assembly pair (instance a part) (instance b part (at (move (+ 1.55 travel) 0 0))))\n(assembly root (instance c pair (at (move 0 (* 10 (/ t 1s)) 0))))";
+    let cases: [(&str, f64, f64, &str, &[&str]); 4] = [
+        ("ride", 1.0, -0.09, away, &gap),
+        ("keepout", 1.0, -0.09, "(assembly root (instance b part (at (move (+ 1.55 travel) 0 0))))", &stop),
+        ("zone", 0.5, -4.5, "(assembly root (instance a part) (instance b part (at (move 0 0 0.75))) (contact a b (move (box 3 3 3) travel 0 0)))", &gap),
+        ("overlap", 1.0, -0.4, "(assembly root (instance a part) (instance b part (at (move (+ 1.06 travel) 0 0))))", &[]),
+    ];
+    for (name, side, by, root, ask) in cases {
+        for (travels, status) in [(format!("(select (warp p 100 20 0) {by} 0)"), "unknown"), (by.to_string(), "fails")] {
+            let src = format!(
+                "(import \"std\")\n(t-span 0 1s)\n(def p (polygon (vec (vec 0 0) (vec 100 0 4.5e-9) (vec 100 40) (vec 1 40))))\n\
+                 (def travel (* {travels} (/ t 1s)))\n(body part (shape (box {side} {side} {side})))\n{root}\n"
+            );
+            let m = s.model(&format!("{name}-{status}.ink"), &src);
+            let d = run(&s, &[&["interfere", &m], ask].concat());
+            let row = if name == "keepout" { &d["keepouts"][0] } else { &d["pairs"][0] };
+            let row = if row["clearance"].is_object() { &row["clearance"] } else { row };
+            assert!(row["status"] == status, "{name}: {}", pretty(&d));
+        }
+    }
+}
+
+/// Two spheres 0.0495 and 0.055 mm into each other at the start, where the accuracy (0.05 mm) lets no search call it, and
+/// one inside the other at the end: the clash is found, and nothing is said of the depth where none was shown.
+#[test]
+fn a_start_too_close_to_call_leaves_the_clash_at_the_end_to_be_found() {
+    let s = sc("open-pose");
+    let near = s.model(
+        "near.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body a (shape (sphere 1)))\n(body b (shape (move (sphere 1) (min 1.901 (* 1000 (- 1 (/ t 1s)))) 0 0)))\n\
+         (assembly root (instance a a) (instance b b))\n",
+    );
+    let turned = |end: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n(def dis (min 3.89 (* 5000 (- {end} (/ t 1s)))))\n(body a (shape (sphere 2)))\n\
+             (body b (shape (move (sphere 2) (* 0.9780309147241483 dis) (* 0.20845989984609956 dis) 0)))\n(assembly root (instance a a) (instance b b))\n"
+        )
+    };
+    for file in [near, s.model("turned.ink", &turned("1"))] {
+        let d = run(&s, &["interfere", &file, "--accuracy", "0.05"]);
+        let p = &d["pairs"][0];
+        assert!(p["status"] == "fails" && p["t"].as_f64().unwrap() > 0.99, "{}", pretty(&d));
+    }
+    // Left open, 0.055 mm deep throughout.
+    let d = run(&s, &["interfere", &s.model("open.ink", &turned("2"))]);
+    let p = &d["pairs"][0];
+    assert!(p["status"] == "fails" || p["status"] == "unknown" && !p["hint"].as_str().unwrap().contains("no deeper"), "{}", pretty(&d));
+}
+
+#[test]
+fn a_motion_past_the_range_of_numbers_is_refused_by_name() {
+    let s = sc("endless");
+    let m =
+        s.model("endless.ink", "(import \"std\")\n(t-span -1e308s 1e308s)\n(body a (shape (sphere 1)))\n(assembly root (instance a a) (instance b a (at (move (/ t 1s) 0 0))))\n");
+    let d = s.ink(["interfere", &m]).any();
+    assert!(d["error"]["message"].as_str().is_some_and(|e| e.contains("outside ink's range")), "{}", pretty(&d));
+}
+
 #[test]
 fn interfere_checks_an_unbounded_body_against_every_other() {
     let s = sc("half-pair");
@@ -254,17 +654,10 @@ fn interfere_checks_an_unbounded_body_against_every_other() {
 #[test]
 fn interfere_asks_to_a_claims_accuracy_and_samples_overlap_volume_every_accuracy() {
     let s = sc("interfere-accuracy");
-    let d = run(
-        &s,
-        &[
-            "interfere",
-            &s.model(
-                "interfere-accuracy.ink",
-                "(import \"std\")\n(body b (shape (box 1 1 1)))\n\
-        (assembly root (instance a b) (instance c b (at (move 0.95 0 0))))\n",
-            ),
-        ],
-    );
+    let pressed = s.model("interfere-accuracy.ink", "(import \"std\")\n(body b (shape (box 1 1 1)))\n(assembly root (instance a b) (instance c b (at (move 0.95 0 0))))\n");
+    let d = run(&s, &["interfere", &pressed]);
+    assert!(d["accuracy"] == 0.001 && verdict(&d["pairs"][0]) == "fails", "{}", pretty(&d));
+    let d = run(&s, &["interfere", &pressed, "--accuracy", "0.05"]);
     assert!(d["accuracy"] == 0.05 && verdict(&d["pairs"][0]) == "holds", "{}", pretty(&d));
     let p = run(
         &s,
@@ -319,6 +712,48 @@ fn an_ends_frame_is_in_its_parts_own_coordinates() {
     assert_eq!(short(&s, &[&s.model("end-named.ink", &named.replace("END", "hub"))]), map([("x", "holds")]));
     let e = refused(&s, &["check", &s.model("end-frame-of.ink", &named.replace("END", "(frame-of a hub)"))]);
     assert!(msg(&e).contains("(PART NAME)"), "{}", pretty(&e));
+}
+
+/// An offset of a scaled box is a shape known only roughly. It stays so wherever it is put: as a contact zone moved with
+/// its assembly, still and moving, where the exact offset shows the parts too close; and as a part moved each way one is.
+#[test]
+fn an_offset_known_only_roughly_stays_so_wherever_it_is_put() {
+    let s = sc("moved-offset");
+    let std = "(import \"std\")\n(t-span 0 1s)\n";
+    let rough = "(offset-shape (* 0.2 (box 2 2 2)) 1)";
+    for (name, zone, exact) in [("rough", rough, false), ("exact", "(offset-shape (box 2 2 2) 1)", true)] {
+        for (how, z, at, ask) in [("moving", "(+ 0.75 (square (- (/ t 1s) 0.5)))", "(* 10 (/ t 1s))", vec!["--min-clearance", "0.5"]), ("still", "0.1", "10", vec![])] {
+            let src = format!(
+                "{std}(body part (shape (move (box 0.5 0.5 0.5) 5 0 0)))\n\
+                 (assembly pair (instance a part) (instance b part (at (move 0 0 {z}))) (contact a b {zone}))\n\
+                 (assembly root (instance unit pair (at (move {at} 0 0))))\n"
+            );
+            let m = s.model(&format!("{name}-{how}.ink"), &src);
+            let d = run(&s, &[vec!["interfere", &m], ask].concat());
+            assert_eq!(d["verdict"], if exact { "failed" } else { "incomplete" }, "{name} {how}: {}", pretty(&d));
+        }
+    }
+    let part = |shape: &str| {
+        format!(
+            "{std}(body a (shape {shape}))\n(body b (shape (box 0.5 0.5 0.5)))\n(assembly in (instance a a) (instance b b (at (move 5 0 3))))\n\
+             (assembly mid (instance in in (at (mirror-y) (rot-x 20))))\n(assembly root (instance mid mid (at (rot-z (* 40 (/ t 1s))))))\n"
+        )
+    };
+    s.model("moved.ink", &part(&format!("(move {rough} 5 0 0)")));
+    let imported = format!("{std}(import \"moved.ink\" as m)\n(assembly root (instance o m.mid (at (move 0 0 (* 3 (/ t 1s))))))\n");
+    let ways = [
+        part(&format!("(place {rough} (at (move 5 0 0) (rot-z 30)))")),
+        part(&format!("(scale (move {rough} 5 0 0) 1.1)")),
+        part(&format!("(mirror-x (move {rough} -5 0 0))")),
+        // Read at another time, when alone it is rough.
+        part("(warp (offset-shape (* (select (- t 5s) 1 0.2) (box 2 2 2)) 1) (- x 5) y z (+ t 10s))"),
+        imported,
+    ];
+    for (k, src) in ways.iter().enumerate() {
+        let d = run(&s, &["interfere", &s.model(&format!("way-{k}.ink"), src)]);
+        let p = &d["pairs"][0];
+        assert!(p["status"] == "fails" && p["accuracy"].is_null() && p["offsets"].is_array(), "{src}{}", pretty(&d));
+    }
 }
 
 #[test]

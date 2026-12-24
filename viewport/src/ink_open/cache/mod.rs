@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-mod codec;
+pub(super) mod codec;
 pub(crate) use codec::{Blob, Reader, write_pod_vec};
 #[cfg(test)]
 mod tests;
 
 use codec::{
-    FIT, Kind, MADE, MOTION, PAINT, decode_fitted_disk, decode_made, decode_motion, decode_paint, encode_fitted, encode_made, encode_motion, encode_paint, key_path, read_disk_raw,
-    save_disk,
+    FIT, Kind, MADE, MOTION, PAINT, decode_fitted_disk, decode_made, decode_motion, decode_paint, encode_fitted, encode_made, encode_motion, encode_paint, key_path, save_disk,
+    save_file,
 };
 
 pub type Key = [u8; 32];
@@ -131,6 +131,8 @@ const LAYERED: u64 = 8;
 pub struct BodyCache {
     inner: Mutex<Inner>,
     disk: Option<PathBuf>,
+    /// How long an open takes, in seconds, before it is kept whole (`kept`).
+    pub(super) worth: f64,
 }
 
 /// Where an open looks on disk besides a cache's own directory (each laid out as it is), for its
@@ -192,11 +194,16 @@ impl BodyCache {
     }
 
     pub fn persistent() -> BodyCache {
-        BodyCache { inner: Mutex::default(), disk: default_fit_cache_dir() }
+        BodyCache { disk: default_fit_cache_dir(), worth: 0.25, ..BodyCache::default() }
     }
 
     pub fn with_disk(dir: PathBuf) -> BodyCache {
-        BodyCache { inner: Mutex::default(), disk: Some(dir) }
+        BodyCache { disk: Some(dir), ..BodyCache::default() }
+    }
+
+    /// Where whole opens are kept (`kept`): beside the fits.
+    pub(super) fn kept_dir(&self) -> Option<PathBuf> {
+        Some(self.disk.as_ref()?.with_file_name("open"))
     }
 
     pub(super) fn gpu_cache(&self, fitted: &[Option<Arc<Fitted>>], keys: &[Option<Key>]) -> Option<(PathBuf, Vec<Option<Key>>)> {
@@ -272,10 +279,11 @@ impl BodyCache {
         let own = self.disk.as_ref()?;
         let layers = self.layers(g);
         let read = |dir: &Path, owned: bool| {
-            let raw = read_disk_raw(dir, k, kind, owned)?;
-            let v = decode(kind.body(&raw));
+            let path = key_path(dir, k, kind);
+            let raw = std::fs::read(&path).ok()?;
+            let v = kind.body(k, &raw).and_then(decode);
             if v.is_none() && owned {
-                let _ = std::fs::remove_file(key_path(dir, k, kind));
+                let _ = std::fs::remove_file(path);
             }
             Some((v?, raw))
         };
@@ -286,7 +294,7 @@ impl BodyCache {
             .or_else(|| {
                 let (v, raw) = read(own, true)?;
                 if let Some(p) = project {
-                    let _ = save_disk(p, k, kind, kind.body(&raw));
+                    let _ = save_file(p, k, kind, &[&raw]);
                 }
                 Some(v)
             })

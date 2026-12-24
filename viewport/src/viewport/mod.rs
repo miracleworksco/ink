@@ -23,10 +23,10 @@ pub use types::{CameraPose, Drag, Event, FrameInfo, FrameSubmission, Image, Inpu
 use snapshot::{SNAPSHOT_POLL, Snapshot};
 use types::{Shown, dpi, render_scale, say_once};
 
-struct Pending {
+struct Pending<T = load::Loaded> {
     reload: bool,
     stop: Arc<AtomicBool>,
-    rx: mpsc::Receiver<load::OpenResult>,
+    rx: mpsc::Receiver<Result<T, load::Failed>>,
     worker: OpenWorker,
 }
 
@@ -35,13 +35,13 @@ struct OpenWorker {
     in_gpu: Arc<AtomicBool>,
 }
 
-impl Pending {
-    fn spawn(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool) -> load::OpenResult + Send + 'static) -> Self {
+impl<T: Send + 'static> Pending<T> {
+    fn spawn(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool) -> Result<T, load::Failed> + Send + 'static) -> Self {
         Self::following(reload, move |stop, in_gpu, _| open(stop, in_gpu))
     }
 
     /// `spawn`, `open` sending what it has on the way too.
-    fn following(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool, &mpsc::Sender<load::OpenResult>) -> load::OpenResult + Send + 'static) -> Self {
+    fn following(reload: bool, open: impl FnOnce(&Arc<AtomicBool>, &AtomicBool, &mpsc::Sender<Result<T, load::Failed>>) -> Result<T, load::Failed> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let in_gpu = Arc::new(AtomicBool::new(false));
@@ -76,8 +76,9 @@ pub struct Viewport {
     selection: Vec<u32>,
     pending_colors: Vec<Option<[f32; 3]>>,
     cache: Arc<ink_open::BodyCache>,
-    /// The fits the model shown was drawn without, going on: each model they give is shown in turn.
-    refine: Option<(Pending, load::Revision)>,
+    /// The fits the model shown was drawn without, going on: each model they give is shown in turn. Or the
+    /// load a kept picture is checked by, which gives none where it comes to the same.
+    refine: Option<(Pending<Option<load::Loaded>>, load::Revision)>,
     /// How many of those are waiting to be shown.
     unshown: Arc<AtomicUsize>,
     eye: Arc<ink_open::Eye>,
@@ -276,12 +277,13 @@ impl Viewport {
         let job = self.job(&path, self.v.march().unwrap_or(self.march));
         self.unshown = Default::default();
         let (worker, unshown) = (self.fit_workers.clone(), self.unshown.clone());
+        let of = self.info.as_ref().map_or(load::Shown::Part, ModelInfo::shown);
         let pending = Pending::following(true, move |stop, in_gpu, tx| {
             let show = |model| {
                 unshown.fetch_add(1, Ordering::SeqCst);
-                let _ = tx.send(Ok(model));
+                let _ = tx.send(Ok(Some(model)));
             };
-            let result = job.refine(stop, in_gpu, &|| unshown.load(Ordering::SeqCst) == 0, &show);
+            let result = job.refine(of, stop, in_gpu, &|| unshown.load(Ordering::SeqCst) == 0, &show);
             drop(worker);
             result
         });
@@ -290,8 +292,9 @@ impl Viewport {
     }
 
     fn refine_later(&mut self, info: &ModelInfo, revision: load::Revision) {
-        self.speed_up_ready = info.fit_pending == 0;
-        if info.fit_pending == 0 || !self.start_refine(revision) {
+        let whole = info.whole();
+        self.speed_up_ready = whole;
+        if whole || !self.start_refine(revision) {
             self.start_speed_up_if_ready();
         }
     }
@@ -311,8 +314,7 @@ impl Viewport {
         }
     }
 
-    /// Bodies are still being fitted in the background: `Event::Refined` comes with each model that
-    /// shows more of them, the last with `ModelInfo::fit_pending` 0.
+    /// The model shown is not whole yet (`ModelInfo::whole`): `Event::Refined` comes with each one that shows more of it, the last whole.
     pub fn refining(&self) -> bool {
         self.refine.is_some()
     }
@@ -344,18 +346,31 @@ impl Viewport {
         if let Some((p, original)) = &self.refine {
             match p.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
-                Ok(Ok((mut model, mut revision, info))) if revision == *original && original.is_current() => {
-                    self.unshown.fetch_sub(usize::from(info.fit_pending > 0), Ordering::SeqCst);
-                    if info.fit_pending == 0 {
+                Ok(Ok(None)) if original.is_current() => {
+                    self.retire_refine();
+                    self.speed_up_ready = true;
+                    self.start_speed_up_if_ready();
+                    let info = self.info.as_mut()?;
+                    info.checking = false;
+                    return Some(Event::Refined(info.clone()));
+                }
+                Ok(Ok(Some((mut model, mut revision, info)))) if revision == *original && original.is_current() => {
+                    self.unshown.fetch_sub(usize::from(!info.whole()), Ordering::SeqCst);
+                    if info.whole() {
                         self.retire_refine();
                     }
                     self.restore_instance_colors(&mut model, &info);
                     self.v.refined(model);
                     self.say(std::mem::take(&mut revision.notes), false);
                     self.show_opened_model(&info);
-                    self.speed_up_ready = info.fit_pending == 0;
+                    self.speed_up_ready = info.whole();
                     self.start_speed_up_if_ready();
                     return Some(Event::Refined(info));
+                }
+                // What its author is to mend, and all there is of it to show is the guess.
+                Ok(Err(e)) if self.v.guessed && original.is_current() => {
+                    self.retire_refine();
+                    return self.opened(Err(e), true).err().map(Event::ReloadFailed);
                 }
                 r => {
                     match r {

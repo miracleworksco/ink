@@ -45,6 +45,9 @@ Each layer is its own crate, none depending on a layer above it
 
 - **ink-core**: what a shape is: the expression graph, interval
   arithmetic, values and derivatives.
+- **ink-route**: where wires go: cables, ribbons and loose wires laid
+  clear of what is in their way. Kept wires are keyed by its code and
+  ink-core's alone, so it calls nothing else.
 - **ink-kernel**: what can be known about it: one branch-and-bound search
   over space, params and time, plus meshing, measurement and queries.
 - **ink-io**: STL, 3MF and GLB export, STL import as a field, PNG renders.

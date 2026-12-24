@@ -348,6 +348,6 @@ impl CellTerms<'_> {
             let f = free_where(&reads.free_on(axis(d)));
             if f[0] > 1e-9 * mat[0] { f.map(|v| v / c.coef) } else { [0.0; 27] }
         });
-        (ci, holds.then(|| (kf, (free.map(|v| if any_free { v / c.coef } else { 0.0 }), per_axis, axes))), clamps, cross_out, bound, true)
+        (ci, holds.then(|| (std::sync::Arc::new(kf), Box::new((free.map(|v| if any_free { v / c.coef } else { 0.0 }), per_axis, axes)))), clamps, cross_out, bound, true)
     }
 }

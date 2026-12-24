@@ -431,6 +431,8 @@ pub(crate) const THIN: f64 = 2.0;
 pub(crate) const MATERIAL: u8 = 1;
 pub(crate) const AIR: u8 = 2;
 pub(crate) const PROPERTY: u8 = 4;
+/// In `Classified::resolved` alone: a slab holds between the cell's free sides, which are pieces of their own.
+pub(crate) const SLAB: u8 = 8;
 pub(crate) const PROPERTY_SHRINK: f64 = 1e-6;
 pub(crate) const PROPERTY_ROUNDING: f64 = 1e-9;
 pub(crate) const PROPERTY_STEEP: f64 = 8.0;

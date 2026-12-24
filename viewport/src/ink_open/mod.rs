@@ -3,8 +3,10 @@ pub mod cache;
 pub mod catalog;
 mod cells;
 mod fit_pass;
+mod kept;
 mod motion;
 mod parts;
+mod pieces;
 pub mod placed;
 pub(crate) mod program;
 mod refine;
@@ -20,6 +22,7 @@ use cache::Fitted;
 pub use cache::{BodyCache, Layers};
 pub use catalog::{CatalogPart, Product};
 pub use ink::lang::{clean_path, count_ink_files_bounded, import_dirs_for};
+pub use kept::Keeping;
 
 use crate::lit::looks::{self, Tables};
 use crate::motion::Table;
@@ -70,6 +73,9 @@ pub struct Options {
     pub stand_ins: bool,
     pub fit_in_background: bool,
     pub save_fit_seconds: f64,
+    /// Belts and chains that move drawn as what they are made of (pieces.rs), each piece fitted once and placed, not
+    /// marched: for the native viewer. A bundle has no way to say it, so what makes one leaves it off.
+    pub pieces: bool,
     /// Optional named assembly, body, or target path to open instead of the file's default (`root`).
     pub target: Option<String>,
     /// Values given the file's params (as `--param`, canonical unless a unit says otherwise):
@@ -82,7 +88,7 @@ pub struct Options {
 }
 
 pub use fit_pass::Eye;
-pub use ink::lang::Given;
+pub use ink::lang::{Given, Guessing};
 
 /// A value for a param, canonical (as `ink check` reports it), with its quantity's canonical unit
 /// where one is named: a param written in another unit, or of a quantity besides length and angle,
@@ -151,6 +157,7 @@ impl Default for Options {
             stand_ins: true,
             fit_in_background: true,
             save_fit_seconds: 0.35,
+            pieces: false,
             target: None,
             params: Vec::new(),
             sweep: None,
@@ -178,6 +185,7 @@ pub struct FitInfo {
 pub struct Opened {
     pub dump: Dump,
     fitted: Vec<Option<Arc<Fitted>>>,
+    fit_keys: Vec<Option<cache::Key>>,
     gpu_cache: Option<(std::path::PathBuf, Vec<Option<cache::Key>>)>,
     pub shapes: Shapes,
     /// The bodies whose variants this open cut to `NATIVE_VARIANTS` (`limit_variants`).
@@ -186,6 +194,8 @@ pub struct Opened {
     /// Each body's grain and glow (`looks::Finish`), from its `grain` and `glow` attributes.
     pub finishes: Vec<looks::Finish>,
     pub labels: Vec<String>,
+    /// The instance first placed of the belt or chain each is a piece of, if it is not that one (`Options::pieces`).
+    pub piece_of: Vec<Option<u32>>,
     pub placed_on: Vec<Vec<String>>,
     pub products: Vec<Option<Product>>,
     pub undrawn: Vec<String>,
@@ -209,6 +219,12 @@ pub struct Opened {
     pub document_studies: Vec<DocumentStudy>,
     /// What each body was made from (`BodyKeys::changed`: what a reload changed).
     pub keys: cache::BodyKeys,
+    /// Drawn from what was kept of the model's last open (`kept`), or with a guess in it (`guessed`): the model itself is to be opened behind it.
+    pub checking: bool,
+    /// How many runs of loose wire are drawn where they may come to rest (`ink::lang::Doc::load_guess`).
+    pub guessed: usize,
+    /// Whether what was kept of the model is what it came to again.
+    pub kept: Keeping,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,7 +276,7 @@ pub fn open_progressive(
     on_progress: &(dyn Fn(OpenProgress) + Sync),
     on_preview: impl FnMut(PreviewFrame) -> Result<(), String> + Send,
 ) -> Result<Opened, String> {
-    open_progressive_tracked(path, o, cache, preview_seconds, cancel, on_progress, on_preview).map_err(|e| e.message)
+    open_progressive_tracked(path, o, cache, None, preview_seconds, cancel, on_progress, on_preview).map_err(|e| e.message)
 }
 
 /// Inputs of the failed open, including files that were missing.
@@ -270,17 +286,21 @@ pub struct OpenFailure {
     pub files: Vec<watch::Entry>,
 }
 
-/// As `open_progressive`, keeping the inputs to watch even before the first frame.
+/// As `open_progressive`, keeping the inputs to watch even before the first frame. `guess`: loose wires that have not
+/// settled may be drawn where they may come to rest (`Opened::guessed`), and the model is then to be opened behind it: who
+/// is told so as soon as it is known.
+#[allow(clippy::too_many_arguments)]
 pub fn open_progressive_tracked(
     path: &Path,
     o: &Options,
     cache: &BodyCache,
+    guess: Option<Guessing>,
     preview_seconds: f64,
     cancel: &Arc<AtomicBool>,
     on_progress: &(dyn Fn(OpenProgress) + Sync),
     on_preview: impl FnMut(PreviewFrame) -> Result<(), String> + Send,
 ) -> Result<Opened, OpenFailure> {
-    open_following(path, o, Some(cache), FitNow::PreviewFor(preview_seconds), Some(cancel), Some(on_progress), Follow::App(Box::new(on_preview)))
+    open_following(path, o, Some(cache), FitNow::PreviewFor(preview_seconds), guess.is_some(), Some(cancel), Some(on_progress), Follow::App(Box::new(on_preview), guess))
 }
 
 type ShowFrame<'a> = dyn FnMut(PreviewFrame) -> Result<(), String> + Send + 'a;
@@ -289,23 +309,24 @@ type ShowModel<'a> = dyn FnMut(Opened) -> Result<(), String> + Send + 'a;
 /// Who is given what an open has before it is done.
 enum Follow<'a> {
     Nobody,
-    /// An app: a still picture within its budget, then patches to it.
-    App(Box<ShowFrame<'a>>),
+    /// An app: a still picture within its budget, then patches to it. And who is told of a guess.
+    App(Box<ShowFrame<'a>>, Option<Guessing>),
     /// The viewer, while its first picture is up: the whole model, again and again.
     Viewer(Box<ShowModel<'a>>),
 }
 
 /// Fits what the first picture left, for as long as it takes, giving `on_model` the model with what
-/// is fitted so far every so often. What it returns has every body fitted.
+/// is fitted so far every so often. What it returns has every body fitted. `guess`: of the picture alone.
 pub(crate) fn open_refining(
     path: &Path,
     o: &Options,
     cache: &BodyCache,
+    guess: bool,
     cancel: &Arc<AtomicBool>,
     mut on_model: impl FnMut(Opened) -> Result<(), String> + Send,
 ) -> Result<Opened, OpenFailure> {
     loop {
-        let opened = open_following(path, o, Some(cache), FitNow::All, Some(cancel), None, Follow::Viewer(Box::new(&mut on_model)))?;
+        let opened = open_following(path, o, Some(cache), FitNow::All, guess, Some(cancel), None, Follow::Viewer(Box::new(&mut on_model)))?;
         if opened.fit.pending == 0 {
             return Ok(opened);
         }
@@ -323,24 +344,27 @@ pub(crate) fn open_unless(path: &Path, o: &Options, cache: Option<&BodyCache>, n
 }
 
 pub(crate) fn open_unless_tracking(path: &Path, o: &Options, cache: Option<&BodyCache>, now: FitNow, cancel: Option<&Arc<AtomicBool>>) -> Result<Opened, OpenFailure> {
-    open_following(path, o, cache, now, cancel, None, Follow::Nobody)
+    // (What is not whole at once is followed by the rest: until then a guess will do.)
+    open_following(path, o, cache, now, matches!(now, FitNow::For(_)), cancel, None, Follow::Nobody)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_following(
     path: &Path,
     o: &Options,
     cache: Option<&BodyCache>,
     now: FitNow,
+    guess: bool,
     cancel: Option<&Arc<AtomicBool>>,
     on_progress: Option<&(dyn Fn(OpenProgress) + Sync)>,
     follow: Follow<'_>,
 ) -> Result<Opened, OpenFailure> {
     let mut reads = Vec::new();
     let entry_stamp = watch::stamp(path);
-    std::thread::scope(|s| {
+    let opened = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || open_here(path, o, cache, now, cancel, &mut reads, on_progress, follow))
+            .spawn_scoped(s, || open_here(path, o, cache, now, guess, cancel, &mut reads, on_progress, follow))
             .map_err(|e| format!("a thread to open {}: {e}", path.display()))?
             .join()
             .map_err(|_| format!("opening {} panicked", path.display()))?
@@ -360,7 +384,14 @@ fn open_following(
             files.push((path.to_owned(), watch::Loaded::Verified(entry_stamp), watch::Content::Any));
         }
         OpenFailure { message, files }
-    })
+    });
+    opened.map(|x| Opened { kept: cache.map_or(Keeping::New, |c| kept::keep(path, o, c, &x)), ..x })
+}
+
+/// The model as `cache`'s disk keeps it from its last open, if nothing it came from has changed: a
+/// picture to show at once, which an open of the model is then to check (`Opened::checking`).
+pub fn open_kept(path: &Path, o: &Options, cache: &BodyCache) -> Option<Opened> {
+    kept::open(path, o, cache)
 }
 
 pub fn open_doc(mut doc: ink::lang::Doc, path: &Path, o: &Options) -> Result<Opened, String> {
@@ -401,6 +432,7 @@ fn open_here(
     o: &Options,
     cache: Option<&BodyCache>,
     now: FitNow,
+    guess: bool,
     cancel: Option<&Arc<AtomicBool>>,
     reads: &mut Vec<(std::path::PathBuf, Option<u128>)>,
     on_progress: Option<&(dyn Fn(OpenProgress) + Sync)>,
@@ -415,7 +447,14 @@ fn open_here(
     let began = Instant::now();
     let entry_canonical = path.canonicalize().ok();
     let dirs: Vec<std::path::PathBuf> = entry_canonical.as_deref().and_then(import_root_of).into_iter().collect();
+    let guessing = if let Follow::App(_, guessing) = &follow { guessing.as_ref() } else { None };
     let mut load = |sweep: Option<&ink::lang::Sweeping>| {
+        if guess
+            && o.target.is_none()
+            && let Some(doc) = ink::lang::Doc::load_guess(ink::registry(), path, &dirs, &o.params, sweep, cancel, guessing)
+        {
+            return Ok(doc);
+        }
         ink::lang::Doc::load_drawing_swept(ink::registry(), path, &dirs, o.target.is_none(), &o.params, sweep, cancel).map_err(|(e, files)| {
             *reads = files;
             said(e)
@@ -477,13 +516,13 @@ fn open_loaded(
     check_cancelled()?;
     file_keys.extend(doc.files_to_watch().cloned());
     let files: Vec<_> = file_keys.iter().map(|(f, _)| (f.clone(), std::fs::metadata(f).ok())).collect();
-    let sources = doc.sources();
+    let (sources, guessed) = (doc.sources(), doc.guessed());
     let studies = studies(&doc);
     let document_studies = document_studies(&doc);
     check_cancelled()?;
     let (mut items, what) = items_for(&mut doc, o.target.as_deref())?;
     let target = if what == "root" { Some("root") } else { what.strip_prefix("assembly ") };
-    let item_products = catalog::products(&doc, &items, target);
+    let mut item_products = catalog::products(&doc, &items, target);
     let (sweep, ctx0, (t0, t1)) = if let Some(s) = &o.sweep {
         let drawn = target.or_else(|| what.strip_prefix("body "));
         let (swept, mut ctx) = motion::Swept::prepare(&mut doc, s, drawn, &items, &o.params)?;
@@ -495,9 +534,13 @@ fn open_loaded(
         (None, doc.ctx(&o.params, span.0)?, span)
     };
     let all = motion::with_span(&ctx0, t0, t1);
+    let mut made_of = pieces::Pieces::default();
     let windows = ((o.windows_per_s * (t1 - t0)).ceil().min(o.most_windows as f64) as usize).max(1);
     let window_ends = bodies::window_ends(t0, t1, windows);
     let windows = window_ends.len() - 1;
+    if o.pieces {
+        made_of = pieces::expand(&mut doc, &mut items, &mut item_products, sweep.as_ref(), &ctx0, &window_ends);
+    }
     let load_s = began.elapsed().as_secs_f64();
     let cx = OpenCtx { o, sweep, ctx0, all, t0, t1, windows, cache, generation, cancel, on_progress, phase: Phases::new(began) };
     cx.phase.mark("load");
@@ -505,22 +548,35 @@ fn open_loaded(
     let began = Instant::now();
     // A progressive open draws its first picture still: a body whose shape reads t is bounded
     // there where the span starts, and over the whole span alongside (`Settling`).
-    let bodies::ExtractedBodies { mut bodies, placed, labels, placed_on, products, undrawn, left_out, mut whole, finish_notes, unsolved, settling, unproven } =
+    let bodies::ExtractedBodies { mut bodies, placed, labels, placed_on, products, undrawn, left_out, mut whole, finish_notes, unsolved, settling, unproven, at_item } =
         bodies::extract_bodies(
             &mut doc,
             path,
             items,
             item_products,
             &window_ends,
-            matches!(follow, Follow::App(_)),
-            matches!(now, FitNow::For(_)) || matches!(follow, Follow::Viewer(_)),
+            matches!(follow, Follow::App(..)),
+            // (The model is opened behind a guess, and proves them.)
+            matches!(now, FitNow::For(_)) || matches!(follow, Follow::Viewer(_)) || guessed > 0,
             &cx,
         )?;
-    let (instances, placing) = motion::place(&doc, &placed, &cx);
+    // The placed bodies, then the frames the pieces of a belt are placed along.
+    let pieces::Pieces { of, frames, mut trains } = made_of;
+    trains.trains.iter_mut().for_each(|t| t.members.retain_mut(|m| at_item[m.0].map(|i| m.0 = i).is_some()));
+    let trains = Arc::new(trains);
+    let piece_of: Vec<Option<u32>> =
+        if of.is_empty() { vec![None; placed.len()] } else { of.iter().zip(&at_item).filter(|(_, at)| at.is_some()).map(|(of, _)| at_item[(*of)?].map(|i| i as u32)).collect() };
+    let n_placed = placed.len();
+    let tracked: Vec<_> = placed.iter().copied().chain(frames.iter().map(|f| (u32::MAX, Some(f.at)))).collect();
+    let (tracks, placing) = motion::place(&doc, &tracked, &cx);
+    let mut starts: Vec<[f32; 12]> = tracks.iter().map(|i| i.xf).collect();
+    trains.place(&mut starts, n_placed);
+    let instances: Vec<_> = placed.iter().zip(&starts).map(|(&(body, _), &xf)| crate::scene::Instance { body, xf }).collect();
+    let reach = |bodies: &[bodies::Source], i: usize| if i < n_placed { (bodies[placed[i].0 as usize].lo, bodies[placed[i].0 as usize].hi) } else { frames[i - n_placed].reach };
     // The motion reads each body's bounds. Once it has them, `doc` (the full kernel graph, ~650 MiB
     // on large assemblies such as a 1,155-body robot) is dropped and trimmed before the exact `fit_stream` runs.
     let motion_of = |doc: ink::lang::Doc, placing, bodies: &[bodies::Source]| {
-        let inputs = motion::motion_inputs(&doc, placing, &placed, bodies, sources, &cx);
+        let inputs = motion::motion_inputs(&doc, placing, &tracked, &|i| reach(bodies, i), sources, &cx);
         let doc = if inputs.has_on_t_solve && inputs.prep.is_some() {
             Some(doc)
         } else {
@@ -562,7 +618,7 @@ fn open_loaded(
         let motion::BuiltMotion { motion, motion_off, motion_kept, motion_s } = motion;
         let (mut scene_lo, mut scene_hi) = (scene_lo, scene_hi);
         if let Some(m) = motion.as_ref() {
-            motion::expand_motion_bounds(m, &placed, bodies, &mut scene_lo, &mut scene_hi);
+            motion::expand_motion_bounds(m, &|i| reach(bodies, i), &mut scene_lo, &mut scene_hi);
         }
 
         let dump = Dump {
@@ -603,11 +659,13 @@ fn open_loaded(
             gpu_cache: cache.and_then(|c| c.gpu_cache(&fitted, &fit_keys)),
             dump,
             fitted,
+            fit_keys,
             shapes,
             cut_variants,
             looks: bodies.iter().map(|b| b.look).collect(),
             finishes: bodies.iter().map(|b| b.finish).collect(),
             labels: labels.clone(),
+            piece_of: piece_of.clone(),
             placed_on: placed_on.clone(),
             products: products.clone(),
             undrawn: undrawn.clone(),
@@ -630,6 +688,9 @@ fn open_loaded(
             studies: studies.clone(),
             document_studies: document_studies.clone(),
             keys,
+            checking: guessed > 0,
+            guessed,
+            kept: Keeping::New,
         })
     };
     std::thread::scope(|s| {
@@ -687,7 +748,9 @@ fn open_loaded(
         };
         let motion_for = |(inputs, doc): (motion::MotionInputs, Option<ink::lang::Doc>), preview: bool| {
             let mut notes = Vec::new();
-            (motion::build_motion(inputs, doc.as_ref(), &instances, preview, &mut notes, &cx), notes)
+            let mut built = motion::build_motion(inputs, doc.as_ref(), &tracks, preview, &mut notes, &cx);
+            built.motion = built.motion.map(|t| t.with_trains(trains.clone()));
+            (built, notes)
         };
         if let Follow::Viewer(on_model) = &mut follow {
             // (Its bounds were never deferred, so its motion can be read; made once, for every model.)
@@ -719,7 +782,7 @@ fn open_loaded(
             return Ok(opened);
         }
         let mut pass = fit_pass::fit_bodies(&mut bodies, &instances, at.size, now, settled, &cx, None)?;
-        if let Follow::App(publish) = &mut follow
+        if let Follow::App(publish, _) = &mut follow
             && (pass.fit_later > 0 || !settled)
         {
             // A box proxy needs no surface paint. Keep cached bodies painted.
@@ -833,6 +896,9 @@ pub fn studies(doc: &ink::lang::Doc) -> Vec<String> {
     let (own, imported): (Vec<&ink::lang::ExtForm>, Vec<_>) = all.partition(|e| e.scope.file == 1);
     own.into_iter().chain(imported).map(|e| e.name.clone()).collect()
 }
+
+/// The kinds of `DocumentStudy`.
+const STUDY_KINDS: [&str; 4] = ["thermal", "stress", "sim", "flow"];
 
 /// Studies and flows declared in `doc` (the entry file first, then imports), with resolved kind.
 pub fn document_studies(doc: &ink::lang::Doc) -> Vec<DocumentStudy> {

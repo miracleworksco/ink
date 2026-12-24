@@ -4,12 +4,12 @@
 
 use super::*;
 
-/// A tool call's result with its timings dropped: what two runs of the same call share.
+/// A tool call's result with its timings dropped, and whether a proof was read back: what two runs of the same call share.
 fn timeless(mut r: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(m) => {
-                m.retain(|k, _| k != "ms" && !k.ends_with("_ms"));
+                m.retain(|k, _| k != "ms" && k != "cached" && !k.ends_with("_ms"));
                 m.values_mut().for_each(strip);
             }
             Value::Array(l) => l.iter_mut().for_each(strip),

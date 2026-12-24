@@ -315,6 +315,17 @@ export class WebGpuPlayer extends PlayerScene {
   }
 
   /**
+   * Waits for the frame being drawn, for a click on what it shows: false where the view or the scene
+   * changed meanwhile. A model playing under a still camera is clicked as any other.
+   */
+  private async finishClickedFrame(): Promise<boolean> {
+    if (this.fly || this.zoomLeft) return false;
+    const { pose, generation } = this;
+    await this.notInFlight();
+    return !this.stale(generation) && this.pose === pose;
+  }
+
+  /**
    * Which pixels would pick this occurrence, without changing selection. Sample up to 64
    * canvas-relative CSS rows in the resting view. A tile or proxy needs an exact row trace.
    * Null for a busy or stale picture. Only known hits contribute to the intervals.
@@ -496,9 +507,13 @@ export class WebGpuPlayer extends PlayerScene {
     }
   }
 
-  async pick(clientX: number, clientY: number): Promise<PickResult | null> {
-    if (this.inFlight && !(await this.finishRestFrame())) return null;
-    if (!this.state || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return null;
+  /**
+   * The part shown at a point of the page, selected: null over empty space, 'busy' where the picture
+   * could not be read (it is moving, unfinished, or another pick has it), which says nothing of either.
+   */
+  async pick(clientX: number, clientY: number): Promise<PickResult | 'busy' | null> {
+    if (this.inFlight && !(await this.finishClickedFrame())) return 'busy';
+    if (!this.state || !this.gbuf || !this.veilBuf || this.renderW === 0 || this.pickPending || this.inFlight || this.destroyed) return 'busy';
     this.pickPending = true;
     try {
       const rect = this.canvas.getBoundingClientRect();
@@ -507,7 +522,7 @@ export class WebGpuPlayer extends PlayerScene {
         (clientY - rect.top) / Math.max(rect.height, 1),
         true,
       );
-      if (!hit || !this.state) return null;
+      if (!hit || !this.state) return 'busy';
       if (hit.inst < 0) {
         this.selectInstances([]);
         return null;
@@ -516,7 +531,7 @@ export class WebGpuPlayer extends PlayerScene {
       const hitInstMeta = hit.state.bundle.manifest.instances[hit.inst];
       if (this.state !== hit.state) {
         const hitPath = hitInstMeta?.path;
-        if (!hitPath) return null;
+        if (!hitPath) return 'busy';
         const remapped = this.state.bundle.manifest.instances.findIndex((i) => i.path === hitPath);
         if (remapped < 0) {
           this.selectInstances([]);

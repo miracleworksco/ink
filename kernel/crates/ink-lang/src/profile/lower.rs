@@ -53,7 +53,7 @@ impl Doc {
         };
         let items = self.list(l, env)?;
         let mut pts = Vec::with_capacity(items.len());
-        for it in &items {
+        for it in items.iter() {
             let Value::Vec(c) = it else {
                 return Err(self.err_hint(l, format!("a polygon's point is a vec, not a {}", it.kind()), Some(usage.into())));
             };

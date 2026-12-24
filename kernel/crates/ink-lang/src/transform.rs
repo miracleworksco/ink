@@ -79,6 +79,25 @@ impl Doc {
         None
     }
 
+    /// `placed` is `rest` carried by `drive` along `axis`. Two parts slid by one drive along one axis then name one
+    /// moving frame, wherever each rests.
+    pub(super) fn slid(&mut self, placed: &Xf, drive: NodeId, axis: [NodeId; 3], rest: &Xf) {
+        let still = |g: &Graph, x: &Xf| !x.r.iter().flatten().chain(&x.t).any(|&n| g.depends_on_t(n));
+        if self.g.depends_on_t(drive) && still(&self.g, rest) {
+            let mut moving = self.identity();
+            moving.t = axis.map(|a| self.g.frame_bin(BinOp::Mul, a, drive));
+            if moving != *placed {
+                self.frame_steps.entry(*placed).or_insert((moving, *rest));
+            }
+        }
+    }
+
+    /// The nearest moving frame both placements are fixed steps from: a hint, as [`Self::frame_offset`] is.
+    pub(crate) fn common_drive(&self, a: &Xf, b: &Xf) -> Option<Xf> {
+        let up = |x: &Xf| std::iter::successors(Some(*x), |x| self.frame_steps.get(x).map(|s| s.0)).take(16);
+        up(a).find(|x| up(b).any(|y| y == *x))
+    }
+
     pub(super) fn unit(&mut self, v: &[NodeId], at: &Sexp, what: &str, hint: &str, constructed: bool) -> R<(Vec<NodeId>, NodeId)> {
         if v.is_empty() {
             return Err(self.err_hint(at, format!("{what} is empty: it has no direction"), Some(hint.into())));
@@ -418,7 +437,7 @@ impl Doc {
         }
     }
 
-    fn placed_value(&mut self, v: &Value, xf: &Xf, map: &[(Var, NodeId)]) -> Value {
+    pub(super) fn placed_value(&mut self, v: &Value, xf: &Xf, map: &[(Var, NodeId)]) -> Value {
         match v {
             Value::Point(p) => Value::Point(std::array::from_fn(|i| frame_dot(&mut self.g, xf.t[i], xf.r[i], *p))),
             Value::Vec(items) => Value::list(items.iter().map(|i| self.placed_value(i, xf, map)).collect()),

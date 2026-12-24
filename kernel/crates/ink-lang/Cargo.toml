@@ -10,6 +10,7 @@ description = "ink's language: models as text expanded to fields, documents, cla
 [dependencies]
 ink-core.workspace = true
 ink-kernel.workspace = true
+ink-route.workspace = true
 ink-io.workspace = true
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

@@ -57,6 +57,7 @@ fn inspect(s: &mut Session, path: &str, frames: bool, world: bool, bounds: bool,
             let named = s.doc.body(body).unwrap().frames.clone();
             placement(s, &mut part, *at, &named, frames, world)?;
         }
+        made_of(s, &mut part, item);
         parts.push(part);
     }
     if bounds {
@@ -77,6 +78,23 @@ fn inspect(s: &mut Session, path: &str, frames: bool, world: bool, bounds: bool,
         row["construction"] = c.to_json();
     }
     Ok(row)
+}
+
+/// What a placed part is: its stated `material`, the `catalog` part it is, and that it `moves`. Each only where it is so.
+fn made_of(s: &Session, out: &mut J, item: &Item) {
+    match item.attrs.iter().find(|(k, _)| k == "material").map(|(_, v)| v) {
+        Some(Value::Str(name)) => out["material"] = json!(name),
+        Some(Value::Data(d)) => out["material"] = json!(d.value()["name"].as_str().unwrap_or("custom")),
+        _ => {}
+    }
+    let body = item.instance.as_ref().and_then(|(name, _)| s.doc.body(name)).filter(|b| !s.doc.is_own_file(&b.file) && s.doc.record_of(b.scope()).is_some());
+    if let Some(stem) = body.and_then(|b| Path::new(&*b.file).file_stem()?.to_str()) {
+        out["catalog"] = json!(stem);
+    }
+    let placed = item.instance.iter().flat_map(|(_, at)| at.t.iter().chain(at.r.iter().flatten()).copied());
+    if ink::claims::reads_t(s, &placed.chain([item.shape]).collect::<Vec<_>>()) {
+        out["moves"] = json!(true);
+    }
 }
 
 fn placement(s: &mut Session, out: &mut J, at: Xf, named: &[(String, Xf)], frames: bool, world: bool) -> Result<(), InkError> {

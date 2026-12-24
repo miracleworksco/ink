@@ -76,7 +76,7 @@ impl Geometry {
         let own_pts: Vec<(V3, V3, f64)> = sol
             .surface_own
             .iter()
-            .zip(&sol.surface_normals)
+            .zip(sol.surface_normals.iter())
             .filter_map(|(&(ci, xi), &n)| {
                 let (ctr, size) = place(&g, &sol.cells[ci as usize]);
                 (!coarser || size <= c.judge * (1.0 + 1e-9)).then(|| (at_xi(ctr, size, xi), n, size))

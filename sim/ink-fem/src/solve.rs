@@ -3,7 +3,9 @@ use crate::eval::Ctx;
 use crate::memory;
 use crate::multigrid::Multigrid;
 use crate::numerics::{dot, expansion_sum, max_nonfinite, worse_rhs_pair};
-use crate::report::{Footprint, Incomplete, NamedMessage, Report, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning};
+use crate::report::{
+    Footprint, Incomplete, NamedMessage, Report, Subject, SurfaceMeasure, Warning, cells_of, glued_warning_with, material_left_warning, spread_of, thin_left_warning,
+};
 use crate::solution::{Landing, NO_FIX, Solution};
 use crate::surface::Facet;
 use crate::system::System;
@@ -20,6 +22,7 @@ mod held;
 mod holds;
 mod loads;
 mod over_time;
+mod parted;
 mod readout;
 mod redesign;
 mod rigid;
@@ -366,6 +369,33 @@ fn solve_with(
     })
 }
 
+/// Pressure, films and face fixes can materialize the whole surface during setup.
+/// A one-axis restraint can ask about the opposite side of the part (flat_normal_hold).
+pub(crate) fn streams_refined_surface(s: &Setup) -> bool {
+    s.transient.is_none()
+        && s.modes == 0
+        && s.loads.iter().all(|l| l.pressure.is_none())
+        && s.fixes.iter().all(|fx| {
+            matches!(fx.boundary, Boundary::Mirror { .. })
+                || (matches!(fx.region, RegionSel::Field(_)) && fx.film.is_none() && (s.physics.ndof() == 1 || !fx.normal && fx.dofs.iter().filter(|d| **d).count() != 1))
+        })
+}
+
+/// A slab a fix holds, too thin for cell (`ctr`, `size`) to be split or parted at.
+fn thin_slab(s: &Setup, fi: usize, (ctr, size): (V3, f64), why: &str) -> SolveError {
+    SolveError::named(
+        s,
+        NamedMessage::with_subject(
+            "fix '",
+            Subject::Fix(fi),
+            format!(
+                "' holds a slab of the part thinner than its cells resolve near {:?} mm: its region leaves free material on both its sides within a cell of {size} mm, {why}. Write the hold at least two cells thick; where it leaves a sliver of the part free beyond it, extend the hold to the face; where it stands for a plane of symmetry, model one side and declare the cut (mirror name axis coordinate); or refine (res r)",
+                ctr.map(|v| (v * 1000.0).round() / 1000.0),
+            ),
+        ),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_after_sample(
     s: &Setup,
@@ -382,12 +412,26 @@ fn solve_after_sample(
     let redesigned = redesign.is_some();
     let (ndof, h) = (st.ndof, st.h);
 
+    parted::part_at_holds(st, &mut cells);
+    halt()?;
     let mut surf = Surfaces::new(st, &cells);
     let mut holds = hold_fixes(st, &cells, &mut surf)?;
+    if let Err((fi, ci)) = parted::sides_held(st, &cells, &holds.held_parts) {
+        return Err(thin_slab(
+            s,
+            fi,
+            place(&st.grid, &cells.classified[ci]),
+            "and no edge of it can be read off its field there. Write its region as a distance ((- (abs (- x c)) w))",
+        ));
+    }
     halt()?;
     let mut held = held_cells_setup(st, &mut cells, &mut holds)?;
     halt()?;
     let mut joined = connect(st, &cells, &holds, &held, missed_at);
+    // Only pressure still asks which field fixes reach a point.
+    if !s.loads.iter().any(|l| l.pressure.is_some()) {
+        holds.held_parts = Vec::new();
+    }
     let build_stiffness = !matches!(land, Land::Only);
     halt()?;
     let (mut sys, mut f, mut f_held_abs, mesh) = assemble(st, &cells, &holds, &mut held, &joined.keep, build_stiffness)?;
@@ -405,7 +449,12 @@ fn solve_after_sample(
         loads(&model, &mut sys, &mut f, &mut f_loads, &f_held_abs, &mut f_loads_abs, &mut surf, &mut joined.incomplete, (joined.dropped_cells, joined.dropped_volume))?;
     halt()?;
     // Held material's samples served the loads alone; free them (often the study's largest allocation).
-    holds.tables.values_mut().for_each(|t| t.held = Vec::new());
+    holds.held_parts = Vec::new();
+    if s.transient.is_some() {
+        holds.tables.values_mut().for_each(|t| t.held = Vec::new());
+    } else {
+        holds.tables = Default::default();
+    }
     let model = Model { st, cells: &cells, holds: &holds, lent: &held.lent, mesh: &mesh };
     for i in 0..f.len() {
         let d = i % ndof;
@@ -463,9 +512,8 @@ fn solve_after_sample(
                         && fx.value.iter().all(|v| matches!(v, Held::Number(0.0)))
                         && (fx.normal || fx.dofs.iter().filter(|d| **d).count() == 1)))
         });
-    if matches!(land, Land::Only) || modal_only_fix_surface {
-        surf.only_near_fixes(st);
-    }
+    let local_fixes = !surf.split.is_empty() && streams_refined_surface(s);
+    let partial = (matches!(land, Land::Only) || modal_only_fix_surface || local_fixes) && surf.only_near_fixes(st);
     let fix_footprints = fix_footprints(&model, &sys, &mut surf);
     let landing = |report, cells, cell_at| Landing { physics: s.physics, h, bounds: (s.lo, s.hi), report, origin: st.grid.origin, dims: st.dims, cells, cell_at };
     match land {
@@ -528,14 +576,15 @@ fn solve_after_sample(
     if let Some(redesign) = redesign {
         run_redesign(&model, &mut sys, &mut run, &rhs, &rigid.holds, &mut freed, redesign)?;
     }
-    let reads = if s.modes > 0 { readout::SurfaceReads::default() } else { surface_reads(&model, &sys, &mut surf) };
+    let mut reads = readout::SurfaceReads::default();
     if let (Some(tr), 0) = (s.transient, s.modes) {
+        reads = surface_reads(&model, &sys, &surf);
         levels = transient(&model, tr, &mut sys, &mut rhs, &mut loads, &mut joined, &mut warnings, &node_reliable, &lift, &reads, &surf, &mut run)?;
     }
     halt()?;
     let mut u = modal_u.unwrap_or(std::mem::take(&mut run.x));
     sys.expand(&mut u, ndof);
-    let solve_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let mut solve_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     let Reactions { reactions, reaction_moments, free_motions, free_motion_fixes, amplitudes } = reactions(&model, &sys, &u, &freed, &loads);
     let energy = dot(&u, &rhs.f_loads);
@@ -547,9 +596,22 @@ fn solve_after_sample(
     warnings.extend(setup_warnings(&model, &sys, &mut joined, &loads, &surf, &near, true));
     let Run { iters, res, history, breaks: history_breaks, peak_time, peak, time_levels, .. } = run;
     halt()?;
+    // Free the setup samples before the buckling search. A partial surface
+    // served only the fixes, so read the full surface in batches afterwards.
+    surf.samples = None;
+    surf.fix_samples = None;
+    if partial {
+        surf.facets = None;
+    }
     let Buckled { buckle_out, buckle_reversed, modeled_buckle, parity_sectors } =
         buckling(&model, &mut sys, mg, &u, res, redesigned, &cell_field, &rigid, &freed, &cuts, &joined.incomplete, &surf.measures, warm, &mut mode_shapes)?;
     halt()?;
+    if s.modes == 0 && s.transient.is_none() {
+        let start = Instant::now();
+        reads = surface_reads(&model, &sys, &surf);
+        solve_ms += start.elapsed().as_secs_f64() * 1e3;
+        halt()?;
+    }
     if let Some(b) = &buckle_out {
         match b.answer() {
             Some((low, f)) if low <= 1.0 => warnings.push(Warning::Plain(buckled_warning(low, f, b.at, h))),
@@ -626,10 +688,10 @@ fn solve_after_sample(
         cell_field,
         near_support,
         plane_holds: planes,
-        surface_points: reads.points,
-        surface_own: reads.own,
-        surface_normals: reads.normals,
-        surface_held: reads.held,
+        surface_points: reads.points.into(),
+        surface_own: reads.own.into(),
+        surface_normals: reads.normals.into(),
+        surface_held: reads.held.into(),
         corners: None,
         loads: std::sync::OnceLock::new(),
         left: Default::default(),

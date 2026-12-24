@@ -13,7 +13,7 @@ resolver = "3"
 # (../kernel/Cargo.toml), the oldest toolchain these build and test with, and
 # clippy lints for no method newer.
 [workspace.package]
-version = "0.3.9"
+version = "0.3.10"
 rust-version = "1.95"
 repository = "https://github.com/miracleworksco/ink"
 
@@ -50,7 +50,7 @@ codegen-units = 1
 # Aligned with ../kernel/Cargo.toml so a shared CARGO_TARGET_DIR reuses compiled crates.
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+debug = false
 codegen-units = 16
 incremental = true
 debug-assertions = false

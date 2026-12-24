@@ -31,6 +31,7 @@ mod search;
 mod sockets;
 mod span;
 mod stair;
+mod standing;
 mod turning;
 
 pub use asked::*;
@@ -61,6 +62,11 @@ fn proven(span: (f64, f64), note: &'static str) -> Check {
         note: Some(note),
         ..checked(Status::Holds, Evidence::Stepped)
     }
+}
+
+/// `proven`, by a cover of where and when two shapes' boxes meet.
+pub(crate) fn proven_in_pieces(span: (f64, f64)) -> Check {
+    proven(span, "proven clear over every piece of space and time the parts' boxes meet in. Elsewhere the boxes are apart")
 }
 
 #[cfg(test)]

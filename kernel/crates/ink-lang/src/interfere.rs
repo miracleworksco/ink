@@ -2,25 +2,38 @@ use crate::InkError;
 use crate::claims::{self, Check, Status};
 use crate::pairs::Framed;
 use crate::view::ModelView;
-use crate::{Inexact, Item, PlacedRelation};
+use crate::{Claim, Inexact, Item, PlacedRelation};
 use ink_core::V3;
 use ink_core::eval::Ctx;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 mod judging;
+mod looks;
 mod planning;
 mod run;
+mod spacing;
 #[cfg(test)]
 mod tests;
 mod turn;
 
 pub use self::judging::Row;
-pub use self::planning::{at_one_moment, default_items, plan};
+pub use self::planning::{Excuse, at_one_moment, default_items, plan, plan_where};
+pub use self::run::{Watch, shared_volume};
+pub use self::spacing::{Ask, KeepOut, Near, Spacing, gap_accuracy, keep_apart, keep_out_item};
+
+/// The accuracy asked where none is given, mm: a micron, or finer where the file's own dimensions are. A pin 0.02 mm too big
+/// for its hole does not go in, at rest or at any moment of a motion.
+pub fn accuracy(v: &ModelView) -> f64 {
+    v.accuracy().min(1e-3)
+}
 
 #[derive(Default)]
 pub struct Plan {
     pub accuracy: f64,
     pub planning_incomplete: bool,
+    /// The pairs a stop left unplanned, where it came late enough to know them.
+    pub unplanned: Vec<[String; 2]>,
     pub unsolved_items: Vec<(String, InkError)>,
     pub unbounded_items: Vec<String>,
     pub apart: usize,
@@ -30,22 +43,52 @@ pub struct Plan {
     items: Vec<Item>,
     candidates: Vec<(usize, usize)>,
     regions: Vec<(V3, V3)>,
+    /// Each item's boxes over pieces of the motion, one for all of it where it stands still: none
+    /// where it has no proven box.
+    over: Vec<Arc<crate::view::Pieces>>,
     boxed: Vec<bool>,
     facts: Vec<Facts>,
     zones: Vec<Option<u32>>,
     unsolved: Vec<Option<String>>,
     riding: Vec<bool>,
-    banded_still: Vec<BandedPair>,
+    /// Of a pair that stands still and reads an allowance, what it is proven from: a search at every value of it.
+    ready: HashMap<usize, Arc<claims::Prepared>>,
+    /// Pairs that stand still and whose claims have to be asked themselves.
+    alone: Vec<usize>,
     questions: Vec<Question>,
     asks: Vec<(usize, usize, Option<Framed>)>,
     tols: Vec<f64>,
-    planned_motion: Option<(f64, f64)>,
-    planned_ctx: Option<Ctx>,
+    planned: Option<Numbers>,
+}
+
+/// The document a view is of and all its fields are read at: a plan is asked under what it was made under.
+struct Numbers {
+    doc: u64,
+    ctx: Ctx,
+    motion: Option<(f64, f64)>,
+    allowances: Vec<(usize, f64)>,
+}
+
+impl Numbers {
+    fn of(v: &ModelView) -> Numbers {
+        Numbers { doc: v.doc.id.0, ctx: v.ctx.clone(), motion: v.motion, allowances: v.doc.allowances.clone() }
+    }
+
+    /// An error where `v` is no longer of them, or has a param more.
+    fn still(&self, v: &ModelView) -> Result<(), InkError> {
+        match self.doc == v.doc.id.0 && self.motion == v.motion && self.allowances == v.doc.allowances && self.ctx.same_values(&v.ctx) {
+            true => Ok(()),
+            false => Err(InkError::msg("the design, a param, the moment, the motion or a tolerance has changed since the pairs were planned: plan them again")),
+        }
+    }
 }
 
 pub struct Pair {
     pub items: [String; 2],
     pub zones: Vec<usize>,
+    /// It has declared zones that excuse less than they say ([`plan_where`]), or nothing: then `zones` is empty and its
+    /// bare solids were asked.
+    pub set_aside: bool,
     pub relations: Vec<usize>,
     pub inexact: Inexact,
     pub whole: bool,
@@ -54,6 +97,10 @@ pub struct Pair {
     pub ms: Option<f64>,
     pub cached: Option<bool>,
     pub one_moment: Option<f64>,
+    /// About how far apart a look at the motion saw the two parts, where one was had: no bound.
+    pub near: Option<f64>,
+    /// A moment a search refined to its finest size and still showed neither a clash nor clear.
+    pub level: Option<f64>,
 }
 
 pub enum Answer {
@@ -83,6 +130,9 @@ impl Pair {
 struct Facts {
     items: [String; 2],
     zones: Vec<usize>,
+    set_aside: bool,
+    /// Why an overlap here may be one a declared contact is for ([`Excuse::But`]).
+    unread: Option<&'static str>,
     relations: Vec<usize>,
     inexact: Inexact,
     whole: bool,
@@ -93,9 +143,14 @@ struct Facts {
 
 impl Facts {
     fn pair(&self, answer: Answer, ms: Option<f64>, cached: Option<bool>) -> Pair {
+        let answer = match (self.unread, answer) {
+            (Some(why), Answer::Still { check, .. } | Answer::Moving { check }) if check.status != Status::Holds => Answer::Unsolved(why.into()),
+            (_, answer) => answer,
+        };
         Pair {
             items: self.items.clone(),
             zones: self.zones.clone(),
+            set_aside: self.set_aside,
             relations: self.relations.clone(),
             inexact: self.inexact.clone(),
             whole: self.whole,
@@ -104,15 +159,10 @@ impl Facts {
             ms,
             cached,
             one_moment: self.one_moment,
+            near: None,
+            level: None,
         }
     }
-}
-
-struct BandedPair {
-    k: usize,
-    /// Carrier-local fields `(a, b, zone)` when the pair rides one rigid moving carrier
-    /// whose carrier transform is an exact isometry with no error bands or allowances.
-    carried: Option<(u32, u32, Option<u32>)>,
 }
 
 struct Question {
@@ -122,15 +172,23 @@ struct Question {
     turn: Option<turn::Frame>,
     tol: f64,
     except: Option<(u32, u32)>,
+    /// As in [`Plan::ready`], and its question where the allowances add least (`Prepared::thinnest`).
+    ready: Option<Arc<claims::Prepared>>,
+    thinnest: Option<(u32, Option<(u32, u32)>)>,
 }
 
-fn clipped_overlap(v: &mut ModelView, f: u32, zone: Option<u32>, (lo, hi): (V3, V3)) -> (u32, Option<(u32, u32)>) {
-    match zone {
-        None => (v.doc.clip(f, lo, hi), None),
-        Some(z) => {
-            let h = claims::subset_field(&mut v.doc.g, f, z);
-            (v.doc.clip(h, lo, hi), Some((v.doc.clip(f, lo, hi), z)))
+/// What breaks `claim` of a pair in a box, and of a zone what it is but for.
+fn clipped(v: &mut ModelView, claim: &Claim, (lo, hi): (V3, V3)) -> (u32, Option<(u32, u32)>) {
+    match *claim {
+        Claim::Subset(a, z) => {
+            let h = claims::subset_field(&mut v.doc.g, a, z);
+            (v.doc.clip(h, lo, hi), Some((v.doc.clip(a, lo, hi), z)))
         }
+        Claim::Disjoint(a, b) => {
+            let f = v.doc.g.max(a, b);
+            (v.doc.clip(f, lo, hi), None)
+        }
+        _ => unreachable!("a pair is asked one of the two"),
     }
 }
 

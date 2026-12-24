@@ -336,10 +336,22 @@ fn number_as(s: &str, q: Option<Quantity>) -> Result<(f64, Option<&'static Unit>
             if let Some(u) = r.strip_prefix('/').filter(|u| units::unit(u).is_some()) {
                 return format!("unknown unit '{r}' in '{s}': a reciprocal is (/ {digits} 1{u})");
             }
+            // A multiple the language has no unit for is what it says: the unit nearest in spelling is another size.
+            if let Some((ten, u)) = units::prefixed(r) {
+                let (m, e) = digits.split_once(['e', 'E']).unwrap_or((digits, "0"));
+                return match e.parse::<i32>() {
+                    Ok(e) => format!("unknown unit '{r}' in '{s}': write {m}e{}{}", e.saturating_add(ten), u.name),
+                    Err(_) => malformed(),
+                };
+            }
             // A unit spelled without its '*' or in another case ('Nm', 'Kg'), then the common units: 'degs' is 'deg', not 'degC'.
-            let respelt = units::names().find(|u| u.replace('*', "") == r).or_else(|| units::names().find(|u| u.replace('*', "").eq_ignore_ascii_case(&r.replace('*', ""))));
+            let names = || units::names().filter(|u| !units::shrinks(r, u));
+            let respelt = names().find(|u| u.replace('*', "") == r).or_else(|| {
+                // Of two that differ by case, the one that starts as written: 'MOhm' is 'Mohm', never 'mohm'.
+                names().filter(|u| u.replace('*', "").eq_ignore_ascii_case(&r.replace('*', ""))).min_by_key(|u| !r.starts_with(&u[..1]))
+            });
             let near = respelt.map(|u| format!("did you mean '{u}'?"));
-            match near.or_else(|| crate::words::closest(r, ["mm", "deg", "in", "N", "s", "g", "kg", "MPa"].into_iter())).or_else(|| crate::words::closest(r, units::names())) {
+            match near.or_else(|| crate::words::closest(r, ["mm", "deg", "in", "N", "s", "g", "kg", "MPa"].into_iter())).or_else(|| crate::words::closest(r, names())) {
                 Some(m) => format!("unknown unit '{r}' in '{s}': {m}"),
                 None => format!("unknown unit '{r}' in '{s}': write {like} {all}"),
             }
@@ -414,6 +426,36 @@ mod tests {
         assert_eq!(number("3mn").unwrap_err(), "unknown unit 'mn' in '3mn': did you mean 'mm'?", "a typo keeps its first letter");
         for (s, u) in [("5Nm", "N*m"), ("5Nmm", "N*mm"), ("5Kg", "kg"), ("5mpa", "MPa"), ("5n*m", "N*m")] {
             assert_eq!(number(s).unwrap_err(), format!("unknown unit '{}' in '{s}': did you mean '{u}'?", &s[1..]), "a unit without its * or in another case");
+        }
+        for (s, q) in [("1C", Quantity::Charge), ("1degC", Quantity::Temperature), ("1F", Quantity::Capacitance), ("1degF", Quantity::Temperature), ("1H", Quantity::Inductance)] {
+            assert_eq!(number(s).unwrap().1.unwrap().quantity, q, "{s}");
+        }
+        assert_eq!([v("1h"), v("1e3A"), v("1e-3V")], [3600.0, 1000.0, 0.001]);
+        for (s, u) in [("5v", "V"), ("5Ohm", "ohm"), ("5mOhm", "mohm"), ("5kOhm", "kohm"), ("5MOhm", "Mohm"), ("5KV", "kV"), ("5mah", "mAh")] {
+            assert_eq!(number(s).unwrap_err(), format!("unknown unit '{}' in '{s}': did you mean '{u}'?", &s[1..]));
+        }
+        // A multiple there is no unit for is said by its size, never as the unit nearest in spelling, a billionth of it.
+        for (s, says) in [
+            ("1MA", "1e6A"),
+            ("1MV", "1e6V"),
+            ("1MH", "1e6H"),
+            ("1MF", "1e6F"),
+            ("1MAh", "1e6Ah"),
+            ("1MWh", "1e6Wh"),
+            ("2.5e3MW", "2.5e9W"),
+            ("5mPa", "5e-3Pa"),
+            ("5MHz", "5e6Hz"),
+            ("5us", "5e-6s"),
+            ("1PF", "1e15F"),
+            ("3km2", "3e6m2"),
+            ("5µm", "5e-6m"),
+        ] {
+            let unit = s.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | 'e'));
+            assert_eq!(number(s).unwrap_err(), format!("unknown unit '{unit}' in '{s}': write {says}"));
+            assert!(number(says).is_ok(), "{says}");
+        }
+        for s in ["1MAH", "1MWH", "1Mah", "5MM"] {
+            assert!(!number(s).unwrap_err().contains("did you mean"), "{}", number(s).unwrap_err());
         }
         assert_eq!(number("inf").unwrap_err(), "'inf' is not a number: write a number like 10, 10mm, 45deg or 2.5in");
         assert_eq!(number("2/mm").unwrap_err(), "unknown unit '/mm' in '2/mm': a reciprocal is (/ 2 1mm)");

@@ -54,14 +54,16 @@ pub struct Solution {
     pub(crate) near_support: Vec<u16>,
     #[serde(default, with = "crate::packed::vec")]
     pub plane_holds: Vec<bool>,
-    #[serde(default, with = "crate::packed::vec")]
-    pub(crate) surface_points: Vec<(u32, V3)>,
-    #[serde(default, with = "crate::packed::vec")]
-    pub(crate) surface_own: Vec<(u32, V3)>,
-    #[serde(default, with = "crate::packed::vec")]
-    pub(crate) surface_normals: Vec<V3>,
+    // The document keeps both the solve and a warm start. All copies read the
+    // same surface, which on a lattice can dwarf the nodal field.
+    #[serde(default, with = "crate::packed::shared")]
+    pub(crate) surface_points: Arc<Vec<(u32, V3)>>,
+    #[serde(default, with = "crate::packed::shared")]
+    pub(crate) surface_own: Arc<Vec<(u32, V3)>>,
+    #[serde(default, with = "crate::packed::shared")]
+    pub(crate) surface_normals: Arc<Vec<V3>>,
     #[serde(default)]
-    pub(crate) surface_held: Vec<Option<(u8, [f64; 3])>>,
+    pub(crate) surface_held: Arc<Vec<Option<(u8, [f64; 3])>>>,
     #[serde(skip)]
     pub(crate) corners: Option<Arc<Corners>>,
     #[serde(skip)]

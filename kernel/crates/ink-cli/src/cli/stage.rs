@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 #[path = "readiness.rs"]
 pub(crate) mod readiness;
-use readiness::{Evidence, PROBE, PROCESS, Probe};
+use readiness::{Evidence, Making, PROBE, PROCESS, Probe, making};
 
 fn checks(a: &Args) -> impl Iterator<Item = &'static str> {
     let proof = a.get("stage") == Some("proof");
@@ -113,11 +113,14 @@ impl Report {
             }
         }
         let process = a.get("dfm-process");
-        if !matches!(process, None | Some("sheet-metal" | "3dp")) {
-            return Err(InkError::msg("--dfm-process expects sheet-metal or 3dp"));
+        if let Some(named) = process.filter(|p| !matches!(*p, "sheet-metal" | "3dp") && readiness::process(p).is_none()) {
+            return Err(InkError::msg(match PROCESS.get() {
+                Some(_) => format!("--dfm-process '{named}': 3d-print, cnc, sheet-metal or molded-plastic, as ink verify dfm --process takes it"),
+                None => "--dfm-process expects sheet-metal or 3dp".into(),
+            }));
         }
         let radius = a.f64("min-bend-radius")?;
-        if radius.is_some_and(|r| process != Some("sheet-metal") || !r.is_finite() || r <= 0.) {
+        if radius.is_some_and(|r| process.map(readiness::named) != Some("sheet-metal") || !r.is_finite() || r <= 0.) {
             return Err(InkError::msg("--min-bend-radius needs a positive radius in mm and --dfm-process sheet-metal"));
         }
         let budget = match a.get("deadline-ms") {
@@ -221,13 +224,17 @@ impl Report {
             }
         }
         // A catalog part comes made.
-        let own = quantities.keys().filter_map(|name| s.doc.body(name)).filter(|b| s.doc.record_of(b.scope()).is_none());
-        let stated = own.flat_map(|b| b.attrs.iter()).filter_map(|(k, v)| match v {
+        let own: Vec<_> = quantities.keys().filter_map(|name| Some((*name, s.doc.body(name)?))).filter(|(_, b)| s.doc.record_of(b.scope()).is_none()).collect();
+        // Neither how it is made, nor that it is not made here.
+        let settled =
+            |k: &str| matches!(k, "process" | "fabrication" | "role" | "flexible-cable" | "mpn" | "sku" | "supplier" | "vendor" | "part_number" | "part-number" | "datasheet");
+        let no_process: Vec<&str> = own.iter().filter(|(_, b)| !b.attrs.iter().any(|(k, _)| settled(k))).map(|(name, _)| *name).collect();
+        let stated = own.iter().flat_map(|(_, b)| b.attrs.iter()).filter_map(|(k, v)| match v {
             Value::Str(p) if k == "process" || k == "fabrication" => PROCESS.get().and_then(|known| known(p.as_str())),
             _ => None,
         });
         let made_by: std::collections::BTreeSet<_> = stated.collect();
-        self.record("passed", json!({"instances": items.len(), "distinct_bodies": quantities.len(), "quantities": quantities, "made_by": made_by}))?;
+        self.record("passed", json!({"instances": items.len(), "distinct_bodies": quantities.len(), "quantities": quantities, "made_by": made_by, "no_process": no_process}))?;
 
         if proof {
             self.begin("connectivity", checkpoint)?;
@@ -237,24 +244,13 @@ impl Report {
 
         if let Some(process) = a.get("dfm-process") {
             self.begin("dfm", checkpoint)?;
-            let (verdict, report) = if process == "sheet-metal" {
-                sheets(&s, &quantities, a.f64("min-bend-radius")?)
-            } else {
-                let mut report = cmd_print_check(&mut s, a)?;
-                let verdict = match report["targets"].as_array() {
-                    Some(rows) if !rows.is_empty() && rows.len() == items.len() && rows.iter().all(|t| t["unread"].is_null()) => {
-                        if report["printable"] == true && report["warnings"].is_array() {
-                            "unknown"
-                        } else if report["printable"] == true {
-                            "passed"
-                        } else {
-                            "failed"
-                        }
-                    }
-                    _ => "unknown",
-                };
-                report["method"] = json!("FDM print-check, placed orientation");
-                (verdict, report)
+            let radius = a.f64("min-bend-radius")?;
+            let named = readiness::named(process);
+            let asked = making(&mut s, &items, Making { process, min_bend_radius: radius, ..Default::default() });
+            let (verdict, report) = match asked {
+                Some(found) => made(found, named, || (named == "sheet-metal").then(|| sheets(&s, &quantities, radius))),
+                None if named == "sheet-metal" => sheets(&s, &quantities, radius),
+                None => printed(&mut s, a, items.len())?,
             };
             self.record(verdict, report)?;
         }
@@ -272,10 +268,11 @@ impl Report {
                 query.opts.insert("target".into(), vec![target.into()]);
             }
             let total = items.len() * (items.len() - 1) / 2;
-            let mut evidence = clearance(&mut s, &query, false, &|plan| {
+            let mut evidence = clearance(&mut s, &query, false, &|so_far| {
                 let mut progress = self.clone();
-                progress.checks["clearance"] =
-                    json!({"total_pairs":total, "pairs_apart_by_bounding_boxes":plan["pairs_apart_by_bounding_boxes"], "verification_scope":plan["verification_scope"]});
+                progress.checks["clearance"] = so_far.clone();
+                progress.checks["clearance"]["total_pairs"] = json!(total);
+                progress.checks["clearance"].as_object_mut().unwrap().remove("all_pairs_proven_clear");
                 checkpoint(&progress);
             })?;
             if let Some(before) = before {
@@ -369,18 +366,18 @@ impl Report {
         if other_assemblies {
             remaining.push("other_assemblies");
         }
-        let sweep = proof
-            && self.scope["target"] == "root"
-            && !other_assemblies
+        let complete = !other_assemblies
             && self.scope["tolerances_dropped"] != true
             && self.scope["additional_cases_excluded_from_clearance"] == false
-            && self.scope["t_span"].is_array()
-            && self.checks["clearance"]["verification_scope"]["t_span"] == self.scope["t_span"]
             && self.checks["clearance"]["verdict"] == "passed"
             && !stopped
             && error.is_none();
+        let sweep = complete
+            && proof
+            && self.scope["target"] == "root"
+            && self.scope["t_span"].is_array()
+            && self.checks["clearance"]["verification_scope"]["t_span"] == self.scope["t_span"];
         let static_model = self.scope["motion"] == "none";
-        let static_clear = static_model && self.checks["clearance"]["verdict"] == "passed";
         if !static_model && !sweep {
             remaining.push("full_motion_clearance");
         }
@@ -399,7 +396,7 @@ impl Report {
         };
         let mut out = json!({"ok":error.is_none(), "revision":self.revision, "stage":a.get("stage"), "applied_scope":self.scope,
             "checks":self.checks, "counts":counts, "remaining":remaining, "next_action":next, "ms":round_ms(start.elapsed().as_secs_f64()*1000.),
-            "all_pairs_proven_clear":sweep || static_clear, "release_clear":false, "stopped":stopped});
+            "all_pairs_proven_clear":sweep || (static_model && complete), "release_clear":false, "stopped":stopped});
         if let Some(e) = error {
             out["error"] = e.to_json();
             out["error"]["check"] = json!(self.active);
@@ -494,6 +491,41 @@ fn connectivity(s: &mut Session, items: &[Item]) -> (&'static str, J) {
         }
     };
     (verdict, out)
+}
+
+/// The process check's answer as a row. A native sheet's forming plan comes with it, and a plan not settled leaves the
+/// row unsettled too: the check reports that as a warning.
+fn made(found: Result<Evidence, String>, process: &str, plan: impl FnOnce() -> Option<(&'static str, J)>) -> (&'static str, J) {
+    let (mut verdict, mut row) = match found {
+        Ok(Evidence::Passed(v)) => ("passed", v),
+        Ok(Evidence::Failed(v)) => ("failed", v),
+        Ok(Evidence::Incomplete(v)) => ("unknown", v),
+        Ok(Evidence::NotApplicable) => ("unknown", json!({"reason":"no_parts"})),
+        Err(e) => ("unknown", json!({"reason":"probe_error","detail":e})),
+    };
+    row["process"] = json!(process);
+    if let Some((folds, plan)) = plan() {
+        // Flat parts, and sheets drawn as plain solids, have no plan: the check measured them.
+        let planned = plan["parts"].as_object().is_some_and(|m| !m.is_empty());
+        if planned && (folds == "failed" || verdict == "passed") {
+            verdict = folds;
+        }
+        extend(&mut row, plan);
+    }
+    (verdict, row)
+}
+
+/// The mesh's print advice, for an `ink` without the process check: overhangs, bridges and starts in air. It measures no wall.
+fn printed(s: &mut Session, a: &Args, placed: usize) -> Result<(&'static str, J), InkError> {
+    let mut report = cmd_print_check(s, a)?;
+    let whole = report["targets"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() == placed && rows.iter().all(|t| t["unread"].is_null()));
+    let verdict = match (whole, report["printable"] == true) {
+        (true, true) if !report["warnings"].is_array() => "passed",
+        (true, false) => "failed",
+        _ => "unknown",
+    };
+    report["method"] = json!("FDM print-check, placed orientation");
+    Ok((verdict, report))
 }
 
 struct Piece {
@@ -594,7 +626,17 @@ fn sheets(s: &Session, placed: &BTreeMap<&str, usize>, radius: Option<f64>) -> (
     (verdict, json!({"method": "press brake, placed native bent sheets only", "parts": parts, "without_bend_data":unsupported}))
 }
 
+/// Why a pair is not shown clear: of overlap, then of the gap `--min-clearance` asks for.
 fn pair_blocker(pair: &J, accuracy: Option<f64>) -> Option<&'static str> {
+    let overlap = overlap_blocker(pair, accuracy);
+    match pair["clearance"]["status"].as_str() {
+        Some("fails") => Some("failed"),
+        Some("unknown") => overlap.or(Some("unknown")),
+        _ => overlap,
+    }
+}
+
+fn overlap_blocker(pair: &J, accuracy: Option<f64>) -> Option<&'static str> {
     let tolerance = pair["tolerances"].as_object().into_iter().flat_map(|m| m.values()).filter_map(J::as_f64).reduce(f64::min);
     match pair["status"].as_str() {
         Some("unknown") if pair["note"] == super::fastener::PENDING => Some("stopped"),
@@ -611,6 +653,7 @@ fn pair_blocker(pair: &J, accuracy: Option<f64>) -> Option<&'static str> {
 pub(crate) struct Request {
     checks: Vec<&'static str>,
     subjects: Vec<String>,
+    /// Exit 0 says every requested check was proven.
     pub enforce: bool,
 }
 
@@ -655,14 +698,16 @@ impl Request {
             "require" => a.opts.get("name").cloned().unwrap_or_default(),
             _ => vec![],
         };
-        Self { checks, subjects, enforce: a.get("require-proven").is_some() }
+        Self { checks, subjects, enforce: a.cmd == "interfere" || a.get("require-proven").is_some() }
     }
 
     pub fn supported(&self) -> bool {
         !self.checks.is_empty()
     }
 
-    /// The same decision for one-shot, worker, in-process and progress answers.
+    /// Fold once for JSON, text and strict exit. Each requested subject starts unknown:
+    /// only completed evidence at the requested scope and strength clears it. Keep
+    /// exclusions explicit and distinguish an empty question from a successful check.
     pub fn reconcile(&self, a: &Args, out: &mut J) {
         if !self.supported() {
             return;
@@ -740,7 +785,10 @@ impl Request {
                                 block(reason, pair["pair"].clone());
                             }
                         }
-                        if !staged && row["verification_scope"]["instances"].as_u64().is_some_and(|n| n < 2) {
+                        for k in row["keepouts"].as_array().into_iter().flatten().filter(|k| k["status"] != "holds") {
+                            block(if k["status"] == "fails" { "failed" } else { "unknown" }, json!([k["parts"][0]["part"], k["name"]]));
+                        }
+                        if !staged && row["verification_scope"]["instances"].as_u64().is_some_and(|n| n < 2) && !row["keepouts"].is_array() {
                             block("empty", J::Null);
                         }
                         if row["pairs_apart_by_estimated_boxes"].as_u64().unwrap_or(0) > 0 {
@@ -776,7 +824,7 @@ impl Request {
                     }
                     "dfm" | "press_brake" if check == "press_brake" || row["parts"].is_object() => {
                         let parts = if staged { &row["parts"] } else { &row["press_brake"]["parts"] };
-                        if parts.as_object().is_none_or(|m| m.is_empty()) {
+                        if parts.as_object().is_none_or(|m| m.is_empty()) && !row["findings"].is_array() {
                             block("empty", J::Null);
                         }
                         for (id, part) in parts.as_object().into_iter().flatten() {
@@ -789,8 +837,16 @@ impl Request {
                                 block(if issues.iter().any(|i| i.as_str().is_some_and(ink::lang::brake::is_finding)) { "failed" } else { "unknown" }, json!(id));
                             }
                         }
-                        for id in row["without_bend_data"].as_array().into_iter().flatten() {
+                        for id in row["without_bend_data"].as_array().into_iter().flatten().filter(|_| !row["findings"].is_array()) {
                             block("missing_scope", id.clone());
+                        }
+                        for f in row["findings"].as_array().into_iter().flatten().filter(|f| f["fails"] == true) {
+                            block("failed", f["part"].clone());
+                        }
+                    }
+                    "dfm" if row["findings"].is_array() => {
+                        for f in row["findings"].as_array().into_iter().flatten().filter(|f| f["fails"] == true) {
+                            block("failed", f["part"].clone());
                         }
                     }
                     "printability" | "dfm" | "targets" => {
@@ -855,20 +911,20 @@ impl Request {
                 let scope = &out["applied_scope"];
                 if scope["motion"] == "undeclared" {
                     groups.insert("undeclared_motion", (1, vec![scope["target"].clone()]));
-                } else if status == Some("passed")
-                    && (out["all_pairs_proven_clear"] != true
-                        || scope["additional_cases_excluded_from_clearance"] == true
-                        || scope["other_top_assemblies"].as_array().is_some_and(|v| !v.is_empty()))
-                {
+                } else if status == Some("passed") && out["all_pairs_proven_clear"] != true {
                     groups.insert("missing_scope", (1, vec![scope["target"].clone()]));
                 }
             }
             let brake_parts = (check == "press_brake" || (check == "dfm" && row["parts"].is_object())).then(|| if staged { &row["parts"] } else { &row["press_brake"]["parts"] });
             for (reason, (count, subject)) in groups {
                 let found = match reason {
-                    "failed" if check == "clearance" => clearance_blocker_detail(row, count),
-                    "failed" | "unknown" if brake_parts.is_some() => brake_parts.and_then(|parts| brake_blocker_detail(parts, reason, &subject, count)),
+                    "failed" if check == "clearance" => clearance_blocker_detail(row, count).or_else(|| spacing_blocker_detail(row, count)),
+                    "unknown" if check == "clearance" => open_blocker_detail(row, count),
+                    "failed" | "unknown" if brake_parts.is_some() => brake_parts
+                        .and_then(|parts| brake_blocker_detail(parts, reason, &subject, count))
+                        .or_else(|| (reason == "failed").then(|| made_blocker_detail(row, count)).flatten()),
                     "failed" | "unknown" if check == "fasteners" => fastener_blocker_detail(row, reason),
+                    "failed" if check == "dfm" && row["findings"].is_array() => made_blocker_detail(row, count),
                     "failed" | "unknown" if check == "printability" || check == "dfm" => print_blocker_detail(row, &subject, count),
                     _ => None,
                 };
@@ -971,6 +1027,12 @@ fn brake_blocker_detail(parts: &J, reason: &str, subject: &[J], count: usize) ->
     Some(format!("{id}: {said}{}", more(count)))
 }
 
+/// The first thing that stops a part being made, in its own words, and what to do.
+fn made_blocker_detail(row: &J, count: usize) -> Option<String> {
+    let f = row["findings"].as_array()?.iter().find(|f| f["fails"] == true)?;
+    Some(format!("{}: {} {}{}", f["part"].as_str()?, f["detail"].as_str()?, f["fix"].as_str()?, more(count)))
+}
+
 /// The first blocked target's own words: why it was not read, else its first finding.
 fn print_blocker_detail(row: &J, subject: &[J], count: usize) -> Option<String> {
     let (name, said) = subject.iter().find_map(|name| {
@@ -992,6 +1054,32 @@ fn more(count: usize) -> String {
     if count > 1 { format!(" (+{} more)", count - 1) } else { String::new() }
 }
 
+/// Said where nothing overlaps: the first part in a keep-out, or the pair that comes closest.
+fn spacing_blocker_detail(row: &J, count: usize) -> Option<String> {
+    if let Some((k, part)) = row["keepouts"].as_array().into_iter().flatten().find_map(|k| Some((k, k["parts"].as_array()?.iter().find(|p| p["status"] == "fails")?))) {
+        return Some(format!("{} is in the keep-out {}, or within {} mm of it.{}", part["part"].as_str()?, k["name"].as_str()?, k["required"], more(count)));
+    }
+    let gap = |p: &&J| p["clearance"]["gap"].as_f64().unwrap_or(0.0);
+    let close = row["pairs"].as_array()?.iter().filter(|p| p["clearance"]["status"] == "fails").min_by(|p, q| gap(p).total_cmp(&gap(q)))?;
+    let (a, b) = (close["pair"][0].as_str()?, close["pair"][1].as_str()?);
+    let (gap, required) = (gap(&close), &close["clearance"]["required"]);
+    Some(format!("{a} and {b} come within {gap:.3} mm, and {required} mm was asked. If they meet by design, say where: (contact A B ZONE).{}", more(count)))
+}
+
+/// The first pair not settled, and what its answer says would settle it.
+fn open_blocker_detail(row: &J, count: usize) -> Option<String> {
+    row["pairs"].as_array()?.iter().find_map(|p| {
+        let open = [p, &p["clearance"]].into_iter().find(|a| a["status"] == "unknown")?;
+        let why = ["unavailable", "hint", "note"].iter().find_map(|k| open[*k].as_str())?;
+        Some(format!("{} and {} are not settled: {}.{}", p["pair"][0].as_str()?, p["pair"][1].as_str()?, why.trim_end_matches('.'), more(count)))
+    })
+}
+
+/// A length to 0.01 mm, or to a micron where that says little.
+fn short_mm(d: f64) -> String {
+    if d.abs() < 0.1 { format!("{d:.3}") } else { format!("{d:.2}") }
+}
+
 fn clearance_blocker_detail(row: &J, count: usize) -> Option<String> {
     let pairs = row["pairs"].as_array()?;
     let worst = pairs
@@ -1007,11 +1095,11 @@ fn clearance_blocker_detail(row: &J, count: usize) -> Option<String> {
         })
         .max_by(|x, y| x.2.unwrap_or(-1.0).total_cmp(&y.2.unwrap_or(-1.0)))?;
     let (a, b, depth, witness, parted) = worst;
-    let depth_s = depth.map_or(String::new(), |d| format!(" by {d:.2} mm"));
+    let depth_s = depth.map_or(String::new(), |d| format!(" by {} mm", short_mm(d)));
     let at_s = witness.map_or(String::new(), |[x, y, z]| format!(" at [{x:.2}, {y:.2}, {z:.2}]"))
         + &parted
             .filter(|(_, u)| u.len() == 3)
-            .map_or(String::new(), |(by, u)| format!("; between these two only, moving {b} {by:.2} mm along [{:.2}, {:.2}, {:.2}] parts them", u[0], u[1], u[2]));
+            .map_or(String::new(), |(by, u)| format!("; between these two only, moving {b} {} mm along [{:.2}, {:.2}, {:.2}] parts them", short_mm(by), u[0], u[1], u[2]));
     Some(if count <= 1 {
         format!("{a} and {b} overlap{depth_s}{at_s}. Separate placements, cut clearance, or add (contact ...) for intended mating.")
     } else {

@@ -77,8 +77,13 @@ fn fitted_later(vp: &mut Viewport, what: &str, since: Instant, cpu0: f64) {
     loop {
         match vp.poll_watch() {
             Some(ink_viewport::Event::Refined(i)) => {
-                let done = i.fit_pending == 0;
-                info(&format!("{what}: shown {}", if done { "fitted" } else { "partly fitted" }), &i, since.elapsed().as_secs_f64(), cpu0);
+                let done = i.whole();
+                info(
+                    &format!("{what}: shown {}{}", if done { "fitted" } else { "partly fitted" }, if i.guessed > 0 { ", its wires a guess" } else { "" }),
+                    &i,
+                    since.elapsed().as_secs_f64(),
+                    cpu0,
+                );
                 if done {
                     return;
                 }
@@ -159,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info("opened again (the cache warm from the open before)", &i, t.elapsed().as_secs_f64(), c);
         fitted_later(&mut vp, "opened again", t, c);
         let now_cached = vp.cached_bodies();
-        if i.fit_pending == 0 || now_cached <= prev_cached {
+        if i.whole() || now_cached <= prev_cached {
             break;
         }
         prev_cached = now_cached;

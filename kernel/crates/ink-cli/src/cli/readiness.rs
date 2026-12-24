@@ -3,10 +3,23 @@
 use crate::{Args, Item, J, Session, json};
 use std::sync::OnceLock;
 
-pub enum Probe {
+pub enum Probe<'a> {
+    /// Can these parts be made by this process? Every one of them is asked.
+    Making(Making<'a>),
     Fasteners,
     Attachments,
     Sourcing,
+}
+
+/// A process as the check that knows it names it, and the limits a caller sets.
+#[derive(Default)]
+pub struct Making<'a> {
+    /// As the caller names it: `cnc-turn` asks more than `cnc`.
+    pub process: &'a str,
+    pub min_bend_radius: Option<f64>,
+    pub max_overhang: Option<f64>,
+    pub max_bridge: Option<f64>,
+    pub bead_width: Option<f64>,
 }
 
 pub enum Evidence {
@@ -16,7 +29,7 @@ pub enum Evidence {
     NotApplicable,
 }
 
-type Hook = fn(Probe, &mut Session, &[Item]) -> Result<Evidence, String>;
+type Hook = fn(Probe<'_>, &mut Session, &[Item]) -> Result<Evidence, String>;
 pub(super) static PROBE: OnceLock<Hook> = OnceLock::new();
 
 /// Install the distribution's offline checks, and its names for processes, before serving any requests.
@@ -29,8 +42,8 @@ pub fn set_readiness_probe(hook: Hook, process: Process) {
 type Process = fn(&str) -> Option<&'static str>;
 pub(super) static PROCESS: OnceLock<Process> = OnceLock::new();
 
-/// One thing to ask of a design, the command that answers it (none, where none does well enough on a
-/// large assembly), and why no command is named where the file or this `ink` gives it nothing to answer.
+/// One thing to ask of a design, the command that answers it, and why it is not named where the file gives it nothing to
+/// answer.
 pub(crate) struct Question {
     pub ask: &'static str,
     run: &'static str,
@@ -47,51 +60,79 @@ pub(crate) const QUESTIONS: [Question; 6] = [
         without: "No part says how it is made: (attr process \"3d-print\"), cnc, sheet-metal or molded-plastic",
     },
     Question { ask: "Is it strong and stiff enough?", run: "ink solve FILE", without: "The file has no (study ...): ink spec --section Studies" },
-    Question { ask: "Can it be put together, in some order?", run: "", without: "No command settles this on a large assembly: see that each part and screw has a way in" },
+    Question { ask: "Can it be put together, in some order?", run: "ink verify draft-sequence FILE", without: "" },
     Question { ask: "What must be bought and made?", run: "ink bom inspect FILE", without: "" },
 ];
+
+/// What the process check says of `items`. None in an `ink` without one.
+pub(crate) fn making(s: &mut Session, items: &[Item], how: Making<'_>) -> Option<Result<Evidence, String>> {
+    PROBE.get().map(|probe| probe(Probe::Making(how), s, items))
+}
+
+/// `named` as the process check names it, where this `ink` has one and it knows it.
+pub(crate) fn process(named: &str) -> Option<&'static str> {
+    PROCESS.get().and_then(|known| known(named))
+}
+
+/// The same where the process check is not here to name it: such an `ink` takes only sheet metal and printing.
+pub(super) fn named(process: &str) -> &'static str {
+    self::process(process).unwrap_or(if process == "sheet-metal" { "sheet-metal" } else { "3d-print" })
+}
 
 impl Question {
     /// Its command, or why there is none here.
     pub fn answer(&self) -> Result<&'static str, String> {
-        let Some(cmd) = self.run.split(' ').nth(1) else { return Err(self.without.into()) };
-        crate::help::lacking(cmd).map_or(Ok(self.run), Err)
+        crate::help::lacking(self.run.split(' ').nth(1).expect("a command")).map_or(Ok(self.run), Err)
     }
 }
 
 /// The questions a proof left open, each with the command to run or why none is named.
 fn not_checked(file: &str, checks: &J) -> J {
     let screws = &checks["fasteners"];
-    let screws_read = screws["screws"].is_number() || screws["reason"] == "no_checks_declared";
     let joined = checks["bom"]["instances"].as_u64().is_none_or(|n| n > 1);
     let mut open = Vec::new();
-    for q in QUESTIONS.iter().skip(1) {
-        let mut runs = match q.answer() {
-            Ok(run) => vec![run.replace("FILE", file)],
-            Err(why) => {
-                if joined || !q.run.is_empty() {
-                    open.push(json!({"ask":q.ask, "why_not":why}));
+    for q in QUESTIONS.iter().skip(1).filter(|q| joined || !q.run.contains("draft-sequence")) {
+        if q.run.contains("fastener-fit") {
+            if screws["screws"].is_number() {
+                continue;
+            }
+            if screws["reason"] == "no_checks_declared" {
+                if joined {
+                    open.push(json!({"ask":"How are the parts held together?",
+                        "why_not":"Ink found no fastener it could measure. If screws hold these parts, declare their dimensions or use catalog screws."}));
                 }
                 continue;
             }
-        };
-        if q.run.contains("fastener-fit") {
-            if screws_read {
+        }
+        let mut silent = J::Null;
+        let mut runs = match q.answer() {
+            Ok(run) => vec![run.replace("FILE", file)],
+            Err(why) => {
+                open.push(json!({"ask":q.ask, "why_not":why}));
                 continue;
             }
-        } else if q.run.contains("PROCESS") && checks["bom"]["made_by"].is_null() || q.run.contains("solve") && checks["load"]["studies"].is_null() {
+        };
+        if q.run.contains("PROCESS") && checks["bom"]["made_by"].is_null() || q.run.contains("solve") && checks["load"]["studies"].is_null() {
             open.push(json!({"ask":q.ask, "why_not":"The proof stopped before it read this"}));
             continue;
         } else if q.run.contains("PROCESS") {
             let made = checks["bom"]["made_by"].as_array().into_iter().flatten().filter_map(J::as_str);
             runs = made.map(|p| runs[0].replace("PROCESS", p)).collect();
+            silent = checks["bom"]["no_process"].clone();
         } else if q.run.contains("solve") && checks["load"]["studies"] == 0 {
             runs.clear();
         }
         if runs.is_empty() {
             open.push(json!({"ask":q.ask, "why_not":q.without}));
+            continue;
         }
         open.extend(runs.into_iter().map(|run| json!({"ask":q.ask, "run":run})));
+        let silent: Vec<&str> = silent.as_array().into_iter().flatten().filter_map(J::as_str).collect();
+        if !silent.is_empty() {
+            let more = if silent.len() > 4 { format!(" and {} more", silent.len() - 4) } else { String::new() };
+            let named = silent.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+            open.push(json!({"ask":q.ask, "why_not":format!("Not asked of {named}{more}: no process given, by (attr process ...)")}));
+        }
     }
     J::Array(open)
 }

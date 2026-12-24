@@ -11,7 +11,7 @@ use crate::{Physics, RegionSel};
 use ink_core::{V3, eval, interval, v3};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::SolveError;
 use super::holds::{CellHolds, Clamp, Cross, FixMask, HeldPart, Holds, material_of};
@@ -23,7 +23,7 @@ mod lip;
 mod terms;
 
 use lend::{lend, slivers_behind};
-use lip::{dropped_lip_load, inert, thin_lip};
+use lip::{dropped_lip_load, inert, strained, thin_lip};
 
 // A held region keeps its free axes' stiffness and, on held ones, ALPHA's spring to the held value,
 // as void keeps ALPHA of the material: no node is left without stiffness.
@@ -244,8 +244,8 @@ pub(super) enum ThinLip {
 
 pub(super) struct HeldCells {
     pub(super) lent: Vec<Lent>,
-    pub(super) free_matrix: HashMap<usize, Vec<f64>>,
-    pub(super) free_material: HashMap<usize, HeldGeometry>,
+    pub(super) free_matrix: HashMap<usize, Arc<Vec<f64>>>,
+    pub(super) free_material: HashMap<usize, Box<HeldGeometry>>,
     pub(super) held_edge: f64,
     pub(super) thin_lip: Option<ThinLip>,
     pub(super) absorbed_note: Option<HeldIssue>,
@@ -281,6 +281,7 @@ fn prepare_held(
     let classified = &cells.classified;
     let reads = Reads { st, cells, tables, slivers: OnceLock::new() };
     let (lent, untraced) = lend(&reads, held_parts);
+    strained(st, cells, held_parts, &untraced)?;
     super::halt()?;
     // Free material under MIN_FRACTION that no neighbour lends to is held whole with the region (kept, an
     // end's load hung on such a sliver and its nodes ran to 0.18 mm).
@@ -346,7 +347,33 @@ fn finish_held(
     with_holds.dedup();
     let cell_terms = CellTerms { reads: &reads, held_parts, lent: &lent, lent_to: &lent_to, absorbed: &absorbed, inert: &inert };
     // Each cell's constant is twice its bound; an unbounded one (singular eigenproblem) is refused by name.
-    let first: Vec<Built> = with_holds.par_iter().map(|&ci| super::halt().map(|()| cell_terms.build(ci, None))).collect::<Result<_, _>>()?;
+    // Inside a clamp, runs of cells have the same free stiffness and penalty.
+    // Share only bit-identical results, comparing with one previous cell per job.
+    let first: Vec<Built> = with_holds
+        .par_iter()
+        .map_init(
+            || (None::<Arc<Vec<f64>>>, None::<Arc<hold::Terms>>),
+            |(matrix, terms), &ci| {
+                super::halt()?;
+                let mut built = cell_terms.build(ci, None);
+                if let Some((k, _)) = &mut built.1 {
+                    if let Some(prev) = matrix.as_ref().filter(|p| p.iter().map(|v| v.to_bits()).eq(k.iter().map(|v| v.to_bits()))) {
+                        *k = prev.clone();
+                    } else {
+                        *matrix = Some(k.clone());
+                    }
+                }
+                for cl in &mut built.2 {
+                    if let Some(prev) = terms.as_ref().filter(|p| p.identical(&cl.t)) {
+                        cl.t = prev.clone();
+                    } else {
+                        *terms = Some(cl.t.clone());
+                    }
+                }
+                Ok::<_, SolveError>(built)
+            },
+        )
+        .collect::<Result<_, _>>()?;
     let constants: HashMap<usize, f64> = first.iter().map(|x| (x.0, 2.0 * x.4)).collect();
     if let Some(&ci) = with_holds.iter().find(|ci| !constants[ci].is_finite()) {
         let fix = held_parts.iter().find(|p| p.cell == ci).map(|p| p.fix).or_else(|| lent_to.get(&ci).map(|l| lent[l[0]].fix)).unwrap_or(0);
@@ -363,8 +390,8 @@ fn finish_held(
         ));
     }
     let built: Vec<Built> = first.into_par_iter().map(|x| super::halt().map(|()| if x.5 { x } else { cell_terms.build(x.0, Some(&constants)) })).collect::<Result<_, _>>()?;
-    let mut free_matrix: HashMap<usize, Vec<f64>> = HashMap::new();
-    let mut free_material: HashMap<usize, HeldGeometry> = HashMap::new();
+    let mut free_matrix: HashMap<usize, Arc<Vec<f64>>> = HashMap::new();
+    let mut free_material: HashMap<usize, Box<HeldGeometry>> = HashMap::new();
     for (ci, kf, cls, crs, _, _) in built {
         if let Some((kf, geometry)) = kf {
             free_matrix.insert(ci, kf);
@@ -385,78 +412,21 @@ fn finish_held(
 /// sides of a thin held slab share the node plane inside the hold and leak linear Nitsche
 /// extrapolation (including large spurious compression on an unloaded side) across the rigid barrier.
 fn decouple_held_barriers(st: &Study, cells: &mut Cells, held_parts: &[HeldPart], wholly_held: &[bool]) {
-    let Study { s, ctx, ndof, h, lo, ref distributing, .. } = *st;
-    let all_dofs: u8 = (1u8 << ndof) - 1;
-    let barrier_fixes: Vec<(usize, &crate::tape::Tape, u8)> = s
-        .fixes
-        .iter()
-        .enumerate()
-        .filter(|&(fi, fx)| !distributing[fi] && !fx.normal && fx.film.is_none() && !matches!(fx.boundary, crate::Boundary::Mirror { .. }))
-        .filter_map(|(fi, fx)| {
-            let mask = (0..ndof).fold(0u8, |m, d| m | (u8::from(fx.dofs[d]) << d));
-            if mask == 0 {
-                return None;
-            }
-            match &fx.region {
-                RegionSel::Field(t) => Some((fi, &**t, mask)),
-                RegionSel::Face { .. } => None,
-            }
-        })
-        .collect();
-    if barrier_fixes.iter().fold(0u8, |m, &(_, _, mask)| m | mask) != all_dofs {
+    let bar = super::parted::barriers(st);
+    if bar.fixes.is_empty() {
         return;
     }
-    let nc = cells.classified.len();
-    let mut cell_fixes: Vec<Vec<usize>> = vec![Vec::new(); nc];
-    let mut cell_dofs: Vec<u8> = vec![0; nc];
-    for p in held_parts {
-        if wholly_held[p.cell] || p.vol <= 0.0 || p.traces.is_empty() {
-            continue;
-        }
-        if let Some(bi) = barrier_fixes.iter().position(|&(fi, _, _)| fi == p.fix)
-            && !cell_fixes[p.cell].contains(&bi)
-        {
-            cell_fixes[p.cell].push(bi);
-            cell_dofs[p.cell] |= barrier_fixes[bi].2;
-        }
+    let mut held = vec![0u8; cells.classified.len()];
+    for p in held_parts.iter().filter(|p| !wholly_held[p.cell] && p.vol > 0.0 && !p.traces.is_empty()) {
+        held[p.cell] |= bar.fixes.iter().filter(|f| f.0 == p.fix).fold(0, |m, f| m | f.2);
     }
-    let has_barrier: Vec<bool> = cell_dofs.iter().map(|&m| m == all_dofs).collect();
+    let has_barrier: Vec<bool> = held.iter().map(|&m| m == bar.every).collect();
     let barrier_cells: Vec<usize> = has_barrier.iter().enumerate().filter_map(|(ci, &b)| b.then_some(ci)).collect();
     if barrier_cells.len() < 2 {
         return;
     }
-
-    let depth = cells.depth;
-    let step = h / (1i64 << depth) as f64;
     let classified = &cells.classified;
-    let blocked = |ci: usize, cj: usize| -> bool {
-        if !has_barrier[ci] || !has_barrier[cj] {
-            return false;
-        }
-        let (li, si) = crate::cells::lattice(&classified[ci], depth);
-        let (lj, sj) = crate::cells::lattice(&classified[cj], depth);
-        let mut shared = [interval::I::point(0.0); 3];
-        for a in 0..3 {
-            let a0 = li[a].max(lj[a]);
-            let a1 = (li[a] + si).min(lj[a] + sj);
-            if a0 > a1 {
-                return false;
-            }
-            let p0 = lo[a] + a0 as f64 * step;
-            let p1 = lo[a] + a1 as f64 * step;
-            shared[a] = interval::I::new(p0, p1);
-        }
-        let mut covered = 0u8;
-        for &bi in &cell_fixes[ci] {
-            if cell_fixes[cj].contains(&bi) && eval_interval(barrier_fixes[bi].1, ctx, shared, None).hi < 0.0 {
-                covered |= barrier_fixes[bi].2;
-                if covered == all_dofs {
-                    return true;
-                }
-            }
-        }
-        false
-    };
+    let blocked = |ci: usize, cj: usize| has_barrier[ci] && has_barrier[cj] && super::parted::meet_held(st, &bar, cells.depth, &classified[ci], &classified[cj]);
     // Fast pre-check over only the few barrier cells so normal studies (no two free cells
     // straddling a rigid hold) skip re-numbering and union-find completely.
     let mut node_to_cells: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -495,32 +465,16 @@ fn decouple_held_barriers(st: &Study, cells: &mut Cells, held_parts: &[HeldPart]
         return;
     }
 
-    let mut mat_parent: Vec<u32> = (0..cells.node_idx.len() as u32).collect();
-    for nodes in &cells.cell_nodes {
-        let r0 = ink_kernel::mesh::find(&mut mat_parent, nodes[0]);
-        for &n in &nodes[1..] {
-            let r = ink_kernel::mesh::find(&mut mat_parent, n);
-            mat_parent[r as usize] = r0;
-        }
+    let material_comp = cells.material_comp.is_empty().then(|| super::parted::material_components(cells));
+    let num = super::parted::renumbered(st, &bar, cells, &has_barrier, &blocked);
+    (cells.cell_nodes, cells.node_idx, cells.hang) = (num.cell_nodes, num.node_idx, num.hang);
+    if let Some(comp) = material_comp {
+        cells.material_comp = comp;
     }
-    for (n, masters) in &cells.hang {
-        let r0 = ink_kernel::mesh::find(&mut mat_parent, *n);
-        for &(m, _) in masters {
-            let r = ink_kernel::mesh::find(&mut mat_parent, m);
-            mat_parent[r as usize] = r0;
-        }
-    }
-    let material_comp: Vec<u32> = (0..nc).map(|ci| ink_kernel::mesh::find(&mut mat_parent, cells.cell_nodes[ci][0])).collect();
-
-    let num = crate::cells::number_with_barriers(classified, st.dims, depth, &cells.taken_pairs, cells.taken_alone, Some((&has_barrier, &blocked)));
-    cells.cell_nodes = num.cell_nodes;
-    cells.node_idx = num.node_idx;
-    cells.hang = num.hang;
-    cells.material_comp = material_comp;
 }
 
 /// A cell, its free stiffness and geometry, its clamps, its cross-fix couplings, its bound, and whether it is final.
-type Built = (usize, Option<(Vec<f64>, HeldGeometry)>, Vec<Clamp>, Vec<Cross>, f64, bool);
+type Built = (usize, Option<(Arc<Vec<f64>>, Box<HeldGeometry>)>, Vec<Clamp>, Vec<Cross>, f64, bool);
 
 struct CellTerms<'a> {
     reads: &'a Reads<'a>,

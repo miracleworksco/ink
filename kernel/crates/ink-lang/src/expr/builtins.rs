@@ -1,24 +1,79 @@
 use super::*;
 
 impl Doc {
-    // A negative literal sqrt normally folds to the very same graph node
-    // as a written 0. Keep its operation until the construction pose decides
-    // which select arms are live. Ordinary field evaluation stays unchanged.
+    // A negative literal sqrt normally folds to 0, and a finite-input literal
+    // overflow/pole (e.g. `(exp 1000)`, `(ln 0)`, `(pow 0 -1)`) folds to the
+    // very same `±inf` node as a written `inf`. Keep their operation until the
+    // construction pose decides which select arms are live. Ordinary field
+    // evaluation stays unchanged.
     #[inline]
     fn unary_field(&mut self, op: UnOp, arg: NodeId) -> NodeId {
-        if op == UnOp::Sqrt && self.construction_active() {
-            let strict = std::mem::replace(&mut self.g.strict, true);
-            let out = self.g.un(op, arg);
-            self.g.strict = strict;
-            out
-        } else {
-            self.g.un(op, arg)
+        if self.construction_active() {
+            if op == UnOp::Sqrt {
+                let strict = std::mem::replace(&mut self.g.strict, true);
+                let out = self.g.un(op, arg);
+                self.g.strict = strict;
+                return out;
+            }
+            if let Some(v) = self.g.constant_value(arg)
+                && v.is_finite()
+                && !ink_core::graph::un_f64(op, v).is_finite()
+            {
+                return self.g.un_real(op, arg);
+            }
         }
+        self.g.un(op, arg)
+    }
+
+    #[inline]
+    fn unfolded_fixed(&self, id: NodeId) -> bool {
+        self.g.constant_value(id).is_none() && !self.g.depends_on_spatial_or_t(id) && !self.g.depends_on(id, |v| matches!(v, Var::Param(_)))
+    }
+
+    #[inline]
+    pub(super) fn binary_field(&mut self, op: BinOp, a: NodeId, b: NodeId) -> NodeId {
+        if self.construction_active() {
+            if let (Some(x), Some(y)) = (self.g.constant_value(a), self.g.constant_value(b))
+                && x.is_finite()
+                && y.is_finite()
+                && !ink_core::graph::bin_f64(op, x, y).is_finite()
+            {
+                return self.g.bin_real(op, a, b);
+            }
+            // Keep `0 * x` and `x - x` from discarding an unfolded literal pole/overflow.
+            match op {
+                BinOp::Mul if self.g.constant_value(a) == Some(0.0) && self.unfolded_fixed(b) => {
+                    let a = self.g.real(a);
+                    return self.g.bin(op, a, b);
+                }
+                BinOp::Mul if self.g.constant_value(b) == Some(0.0) && self.unfolded_fixed(a) => {
+                    let b = self.g.real(b);
+                    return self.g.bin(op, a, b);
+                }
+                BinOp::Sub if a == b && self.unfolded_fixed(a) => {
+                    let neg_b = self.g.neg(b);
+                    return self.g.bin(BinOp::Add, a, neg_b);
+                }
+                _ => {}
+            }
+        }
+        self.g.bin(op, a, b)
     }
 
     fn cmp_node(&mut self, name: &str, a: NodeId, b: NodeId) -> NodeId {
         let (one, zero) = (self.g.constant(1.0), self.g.constant(0.0));
         let (ab, ba) = (self.g.sub(a, b), self.g.sub(b, a));
+        // Two numbers are compared as they are written, not as their floats round: 3.3H over 1s, by 1A, is 3.3V.
+        if let Some(apart) = self.g.real_value(ab).and_then(|e| e.ratio).map(|r| r.n.cmp(&0)) {
+            let holds = match name {
+                "<" => apart.is_lt(),
+                ">=" => apart.is_ge(),
+                ">" => apart.is_gt(),
+                "<=" => apart.is_le(),
+                _ => apart.is_eq(),
+            };
+            return self.g.with_reads_of(if holds { one } else { zero }, ab);
+        }
         match name {
             "<" => self.g.select(ab, one, zero),
             ">=" => self.g.select(ab, zero, one),
@@ -58,7 +113,7 @@ impl Doc {
             (Builtin::Minus, [a, b_arg]) => {
                 let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    let out = self.g.sub(*f0, *f1);
+                    let out = self.binary_field(BinOp::Sub, *f0, *f1);
                     if self.construction.is_some() {
                         self.record_builtin_sub(*f0, *f1, out);
                     }
@@ -69,7 +124,7 @@ impl Doc {
             (Builtin::Bin(op) | Builtin::Variadic(op), [a, b_arg]) => {
                 let (v0, v1) = (self.eval(a, env)?, self.eval(b_arg, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None)) = (&v0, &v1) {
-                    let out = self.g.bin(op, *f0, *f1);
+                    let out = self.binary_field(op, *f0, *f1);
                     if self.construction.is_some() {
                         match op {
                             BinOp::Min | BinOp::Max | BinOp::Emax => self.record_builtin_min_max(op, &[*f0, *f1], out),
@@ -85,8 +140,8 @@ impl Doc {
                 let (v0, v1, v2) = (self.eval(a, env)?, self.eval(b_arg, env)?, self.eval(c, env)?);
                 if let (Value::Field(f0, None), Value::Field(f1, None), Value::Field(f2, None)) = (&v0, &v1, &v2) {
                     // Matches `reduce(op, &[f0, f1, f2])`: m = 3 / 2 = 1 => bin(op, f0, bin(op, f1, f2)).
-                    let r12 = self.g.bin(op, *f1, *f2);
-                    let out = self.g.bin(op, *f0, r12);
+                    let r12 = self.binary_field(op, *f1, *f2);
+                    let out = self.binary_field(op, *f0, r12);
                     if self.construction.is_some() && matches!(op, BinOp::Min | BinOp::Max | BinOp::Emax) {
                         self.record_builtin_min_max(op, &[*f0, *f1, *f2], out);
                     }
@@ -102,7 +157,7 @@ impl Doc {
                 self.apply_builtin(name, vec![v0, v1, v2], at)
             }
             _ => {
-                let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
+                let vals = self.eval_all(args, env, at)?;
                 self.apply_builtin(name, vals, at)
             }
         }
@@ -116,7 +171,7 @@ impl Doc {
             }
             return self.apply_builtin(name, vec![v0, v1], at);
         }
-        let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
+        let vals = self.eval_all(args, env, at)?;
         self.apply_builtin(name, vals, at)
     }
 
@@ -129,9 +184,12 @@ impl Doc {
             items.push(sx(SK::Sym(a.clone())));
             env.push((a, v));
         }
+        let holds = 2 * env.len();
+        self.running(holds, at)?;
         self.inputs.push(env.len());
         let r = self.eval(&sx(SK::List(items.into())), &mut env);
         self.inputs.pop();
+        self.returned(holds);
         r
     }
 
@@ -151,8 +209,7 @@ impl Doc {
             if let Some(m) = args.iter().find_map(|v| if let Value::Vec(v) = v { Some(v.len()).filter(|&m| m != n) } else { None }) {
                 return Err(self.err(at, format!("'{name}' on vecs of lengths {n} and {m}")));
             }
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
+            return self.list_from(n, name, at, |d, i| {
                 let row = args
                     .iter()
                     .map(|v| match v {
@@ -160,9 +217,8 @@ impl Doc {
                         other => other.clone(),
                     })
                     .collect();
-                out.push(self.apply_builtin(name, row, at)?);
-            }
-            return Ok(Value::list(out));
+                d.apply_builtin(name, row, at)
+            });
         }
         if let ("==", [Value::Str(a), Value::Str(b)]) = (name, args.as_slice()) {
             return Ok(Value::Field(self.g.constant(if a == b { 1.0 } else { 0.0 }), None));
@@ -216,6 +272,10 @@ impl Doc {
         };
         if COMPARISONS.contains(&name) {
             arity(2, self)?;
+            // A bare number beside a quantity is in the language's unit of it, as `(> m 1)` over a param given in any.
+            if let [a @ Value::Field(_, Some(_)), b @ Value::Field(_, Some(_))] = args.as_slice() {
+                self.compared(name, [a, b], at)?;
+            }
             return Ok(Value::Field(self.cmp_node(name, fs[0], fs[1]), None));
         }
         let bkind = builtin(name).expect("builtin");
@@ -223,7 +283,7 @@ impl Doc {
             Builtin::Un(op) => {
                 arity(1, self)?;
                 // An angle said with its unit is in degrees; sin, cos and tan take radians.
-                let angle = matches!(&args[0], Value::Field(_, Some(s)) if s.dims().is_some_and(|d| d.0 == [0, 0, 0, 0, 1]));
+                let angle = matches!(&args[0], Value::Field(_, Some(s)) if s.dims().is_some_and(|d| d.0 == units::dimension(Quantity::Angle).0));
                 match op {
                     UnOp::Deg if angle => fs[0],
                     UnOp::Sin | UnOp::Cos | UnOp::Tan if angle => {
@@ -235,7 +295,7 @@ impl Doc {
             }
             Builtin::Bin(op) => {
                 arity(2, self)?;
-                self.g.bin(op, fs[0], fs[1])
+                self.binary_field(op, fs[0], fs[1])
             }
             Builtin::Variadic(op) => {
                 if fs.is_empty() {
@@ -246,16 +306,16 @@ impl Doc {
             Builtin::Minus => match fs.as_slice() {
                 [] => return Err(self.err(at, "'-' needs at least one argument")),
                 [a] => self.g.neg(*a),
-                [a, rest @ ..] => rest.iter().fold(*a, |acc, b| self.g.sub(acc, *b)),
+                [a, rest @ ..] => rest.iter().fold(*a, |acc, b| self.binary_field(BinOp::Sub, acc, *b)),
             },
             Builtin::Select => {
                 arity(3, self)?;
                 self.g.select(fs[0], fs[1], fs[2])
             }
         };
-        let (said, times) = self.said_of(name, &args, at)?;
-        let id = self.scaled(id, times);
-        if self.construction.is_some() && (times - 1.0).abs() <= 1e-12 {
+        let (said, ten) = self.said_of(name, &args, at)?;
+        let id = self.scaled(id, ten);
+        if self.construction.is_some() && ten == 0 {
             match bkind {
                 Builtin::Un(UnOp::Neg) => self.record_builtin_neg(fs[0], id),
                 Builtin::Minus => match fs.as_slice() {
@@ -319,18 +379,23 @@ impl Doc {
         Some(out)
     }
 
-    pub(crate) fn scaled(&mut self, id: NodeId, times: f64) -> NodeId {
-        if (times - 1.0).abs() <= 1e-12 {
-            return id;
+    /// `id` times 10^`ten`: by whole powers of ten, multiplied or divided, which a proof reads exactly where 1e-9 is a
+    /// float a little off. Each step is a number in ink's range, so 1e-280 by 10^315 is 1e35, and what leaves a double's
+    /// range on the way is an overflow or an underflow like any other: no claim is decided on it.
+    pub(crate) fn scaled(&mut self, id: NodeId, ten: i32) -> NodeId {
+        use ink_core::{exact, interval::I};
+        const STEP: u32 = 100;
+        let (mut out, mut left) = (id, ten.unsigned_abs());
+        while left > 0 {
+            let step = left.min(STEP);
+            left -= step;
+            let written = format!("1e{step}");
+            let v: f64 = written.parse().expect("a number");
+            let plain = self.g.constant(v);
+            let real = exact::Ratio::of_decimal(&written).map_or(exact::Exact { ratio: None, band: I::new(v.next_down(), v.next_up()) }, exact::Exact::of);
+            let by = self.g.real_constant(plain, real);
+            out = if ten < 0 { self.g.bin(BinOp::Div, out, by) } else { self.g.mul(out, by) };
         }
-        let over = (1.0 / times).round();
-        let whole = over >= 10.0 && (over * times - 1.0).abs() < 1e-12 && (over.log10() - over.log10().round()).abs() < 1e-9;
-        if whole {
-            let by = self.g.constant(over);
-            self.g.bin(BinOp::Div, id, by)
-        } else {
-            let by = self.g.constant(times);
-            self.g.mul(id, by)
-        }
+        out
     }
 }

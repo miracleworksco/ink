@@ -1,4 +1,4 @@
-//! `ink interfere` gives a catalog screw, nut or washer the bounded contact zone `ink verify check` does
+//! `ink interfere` gives a catalog screw, nut or washer a bounded contact zone
 //! (src/cli/fastener.rs): a screw threaded into a tapped hole holds with no `(contact ...)`, and every way of
 //! overlapping outside that zone still fails.
 
@@ -90,9 +90,93 @@ fn a_declared_thread_contact_does_not_count_as_automatic() {
     assert!(d.get("auto_fastener_contact_note").is_none());
 }
 
+/// A declared contact says two parts meet there by design. It cannot make a screw turn into another screw's thread.
+#[test]
+fn a_declared_contact_does_not_excuse_a_thread_of_another_pitch_or_hand() {
+    let s = Scratch::new("fastener-other-thread");
+    let zone = "(contact screw plate (extrude-z (circle-2d 2.1) -12 0.1))";
+    // The screw's own thread, plain or modelled, is excused as before; a finer one or a left-hand one is not.
+    for (tap, takes) in [("(extrude-z (circle-2d 1.65) -11 1)", true), ("(thread-iso 4 0.7)", true), ("(thread-iso 4 0.5)", false), ("(mirror-x (thread-iso 4 0.7))", false)] {
+        for moving in ["", "(at (move (* 5 (/ t 1s)) 0 0))"] {
+            let m = model(
+                &s,
+                &format!(
+                    "(t-span 0 1s)\n(body plate (shape (subtract (move (box 20 20 10) 0 0 -5) {tap})))\n\
+                     (assembly joint (instance plate plate) (instance screw m4.part) {zone})\n(assembly root (instance j joint {moving}))\n"
+                ),
+            );
+            for over in [&["--t", "0"][..], &["--t-span", "0:1"]] {
+                let d = Ink::new([&["interfere", &m, "--accuracy", "0.05"], over].concat()).any();
+                let p = pair(&d, "root/j/screw", "root/j/plate");
+                assert_eq!((p["status"] == "holds", p["contact_zones"].is_array()), (takes, takes), "{tap} {moving} {over:?}: {}", pretty(p));
+                assert_eq!(p["contact_set_aside"].is_string(), !takes, "{}", pretty(p));
+                assert!(takes || p["status"] == "fails", "{tap} {moving} {over:?}: {}", pretty(p));
+            }
+        }
+    }
+}
+
+/// Wherever a motion or a ranged value may put the screw, and however the thread is written, a contact excuses the screw's own
+/// thread and no other: what is not read is not known.
+#[test]
+fn a_contact_excuses_no_thread_the_screw_can_reach_but_its_own() {
+    let s = Scratch::new("fastener-reach");
+    let ranged = "(def zpos (ranged 0 14 14))\n";
+    let (down, over) = ("(at (move 0 0 (* 14 (- 1 (/ t 1s)))))", "(at (move (- 12 (* 12 (/ t 1s))) 0 (* 14 (- 1 (/ t 1s)))))");
+    // Down in the hole for a moment too short for any look at the motion from time to time.
+    let brief = "(at (move 0 0 (- 14 (* 14 (exp (neg (square (/ (- (/ t 1s) 0.3713) 0.0004))))))))";
+    let chain = |p: f64| format!("(union (extrude-z (circle-2d 1.65) -11 1) (tube (move-points (helix-points 1.75 {p} {} 400) 0 0 -11) 0.2))", 12.0 / p);
+    let helper = "(fn move-points (q x y z) (map (lambda (p) (vec (+ x (nth p 0)) (+ y (nth p 1)) (+ z (nth p 2)))) q))\n(fn union (a b) (min a b))\n";
+    let slab = |cut: &str| format!("(subtract (move (box 40 20 10) 0 0 -5) {cut})");
+    let thin = |cut: &str| format!("(subtract (move (box 20 20 0.6) 0 0 -5) {cut})");
+    let cases = [
+        // How the screw gets there.
+        ("ranged, own", slab("(thread-iso 4 0.7)"), "(at (move 0 0 zpos))", "holds"),
+        ("ranged, finer", slab("(thread-iso 4 0.5)"), "(at (move 0 0 zpos))", "fails"),
+        ("ranged, left", slab("(mirror-x (thread-iso 4 0.7))"), "(at (move 0 0 zpos))", "fails"),
+        ("brief, own", slab("(thread-iso 4 0.7)"), brief, "holds"),
+        ("brief, finer", slab("(thread-iso 4 0.5)"), brief, "fails"),
+        // A row and a ring of holes, one formula for them all.
+        ("row, own", slab("(repeat-x (thread-iso 4 0.7) 12)"), over, "holds"),
+        ("row in a thin plate, own", "(subtract (move (box 40 20 2) 0 0 -1) (repeat-x (thread-iso 4 0.7) 12))".to_string(), over, "holds"),
+        ("row, finer", slab("(repeat-x (thread-iso 4 0.5) 12)"), over, "fails"),
+        ("ring, own", slab("(move (repeat-polar (move (thread-iso 4 0.7) 6 0 0) 4) -6 0 0)"), over, "holds"),
+        ("ring, finer", slab("(move (repeat-polar (move (thread-iso 4 0.5) 6 0 0) 4) -6 0 0)"), over, "fails"),
+        // Under a turn of it.
+        ("thin, own", thin("(thread-iso 4 0.7)"), down, "holds"),
+        ("thin, coarser", thin("(thread-iso 4 1)"), down, "fails"),
+        ("thin, coarser, still", thin("(thread-iso 4 1)"), "", "fails"),
+        ("own, then a turn of a left-hand one", slab("(min (max (thread-iso 4 0.7) (- -8 z)) (max (mirror-x (thread-iso 4 0.7)) (+ z 8) (- -8.8 z)))"), down, "fails"),
+        // No thread: a pilot, and one a groove runs round.
+        ("pilot", slab("(extrude-z (circle-2d 1.65) -11 1)"), over, "holds"),
+        ("ringed", slab("(union (extrude-z (circle-2d 1.65) -11 1) (repeat-z (torus-z 1.8 0.3) 1))"), down, "holds"),
+        // Threads no angle is written for.
+        ("chain, own", slab(&chain(0.7)), down, "holds"),
+        ("chain, finer", slab(&chain(0.5)), down, "not"),
+        // A thread whose own pitch is ranged is every one of them.
+        ("ranged pitch", slab("(thread-iso 4 (- 0.714 (* 0.001 zpos)))"), "", "unknown"),
+    ];
+    for (what, plate, at, said) in cases {
+        let ranged = if at.contains("zpos") || plate.contains("zpos") { ranged } else { "" };
+        let m = model(
+            &s,
+            &format!(
+                "{helper}{ranged}(t-span 0 1s)\n(body plate (shape {plate}))\n\
+                 (assembly root (instance plate plate) (instance screw m4.part {at}) (contact screw plate (extrude-z (circle-2d 2.1) -12 0.1)))\n"
+            ),
+        );
+        let d = Ink::new(["interfere", &m, "--accuracy", "0.05"]).any();
+        let p = pair(&d, "root/screw", "root/plate");
+        let status = p["status"].as_str().unwrap();
+        assert!(if said == "not" { status != "holds" } else { status == said }, "{what}: wanted {said}: {}", pretty(p));
+        assert!(said != "unknown" || p["unavailable"].as_str().is_some_and(|w| w.contains("could not be read")), "{what}: {}", pretty(p));
+    }
+}
+
 #[test]
 fn a_catalog_screw_overlapping_outside_its_zone_still_fails() {
     let s = Scratch::new("fastener-fails");
+    let tapped = |tap: &str| format!("(body plate (shape (subtract (move (box 20 20 15) 0 0 -7.5) {tap})))\n(assembly root (instance plate plate) (instance screw m4.part))\n");
     let cases = [
         ("undrilled", "(body plate (shape (move (box 20 20 10) 0 0 -5)))\n(assembly root (instance plate plate) (instance screw m4.part))\n", "root/plate", "root/screw"),
         (
@@ -108,6 +192,8 @@ fn a_catalog_screw_overlapping_outside_its_zone_still_fails() {
             "root/screw",
         ),
         ("sunk head", &format!("{TAPPED}(assembly root (instance plate plate) (instance screw m4.part (at (move 0 0 -0.5))))\n"), "root/plate", "root/screw"),
+        ("a tap of another pitch", &tapped("(thread-iso 4 0.5)"), "root/plate", "root/screw"),
+        ("a left-hand tap", &tapped("(mirror-x (thread-iso 4 0.7))"), "root/plate", "root/screw"),
         ("two screws", "(assembly root (instance a m4.part) (instance b m4.part (at (move 1 0 0))))\n", "root/a", "root/b"),
         ("two nuts", "(assembly root (instance a nut.part) (instance b nut.part (at (move 1 0 0))))\n", "root/a", "root/b"),
     ];
@@ -215,7 +301,7 @@ fn blind(thread: &str) -> String {
 }
 
 /// A thread modelled to a depth says where it ends: a screw driven on into the plain pilot under it clashes
-/// there, as `ink verify check` and a bare `disjoint` both see it. A plain tap-drill bore still stands for a
+/// there, as a bare `disjoint` sees it. A plain tap-drill bore still stands for a
 /// thread all the way down, and a thread that runs out through the far face is thread to that face.
 #[test]
 fn a_screw_past_the_end_of_a_modelled_blind_thread_clashes() {

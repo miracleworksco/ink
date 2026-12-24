@@ -124,8 +124,7 @@ fn the_one_search_decides_in_few_boxes() {
         Way { grown: other, covered: a, lo: [-reach, -reach, -50.0], hi: [reach, reach, 50.0], swapped: true },
     ];
     let (v, _, _, n) = clearance_now(&ways, &Ctx::new(0.0, vec![]), 31.0, 0.025, BOXES);
-    let Verdict::Unknown { ended: Ended::Finest, attained: Some(e), .. } = v else { panic!("{v:?}") };
-    assert!((1.0..1.01).contains(&e) && n < 25_000, "holds to {e} after {n} boxes");
+    assert!(matches!(v, Verdict::Proven) && n < 1_000, "{v:?} after {n} boxes");
 }
 
 #[test]
@@ -283,7 +282,7 @@ fn an_unknown_clearance_holds_to_the_accuracy_it_attained() {
     let (p, q) = (ball(&mut b, 0.0, 2.0, true), ball(&mut b, 4.5, 2.0, true));
     let (p, q) = (Arc::new(b.tape(p)), Arc::new(b.tape(q)));
     let mut attained = 0;
-    for d in [0.45, 0.499, 0.501, 0.55] {
+    for d in [0.45, 0.499, 0.4999, 0.501, 0.55] {
         let way = Way { grown: p.clone(), covered: q.clone(), lo: [2.0, -2.0, -2.0], hi: [6.5, 2.0, 2.0], swapped: false };
         match clearance_now(&[way], &Ctx::new(0.0, vec![]), d, 0.05, BOXES).0 {
             Verdict::Proven => assert!(d <= 0.5, "{d} proven past the gap"),
@@ -358,12 +357,15 @@ fn a_proof_refines_past_a_pass_with_many_undecided_cells() {
     use ink_core::graph::{BinOp, UnOp};
     let mut b = crate::test_fields::B::new();
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
-    let (xx, yy) = (b.bin(BinOp::Mul, x, x), b.bin(BinOp::Mul, y, y));
+    // The rod's radius is a root, the tube's is x cos a + |y| sin a: nothing says the two faces are alike.
+    let (xx, yy) = (b.un(UnOp::Square, x), b.un(UnOp::Square, y));
     let s = b.bin(BinOp::Add, xx, yy);
     let r = b.un(UnOp::Sqrt, s);
-    let (sx, sy) = (b.un(UnOp::Square, x), b.un(UnOp::Square, y));
-    let s2 = b.bin(BinOp::Add, sx, sy);
-    let r2 = b.un(UnOp::Sqrt, s2);
+    let up = b.un(UnOp::Abs, y);
+    let a = b.bin(BinOp::Atan2, up, x);
+    let (cos, sin) = (b.un(UnOp::Cos, a), b.un(UnOp::Sin, a));
+    let (across, along) = (b.bin(BinOp::Mul, x, cos), b.bin(BinOp::Mul, up, sin));
+    let r2 = b.bin(BinOp::Add, across, along);
     let (inner, outer) = (b.c(20.0), b.c(20.002));
     let rod = b.bin(BinOp::Sub, r, inner);
     let tube = b.bin(BinOp::Sub, outer, r2);

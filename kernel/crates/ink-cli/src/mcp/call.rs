@@ -357,9 +357,9 @@ pub fn call(args: &J, write: Option<bool>, structured: bool, id: &str, running: 
         text = if plugged.is_some() { format!("ink {cmd} {line} failed: {err}") } else { format!("ink {line} failed: {err}") };
     }
     let mut answer: J = serde_json::from_str(&text).unwrap_or(J::Null);
-    // The verify plugin exits 1 for both failed checks and execution errors.
+    // The verify plugin exits 1 for a failed check, 3 for one it could not settle.
     // Only a delivered report has a boolean passed field.
-    let ok = ok || (cmd == "verify" && status.code() == Some(1) && answer["passed"] == false && answer["error"].is_null());
+    let ok = ok || (cmd == "verify" && matches!(status.code(), Some(1 | 3)) && answer["passed"] == false && answer["error"].is_null());
     if !ok && !answer.is_object() {
         answer = json!({"ok":false,"error":{"code":"execution_error","message":text.trim()}});
         text = answer.to_string();

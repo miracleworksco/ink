@@ -17,7 +17,7 @@ const RACK: &str = "(import \"std\")\n(t-span 0 2s)\n(def teeth 12)\n(def m 2)\n
 fn a_moving_pair_undecided_over_the_motion_is_proven_over_its_slices() {
     let s = Scratch::new("sliced-rack");
     let m = s.model("rack.ink", RACK);
-    let d = s.ink(["interfere", &m]).ok();
+    let d = s.ink(["interfere", &m, "--accuracy", "0.05"]).ok();
     let p = &d["pairs"][0];
     assert!(d["overlapping_pairs"] == 0 && d["undecided_pairs"] == 0 && d["sliced_pairs"] == 1, "{}", pretty(&d));
     assert_eq!(d["all_pairs_proven_clear"], true);

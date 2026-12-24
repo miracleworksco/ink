@@ -9,10 +9,11 @@ impl Doc {
         let (c, bound) = self.claim(claim)?;
         let (res, tol) = self.assert_options(&c, options)?;
         let quantity = self.accuracy_quantity(&c);
+        let text = self.form_text(claim)?;
         self.asserts.push(AssertDef {
             name: n,
             claim: c,
-            text: claim.to_string(),
+            text,
             bound,
             res,
             accuracy: tol,
@@ -143,7 +144,7 @@ impl Doc {
             ("value", [f, op, v]) => {
                 let (value, bound) = (self.eval(f, env)?, self.eval(v, env)?);
                 if matches!((&value, &bound), (Value::Field(..), Value::Field(..))) {
-                    self.one_said("value", &[value.clone(), bound.clone()], c)?;
+                    self.compared("value", [&value, &bound], c)?;
                 }
                 let f = self.as_field(value, f)?;
                 if self.g.depends_on_spatial(f) {

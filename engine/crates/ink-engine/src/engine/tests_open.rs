@@ -1611,3 +1611,142 @@ async fn whole_bundle_fetch_preserves_keeps_motion_so_first_edit_hits_prewarmed_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_model_opened_again_shows_its_last_picture_first_and_is_exact_only_once_loaded() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let two = "(import \"std\")\n(body block (shape (box 10 8 6)))\n(assembly root (instance a block) (instance b block (at (move 20 0 0))))\n";
+    std::fs::write(&file, two).unwrap();
+    let open = |before: Option<&str>| {
+        // A process of its own: only what is on disk is there.
+        let cache = BodyCache::with_disk(dir.join("cache").join("fit-v2"));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut shown = Vec::new();
+        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, 0., |mut frame| {
+            shown.push((frame.exact(), frame.assembly.parts.len(), frame.shown.whole()?));
+            if let Some(text) = before {
+                std::fs::write(&file, text).unwrap();
+            }
+            frame.shown.revision = shown.len() as u64;
+            Ok(Arc::new(frame.shown))
+        })
+        .unwrap();
+        (shown, loaded.exact(), loaded.assembly.parts.len(), loaded.shown.whole().unwrap())
+    };
+    let (first, exact, parts, picture) = open(None);
+    assert!(exact && parts == 2 && first.iter().all(|(e, ..)| !e));
+    let (shown, exact, _, last) = open(None);
+    // One picture before the load is done: the whole of it, not yet to be asked of, and what the load comes to.
+    assert_eq!(shown.len(), 1);
+    assert!(!shown[0].0 && shown[0].1 == 2 && shown[0].2 == picture && exact && last == picture);
+    // The file edited behind that picture: what is loaded is what is read.
+    let (shown, exact, parts, last) = open(Some(&two.replace("(instance b block (at (move 20 0 0)))", "")));
+    assert!(shown.len() == 1 && shown[0].2 == picture && exact && parts == 1 && last != picture);
+    // And once edited, no picture of what it was.
+    assert!(open(None).0.iter().all(|(.., p)| *p != picture));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Wires from one plug to another over a floor, unless what they are kept off is another box: eight, so that a guess is drawn
+/// well before they settle. (`spare` a length no other run has settled: what is kept of wires is every model's.)
+fn loose_wires(spare: f64, box_: &str) -> String {
+    let wire = |k: usize| {
+        let y = 30 * k;
+        format!(
+            "(def lead{k} (settle-wires (vec (loose-wire (end 0 {y} 1) (end 60 {y} -1) (pvc-wire 16) (called \"a{k}\") (spare {spare}))) (box-bounds {box_})))\n(body wire{k} (shape (cable-shape lead{k})))\n"
+        )
+    };
+    let wires: String = (0..8).map(wire).collect();
+    let placed: String = (0..8).map(|k| format!(" (instance w{k} wire{k})")).collect();
+    format!(
+        "(import \"std\")\n(fn end (x y e) (cable-port (vec x y 0) (vec e 0 0) 3 (vec 0 1 0)))\n{wires}(body floor (shape (box-bounds {FLOOR})))\n(assembly root{placed} (instance b floor))\n"
+    )
+}
+const FLOOR: &str = "-20 80 -20 230 -8 -5";
+const WALL: &str = "28 32 -900 900 -900 900";
+
+/// Loose wires nobody has settled are drawn where they may come to rest at first, with checks and Recent waiting as for any
+/// preview, till the model itself is there: what an open that waits for it comes to.
+#[test]
+fn loose_wires_are_shown_as_a_guess_till_the_model_is_there() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-guess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let spare = 9. + std::process::id() as f64 / 1e7;
+    let open = |spare: f64, box_: &str, seconds: f64| {
+        std::fs::write(&file, loose_wires(spare, box_)).unwrap();
+        let (cache, cancel) = (BodyCache::default(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut shown = Vec::new();
+        let loaded = crate::load::load_progressive(&file, None, &Default::default(), &cache, &cancel, None, &[], &|_| {}, seconds, |mut frame| {
+            frame.shown.revision = shown.len() as u64 + 1;
+            shown.push((frame.exact(), frame.shown.whole()?));
+            Ok(Arc::new(frame.shown))
+        });
+        (shown, loaded.map(|l| (l.exact(), l.shown.whole().unwrap())))
+    };
+    // Whether its parts are fitted before the first picture is due or after.
+    for (k, seconds) in [0., 60.].into_iter().enumerate() {
+        let spare = spare + k as f64;
+        let (shown, model) = open(spare, FLOOR, seconds);
+        let (exact, picture) = model.unwrap();
+        assert!(exact && !shown.is_empty() && shown.iter().all(|(e, p)| !e && *p != picture), "{} pictures before the model", shown.len());
+        // (Settled once, there is nothing to guess.)
+        let (again, model) = open(spare, FLOOR, 60.);
+        assert!(again.is_empty() && model.unwrap() == (true, picture));
+    }
+    // Who wants no preview is given no guess either.
+    assert!(open(spare + 2., FLOOR, 120.).0.is_empty());
+    // Wires that cannot be laid are a failure, as they were with no picture to show.
+    let (shown, model) = open(spare, WALL, 60.);
+    assert!(!shown.is_empty() && model.err().unwrap().message.contains("wire 'a0'"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An edit that leaves a wire no way is shown as a guess at first. When it fails, the error stands over the model as it was:
+/// also where another edit, which fails too, came before the first was done.
+#[test]
+fn a_wire_edited_to_have_no_way_leaves_the_model_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("ink-engine-no-way-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("model.ink");
+    let spare = 9.5 + std::process::id() as f64 / 1e7;
+    for (k, again) in [false, true].into_iter().enumerate() {
+        std::fs::write(&file, loose_wires(spare + k as f64, FLOOR)).unwrap();
+        let engine = Engine::with_cache(dir.clone(), None, Arc::new(BodyCache::new()));
+        engine.open_sync(file.clone(), None);
+        let picture = |engine: &Engine| {
+            let g = engine.inner.lock().unwrap();
+            (g.shown.as_ref().unwrap().whole().unwrap(), g.assembly.sources, g.boxes)
+        };
+        let was = picture(&engine);
+        std::fs::write(&file, loose_wires(spare + k as f64, WALL)).unwrap();
+        let (guess, change, broken) = (Arc::new(std::sync::Mutex::new(None)), engine.clone(), file.clone());
+        let seen = guess.clone();
+        let after = Box::new(move || {
+            let refining = change.inner.lock().unwrap().refining;
+            *seen.lock().unwrap() = Some((refining, picture(&change)));
+            if again {
+                std::fs::write(&broken, "(import \"std\")\n(body broken (shape (unclosed").unwrap();
+                change.poll_background();
+            }
+        });
+        let generation = engine.inner.lock().unwrap().load_gen;
+        engine.spawn_open(file.clone(), None, None, Some(generation), 0., Some(after)).unwrap().join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.inner.lock().unwrap().loading {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (refining, guess) = guess.lock().unwrap().take().expect("a guess was shown");
+        assert!(refining && guess.0 != was.0);
+        assert!(picture(&engine) == was, "the guess is still up");
+        let g = engine.inner.lock().unwrap();
+        assert!(!g.refining && matches!(&g.build, BuildStatus::Failed { message } if message.contains("wire 'a0'") != again), "{:?}", g.last_build_error);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

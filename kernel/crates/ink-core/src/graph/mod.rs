@@ -17,7 +17,7 @@ mod tests;
 
 pub use differentiate::ALONG_PARAM;
 pub use fingerprint::{Fingerprint, mix64};
-pub use motion::{DriveRead, MotionRead};
+pub use motion::{DriveRead, MotionRead, OffsetRead};
 pub use node::{BinOp, Node, NodeId, UnOp, Var};
 pub use scalar::{
     atan2_f64, bin_f64, dbin, defined, div_f64, dun, dwave, emax_f64, exact_bin, exact_un, ln_f64, lost, pow_f64, un_f64, undefined_bin, undefined_bin_over, undefined_un,

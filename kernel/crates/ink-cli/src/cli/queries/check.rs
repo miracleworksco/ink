@@ -244,11 +244,14 @@ pub(crate) fn cmd_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let requested = a.get("brake-profile").is_some() || rules.opening_mm.is_some();
     if let Some(margin) = a.f64("cable-clearance")? {
         if requested || load || all || a.get("name").is_some() || a.get("polygon-level").is_some() {
-            return Err(InkError::msg("--cable-clearance checks the default assembly on its own"));
+            return Err(InkError::msg("--cable-clearance is a check of its own: give it with --target, --t and --param alone"));
         }
-        let items = s.doc.default_items()?;
+        let items = s.items(a)?;
         let report = ink::claims::cable_clearance(s, &items, margin)?;
         return Ok(json!({"cable_clearance":report}));
+    }
+    if a.get("target").is_some() {
+        return Err(InkError::msg("--target goes with --cable-clearance: any other check reads the whole file"));
     }
     if requested && (load || a.get("name").is_some()) {
         return Err(InkError::msg("press-brake options check bodies, omit --load and --name"));

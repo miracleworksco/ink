@@ -298,6 +298,11 @@ impl Graph {
         }
     }
 
+    /// A constant that is its float and no more: not a number known more exactly, nor one that reads anything.
+    pub fn float(&self, id: NodeId) -> Option<f64> {
+        self.as_const(id).filter(|_| !self.flagged(id, super::EXACT | super::REAL))
+    }
+
     /// Constants fold, except into an undefined case: that stays an operation, so it
     /// is reported where a value depends on it, not where it is discarded.
     pub fn un(&mut self, op: UnOp, a: NodeId) -> NodeId {

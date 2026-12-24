@@ -1030,6 +1030,11 @@
           "kind": "specification minimum",
           "note": "Extruded mechanical property limits, T6/T6511; minimum Rp0.2."
         },
+        "tensile": {
+          "source": "hydro-6061",
+          "kind": "specification minimum",
+          "note": "Extruded mechanical property limits, T6/T6511; minimum ultimate."
+        },
         "k": {
           "source": "hydro-6061",
           "kind": "typical",
@@ -1067,6 +1072,11 @@
           "source": "hydro-6063-en",
           "kind": "specification minimum",
           "note": "p1 EN 755-2:2016 minimum Rp0.2, lowest of <=10 and >10–25 mm bands."
+        },
+        "tensile": {
+          "source": "hydro-6063-en",
+          "kind": "specification minimum",
+          "note": "p1 EN 755-2:2016 minimum Rm, lowest of <=10 and >10–25 mm bands."
         },
         "k": {
           "kind": "unsourced",
@@ -1106,6 +1116,11 @@
           "kind": "specification minimum",
           "note": "p1 EN 755-2:2016 minimum Rp0.2, lowest of <=10 and >10–25 mm bands."
         },
+        "tensile": {
+          "source": "hydro-6063-en",
+          "kind": "specification minimum",
+          "note": "p1 EN 755-2:2016 minimum Rm, lowest of <=10 and >10–25 mm bands."
+        },
         "k": {
           "source": "hydro-6063-en",
           "kind": "typical",
@@ -1144,6 +1159,11 @@
           "kind": "specification minimum",
           "note": "Extruded mechanical property limits, <=25 mm."
         },
+        "tensile": {
+          "source": "hydro-6005a-na",
+          "kind": "specification minimum",
+          "note": "Extruded mechanical property limits, <=25 mm, minimum ultimate."
+        },
         "k": {
           "source": "hydro-6005a-na",
           "kind": "typical",
@@ -1181,6 +1201,11 @@
           "source": "hydro-6005a-na",
           "kind": "specification minimum",
           "note": "Extruded mechanical property limits, <=25 mm."
+        },
+        "tensile": {
+          "source": "hydro-6005a-na",
+          "kind": "specification minimum",
+          "note": "Extruded mechanical property limits, <=25 mm, minimum ultimate."
         },
         "k": {
           "source": "hydro-6005a-na",
@@ -1258,6 +1283,11 @@
           "kind": "specification minimum",
           "note": "Table 7.2, 63 ksi minimum in thinnest band; 63*6.894757293=434.3697 MPa, conservatively rounded down."
         },
+        "tensile": {
+          "source": "kaiser-sheet-plate",
+          "kind": "specification minimum",
+          "note": "Table 7.2, 74 ksi minimum in thinnest band; 74*6.894757293=510.2120 MPa, conservatively rounded down."
+        },
         "k": {
           "source": "kaiser-7075",
           "kind": "typical",
@@ -1296,6 +1326,11 @@
           "kind": "specification minimum",
           "note": "36 ksi required minimum; 36*6.894757293=248.2113 MPa, conservatively rounded down."
         },
+        "tensile": {
+          "source": "ssab-a36",
+          "kind": "specification minimum",
+          "note": "58 ksi, lower end of the required range; 58*6.894757293=399.8959 MPa, conservatively rounded down."
+        },
         "k": {
           "source": "nist-thermal",
           "kind": "typical",
@@ -1333,6 +1368,11 @@
           "source": "outokumpu-core",
           "kind": "specification minimum",
           "note": "Table 5 hot rolled strip/plate minimum Rp0.2."
+        },
+        "tensile": {
+          "source": "outokumpu-core",
+          "kind": "specification minimum",
+          "note": "Table 5 hot rolled strip/plate, lower end of the Rm range."
         },
         "k": {
           "source": "outokumpu-core",
@@ -1401,6 +1441,11 @@
           "note": "Physical properties table,20 C, maker republishes CDA physical facts."
         },
         "yield": {
+          "source": "wieland-c260",
+          "kind": "specification minimum",
+          "note": "H01 rod >1 inch, lowest minimum across stocked diameter range <=2.5 in; ASTM B927/B927M-23."
+        },
+        "tensile": {
           "source": "wieland-c260",
           "kind": "specification minimum",
           "note": "H01 rod >1 inch, lowest minimum across stocked diameter range <=2.5 in; ASTM B927/B927M-23."
@@ -1715,6 +1760,11 @@
           "kind": "specification minimum",
           "note": "Mechanical properties per ASTM B505/B505M-23, 138 MPa (20 ksi) at 0.5% extension under load."
         },
+        "tensile": {
+          "source": "concast-c932",
+          "kind": "specification minimum",
+          "note": "Mechanical properties per ASTM B505/B505M-23, minimum tensile strength."
+        },
         "k": {
           "source": "concast-c932",
           "kind": "typical",
@@ -1978,6 +2028,11 @@
           "kind": "datasheet typical",
           "note": "Table A-3-2, typical 0.2% offset yield strength 150 MPa (22 ksi) on separately die-cast bars."
         },
+        "tensile": {
+          "source": "nadca-a383",
+          "kind": "datasheet typical",
+          "note": "Table A-3-2, typical ultimate tensile strength 310 MPa (45 ksi), separately cast specimens."
+        },
         "k": {
           "source": "nadca-a383",
           "kind": "typical",
@@ -2020,6 +2075,11 @@
           "source": "ati-316-316l",
           "kind": "typical",
           "note": "p7, Physical Properties, density 8.027 g/cm3."
+        },
+        "tensile": {
+          "source": "ati-316-316l",
+          "kind": "specification minimum",
+          "note": "Annealed plate, sheet and strip, minimum required by ASTM A240."
         }
       }
     },
@@ -2033,6 +2093,11 @@
           "source": "ati-316l-product",
           "kind": "typical",
           "note": "UNS S31603 product data, Density table, 8.03 g/cm3."
+        },
+        "tensile": {
+          "source": "ati-316-316l",
+          "kind": "specification minimum",
+          "note": "Annealed plate, sheet and strip, minimum required by ASTM A240."
         }
       }
     },

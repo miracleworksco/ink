@@ -337,8 +337,8 @@ impl Candidate {
 struct Plan {
     u: u32,
     v: u32,
-    /// Triangles rewritten (or DEAD).
-    rewrite: Vec<(u32, [u32; 3])>,
+    /// Triangle index, replacement (or DEAD), and its normal for fold checks and probes.
+    rewrite: Vec<(u32, [u32; 3], V3)>,
     assign: Vec<(u32, u32, f64)>,
 }
 
@@ -440,8 +440,8 @@ impl<'a> State<'a> {
         }
     }
 
-    fn tri(&self, t: [u32; 3]) -> [V3; 3] {
-        t.map(|i| self.pos[i as usize])
+    fn tri(&self, [a, b, c]: [u32; 3]) -> [V3; 3] {
+        [self.pos[a as usize], self.pos[b as usize], self.pos[c as usize]]
     }
 
     /// The removed vertices tracked to triangle t.

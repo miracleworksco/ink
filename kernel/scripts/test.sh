@@ -7,6 +7,7 @@
 # usage: scripts/test.sh [CARGO TEST OPTIONS]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export INK_NO_REMOTE_CATALOG=1  # tests ask no catalog server but their own
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 cargo test --no-run --message-format=json-render-diagnostics "$@" > "$T/built"

@@ -1,0 +1,26 @@
+# Settled wires are kept from machine to machine, so they are the same to the bit on each: std's of these are the
+# system's, which picks others by CPU.
+disallowed-methods = [
+    { path = "f64::sin", reason = "use libm's" },
+    { path = "f64::cos", reason = "use libm's" },
+    { path = "f64::sin_cos", reason = "use libm's" },
+    { path = "f64::tan", reason = "use libm's" },
+    { path = "f64::asin", reason = "use libm's" },
+    { path = "f64::acos", reason = "use libm's" },
+    { path = "f64::atan", reason = "use libm's" },
+    { path = "f64::atan2", reason = "use libm's" },
+    { path = "f64::sinh", reason = "use libm's" },
+    { path = "f64::cosh", reason = "use libm's" },
+    { path = "f64::tanh", reason = "use libm's" },
+    { path = "f64::exp", reason = "use libm's" },
+    { path = "f64::exp2", reason = "use libm's" },
+    { path = "f64::exp_m1", reason = "use libm's" },
+    { path = "f64::ln", reason = "use libm's" },
+    { path = "f64::ln_1p", reason = "use libm's" },
+    { path = "f64::log", reason = "use libm's" },
+    { path = "f64::log2", reason = "use libm's" },
+    { path = "f64::log10", reason = "use libm's" },
+    { path = "f64::powf", reason = "use libm's" },
+    { path = "f64::cbrt", reason = "use libm's" },
+    { path = "f64::hypot", reason = "use libm's" },
+]

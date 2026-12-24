@@ -62,6 +62,10 @@ pub struct ModelInfo {
     pub fit_s: f64,
     pub unfit: Vec<String>,
     pub fit_pending: usize,
+    /// The model is opened behind this picture, which is as it was last opened, its files unchanged since, or has a guess in it.
+    pub checking: bool,
+    /// How many runs of loose wire are drawn where they may come to rest, until they have settled.
+    pub guessed: usize,
     pub reused_bodies: usize,
     pub made_bodies: usize,
     pub shaders_made: u32,
@@ -77,6 +81,9 @@ pub struct ModelInfo {
 pub struct PartInfo {
     pub path: String,
     pub instance: u32,
+    /// A tooth, a link or a stretch of a belt or chain that moves: the instance that stands for the whole of it, whose
+    /// row a list of parts shows. Picked, it is picked; selected, all of it is.
+    pub piece_of: Option<u32>,
     pub body: u32,
     pub body_name: String,
     pub def_key: String,
@@ -129,6 +136,37 @@ pub(crate) struct Failed {
     pub files: Vec<watch::Entry>,
 }
 
+/// As this viewer draws a model: its belts and chains in pieces, which nothing is sent on.
+fn drawn_here(options: &ink_open::Options) -> ink_open::Options {
+    ink_open::Options { pieces: true, ..options.clone() }
+}
+
+/// What picture the model is opened behind.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Shown {
+    /// The model, not all of it fitted.
+    Part,
+    /// What was kept of its last open.
+    Kept,
+    /// Its loose wires where they may come to rest.
+    Guess,
+}
+
+impl ModelInfo {
+    /// Nothing of it is still to come.
+    pub fn whole(&self) -> bool {
+        self.fit_pending == 0 && !self.checking
+    }
+
+    pub(crate) fn shown(&self) -> Shown {
+        match (self.guessed, self.checking) {
+            (1.., _) => Shown::Guess,
+            (0, true) => Shown::Kept,
+            (0, false) => Shown::Part,
+        }
+    }
+}
+
 pub(crate) type OpenResult = Result<Loaded, Failed>;
 
 pub(crate) fn open(gpu: &Arc<Gpu>, path: &Path, options: &ink_open::Options, cache: &ink_open::BodyCache, now: ink_open::FitNow, march: March, pixels: u64) -> OpenResult {
@@ -156,9 +194,18 @@ impl Job {
         open_with(Some(cancel), || self.enter_gpu(cancel, in_gpu), &self.path, &self.options, &self.cache, now, self.march, self.pixels)
     }
 
-    /// Fits what the picture shown was drawn without, for as long as it takes. `show` is given the
-    /// model with what is fitted so far, unless the last one given has not been `taken`.
-    pub fn refine(&self, cancel: &Arc<AtomicBool>, in_gpu: &AtomicBool, taken: &(dyn Fn() -> bool + Sync), show: &(dyn Fn(Loaded) + Sync)) -> OpenResult {
+    /// Opens the model behind the picture shown, with what that was drawn without, for as long as it takes. `show`
+    /// is given the model with what is fitted so far, unless the last one given has not been `taken`: where the
+    /// picture is a guess, that with more fitted first, whose fits are the model's too. None where the
+    /// picture was one kept and the model is just that.
+    pub fn refine(
+        &self,
+        of: Shown,
+        cancel: &Arc<AtomicBool>,
+        in_gpu: &AtomicBool,
+        taken: &(dyn Fn() -> bool + Sync),
+        show: &(dyn Fn(Loaded) + Sync),
+    ) -> Result<Option<Loaded>, Failed> {
         let t = Instant::now();
         let entry_target = self.path.canonicalize().ok();
         let model = |opened, read_files: &mut Vec<watch::Entry>| {
@@ -168,14 +215,45 @@ impl Job {
             made
         };
         let mut files = Vec::new();
-        let opened = ink_open::open_refining(&self.path, &self.options, &self.cache, cancel, |opened| {
+        let offered = |opened| {
             if taken() {
                 show(model(opened, &mut Vec::new()).map_err(|e| e.message)?);
             }
             Ok(())
+        };
+        let options = drawn_here(&self.options);
+        // Set once there is some of the model itself: no guess is shown after it.
+        let (settled, guessing) = (Arc::new(AtomicBool::new(false)), std::sync::Mutex::new(()));
+        let opened = std::thread::scope(|s| {
+            if of == Shown::Guess {
+                let (settled, guessing, offered, options) = (&settled, &guessing, &offered, &options);
+                // The parts first: till they are fitted the wires settle one job at a time.
+                let hold = ink_open::ink::lang::HoldAhead::new();
+                s.spawn(move || {
+                    let _hold = hold;
+                    let offered = |opened| {
+                        let _one = guessing.lock();
+                        if settled.load(Ordering::SeqCst) { Err("settled".into()) } else { offered(opened) }
+                    };
+                    if let Ok(opened) = ink_open::open_refining(&self.path, options, &self.cache, true, settled, offered) {
+                        _ = offered(opened);
+                    }
+                });
+            }
+            let over = || {
+                settled.store(true, Ordering::SeqCst);
+                drop(guessing.lock());
+            };
+            let opened = ink_open::open_refining(&self.path, &options, &self.cache, false, cancel, |opened| {
+                over();
+                if of == Shown::Kept { Ok(()) } else { offered(opened) }
+            });
+            over();
+            opened
         });
         let made = match opened {
-            Ok(o) => model(o, &mut files),
+            Ok(o) if of == Shown::Kept && o.kept == ink_open::Keeping::Same => return Ok(None),
+            Ok(o) => model(o, &mut files).map(Some),
             Err(e) => {
                 files = e.files;
                 Err(LoadError { path: self.path.clone(), stage: Stage::Open, message: e.message })
@@ -188,7 +266,7 @@ impl Job {
 #[allow(clippy::too_many_arguments)]
 fn open_with(
     cancel: Option<&Arc<AtomicBool>>,
-    enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
+    enter_gpu: impl Fn() -> Option<Arc<Gpu>>,
     path: &Path,
     options: &ink_open::Options,
     cache: &ink_open::BodyCache,
@@ -330,7 +408,7 @@ fn trims_run_one_at_a_time_and_a_call_during_one_gets_another() {
 #[allow(clippy::too_many_arguments)]
 fn open_model(
     cancel: Option<&Arc<AtomicBool>>,
-    enter_gpu: impl FnOnce() -> Option<Arc<Gpu>>,
+    enter_gpu: impl Fn() -> Option<Arc<Gpu>>,
     path: &Path,
     options: &ink_open::Options,
     cache: &ink_open::BodyCache,
@@ -341,6 +419,16 @@ fn open_model(
 ) -> Result<Loaded, LoadError> {
     let t = Instant::now();
     let entry_target = path.canonicalize().ok();
+    let options = &drawn_here(options);
+    // (A first open, its fits to follow: any other wants the model itself.)
+    if now == ink_open::FitNow::For(0.0)
+        && let Some(kept) = ink_open::open_kept(path, options, cache)
+    {
+        match loaded(kept, &enter_gpu, path, entry_target.as_deref(), march, pixels, t, read_files) {
+            Ok(shown) => return Ok(shown),
+            Err(e) => eprintln!("ink-viewport: the picture kept was not drawn ({}), so the model is loaded", e.message),
+        }
+    }
     let opened = ink_open::open_unless_tracking(path, options, Some(cache), now, cancel).map_err(|e| {
         *read_files = e.files;
         LoadError { path: path.to_path_buf(), stage: Stage::Open, message: e.message }
@@ -369,6 +457,7 @@ fn loaded(
     let sources = opened.sources;
     let studies = std::mem::take(&mut opened.studies);
     let names = std::mem::take(&mut opened.labels);
+    let piece_of = std::mem::take(&mut opened.piece_of);
     let mut placed_on = std::mem::take(&mut opened.placed_on);
     let mut products = std::mem::take(&mut opened.products);
     let (what, boxes, box_mm, bodies) = (opened.what.clone(), opened.boxes(), opened.box_mm, opened.dump.bodies.len());
@@ -380,6 +469,7 @@ fn loaded(
     let body_looks = opened.looks.clone();
     let body_info = std::mem::take(&mut opened.body_info);
     let fit = std::mem::take(&mut opened.fit);
+    let (checking, guessed) = (opened.checking, opened.guessed);
     let open_notes = std::mem::take(&mut opened.notes);
     let scene_t = Instant::now();
     let (mut scene, tables, motion) = opened.scene().map_err(|e| err(Stage::Open, e))?;
@@ -417,6 +507,7 @@ fn loaded(
             PartInfo {
                 path: names.get(i).cloned().unwrap_or_else(|| format!("part {i}")),
                 instance: i as u32,
+                piece_of: piece_of[i],
                 body,
                 body_name: info.map_or_else(String::new, |b| b.name.clone()),
                 def_key: info.map_or_else(String::new, |b| b.def_key.clone()),
@@ -435,6 +526,7 @@ fn loaded(
         })
         .collect();
     model.names = names;
+    model.piece_of = piece_of;
     let (lo, hi) = model.bounds();
     let revision = Revision { files: std::mem::take(read_files), sources, notes };
     let info = ModelInfo {
@@ -463,6 +555,8 @@ fn loaded(
         fit_s: fit.seconds,
         unfit: fit.unfit,
         fit_pending: fit.pending,
+        checking,
+        guessed,
         reused_bodies: fit.cache.reused,
         made_bodies: fit.cache.made,
         shaders_made: model.shaders_made,

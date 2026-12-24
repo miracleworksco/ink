@@ -15,6 +15,8 @@ pub struct Operation {
     write: bool,
     network: bool,
     summary: &'static str,
+    /// The command that answers this now, for a name kept only for whoever still calls it.
+    now: Option<&'static str>,
     input: J,
     example: J,
 }
@@ -228,7 +230,7 @@ fn native(cmd: &'static str, write: bool) -> Operation {
         "doctor" => example = json!({"json":true}),
         _ => {}
     }
-    Operation { id, cmd, action: None, write, network: false, summary, input, example }
+    Operation { id, cmd, action: None, write, network: false, summary, now: crate::help::old_name(cmd), input, example }
 }
 
 fn registry() -> Vec<Operation> {
@@ -238,7 +240,8 @@ fn registry() -> Vec<Operation> {
         action: None,
         write: false,
         network: false,
-        summary: "List operations or request an operation ID, syntax, wiring, print, chain, elevator, viewer, verification or export.",
+        now: None,
+        summary: "List operations or request an operation ID, syntax, wiring, chain-drive, print, viewer, verification or export.",
         input: object(json!({"topic":{"type":"string"}}), &[]),
         example: json!({"topic":"syntax"}),
     }];
@@ -265,6 +268,7 @@ fn registry() -> Vec<Operation> {
                 action: Some("info"),
                 write: false,
                 network: false,
+                now: None,
                 summary: "Batch lookup of local mating frames, axes, fields and trust. Check errors per path.",
                 input: object(
                     json!({"require_proven":{"type":"boolean"},"paths":{"type":"array","items":{"type":"string"},"minItems":1},"fields":ops::schema(cmd,"fields"),
@@ -285,7 +289,8 @@ fn registry() -> Vec<Operation> {
         if let Some(actions) = c.actions() {
             for action in actions {
                 let write = c.writes(&[action.to_owned()]).unwrap();
-                all.push(specialist(&c.name, Some(action), write, if write { &c.write_help } else { &c.read_help }));
+                let op = specialist(&c.name, Some(action), write, if write { &c.write_help } else { &c.read_help });
+                all.push(Operation { now: op.now.or(c.now.as_deref()), ..op });
             }
         } else {
             all.push(specialist(&c.name, None, c.on_tool(true), &c.help));
@@ -294,13 +299,25 @@ fn registry() -> Vec<Operation> {
     all
 }
 
-pub fn all() -> &'static [Operation] {
-    static OPS: OnceLock<Vec<Operation>> = OnceLock::new();
-    OPS.get_or_init(registry)
+/// The operations on offer, then the old names of some of them.
+fn every() -> &'static (Vec<Operation>, Vec<Operation>) {
+    static OPS: OnceLock<(Vec<Operation>, Vec<Operation>)> = OnceLock::new();
+    OPS.get_or_init(|| registry().into_iter().partition(|o| o.now.is_none()))
 }
 
+/// Every operation on offer: one for each question.
+pub fn all() -> &'static [Operation] {
+    &every().0
+}
+
+/// Old names that still answer, each with the command that is now the way to ask. No list of operations has them.
+pub fn old_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    every().1.iter().filter_map(|o| Some((o.id.as_str(), o.now?)))
+}
+
+/// The operation called `id`, by a name on offer or an old one.
 pub fn find(id: &str) -> Option<&'static Operation> {
-    all().iter().find(|o| o.id == id)
+    all().iter().chain(&every().1).find(|o| o.id == id)
 }
 
 pub fn defaults() -> Vec<J> {
@@ -364,6 +381,8 @@ pub struct ActionSpec {
     pub command: &'static str,
     pub action: &'static str,
     pub summary: &'static str,
+    /// The command that answers this now: the action still runs, and is listed nowhere.
+    pub now: Option<&'static str>,
     pub flags: Vec<(&'static str, bool)>,
 }
 static SPECS: OnceLock<Vec<ActionSpec>> = OnceLock::new();
@@ -375,8 +394,8 @@ fn specialist(cmd: &'static str, action: Option<&'static str>, write: bool, summ
     specialist_from(SPECS.get().map_or(&[], Vec::as_slice), cmd, action, write, summary)
 }
 
-/// The checks `verify report` writes a report for, the first its default.
-const REPORTED: [&str; 4] = ["check", "poses", "wall", "verify"];
+/// The checks `verify report` writes a page of, where one is named, rather than of what `ink interfere` answers.
+const REPORTED: [&str; 2] = ["wall", "verify"];
 
 fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'static str>, write: bool, mut summary: &'static str) -> Operation {
     let id = action.map_or_else(|| cmd.to_owned(), |a| format!("{cmd}.{a}"));
@@ -385,7 +404,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     let mut required = vec![];
     let a = action.unwrap_or("");
     let spec = specs.iter().find(|s| s.command == cmd && s.action == a);
-    // `report` and `init-sequence` run a check that writes: the one named, or `sequence`. Each takes
+    // `init-sequence` runs `sequence`, and `report` the check named, if one is. Each takes
     // that check's flags, but not the `--init-manifest` init-sequence sets itself.
     let through: &[&str] = match (cmd, a) {
         ("verify", "report") => &REPORTED,
@@ -417,13 +436,14 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
         // A read never writes: verify's `--report FILE` and `--init-manifest` are left to its write actions,
         // while an export keeps `--report md|html`, the packet it writes beside its other files.
         flags.extend(s.flags.iter().copied().filter(|(k, _)| write || !matches!(*k, "report" | "init-manifest")));
-    } else if !checked.is_empty() {
+    }
+    if !checked.is_empty() {
         for f in checked.iter().flat_map(|s| s.flags.iter().copied()) {
             if f.0 != "init-manifest" && (a == "report" || f.0 != "report") && !flags.iter().any(|&(k, _)| k == f.0) {
                 flags.push(f);
             }
         }
-    } else if a != "help" {
+    } else if spec.is_none() && a != "help" {
         let (values, switches) = match (cmd, a) {
             ("shop" | "bench", "remember") => ("note section altitude add-capability remove-capability name profile", ""),
             ("shop" | "bench", "init") => ("args as name", "force"),
@@ -469,7 +489,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
                 "vol-tol" => json!({"type":["number","string"],"x-unit":"%"}),
                 "solid" | "seed" | "bends" => json!({"type":"integer","minimum":0}),
                 "mass-res" | "res" | "deflection" | "thickness-mm" | "profile-z" | "tol" | "min-clearance" | "max-dist" | "min-wall" | "nozzle" | "min-bend-radius"
-                | "thickness" | "travel" | "pitch" | "margin" | "connect-tol" => {
+                | "thickness" | "travel" | "pitch" | "margin" | "accuracy" | "lift" => {
                     json!({"type":["number","string"],"x-unit":"mm"})
                 }
                 "at-time" | "t" => json!({"type":["number","string"],"x-unit":"s"}),
@@ -544,7 +564,7 @@ fn specialist_from(specs: &[ActionSpec], cmd: &'static str, action: Option<&'sta
     if let Some((keyword, sets)) = alternatives {
         input[keyword] = sets.iter().map(|s| json!({"required": s})).collect();
     }
-    Operation { id, cmd, action, write, network, summary, input, example }
+    Operation { id, cmd, action, write, network, summary, now: spec.and_then(|s| s.now), input, example }
 }
 
 #[cfg(test)]
@@ -552,7 +572,7 @@ mod tests {
     use super::*;
 
     fn spec(command: &'static str, action: &'static str, flags: &[(&'static str, bool)]) -> ActionSpec {
-        ActionSpec { command, action, summary: "", flags: flags.to_vec() }
+        ActionSpec { command, action, summary: "", now: None, flags: flags.to_vec() }
     }
 
     fn accepts(op: &Operation, input: J) -> Result<J, String> {
@@ -562,13 +582,13 @@ mod tests {
     #[test]
     fn a_report_or_init_sequence_takes_its_checks_flags() {
         let specs = [
-            spec("verify", "check", &[("min-clearance", true), ("report", true), ("target", true)]),
-            spec("verify", "poses", &[("steps", true), ("report", true)]),
+            spec("verify", "report", &[("min-clearance", true), ("report", true), ("target", true)]),
+            spec("verify", "wall", &[("min-wall", true), ("report", true)]),
             spec("verify", "sequence", &[("init-manifest", false), ("dir", true), ("travel", true), ("min-clearance", true), ("report", true)]),
             spec("verify", "pair", &[("pair-only", false)]),
         ];
         let report = specialist_from(&specs, "verify", Some("report"), true, "");
-        let given = accepts(&report, json!({"file":"arm.ink","check":"poses","steps":9,"min-clearance":0.2,"report":"out.html"})).unwrap();
+        let given = accepts(&report, json!({"file":"arm.ink","check":"wall","min-wall":0.9,"min-clearance":0.2,"report":"out.html"})).unwrap();
         assert_eq!(given["options"]["min-clearance"], json!(0.2));
         assert!(accepts(&report, json!({"file":"arm.ink","report":"out.html","pair-only":true})).is_err(), "pair is no reported check");
         assert!(accepts(&report, json!({"file":"arm.ink","report":"out.html","check":"pair"})).is_err());

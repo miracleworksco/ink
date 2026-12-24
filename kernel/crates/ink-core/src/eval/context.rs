@@ -29,8 +29,13 @@ impl Ctx {
         (read, derive)
     }
 
-    /// Bit for bit: NaN params alike, -0 apart from 0.
+    /// [`Ctx::same_values`], and derived by the very same.
     pub(super) fn same(&self, other: &Ctx) -> bool {
+        self.p_spans.derive == other.p_spans.derive && self.same_values(other)
+    }
+
+    /// Bit for bit: NaN params alike, -0 apart from 0. What derives a param is told by what it owns and reads.
+    pub fn same_values(&self, other: &Ctx) -> bool {
         let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
         let pair = |a: (f64, f64), b: (f64, f64)| bits(a.0, b.0) && bits(a.1, b.1);
         let (p, q) = (&self.p_spans, &other.p_spans);
@@ -43,7 +48,7 @@ impl Ctx {
                 _ => false,
             }
             && p.mask == q.mask
-            && p.derive == q.derive
+            && p.derive.0.iter().map(|d| (d.owns(), d.reads())).eq(q.derive.0.iter().map(|d| (d.owns(), d.reads())))
             && p.list.len() == q.list.len()
             && p.list.iter().zip(&q.list).all(|(a, b)| a.k == b.k && a.derived == b.derived && pair(a.span, b.span) && pair(a.band, b.band))
     }

@@ -19,7 +19,7 @@ use crate::viewer_mcp::{BuildStatus, ViewerBuildingError};
 const PREVIEW_SECONDS: f64 = 0.15;
 /// A settling open (`POST /params` with `settle`) fits within this before it draws a preview: the
 /// picture it replaces is already right, so a box proxy would flash.
-const SETTLE_SECONDS: f64 = 120.0;
+pub(crate) const SETTLE_SECONDS: f64 = 120.0;
 /// How often an arming sweep looks whether its open drew or was refused.
 const ARM_POLL: Duration = Duration::from_millis(25);
 /// Warm live-edit reloads already display the previous exact scene on screen; give typical
@@ -98,6 +98,7 @@ fn apply_loaded(engine: &Engine, g: &mut EngineInner, req: &OpenRequest, loaded:
     let same_target = g.assembly.file == loaded.assembly.file && g.assembly.what == loaded.assembly.what;
     let edited = g.assembly.sources != loaded.assembly.sources;
     let warm = same_target && g.warm_target;
+    g.before = g.before.take().filter(|_| g.refining && same_target).or_else(|| (g.refining && warm).then(|| g.as_shown(&loaded.path)).flatten());
     if !same_target || edited {
         g.clear_evidence(&engine.events);
     }
@@ -715,6 +716,8 @@ impl Engine {
                                         g.watched = Arc::new(fallback);
                                     }
                                 }
+                                // Its guess is taken back: the error stands over the model as it was.
+                                g.show_before();
                                 g.refining = false;
                             }
                         }

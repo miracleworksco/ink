@@ -48,8 +48,7 @@ pub(crate) fn session(reg: &'static Registry, a: &Args) -> Result<Session, InkEr
     Ok(s)
 }
 
-/// Accepts comma-delimited `--t-span A,B` (matching `ink verify poses`) in addition to colon
-/// `A:B` by normalizing `A,B` to `A:B` before handing off to `claim_scope`.
+/// Accepts `--t-span A,B` as well as `A:B`, which `claim_scope` reads.
 fn normalize_t_span_args(a: &Args) -> Option<Args> {
     let raw = a.get("t-span")?;
     if raw.contains(':') || !raw.contains(',') {

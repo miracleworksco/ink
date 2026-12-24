@@ -68,6 +68,13 @@ pub struct Instance {
     pub facts: Vec<Stated>,
 }
 
+impl Instance {
+    /// One by its name and what it is of, at a place that rests on no other.
+    pub(crate) fn of(name: String, child: String, at: Xf) -> Instance {
+        Instance { name, child, at, joint: None, on: Vec::new(), reads: Vec::new(), met: None, facts: Vec::new() }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Stated {
     pub what: String,

@@ -1,6 +1,7 @@
 //! What `ink interfere` says of the bare solids behind a row that rests or moves with neither: how deep an overlap a
 //! contact zone hides, or one too close to the accuracy to call, and a move that parts two that overlap.
 
+use super::fastener::inverse;
 use crate::*;
 use ink::claims::{Check, ClaimOptions, Status, check};
 use ink::lang::Claim;
@@ -68,11 +69,6 @@ enum Found {
 /// (each copy of a sub-assembly) are asked once.
 type Alike = (u32, u32, [i64; 12], u64, bool);
 
-fn inverse(p: &Rigid) -> Rigid {
-    let r: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| p.r[j][i]));
-    Rigid { r, t: std::array::from_fn(|i| -(0..3).map(|k| r[i][k] * p.t[k]).sum::<f64>()) }
-}
-
 fn alike(a: &Item, b: &Item, [pa, pb]: [Rigid; 2], tol: f64, fails: bool) -> Alike {
     let home = inverse(&pa);
     let turned = (0..9).map(|k| (0..3).map(|m| home.r[k / 3][m] * pb.r[m][k % 3]).sum::<f64>() * 1e9);
@@ -86,14 +82,15 @@ const SHARE: f64 = 0.5;
 const LEAST: f64 = 0.5;
 
 /// [`describe`] on its own allowance: running out leaves rows not settled, and never marks the answer stopped.
-pub(super) fn explain(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], accuracy: f64, took: f64) -> std::collections::HashSet<usize> {
+/// Without `settled`, only what stays open is explained.
+pub(super) fn explain(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], accuracy: f64, took: f64, settled: bool) -> std::collections::HashSet<usize> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64((SHARE * took).max(LEAST));
-    ink::stop::within(0.5, || describe(s, items, pairs, rows, accuracy, until)).0
+    ink::stop::within(0.5, || describe(s, items, pairs, rows, accuracy, until, settled)).0
 }
 
 /// Adds to the still rows of `rows`: `allowed_overlap` where a declared contact holds an overlap, `overlap` and a hint
 /// where one is as deep as the accuracy, `parted_by` where one fails. A contact's overlap not settled says so. Returns which contacts hold something, by index.
-fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], accuracy: f64, until: std::time::Instant) -> std::collections::HashSet<usize> {
+fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], accuracy: f64, until: std::time::Instant, settled: bool) -> std::collections::HashSet<usize> {
     let (mut used, mut known) = (std::collections::HashSet::new(), std::collections::HashMap::new());
     let by_label: std::collections::HashMap<&str, &Item> = items.iter().map(|it| (it.label.as_str(), it)).collect();
     let moment = s.ctx.clone();
@@ -104,9 +101,9 @@ fn describe(s: &mut Session, items: &[Item], pairs: &[Pair], rows: &mut [J], acc
         };
         let (declared, tol) = (!p.zones.is_empty(), check.asked.unwrap_or(accuracy));
         let told = match check.status {
-            Status::Holds => declared,
+            Status::Holds => declared && settled,
             Status::Unknown => !declared && !check.stopped(),
-            Status::Fails => check.ranged.is_empty(),
+            Status::Fails => check.ranged.is_empty() && settled,
         };
         let (Some(&a), Some(&b)) = (by_label.get(p.items[0].as_str()), by_label.get(p.items[1].as_str())) else { continue };
         if !told {

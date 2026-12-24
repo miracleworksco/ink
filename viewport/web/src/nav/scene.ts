@@ -261,25 +261,43 @@ export class SceneState {
     const m = this.bundle.manifest;
     const lo: V3 = [m.lo[0], m.lo[1], m.lo[2]];
     const hi: V3 = [m.hi[0], m.hi[1], m.hi[2]];
-    const span = this.motionSpan;
-    if (span) {
-      const savedBaseXf = this.baseXf.slice();
-      const savedShown = this.shown.slice();
-      const savedTime = this.placedAt;
-      const samples = 9;
-      for (let s = 0; s < samples; s++) {
-        const t = span[0] + ((span[1] - span[0]) * s) / (samples - 1);
-        this.setTime(t);
-        for (let i = 0; i < m.instances.length; i++) growByCorners(this.baseXf, i * 12, m.bodies[this.shown[m.instances[i].body]], lo, hi);
-      }
-      this.baseXf.set(savedBaseXf);
-      this.shown.set(savedShown);
-      this.placedAt = savedTime;
-      this.rebuildInstances();
-    }
+    if (this.motionSpan) this.growBySweep(this.baseXf, lo, hi);
     this.sweptBoundsCache = [lo, hi];
     return this.sweptBoundsCache;
   }
+
+  /** `sweptBounds`, and wherever the overrides (an explosion, a posed joint) draw a part past them. */
+  drawnBounds(): [V3, V3] {
+    const [lo, hi] = this.sweptBounds().map((v) => [...v]) as [V3, V3];
+    if (this.hasTransformOverrides()) {
+      if (this.motionSpan) this.growBySweep(this.xf, lo, hi);
+      else this.growByInstances(this.xf, lo, hi);
+    }
+    return [lo, hi];
+  }
+
+  private growByInstances(xf: Float32Array, lo: V3, hi: V3): void {
+    const m = this.bundle.manifest;
+    for (let i = 0; i < m.instances.length; i++) growByCorners(xf, i * 12, m.bodies[this.shown[m.instances[i].body]], lo, hi);
+  }
+
+  /** `growByInstances` at nine moments of the playback, the state's transforms put back after. */
+  private growBySweep(xf: Float32Array, lo: V3, hi: V3): void {
+    const [t0, t1] = this.motionSpan!;
+    const savedBaseXf = this.baseXf.slice();
+    const savedShown = this.shown.slice();
+    const savedTime = this.placedAt;
+    const samples = 9;
+    for (let s = 0; s < samples; s++) {
+      this.setTime(t0 + ((t1 - t0) * s) / (samples - 1));
+      this.growByInstances(xf, lo, hi);
+    }
+    this.baseXf.set(savedBaseXf);
+    this.shown.set(savedShown);
+    this.placedAt = savedTime;
+    this.rebuildInstances();
+  }
+
   /**
    * Per instance, 1 where its body's shape changes with time (`deforming_bodies`, the windows of
    * `moving_parts`); null where the bundle cannot say (an older one with moment words), so no

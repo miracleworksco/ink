@@ -319,7 +319,7 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
                             }
                         }
                         if (0..ndof).any(|a| axes[a]) {
-                            bound[j].push((xi_of(d), w, n, v3::add(pts[k], d), axes));
+                            bound[j].push((xi_of(d), w, n, v3::add(pts[k], d), axes, k));
                         }
                     }
                 }
@@ -381,6 +381,7 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
                     }
                 }
                 p.whole = !distributing[fi] && (0..pts.len()).filter(|&k| c.mask >> k & 1 == 1 && mat[k].0 > 0.0).all(|k| regs[j].0[k] >= 1.0);
+                p.samples = bound[j].iter().map(|b| b.5).collect();
                 p.traces = bound[j]
                     .iter()
                     .zip(&values[mine.len()..])
@@ -423,6 +424,15 @@ pub(super) fn field_holds(st: &Study, cells: &Cells, field: &[usize], held_parts
     }
     if let Some(&fi) = field.iter().find(|&&fi| !touches(st, cells, &tables, fi)) {
         return Err(SolveError::named(s, NamedMessage::with_subject("fix '", Subject::Fix(fi), "' touches no material (its region and the shape do not overlap)")));
+    }
+    // Only a shared hold, a body force or a region load reaching this cell can
+    // read its samples again. Use the same cell test as region_load.
+    if s.body.is_none() {
+        for (&ci, table) in &mut tables {
+            if table.fixes.len() == 1 && !s.loads.iter().any(|l| l.pressure.is_none() && st.region_overlaps(&l.region, classified[ci].idx)) {
+                table.held = Vec::new();
+            }
+        }
     }
     Ok(tables)
 }

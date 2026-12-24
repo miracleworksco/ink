@@ -212,7 +212,10 @@ export interface ViewportHandle {
   resetHome(animate?: boolean): void;
   setTime(seconds: number): void;
   setPlaying(playing: boolean): void;
-  pick(clientX: number, clientY: number): Promise<PickResult | null>;
+  /** Selects the part at a point of the page: null over empty space, 'busy' where the picture could not be read. */
+  pick(clientX: number, clientY: number): Promise<PickResult | 'busy' | null>;
+  /** Scrolling pans, as two fingers on a trackpad ask, and a pinch (or Ctrl and the wheel) zooms. Off until asked. */
+  setScrollPans(enabled: boolean): void;
   captureSnapshot(options?: SnapshotCaptureOptions): Promise<SnapshotCaptureResult>;
   /** Prompt browser WebHID picker to pair a 3Dconnexion SpaceMouse (macOS & Linux). */
   connectSpaceMouse(): Promise<boolean>;
@@ -337,18 +340,21 @@ export async function createViewport(
   const onPointerUp = async (e: PointerEvent) => {
     if (endDrag(e) && !moved && e.button === 0) {
       const hit = await player.pick(e.clientX, e.clientY);
-      if (alive) options.onPick?.(hit);
+      if (alive && hit !== 'busy') options.onPick?.(hit);
     }
   };
   const onPointerCancel = (e: PointerEvent) => {
     endDrag(e);
   };
   const onContextMenu = (e: MouseEvent) => e.preventDefault();
+  let scrollPans = false;
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
     // (A pinch told as gestures too is zoomed by those.)
     if (e.ctrlKey && pinchScale !== null) return;
-    if (e.shiftKey && !e.ctrlKey) player.pan(...wheelPan(e));
+    // (A trackpad scrolls in pixels: lines and pages are a mouse wheel's notches, which zoom.)
+    const pans = e.shiftKey || (scrollPans && e.deltaMode === 0);
+    if (pans && !e.ctrlKey) player.pan(...wheelPan(e));
     else player.zoom(wheelNotches(e), e.clientX, e.clientY);
   };
   // Safari tells a pinch as gesture events, and would zoom the page. One made with two fingers on
@@ -566,6 +572,9 @@ export async function createViewport(
     },
     pick(clientX, clientY) {
       return player.pick(clientX, clientY);
+    },
+    setScrollPans(enabled) {
+      scrollPans = enabled;
     },
     async captureSnapshot(snapshotOptions) {
       const onlyList = (snapshotOptions?.only ?? []).map((s) => s.trim()).filter(Boolean);

@@ -51,10 +51,15 @@ fn a_rotor_of_folded_blades_is_proven_over_one_blades_turn_and_a_post_struck_bet
 /// circle, turning a blade's pitch between each two moments: each moment reads
 /// the blades where the last did. Its cover, which repeats by a blade, shows a
 /// post past the tips clear over one blade's turn. A post between two blades at
-/// every moment is struck between them, and is never a yes.
+/// every moment is struck between them, and is never a yes. Its tips are
+/// crowned by a hair, so no disk is seen to hold it at every angle: that would need no cover.
 #[test]
 fn a_rotor_whose_blade_pitch_overruns_the_circle_is_proven_by_its_cover_and_a_post_struck_between_moments_is_never_a_yes() {
-    let rotor = ROTOR.replace("(param blades 7)", "(param blades 21)").replace("90deg/s t", "1440deg/s (/ t 21)").replace("1.607deg", "(/ 180deg 21)");
+    let rotor = ROTOR
+        .replace("(param blades 7)", "(param blades 21)")
+        .replace("90deg/s t", "1440deg/s (/ t 21)")
+        .replace("1.607deg", "(/ 180deg 21)")
+        .replace("(- r 40)", "(- r (- 40 (* 1e-3 (abs off))))");
     let clear = &asked("between-rotor-21-clear", &rotor.replace("RADIUS", "41.5"))[0].1;
     assert!(proven(clear) && clear.note.is_some_and(|n| n.contains("one period of the drive")), "{clear:?}");
 

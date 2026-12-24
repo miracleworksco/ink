@@ -42,6 +42,17 @@ where
     });
 }
 
+/// Keep vector reads and writes inside cache lines. One extra slot covers
+/// the initial gap for every vector width (8, 16, 32 or 64 doubles).
+#[inline]
+fn aligned<const N: usize>(slots: &mut [[f64; N]]) -> &mut [[f64; N]] {
+    let start = slots.as_flattened().as_ptr().align_offset(64);
+    if start >= N {
+        return slots;
+    }
+    slots.as_flattened_mut()[start..].as_chunks_mut::<N>().0
+}
+
 /// `run_lanes` over `pts`, `N` at a time: `each` reads a batch's slots, its
 /// point count and the lanes `guards` left uncertain.
 #[inline(always)]
@@ -49,7 +60,8 @@ fn batches<const N: usize>(tape: &Tape, ctx: &Ctx, pts: &[V3], guards: &[f64], m
 where
     [f64; N]: Scratch,
 {
-    let mut s = <[f64; N]>::take(tape.nslots);
+    let mut slots = <[f64; N]>::take(tape.nslots + 1);
+    let s = aligned(&mut slots);
     let (mut x, mut y, mut z) = ([0.0; N], [0.0; N], [0.0; N]);
     for chunk in pts.chunks(N) {
         for k in 0..N {
@@ -61,10 +73,10 @@ where
         let t = [ctx.t; N];
         let mut uncertain = [false; N];
         let check = (!guards.is_empty()).then_some((guards, &mut uncertain));
-        run_lanes::<N, false>(tape, ctx, chunk.len(), &x, &y, &z, &t, &mut s, check);
-        each(&s, chunk.len(), uncertain);
+        run_lanes::<N, false>(tape, ctx, chunk.len(), &x, &y, &z, &t, s, check);
+        each(s, chunk.len(), uncertain);
     }
-    <[f64; N]>::put(s);
+    <[f64; N]>::put(slots);
 }
 
 /// Each output of a tape of several (`Tape::many`) at each point, a point's together: `out[p * k + j]`, `k` its
@@ -110,7 +122,8 @@ where
     let outputs = tape.outputs();
     out.clear();
     out.reserve(ts.len() * outputs.len());
-    let mut s = <[f64; N]>::take(tape.nslots);
+    let mut slots = <[f64; N]>::take(tape.nslots + 1);
+    let s = aligned(&mut slots);
     let (x, y, z) = ([p[0]; N], [p[1]; N], [p[2]; N]);
     let mut t = [0.0; N];
     for chunk in ts.chunks(N) {
@@ -118,12 +131,12 @@ where
         for k in 0..N {
             t[k] = chunk.get(k).copied().unwrap_or(pad);
         }
-        run_lanes::<N, true>(tape, ctx, chunk.len(), &x, &y, &z, &t, &mut s, None);
+        run_lanes::<N, true>(tape, ctx, chunk.len(), &x, &y, &z, &t, s, None);
         for k in 0..chunk.len() {
             out.extend(outputs.iter().map(|&o| s[o][k]));
         }
     }
-    <[f64; N]>::put(s);
+    <[f64; N]>::put(slots);
 }
 
 /// `eval_points_many` across threads.
@@ -284,6 +297,7 @@ fn run_lanes<const N: usize, const VARYING_T: bool>(
                     BinOp::Div => lanes2(s, o, a, b, div_f64),
                     BinOp::Min => lanes2(s, o, a, b, f64::min),
                     BinOp::Max => lanes2(s, o, a, b, f64::max),
+                    BinOp::Emax => called(s, o, n, [a, b, b], |x| bin_f64(BinOp::Emax, x[0], x[1])),
                     _ => called(s, o, n, [a, b, b], |x| bin_f64(op, x[0], x[1])),
                 }
             }
@@ -354,75 +368,24 @@ fn called<const N: usize>(s: &mut [[f64; N]], o: usize, n: usize, args: [usize; 
     }
 }
 
+/// Compute a whole slot before writing it. The destination can alias any input,
+/// and this gives the vectorizer the same loop for every slot assignment.
 #[inline(always)]
 fn lanes1<const N: usize>(s: &mut [[f64; N]], o: usize, a: usize, f: impl Fn(f64) -> f64) {
-    if N == 1 {
-        s[o][0] = f(s[a][0]);
-        return;
-    }
-    if a == o {
-        let r = &mut s[o];
-        for k in 0..N {
-            r[k] = f(r[k]);
-        }
-        return;
-    }
-    let (below, rest) = s.split_at_mut(o);
-    let (r, above) = rest.split_first_mut().unwrap();
-    let xa = if a < o { &below[a] } else { &above[a - o - 1] };
-    for k in 0..N {
-        r[k] = f(xa[k]);
-    }
+    let x = &s[a];
+    s[o] = std::array::from_fn(|k| f(x[k]));
 }
 
 #[inline(always)]
 fn lanes2<const N: usize>(s: &mut [[f64; N]], o: usize, a: usize, b: usize, f: impl Fn(f64, f64) -> f64) {
-    if N == 1 {
-        s[o][0] = f(s[a][0], s[b][0]);
-        return;
-    }
-    if a == o || b == o {
-        let (xa, xb) = (&s[a], &s[b]);
-        let mut r = [0.0; N];
-        for k in 0..N {
-            r[k] = f(xa[k], xb[k]);
-        }
-        s[o] = r;
-        return;
-    }
-    let (below, rest) = s.split_at_mut(o);
-    let (r, above) = rest.split_first_mut().unwrap();
-    let xa = if a < o { &below[a] } else { &above[a - o - 1] };
-    let xb = if b < o { &below[b] } else { &above[b - o - 1] };
-    for k in 0..N {
-        r[k] = f(xa[k], xb[k]);
-    }
+    let (x, y) = (&s[a], &s[b]);
+    s[o] = std::array::from_fn(|k| f(x[k], y[k]));
 }
 
-/// Read in place: copying L lanes per operand cost more than the arithmetic. An
-/// output reusing an operand's slot is computed whole first, then stored.
 #[inline(always)]
 fn lanes<const N: usize>(s: &mut [[f64; N]], o: usize, args: [usize; 3], f: impl Fn([f64; 3]) -> f64) {
-    if N == 1 {
-        s[o][0] = f([s[args[0]][0], s[args[1]][0], s[args[2]][0]]);
-        return;
-    }
-    if args.contains(&o) {
-        let x = args.map(|a| &s[a]);
-        let mut r = [0.0; N];
-        for k in 0..N {
-            r[k] = f([x[0][k], x[1][k], x[2][k]]);
-        }
-        s[o] = r;
-        return;
-    }
-    let (below, rest) = s.split_at_mut(o);
-    let (r, above) = rest.split_first_mut().unwrap();
-    let at = |a: usize| if a < o { &below[a] } else { &above[a - o - 1] };
-    let x = args.map(at);
-    for k in 0..N {
-        r[k] = f([x[0][k], x[1][k], x[2][k]]);
-    }
+    let [x, y, z] = args.map(|a| &s[a]);
+    s[o] = std::array::from_fn(|k| f([x[k], y[k], z[k]]));
 }
 
 #[cfg(test)]

@@ -208,7 +208,13 @@ fn a_bore_cut_short_by_twice_the_accuracy_is_unknown_at_once_saying_where() {
     let two = "(body block (shape (box 4 4 4)))\n(assembly arms (instance l lever (at) (turn z (* 120deg/s t))) (instance k block (at (rot-z (* -90 (/ t 1s))) (move 0 -40 0))))\n\
                (assembly root (instance b base) (instance m arms))\n(require apart (disjoint (shape-of root/b) (shape-of root/m)))\n";
     for (name, cmd, bore, text) in [("on its joint", "interfere", "2.9", LEVER_JOINT), ("over t", "require", "2.9", two)] {
-        let p = row(s.ink([cmd, &s.model(&format!("press-{cmd}.ink"), &(lever("3", "", bore, "") + text))]));
+        let model = s.model(&format!("press-{cmd}.ink"), &(lever("3", "", bore, "") + text));
+        let p = if cmd == "interfere" {
+            assert_eq!(verdict(&row(s.ink([cmd, &model]))), "fails");
+            row(s.ink([cmd, &model, "--accuracy", "0.05"]))
+        } else {
+            row(s.ink([cmd, &model]))
+        };
         assert!(verdict(&p) == "unknown" && has(&p["motion"], "undecided"), "{name}: {}", pretty(&p));
     }
 }

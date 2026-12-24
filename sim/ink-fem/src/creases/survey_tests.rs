@@ -560,7 +560,7 @@ fn subnormal_von_mises_and_loaded_corner_over_do_not_underflow() {
         .expect("remote cell");
     let mut nom = base.clone();
     nom.u.fill(0.0);
-    nom.surface_points.clear();
+    nom.surface_points = Default::default();
     nom.cell_field.fill([0.0; 6]);
     nom.cell_field[corner_cell] = [0.0, 0.0, 0.0, tiny, 0.0, 0.0];
     nom.cell_field[remote_cell] = [2.0f64.powi(-526), 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -582,7 +582,7 @@ fn loads_over_refuses_mismatched_read_locations_and_yields() {
 
     // 1. Same slice length, different surface read location `at`.
     let mut moved_pt = nom.clone();
-    moved_pt.surface_points[0].1[0] += 0.25;
+    Arc::make_mut(&mut moved_pt.surface_points)[0].1[0] += 0.25;
     moved_pt.attach(nom.corners.clone().unwrap());
     assert!(nom.loaded_corner_over(&[(1.0, &moved_pt)]).is_err(), "shifted surface read location must be rejected");
 
@@ -644,7 +644,7 @@ fn outward_von_mises_bounds_flag_subnormal_min_positive_corner_shear() {
     let denom = 2.0f64.powi(-100);
     let mut nom = base.clone();
     nom.u.fill(0.0);
-    nom.surface_points.clear();
+    nom.surface_points = Default::default();
     nom.cell_field.fill([0.0; 6]);
     for c in &mut nom.cells {
         c.coef = denom;

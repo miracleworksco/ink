@@ -174,12 +174,21 @@ impl PrintReport {
                 r.diameter, r.center[0], r.center[1], r.unsupported_pct, r.z
             ));
         }
-        if let Some(shells) = self.shells {
-            w.extend(shells.warning());
-        } else if self.unread.is_none() {
-            w.push("Cannot count outward shells. Check for open, degenerate or nonmanifold surfaces and inconsistent winding.".into());
-        }
+        w.extend(self.loose());
         w
+    }
+
+    /// What only the mesh shows: that it could not be read, or is more than one piece.
+    pub fn unmeasured(&self) -> Vec<String> {
+        self.unread.iter().map(|u| format!("not checked: {u}")).chain(self.loose()).collect()
+    }
+
+    fn loose(&self) -> Option<String> {
+        match self.shells {
+            Some(shells) => shells.warning(),
+            None if self.unread.is_none() => Some("Cannot count outward shells. Check for open, degenerate or nonmanifold surfaces and inconsistent winding.".into()),
+            None => None,
+        }
     }
 }
 

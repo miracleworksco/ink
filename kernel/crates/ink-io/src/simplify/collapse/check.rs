@@ -127,7 +127,7 @@ impl State<'_> {
 
     /// Where `read_sides` reads a plan's new triangles, and the seam and region each is read for.
     pub(super) fn side_probes<'p>(&'p self, p: &'p Plan) -> impl Iterator<Item = (V3, u32, u32)> + 'p {
-        p.rewrite.iter().filter(|r| r.1 != DEAD).flat_map(move |&(t, tri)| {
+        p.rewrite.iter().filter(|r| r.1 != DEAD).flat_map(move |&(t, tri, _)| {
             let c = centroid(self.tri(tri));
             tri.into_iter().filter(|&w| self.seam[w as usize] != NONE).map(move |w| (c, self.seam[w as usize], self.region[t as usize]))
         })
@@ -204,7 +204,7 @@ impl State<'_> {
         for &t in tu {
             let old = self.tris[t as usize];
             if old.contains(&v) {
-                p.rewrite.push((t, DEAD));
+                p.rewrite.push((t, DEAD, [0.0; 3]));
                 continue;
             }
             let new = old.map(|w| if w == u { v } else { w });
@@ -229,61 +229,47 @@ impl State<'_> {
             if has_planes && !self.keeps_planar_collar(u, v, new, po, pn, no, nn) {
                 return false;
             }
-            p.rewrite.push((t, new));
+            p.rewrite.push((t, new, nn));
         }
-        // Reject collapses that fold any rewritten triangle coplanar onto an edge-adjacent neighbour.
-        for (idx, &(t, new)) in p.rewrite.iter().enumerate() {
+        // All replacements contain v. Compare their normals once per pair before
+        // looking for a shared edge. The exact coplanarity test is unchanged.
+        let overlaps = |edge: [u32; 3], d| {
+            let [x, y, z] = self.tri(edge);
+            ink_kernel::mesh::Coordinates::Binary.overlaps([x, y, z, self.pos[d as usize]])
+        };
+        for (idx, &(t, new, nn)) in p.rewrite.iter().enumerate() {
             if new == DEAD {
                 continue;
             }
-            let nn = normal(self.tri(new));
-            for k in 0..3 {
-                let (ea, eb, ec) = (new[k], new[(k + 1) % 3], new[(k + 2) % 3]);
-                let folds = |ed: u32, nb_tri: [u32; 3]| {
-                    let nb_n = normal(self.tri(nb_tri));
-                    dot(nn, nb_n) < 0.0
-                        && ink_kernel::mesh::Coordinates::Binary.overlaps([self.pos[ea as usize], self.pos[eb as usize], self.pos[ec as usize], self.pos[ed as usize]])
-                };
-                if ea == v || eb == v {
-                    let other = if ea == v { eb } else { ea };
-                    for &(_, new2) in &p.rewrite[idx + 1..] {
-                        if new2 != DEAD
-                            && new2.contains(&other)
-                            && let Some(ed) = new2.into_iter().find(|&w| w != v && w != other)
-                            && folds(ed, new2)
-                        {
-                            return false;
-                        }
-                    }
-                    if other == a || other == b {
-                        for &nb in tv {
-                            let nbt = self.tris[nb as usize];
-                            if nbt != DEAD
-                                && !nbt.contains(&u)
-                                && nbt.contains(&other)
-                                && let Some(ed) = nbt.into_iter().find(|&w| w != v && w != other)
-                                && folds(ed, nbt)
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                } else {
-                    for &nb in &self.vt[ea as usize] {
-                        if nb == t {
-                            continue;
-                        }
-                        let nbt = self.tris[nb as usize];
-                        if nbt != DEAD
-                            && !nbt.contains(&u)
-                            && nbt.contains(&eb)
-                            && let Some(ed) = nbt.into_iter().find(|&w| w != ea && w != eb)
-                            && folds(ed, nbt)
+            let (x, y) = fan_step(new, v);
+            for &(_, other, n) in &p.rewrite[idx + 1..] {
+                if dot(nn, n) < 0.0 {
+                    for edge @ [l, r, _] in [[v, x, y], [y, v, x]] {
+                        if other.contains(&l)
+                            && other.contains(&r)
+                            && let Some(d) = other.into_iter().find(|&w| w != l && w != r)
+                            && overlaps(edge, d)
                         {
                             return false;
                         }
                     }
                 }
+            }
+            // Across x-y, and at either end of the fan along v-a or v-b,
+            // check every unchanged neighbour (including non-manifold edges).
+            let folds = |edge @ [l, r, _]: [u32; 3], incident: &[u32], opposite| {
+                incident.iter().any(|&nb| {
+                    let other = self.tris[nb as usize];
+                    nb != t
+                        && other != DEAD
+                        && !other.contains(&u)
+                        && other.contains(&opposite)
+                        && dot(nn, normal(self.tri(other))) < 0.0
+                        && other.into_iter().find(|&w| w != l && w != r).is_some_and(|d| overlaps(edge, d))
+                })
+            };
+            if folds([x, y, v], &self.vt[x as usize], y) || ((x == a || x == b) && folds([v, x, y], tv, x)) || ((y == a || y == b) && folds([y, v, x], tv, y)) {
+                return false;
             }
         }
         true
@@ -298,7 +284,7 @@ impl State<'_> {
         let (tu, tv) = (&self.vt[u as usize], &self.vt[v as usize]);
         ts.fan.clear();
         ts.fan.extend(tv.iter().map(|&t| (t, self.tris[t as usize])).filter(|(_, tri)| !tri.contains(&u)));
-        ts.fan.extend(p.rewrite.iter().copied().filter(|&(_, tri)| tri != DEAD));
+        ts.fan.extend(p.rewrite.iter().filter(|r| r.1 != DEAD).map(|&(t, tri, _)| (t, tri)));
         let on_seam = |w: u32| self.seam[w as usize] != NONE;
         let has_seams = !self.region.is_empty() && (on_seam(u) || tu.iter().any(|&t| self.tracked(t).any(on_seam)));
         if has_seams {

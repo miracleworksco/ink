@@ -23,7 +23,13 @@ fn run(at: &str, body: &str, answer: Option<(usize, &str)>, rel: &str) -> Vec<St
             eprintln!("skipped {at}: `{line}` (no Vulkan ICD on this host)");
             continue;
         }
-        let r = dir.ink(&w[1..]).cwd(&dir).run();
+        let mut args = w[1..].to_vec();
+        if args[0] == "flow" {
+            // Two of its four placements: the same answer, its band wider, for half the CPU (24 s for 47 on 16 quiet
+            // cores). All four: ink-flow's a_cubes_band_covers_its_drag_at_placements_it_did_not_run.
+            args.extend(["--placements", "2"].map(String::from));
+        }
+        let r = dir.ink(&args).cwd(&dir).run();
         match serde_json::from_str::<Value>(&r.stdout) {
             Ok(d) if d["ok"] == true => last = Some(d),
             _ => problems.push(format!("{at}: `{line}` gave no ok answer:\n{}{}", r.stdout, r.stderr)),

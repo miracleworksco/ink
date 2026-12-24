@@ -72,9 +72,11 @@ pub fn arc_polygon_level(input: &[[f64; 3]], level: f64) -> Result<([[f64; 2]; 2
         return Err("a polygon needs finite coordinates, bulges and level".into());
     }
     let (t, lp, _) = build(input, allowance(input))?;
-    if !lower::has_disc(&t) {
+    if !lower::has_disc(&t) && level >= 0.0 {
         return Err("expected a polygon with circular arcs".into());
     }
+    let rebuilt = if exact_on_axes(&t, input) { None } else { rectangles(input).filter(|q| exact_on_axes(q, input)) };
+    let tree = rebuilt.as_ref().unwrap_or(&t);
     let (lo, hi) = lp.extent();
-    Ok(([lo.map(|a| a - level), hi.map(|a| a + level)], at(&t, level)))
+    Ok(([lo.map(|a| a - level), hi.map(|a| a + level)], at(tree, level)))
 }

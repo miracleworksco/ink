@@ -94,7 +94,7 @@ export abstract class PlayerCamera extends Renderer {
   fitView(home = false, animate = true, view?: ViewPresetName): void {
     if (!this.state) return;
     const [yaw, pitch] = view ? this.presetAngles(view) : home ? VIEW_PRESETS.iso : [this.pose.yaw, this.pose.pitch];
-    const [lo, hi] = this.state.sweptBounds();
+    const [lo, hi] = this.state.drawnBounds();
     const fitted = fitPose(lo, hi, this.aspect(), yaw, pitch, this.fitInsets);
     this.flyTo({ ...fitted.pose, center: fitted.center, radius: fitted.radius }, animate);
   }

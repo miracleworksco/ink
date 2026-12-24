@@ -39,6 +39,8 @@ pub(super) struct ExtractedBodies {
     pub(super) settling: Settling,
     /// Still bodies taken to end within the kernel's window while that is proved (`proved_soon`).
     pub(super) unproven: Vec<Unproven>,
+    /// Which of `placed` each item is, if it is drawn.
+    pub(super) at_item: Vec<Option<usize>>,
 }
 
 /// Bodies whose shapes read `t`, bounded where the span starts for a still first picture while
@@ -644,7 +646,7 @@ pub(super) fn extract_bodies(
         let mut wrong = Vec::new();
         let finish = finish_of(doc, &it.attrs, lo.map(|v| v as f32), hi.map(|v| v as f32), &mut wrong);
         finish_notes.extend(wrong.into_iter().map(|e| format!("{key}: {e}")));
-        let info = BodyInfo::of(doc, it.instance.as_ref().map_or_else(|| it.label.clone(), |(n, _)| n.clone()), &it.attrs, &mut densities);
+        let info = BodyInfo::of(doc, it.instance.as_ref().map_or_else(|| it.label.clone(), |(n, _)| super::pieces::whole_name(n).to_string()), &it.attrs, &mut densities);
         if deferred {
             let grain = match it.attrs.iter().find(|(k, _)| k == "grain") {
                 Some((_, ink::lang::Value::Str(n))) => Some(n.clone()),
@@ -669,7 +671,9 @@ pub(super) fn extract_bodies(
     let mut placed_on: Vec<Vec<String>> = Vec::new();
     let mut products: Vec<Option<Product>> = Vec::new();
     let mut undrawn: Vec<String> = Vec::new();
+    let mut at_item = Vec::with_capacity(items.len());
     for (n, it) in items.iter().enumerate() {
+        at_item.push(body_of[item_body[n]].map(|_| placed.len()));
         match body_of[item_body[n]] {
             Some(b) => {
                 placed.push((b, it.instance.as_ref().map(|(_, x)| *x)));
@@ -695,7 +699,7 @@ pub(super) fn extract_bodies(
         return Err(format!("{}: nothing bounded to draw ({})", path.display(), left_out.join("; ")));
     }
     cx.phase.mark("bodies");
-    Ok(ExtractedBodies { bodies, placed, labels, placed_on, products, undrawn, left_out, whole: whole_of, finish_notes, unsolved, settling, unproven })
+    Ok(ExtractedBodies { bodies, placed, labels, placed_on, products, undrawn, left_out, whole: whole_of, finish_notes, unsolved, settling, unproven, at_item })
 }
 
 pub(super) fn scene_bounds(instances: &[Instance], bodies: &[Source]) -> (V, V) {

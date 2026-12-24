@@ -107,6 +107,17 @@ impl Coeff {
         }
     }
 
+    /// Whether its interval is finite: a fraction's is worked out only near the largest float, as it takes
+    /// far longer than the sum or product that made it.
+    fn is_finite(&self) -> bool {
+        let finite = |iv: I| iv.lo.is_finite() && iv.hi.is_finite();
+        match self {
+            Coeff::F64(x) => x.is_finite(),
+            Coeff::Rat(q) => q.numer().bits() < q.denom().bits() + 1022 || finite(q_to_interval(q)),
+            Coeff::Band(iv) => finite(*iv),
+        }
+    }
+
     pub(super) fn is_exact(&self) -> bool {
         matches!(self, Coeff::F64(_) | Coeff::Rat(_))
     }
@@ -223,8 +234,7 @@ impl Poly {
         }) else {
             return false;
         };
-        let iv = s.to_interval();
-        if !(iv.lo.is_finite() && iv.hi.is_finite()) {
+        if !s.is_finite() {
             return false;
         }
         if s.is_zero() {
@@ -479,7 +489,7 @@ pub(super) struct Rounding {
 pub(super) struct Reading<'a> {
     g: &'a Graph,
     ctx: &'a Ctx,
-    memo: HashMap<NodeId, Poly>,
+    pub(super) memo: HashMap<NodeId, Poly>,
     /// Kept only where asked (`rounded`): None for a node whose rounding has no bound.
     sizes: Option<HashMap<NodeId, Option<Size>>>,
     fixed: HashMap<NodeId, Option<f64>>,

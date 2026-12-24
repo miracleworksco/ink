@@ -52,6 +52,7 @@ pub mod sim_bridge;
 mod load;
 pub mod memory;
 mod repeat;
+mod train;
 #[doc(hidden)]
 pub mod viewer;
 mod viewport;

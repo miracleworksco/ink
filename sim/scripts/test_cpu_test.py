@@ -7,7 +7,6 @@ import os
 import stat
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -231,16 +230,18 @@ class Running(unittest.TestCase):
             progs = [
                 program(d, "passes", 'echo "test result: ok. 1 passed"'),
                 program(d, "fails", 'echo "test result: FAILED. 1 failed"; exit 101'),
-                program(d, "hangs", "sleep 30"),
-                program(d, "spins", 'while :; do :; done'),
+                program(d, "hangs", "sleep 600"),
             ]
-            t0 = time.time()
             with contextlib.redirect_stdout(io.StringIO()) as said:
-                failed = c.run(progs, c.Budget(4, 4), False, {**self.ENV, "SIM_BINARY_TIMEOUT": "1"}, Path(d) / "times.json")
-            self.assertLess(time.time() - t0, 5)
+                failed = c.run(progs, c.Budget(4, 4), False, self.ENV, Path(d) / "times.json")
             self.assertIn("stalled", said.getvalue())
+            self.assertEqual(sorted(failed), ["ink-x::fails", "ink-x::hangs"])
+            # On its own, with no stall limit in reach: a crowded machine may give it too little CPU to look busy.
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                failed = c.run([program(d, "spins", "while :; do :; done")], c.Budget(4, 4), False,
+                               {**self.ENV, "SIM_STALL_TIMEOUT": "600", "SIM_BINARY_TIMEOUT": "1"}, Path(d) / "times.json")
             self.assertIn("SIM_BINARY_TIMEOUT", said.getvalue())
-            self.assertEqual(sorted(failed), ["ink-x::fails", "ink-x::hangs", "ink-x::spins"])
+            self.assertEqual(failed, ["ink-x::spins"])
             self.assertEqual(set(c.load_times(Path(d) / "times.json")), {"ink-x::passes"})
 
     def test_the_longest_runs_first_and_the_new_before_it(self):

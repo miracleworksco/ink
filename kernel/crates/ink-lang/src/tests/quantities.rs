@@ -297,6 +297,14 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
             "'value' takes values of one quantity, but 2MPa (t:2) is a pressure or stress and 5N (t:4) is a force",
         ),
         (
+            "(param supply 12V)\n(param draw 2A)\n(require r (value (/ supply draw) < 10V))".into(),
+            "'value' takes values of one quantity, but a resistance worked out at t:4 is a resistance and 10V (t:4) is a voltage",
+        ),
+        (
+            ball("(attr mass (/ 12C 4mm))"),
+            "attr mass takes a mass (g), but the value worked out at t:3 is s A/mm, not a mass: its formula's units do not come out as one. Say each number's unit where it is written",
+        ),
+        (
             ball("(attr mass (exp 1g))"),
             "attr mass takes a mass (g), but the value worked out at t:3 lost its unit in a function that takes a pure number: divide what goes in by its unit first ((/ x 1mm), (/ t 1s))",
         ),
@@ -319,6 +327,7 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
         ball("") + "(require small (volume (shape-of b) < 5))",
         ball("") + "(require small (volume (shape-of b) < (* m m m)))",
         "(t-span 0 2s)".into(),
+        "(param supply 12V (tol -0.5V 500mV) (limits 8V 36V))\n(param draw 2A)\n(require r (value (* supply draw) < 30W))".into(),
         "(body b (shape (rotate-z (box 1 2 3) 30)))".into(),
     ] {
         assert_eq!(load(&src), None, "{src}");
@@ -384,4 +393,166 @@ fn a_given_unit_travels_with_its_value() {
         let e = run("eps.ink", eps, given).err().unwrap_or_else(|| panic!("{given}: accepted"));
         assert!(e.message.starts_with("an accuracy is a change, and K reads a point on its scale"), "{given}: {}", e.message);
     }
+}
+
+fn verdicts(src: &str) -> Vec<(String, crate::claims::Status)> {
+    let doc = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{}: {}\n{src}", e.line, e.message));
+    let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
+    let mut view = crate::view::ModelView::new(doc, ctx);
+    let report = crate::claims::run_asserts(&mut view, None, true, crate::claims::ClaimOptions::default()).unwrap_or_else(|e| panic!("{}", e.message));
+    report.asserts.iter().map(|a| (a.name.clone(), a.check.status)).collect()
+}
+
+/// `a` is `b`: no strict claim holds between them, and every other does, claimed or worked out in the expression.
+fn same_claims(n: usize, a: &str, b: &str) -> String {
+    [("<", 0), (">", 0), ("<=", 1), (">=", 1)].map(|(op, is)| format!("(require c{n}{op}{is} (value {a} {op} {b}))\n(require e{n}{op}{is} (value ({op} {a} {b}) > 0))\n")).concat()
+        + &format!("(require e{n}==1 (value (== {a} {b}) > 0))\n")
+}
+
+fn assert_as_named(src: &str) -> usize {
+    let got = verdicts(src);
+    for (name, status) in &got {
+        let is = if name.ends_with('1') { crate::claims::Status::Holds } else { crate::claims::Status::Fails };
+        assert_eq!(*status, is, "{name}: {}", src.lines().find(|l| l.contains(&format!("(require {name} "))).unwrap());
+    }
+    got.len()
+}
+
+#[test]
+fn an_identity_of_units_is_never_a_strict_inequality() {
+    let written = [
+        ("(/ (* 1H 1A) 1s)", "1V"),
+        ("(* 1H (/ 1A 1s))", "1V"),
+        ("(/ (* 1V 1s) 1A)", "1H"),
+        ("(/ (* 1C 1ohm) 1s)", "1V"),
+        ("(/ (* 1F 1V) 1s)", "1A"),
+        ("(* 12V 2A)", "24W"),
+        ("(/ 12V 2A)", "6ohm"),
+        ("(* 500mA 4V)", "2W"),
+        ("(* 2A 3600s)", "2Ah"),
+        ("(* 2000mA 1h)", "2Ah"),
+        ("(* 12V 2Ah)", "24Wh"),
+        ("(/ (* 3.3mH 0.7A) 0.001ms)", "2310V"),
+        ("(/ (* 2N 3s) 1s)", "6N"),
+        ("(sqrt (* 24W 6ohm))", "12V"),
+    ];
+    let src: String = written.iter().enumerate().map(|(n, (a, b))| same_claims(n, a, b)).collect();
+    assert_eq!(assert_as_named(&src), 9 * written.len());
+    let params = "(param l 3.3mH) (param i 0.7A) (param dt 0.001ms)\n".to_string() + &same_claims(0, "(/ (* l i) dt)", "2310V");
+    assert_eq!(assert_as_named(&params), 9);
+}
+
+/// Every `(/ (* a b) c)` and `(* a (/ b c))` of the language's units that is a quantity.
+#[test]
+fn every_identity_of_three_units_is_exact() {
+    use crate::units::{Quantity, UNITS, dimension, quantity_of};
+    let units: Vec<_> = UNITS.iter().filter(|u| u.name == u.quantity.unit() && u.quantity != Quantity::Temperature).map(|u| (u.name, dimension(u.quantity))).collect();
+    let (mut src, mut n) = (String::new(), 0);
+    let of = units.len();
+    for (a, b, c) in (0..of.pow(3)).map(|i| (units[i / of / of], units[i / of % of], units[i % of])) {
+        let Some(q) = quantity_of(std::array::from_fn(|i| a.1.0[i] + b.1.0[i] - c.1.0[i])).filter(|q| *q != Quantity::Temperature) else { continue };
+        let bound = format!("3.3e{}{}", a.1.1 + b.1.1 - c.1.1 - dimension(q).1, q.unit());
+        for value in [format!("(/ (* 3.3{} 1{}) 1{})", a.0, b.0, c.0), format!("(* 3.3{} (/ 1{} 1{}))", a.0, b.0, c.0)] {
+            for (op, is) in [("<", 0), (">", 0), ("<=", 1), (">=", 1)] {
+                src += &format!("(require c{n}{op}{is} (value {value} {op} {bound}))\n");
+            }
+            n += 1;
+        }
+    }
+    assert!(n > 5000, "{n}");
+    assert_eq!(assert_as_named(&src), 4 * n);
+}
+
+#[test]
+fn a_comparison_is_of_one_quantity() {
+    let refused = |src: &str| Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).err().map(|e| e.message).unwrap_or_else(|| panic!("{src}: accepted"));
+    for op in ["<", "<=", ">", ">=", "=="] {
+        for src in [
+            format!("(require r (value ({op} 5V 2A) > 0))"),
+            format!("(require r (value (if ({op} 5V 2A) 99V 1V) < 2V))"),
+            format!("(param v 5V) (def r (select (- 0.5 ({op} v 2A)) 1 2))"),
+            format!("(fn over (a b) ({op} a b)) (def r (over 5V 2A))"),
+            format!("(def r ({op} (vec 5V 5V) (vec 2V 2A)))"),
+            format!("(def r (reduce {op} (vec 5V 2A)))"),
+        ] {
+            assert!(refused(&src).starts_with(&format!("'{op}' takes values of one quantity, but 5V (t:1) is a voltage and 2A (t:1) is a current")), "{src}: {}", refused(&src));
+        }
+        let e = refused(&format!("(def r ({op} (sqrt 9V) 1A))"));
+        assert!(
+            e.starts_with(&format!("'{op}' takes values of one quantity, but the value worked out at t:1 lost its unit in a root or a function, and 1A (t:1) is a current")),
+            "{e}"
+        );
+    }
+    assert_eq!(
+        assert_as_named(
+            "(param v 5V)\n(require a1 (value (< v 6000mV) > 0))\n(require b1 (value (if (> v 0) 1V 9V) < 2V))\n(require c1 (value (== (* v 1A) 5W) > 0))\n\
+             (require d1 (value (< (/ 2in 4mm) 13) > 0))\n(require e1 (value (< 5mm 6) > 0))\n(require f1 (value (< v 6) > 0))\n(require g1 (value (== (* 3 0.1) 0.3) > 0))\n"
+        ),
+        7
+    );
+}
+
+#[test]
+fn a_root_or_a_power_that_is_no_quantity_is_compared_with_none() {
+    let refused = |claim: &str| {
+        Doc::load_str_in(&CORE, &format!("(require r (value {claim}))"), "t", Path::new("."), &[]).err().map(|e| e.message).unwrap_or_else(|| panic!("{claim}: accepted"))
+    };
+    for claim in [
+        "(sqrt 9V) > 1A",
+        "(sqrt 9V) > 1V",
+        "1A < (sqrt 9V)",
+        "(pow 9V 0.5) > 1A",
+        "(pow 9V (/ 1 2)) > 1A",
+        "(* 2 (sqrt 9V)) > 0A",
+        "(+ 1 (sqrt 9V)) > 1A",
+        "(sqrt 9V) > (sqrt 1A)",
+        "(exp 2V) > 1A",
+    ] {
+        assert!(refused(claim).contains("lost its unit in a root or a function"), "{claim}: {}", refused(claim));
+    }
+    for (claim, is) in [
+        ("(pow 5V 2A) > 1H", "a current (2A (t:1))"),
+        ("(pow 2 3mm) > 1", "a length (3mm (t:1))"),
+        ("(pow 2 (* 2N 3s)) > 1", "a quantity the language has no unit for"),
+        ("(pow 2 (sqrt 9V)) > 1", "a value that lost its unit in a function"),
+    ] {
+        assert_eq!(refused(claim), format!("'pow' raises to a pure number, but its power is {is}"), "{claim}");
+    }
+    let roots = "(require a1 (value (sqrt 4mm2) < 3mm))\n(require b1 (value (sqrt 9) > 2))\n(require c1 (value (sqrt (* 24W 6ohm)) > 11V))\n(require d1 (value (pow 2mm 3) < 9mm3))\n\
+                 (require e1 (value (pow 4 0.5) < 3))\n(require f1 (value (pow 2 (/ 6V 2V)) < 9))\n(require g1 (value (sqrt (/ 9V 1V)) > 2))\n(require h1 (value (square (sqrt 4mm2)) < 5mm2))\n";
+    assert_eq!(assert_as_named(roots), 8);
+}
+
+#[test]
+fn a_unit_far_from_its_base_units_is_scaled_exactly_or_decides_nothing() {
+    let kept = "(require a0 (value (== (pow 1e-8V 35) (pow 2e-8V 35)) > 0))\n(require b1 (value (pow 1e-8V 35) < (pow 2e-8V 35)))\n\
+                (require c1 (value (== (pow 1e-8V 35) (pow 1e-8V 35)) > 0))\n(param p (pow 1e-8V -35))\n(require d0 (value p <= 0))\n(require e1 (value p > 0))\n\
+                (require f0 (value (== (pow 1e-8V -35) (pow 2e-8V -35)) > 0))\n(require g1 (value (pow 0V 35) <= 0))\n(require h1 (value (pow 1e-8V 35) > 0.9e35))\n\
+                (require i1 (value (/ (pow 1e-8V 35) (pow 1e-8V 34)) > 0.9e-8V))\n(param v 1e-8V)\n(require j0 (value (== (pow v 35) (pow (* 2 v) 35)) > 0))\n\
+                (require k1 (value (pow v 35) < (pow 2e-8V 35)))\n";
+    assert_eq!(assert_as_named(kept), 11);
+    // Past a double's range on the way: an overflow or an underflow, which holds nothing and fails nothing.
+    for (small, large) in [
+        ("(pow 1V 35)", "(pow 2V 35)"),
+        ("(pow 1V -36)", "(pow 2V -36)"),
+        ("(pow 1e-10V 35)", "(pow 2e-10V 35)"),
+        ("(pow v 63)", "(pow (* 2 v) 63)"),
+        ("(pow v -63)", "(pow (* 2 v) -63)"),
+        ("(pow (pow 1V 32) 32)", "(pow (pow 2V 32) 32)"),
+        ("(pow (pow v 32) 32)", "(pow (pow (* 2 v) 32) 32)"),
+        ("(* 1e305H 1A)", "(* 2e305H 1A)"),
+        ("(* 1e305 v 1s)", "(* 2e305 v 1s)"),
+    ] {
+        for claim in [format!("(== {small} {large}) > 0"), format!("{small} >= {large}"), format!("{small} <= 0")] {
+            let got = verdicts(&format!("(param v 1V)\n(require r (value {claim}))"));
+            assert_eq!(got[0].1, crate::claims::Status::Unknown, "{claim}");
+        }
+    }
+    let refused = |src: &str| Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).err().map(|e| e.message).unwrap_or_else(|| panic!("{src}: accepted"));
+    let nested = |unit: &str, times: usize| (0..times).fold(unit.to_string(), |v, _| format!("(pow {v} 32)"));
+    let counted = |name: &str| format!("'{name}' makes a unit whose power is past counting (over 2147483647)");
+    assert_eq!(refused(&format!("(param p {})", nested("1A", 7))), counted("pow"));
+    let six = nested("1A", 6);
+    assert_eq!(refused(&format!("(def p (* {six} {six}))")), counted("*"));
+    assert_eq!(refused(&format!("(def p (square (square {six})))")), counted("square"));
 }

@@ -1,10 +1,11 @@
 //! The lips a hold leaves: a thin free lip past a trace, a dropped lip beside a hold, and the nodes only
 //! held material reaches.
 
-use crate::cells::{K, MIN_FRACTION, face_neighbours, place, rounded};
+use crate::cells::{K, MIN_FRACTION, SLAB, face_neighbours, place, rounded};
 use crate::eval::{eval_interval, eval_points};
 use crate::occupancy::{Classified, at_xi};
-use crate::report::{Actor, HeldIssue};
+use crate::report::{Actor, HeldIssue, NamedMessage, Subject};
+use crate::solve::SolveError;
 use crate::solve::holds::{HeldPart, Holds, material_of};
 use crate::solve::settle::Cells;
 use crate::solve::study::Study;
@@ -389,4 +390,67 @@ pub(super) fn inert(reads: &Reads, held_parts: &[HeldPart], absorbed: &HashMap<u
         }
     }
     inert
+}
+
+/// Refuses free material thinner than a cell that another held value lies across: the two strain it by their
+/// difference over its thickness. Left to a hold (`untraced`: under `MIN_FRACTION` of its cells, nothing freer
+/// beyond) it is read as unstrained; in a cell parted there it can fill too little of any cell to be read.
+/// Looked for along the hold's free normal, through the part.
+pub(super) fn strained(st: &Study, cells: &Cells, held_parts: &[HeldPart], untraced: &[(usize, usize, hold::Trace)]) -> Result<(), SolveError> {
+    let Study { s, ctx, ndof, ref grid, ref distributing, ref timed, .. } = *st;
+    let regions: Vec<(usize, &crate::tape::Tape)> = s
+        .fixes
+        .iter()
+        .enumerate()
+        .filter(|&(fi, fx)| !distributing[fi] && !fx.normal && fx.film.is_none() && !matches!(fx.boundary, crate::Boundary::Mirror { .. }))
+        .filter_map(|(fi, fx)| if let RegionSel::Field(t) = &fx.region { Some((fi, &**t)) } else { None })
+        .collect();
+    let across = |&(ci, fi, ref t): &(usize, usize, hold::Trace)| -> Option<(usize, usize, V3, f64, f64, f64)> {
+        let (ctr, size) = place(grid, &cells.classified[ci]);
+        let q = at_xi(ctr, size, t.xi);
+        let at = |d: f64| v3::sub(q, v3::scale(t.n, d));
+        let value = |f: usize, p: V3| st.values_at(&s.fixes[f], &[p])[0];
+        let own = value(fi, q);
+        let least = 1e-9 * size;
+        // Nearest first; the hold's own edge, a rounding off, is no other until free material is seen.
+        let (mut todo, mut free) = (vec![(least, size)], false);
+        while let Some((from, to)) = todo.pop() {
+            let (a, b) = (at(from), at(to));
+            let part = std::array::from_fn(|k| interval::I::new(a[k].min(b[k]), a[k].max(b[k])));
+            let solid = eval_interval(&s.shape, ctx, part, None);
+            if solid.lo > 0.0 {
+                return None;
+            }
+            let on: Vec<(usize, f64)> = regions.iter().map(|&(f, r)| (f, eval_interval(r, ctx, part, None))).filter(|x| x.1.lo < 0.0).map(|x| (x.0, x.1.hi)).collect();
+            if on.is_empty() && solid.hi <= 0.0 {
+                free = true;
+                continue;
+            }
+            if to - from > least && !(solid.hi <= 0.0 && on.iter().all(|x| x.1 < 0.0)) {
+                let mid = 0.5 * (from + to);
+                todo.extend([(mid, to), (from, mid)]);
+                continue;
+            }
+            for (f, _) in on.into_iter().filter(|x| x.0 != fi || free) {
+                let other = value(f, a);
+                // Another fix may move against this one by its free motions, or in time.
+                let apart = f != fi && (!s.fixes[f].free.is_empty() || !s.fixes[fi].free.is_empty() || timed[f] || timed[fi]);
+                if let Some(d) = (0..ndof).find(|&d| {
+                    let (x, y) = (own[d], other[d]);
+                    t.p[d][d] != 0.0 && s.fixes[f].dofs[d] && (apart || (x - y).abs() > 1e-9 * x.abs().max(y.abs()).max(1e-12))
+                }) {
+                    return Some((fi, f, q, from, own[d], other[d]));
+                }
+            }
+        }
+        None
+    };
+    let parted = cells.classified.iter().any(|c| c.resolved & SLAB != 0);
+    let kept = || held_parts.par_iter().filter(|p| parted && !distributing[p.fix]).find_map_first(|p| p.traces.iter().find_map(|t| across(&(p.cell, p.fix, *t))));
+    let Some((a, b, q, gap, x, y)) = untraced.par_iter().find_map_first(across).or_else(kept) else { return Ok(()) };
+    let tail = format!(
+        "' hold the part at different values ({x} and {y}) {gap:.3e} mm apart near {:?} mm: what they strain between them is thinner than a cell there, too thin for them to carry. Refine (res r) to under that gap, or hold both sides at one value",
+        rounded(q)
+    );
+    Err(SolveError::named(s, NamedMessage::with_two("fixes '", Subject::Fix(a), "' and '", Subject::Fix(b), tail)))
 }

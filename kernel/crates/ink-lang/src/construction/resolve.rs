@@ -1,13 +1,13 @@
 //! Resolve recorded parametric construction recipes into exact numeric IR at `(ctx, t)`.
 
 use super::ir::{
-    AssemblyChildConstruction, AssemblyConstruction, Axis, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction, ExtrudeEndTreatment,
-    FrameConstruction, InstanceConstruction, Mat4, MaterialInfo, MetricThreadInfo, PlacedFrameConstruction, PolygonDraft, PolygonVertex, Profile2D, ShapeNode, SweepKind,
-    ThreadAnnotation,
+    AnalyticField, AssemblyChildConstruction, AssemblyConstruction, Axis, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction,
+    ExtrudeEndTreatment, FrameConstruction, InstanceConstruction, Mat4, MaterialInfo, MetricThreadInfo, PlacedFrameConstruction, PolygonDraft, PolygonVertex, Profile2D, ShapeNode,
+    SweepKind, ThreadAnnotation,
 };
 use super::record::{RawCablePiece, RawCableSection, RawExtrudeEnd, RawNode, RawSweepKind, RawXf, RecipeId, Recorder, ScalarRef};
 use crate::eval::Ctx;
-use crate::graph::{NodeId, Var};
+use crate::graph::{BinOp, Node, NodeId, UnOp, Var};
 use crate::{Body, Doc, FxMap, Value, Xf};
 use ink_core::tape::Tape;
 use std::collections::{BTreeMap, HashSet};
@@ -25,6 +25,7 @@ struct Scalars<'a> {
     pose: &'a Ctx,
     cache: FxMap<NodeId, (f64, Option<&'static str>)>,
     warnings: Vec<String>,
+    has_threads: bool,
 }
 
 impl<'a> Scalars<'a> {
@@ -42,18 +43,25 @@ impl<'a> Scalars<'a> {
     }
 
     fn new(pose: &'a Ctx) -> Self {
-        Self { pose, cache: FxMap::default(), warnings: Vec::new() }
+        Self { pose, cache: FxMap::default(), warnings: Vec::new(), has_threads: false }
     }
 }
 
-fn eval_scalar(doc: &Doc, s: ScalarRef, ctx: &mut Scalars) -> f64 {
-    let (value, issue) = match s {
+fn scalar_result(doc: &Doc, s: ScalarRef, ctx: &mut Scalars) -> (f64, Option<&'static str>) {
+    match s {
         ScalarRef::Const(v) => (v, None),
         ScalarRef::Node(id) => *ctx.cache.entry(id).or_insert_with(|| match doc.g.constant_value(id) {
             Some(v) => (v, None),
             None => ink_core::eval::construction_scalar(&Tape::new(&doc.g, id), ctx.pose),
         }),
-    };
+    }
+}
+
+fn eval_scalar(doc: &Doc, s: ScalarRef, ctx: &mut Scalars) -> f64 {
+    require_finite(scalar_result(doc, s, ctx), ctx)
+}
+
+fn require_finite((value, issue): (f64, Option<&str>), ctx: &mut Scalars) -> f64 {
     if let Some(why) = issue.or_else(|| (!value.is_finite()).then_some("non-finite value")) {
         ctx.warnings.push(format!("undefined construction scalar: {why}"));
     }
@@ -421,8 +429,96 @@ fn resolve_planar_transform_2d(doc: &Doc, rec: &Recorder, id: RecipeId, child: R
     Profile2D::Transform2d { child: Box::new(resolved_child), matrix: [[m[0][0], m[0][1], m[0][3]], [m[1][0], m[1][1], m[1][3]], [0.0, 0.0, 1.0]] }
 }
 
+// An infinite field may mean an absent end or tool. Follow its selected
+// inputs back to infinity, so a pole or overflow from finite inputs
+// cannot silently remove a cut. Dimensions and placements stay finite.
+fn field_infinity(doc: &Doc, id: NodeId, ctx: &mut Scalars) -> bool {
+    let mut pending = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(n) = pending.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let mut value = |i| scalar_result(doc, ScalarRef::Node(i), ctx).0;
+        match doc.g.nodes[n as usize] {
+            Node::Const(v) if v.is_infinite() => {}
+            Node::Select(c, a, b) => pending.push(if value(c) < 0. { a } else { b }),
+            Node::Un(_, a) | Node::Tag(_, a) | Node::Real(a) if value(a).is_infinite() => pending.push(a),
+            Node::Bin(_, a, b) => {
+                let before = pending.len();
+                pending.extend([a, b].into_iter().filter(|&i| value(i).is_infinite()));
+                if pending.len() == before {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Catalog end cuts and edge breaks are often written as e.g.
+// abs(x) - (w - k*z) or (rho - r) + (c - min(z, h-z)). Preserve the
+// order and metric of the field, including non-unit slopes. Never infer a
+// plane by sampling. Bound both recursion and expansion of shared subtrees.
+fn analytic_clip(doc: &Doc, id: NodeId, ctx: &mut Scalars, budget: &mut usize) -> Option<Box<AnalyticField>> {
+    use AnalyticField as F;
+    *budget = budget.checked_sub(1)?;
+    let g = &doc.g;
+    let axis = |n: NodeId| match g.nodes[n as usize] {
+        Node::Var(v) => v.axis(),
+        _ => None,
+    };
+    let axes = [Axis::X, Axis::Y, Axis::Z];
+    let mut child = |n| analytic_clip(doc, n, ctx, budget).filter(|f| !matches!(**f, F::PositiveInfinity));
+    Some(Box::new(match g.nodes[id as usize] {
+        Node::Var(v) if v.axis().is_some() => F::Coordinate(axes[v.axis()?]),
+        Node::Tag(_, a) => return child(a),
+        Node::Lipschitz(a, k, _) if g.as_const(k) == Some(1.) => return child(a),
+        _ if !g.depends_on_spatial(id) => {
+            let (v, issue) = scalar_result(doc, ScalarRef::Node(id), ctx);
+            if v.is_infinite() && issue.is_none() && field_infinity(doc, id, ctx) {
+                return (v > 0.).then(|| Box::new(F::PositiveInfinity));
+            }
+            F::Constant(require_finite((v, issue), ctx))
+        }
+        Node::Un(UnOp::Neg, a) => F::Neg(child(a)?),
+        Node::Un(UnOp::Abs, a) => F::Abs(child(a)?),
+        Node::Un(UnOp::Sqrt, a) => {
+            let Node::Bin(BinOp::Add, u, v) = g.nodes[a as usize] else { return None };
+            let (Node::Un(UnOp::Square, x), Node::Un(UnOp::Square, y)) = (g.nodes[u as usize], g.nodes[v as usize]) else { return None };
+            let (i, j) = (axis(x)?, axis(y)?);
+            if i == j {
+                return None;
+            }
+            F::Radius(axes[3 - i - j])
+        }
+        Node::Bin(BinOp::Div, a, b) => {
+            let divisor = ScalarRef::from_non_spatial(g, b)?;
+            let field = child(a)?;
+            let k = eval_scalar(doc, divisor, ctx);
+            if k == 0. {
+                ctx.warnings.push("undefined construction scalar: division by zero".into());
+                return None;
+            }
+            F::Divide(field, k)
+        }
+        Node::Bin(BinOp::Mul, a, b) => {
+            let (s, f) = if g.depends_on_spatial(a) { (b, a) } else { (a, b) };
+            let k = ScalarRef::from_non_spatial(g, s)?;
+            let field = child(f)?;
+            F::Scale(eval_scalar(doc, k, ctx), field)
+        }
+        Node::Bin(BinOp::Add, a, b) => F::Add(child(a)?, child(b)?),
+        Node::Bin(BinOp::Sub, a, b) => F::Sub(child(a)?, child(b)?),
+        Node::Bin(BinOp::Min, a, b) => F::Min(child(a)?, child(b)?),
+        Node::Bin(BinOp::Max, a, b) => F::Max(child(a)?, child(b)?),
+        _ => return None,
+    }))
+}
+
 fn resolve_shape_node(doc: &Doc, rec: &Recorder, id: RecipeId, ctx: &mut Scalars, depth: usize) -> ShapeNode {
-    let opaque = |reason: &str| ShapeNode::OpaqueField { node_id: rec.graph_node(id), reason: reason.into() };
+    let opaque = |reason: &str| ShapeNode::OpaqueField { analytic: None, node_id: rec.graph_node(id), reason: reason.into() };
     if depth > MAX_RESOLVE_DEPTH {
         return opaque("shape nesting depth exceeded");
     }
@@ -714,7 +810,39 @@ fn resolve_shape_node(doc: &Doc, rec: &Recorder, id: RecipeId, ctx: &mut Scalars
         }
         RawNode::Neg(child) => ShapeNode::Complement { child: Box::new(resolve_shape_node(doc, rec, *child, ctx, depth + 1)) },
         RawNode::Tag { name, opaque, child } => ShapeNode::Tag { name: name.clone(), opaque: *opaque, child: Box::new(resolve_shape_node(doc, rec, *child, ctx, depth + 1)) },
-        RawNode::Opaque { node_id, reason } => ShapeNode::OpaqueField { node_id: Some(*node_id), reason: (*reason).to_string() },
+        RawNode::VaryingRect { width, height } => {
+            let (Some(width), Some(height)) = (analytic_clip(doc, *width, ctx, &mut 32), analytic_clip(doc, *height, ctx, &mut 32)) else {
+                return opaque("space-varying rectangle");
+            };
+            ShapeNode::OpaqueField { node_id: rec.graph_node(id), reason: "space-varying rectangle".into(), analytic: Some(Box::new(AnalyticField::VaryingRect { width, height })) }
+        }
+        RawNode::ThreadIso { diameter, pitch, file } => {
+            ctx.has_threads = true;
+            let (diameter, pitch) = (eval_scalar(doc, *diameter, ctx), eval_scalar(doc, *pitch, ctx));
+            if pitch == 0. {
+                ctx.warnings.push("undefined construction scalar: division by zero in thread-iso".into());
+            }
+            if !(diameter > 0. && pitch > 0.) {
+                return opaque("invalid ISO thread");
+            }
+            ShapeNode::OpaqueField {
+                node_id: rec.graph_node(id),
+                reason: "helical thread".into(),
+                analytic: Some(Box::new(AnalyticField::ThreadIso { diameter, pitch, file: file.clone() })),
+            }
+        }
+        RawNode::CornerFillet { u, v, radius } => {
+            let radius = eval_scalar(doc, *radius, ctx);
+            let (Some(u), Some(v)) = (analytic_clip(doc, *u, ctx, &mut 32), analytic_clip(doc, *v, ctx, &mut 32)) else { return opaque("custom corner fillet") };
+            ShapeNode::OpaqueField { node_id: rec.graph_node(id), reason: "corner fillet".into(), analytic: Some(Box::new(AnalyticField::CornerFillet { u, v, radius })) }
+        }
+        RawNode::Opaque { node_id, reason } => {
+            let analytic = match *reason {
+                "custom field" => analytic_clip(doc, *node_id, ctx, &mut 32),
+                _ => None,
+            };
+            ShapeNode::OpaqueField { analytic, node_id: Some(*node_id), reason: (*reason).to_string() }
+        }
         // Any bare 2D profile (including a drafted polygon, which continues straight beyond [z0, z1])
         // used directly in 3D is an unbounded Z-prism.
         RawNode::Rect2d { .. }
@@ -829,17 +957,17 @@ impl Doc {
 
     fn resolve_shape(&self, node_id: NodeId, ctx: &mut Scalars) -> ShapeNode {
         let Some(rec) = &self.construction else {
-            return ShapeNode::OpaqueField { node_id: Some(node_id), reason: "construction recording disabled".into() };
+            return ShapeNode::OpaqueField { analytic: None, node_id: Some(node_id), reason: "construction recording disabled".into() };
         };
         if let Some(&recipe) = rec.by_node.get(&node_id) {
             let before = ctx.warnings.len();
             let shape = resolve_shape_node(self, rec, recipe, ctx, 0);
             if let Some(reason) = ctx.warnings.get(before) {
-                return ShapeNode::OpaqueField { node_id: Some(node_id), reason: reason.clone() };
+                return ShapeNode::OpaqueField { analytic: None, node_id: Some(node_id), reason: reason.clone() };
             }
             shape
         } else {
-            ShapeNode::OpaqueField { node_id: Some(node_id), reason: "custom math field".into() }
+            ShapeNode::OpaqueField { analytic: None, node_id: Some(node_id), reason: "custom math field".into() }
         }
     }
 
@@ -857,8 +985,9 @@ impl Doc {
         let bodies: Vec<BodyConstruction> = self.bodies.iter().map(|b| resolve_body(self, b, &mut scalars)).collect();
         let instances = self.resolve_instances(&items, &mut scalars);
         let assemblies = self.resolve_assemblies(&mut scalars, None);
+        let thread_sources = self.thread_sources(&scalars);
         let warnings = scalars.finish(&bodies);
-        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), bodies, instances, assemblies, warnings })
+        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), thread_sources, bodies, instances, assemblies, warnings })
     }
 
     /// Resolve construction for a specific target (body, assembly, or instance path) at `(ctx, t)`.
@@ -878,8 +1007,24 @@ impl Doc {
         }
         let needed_assemblies = self.collect_target_assemblies(target);
         let assemblies = self.resolve_assemblies(&mut scalars, Some(&needed_assemblies));
+        let thread_sources = self.thread_sources(&scalars);
         let warnings = scalars.finish(&bodies);
-        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), bodies, instances, assemblies, warnings })
+        Ok(DocConstruction { schema_version: CONSTRUCTION_SCHEMA_VERSION, units: "mm".into(), pose_s: clean_f64(ctx.t), thread_sources, bodies, instances, assemblies, warnings })
+    }
+
+    fn thread_sources(&self, scalars: &Scalars) -> Vec<String> {
+        if !scalars.has_threads {
+            return vec![];
+        }
+        let modules = self.files.iter().skip(1).map(|f| f.member.as_ref().map_or(&f.path, |m| &m.family));
+        // A read-json above the modules' common directory changes the
+        // root of the verification copy. Include physical reads only.
+        // Generated members have no file of their own, just their index.
+        let data = self
+            .files_read()
+            .iter()
+            .filter_map(|(path, hash)| (hash.is_some() && (path.extension().is_some_and(|ext| ext == "json") || self.json.contains_key(path))).then_some(path));
+        modules.chain(data).filter_map(|p| p.to_str().map(str::to_owned)).collect()
     }
 
     fn collect_target_assemblies(&mut self, target: &str) -> HashSet<String> {

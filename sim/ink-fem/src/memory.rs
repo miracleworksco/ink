@@ -23,8 +23,7 @@ impl Cells {
 }
 
 /// Bytes per (full cell, cut cell, unit of surface) and for any solve at all, fitted to the peak
-/// resident sets benchmarks/memory/run.py measures (67 studies on 16 threads): 0.31 to 1.47 times
-/// what solves take, 54 of them within a third.
+/// resident sets benchmarks/memory/run.py measured before streaming (67 studies on 16 threads).
 fn per_cell(s: &Setup) -> ([f64; 3], f64) {
     match (s.physics, s.modes > 0, s.transient.is_some()) {
         (Physics::Elastic { .. }, true, _) => MODES,
@@ -42,7 +41,11 @@ const PER_MODE: f64 = 500.0;
 
 pub(crate) fn needed(s: &Setup, c: Cells) -> f64 {
     let ([f, k, a], any) = per_cell(s);
-    any + f * c.full + k * c.cut + a * c.surface + PER_MODE * s.modes as f64 * (c.full + c.cut)
+    // Keep the full cut-cell allowance. Extra surface from local splits now
+    // costs the retained reads and their ordering scratch. The 1 mm gyroid
+    // has 12.78M reads per 745k surface units, about 17 reads each.
+    let extra = if c.surface > c.cut && crate::solve::streams_refined_surface(s) { c.surface - c.cut } else { 0.0 };
+    any + f * c.full + k * c.cut + a * (c.surface - extra) + 4000.0 * extra + PER_MODE * s.modes as f64 * (c.full + c.cut)
 }
 
 fn available() -> Option<f64> {

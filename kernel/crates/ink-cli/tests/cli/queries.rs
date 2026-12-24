@@ -581,15 +581,14 @@ fn a_clearance_no_cell_size_decides_ends_at_its_first_stuck_box_with_the_accurac
     );
     let d = fresh(&sc, ["distance", &edges, "--a", "root/a", "--b", "root/b"]).ok()["distance"].clone();
     let a = fresh(&sc, ["require", &edges]).ok()["requirements"].clone();
-    let (lo, at, hi) = (n(&d["lower_proven"]), n(&d["undecided_at"]), n(&d["upper_witness"]));
+    let (lo, hi) = (n(&d["lower_proven"]), n(&d["upper_witness"]));
     let rows = a.as_array().cloned().unwrap_or_default();
     let acc = n(&a[0]["accuracy_attained"]);
     let field = 31.02 / 2f64.sqrt();
     let finest = |x: &Value| x["hint"].as_str().and_then(|h| h.split("cells, about ").nth(1)?.split(' ').next()?.parse::<f64>().ok());
     assert!(
-        field - 0.1 < lo
-            && lo < at
-            && at < 31.02
+        (30.969..31.02).contains(&lo)
+            && !has(&d, "undecided_at")
             && (31.02..31.03).contains(&hi)
             && rows.len() == 2
             && rows.iter().all(|x| x["status"] == "unknown" && n(&x["undecided_cells"]) < 100000.0 && has(&x["hint"], "It holds to") && finest(x).is_some_and(|f| f < 5.0))
@@ -1103,6 +1102,23 @@ fn staged_inspect_batches_placed_frames_and_bounds_and_isolates_bad_paths() {
 }
 
 #[test]
+fn inspect_says_what_each_part_is_made_of_and_what_moves() {
+    let sc = Scratch::new("inspect-parts");
+    sc.model("bolt.json", r#"{"family":"bolt"}"#);
+    sc.model("bolt.ink", "(import \"std\")\n(def spec (read-json \"bolt.json\"))\n(body part (shape (box 3 3 10)) (attr material \"steel\") (attr spec spec))\n");
+    let m = sc.model(
+        "m.ink",
+        "(import \"std\")\n(import \"bolt.ink\" as bolt)\n(t-span 0 1s)\n(body arm (shape (box 9 9 9)))\n\
+         (assembly root (instance arm arm (at (move (* 30 (/ t 1s)) 0 0))) (instance bolt bolt.part (at (move 0 20 0))))\n",
+    );
+    let v = sc.ink(["inspect", &m]).ok();
+    let part = |path: &str| v["targets"][0]["instances"].as_array().unwrap().iter().find(|p| p["path"] == path).unwrap();
+    let (arm, bolt) = (part("root/arm"), part("root/bolt"));
+    assert_eq!((&arm["moves"], arm.get("material"), arm.get("catalog")), (&json!(true), None, None), "{v}");
+    assert_eq!((&bolt["material"], &bolt["catalog"], bolt.get("moves")), (&json!("steel"), &json!("bolt"), None), "{v}");
+}
+
+#[test]
 fn inspect_construction_emits_structured_json() {
     let sc = Scratch::new("inspect-construction");
     let file = sc.model(
@@ -1313,6 +1329,18 @@ fn staged_process_checks_apply_the_requested_bend_radius_and_run_print_advice() 
 #[test]
 fn staged_proof_does_not_extend_clearance_to_other_assemblies_or_parameter_cases() {
     let sc = Scratch::new("partial-proof");
+    // Two 4 mm blocks clear at the default spacing and collide in the other case.
+    let file = sc.model(
+        "static.ink",
+        r#"(import "std")
+        (param offset 4.5 (cases 1))
+        (body pin (shape (box 4 4 4)))
+        (assembly root (instance a pin) (instance b pin (at (move offset 0 0))))"#,
+    );
+    let partial = sc.ink(["check", &file, "--stage", "proof"]).ok();
+    assert_eq!(partial["checks"]["clearance"]["verdict"], "passed");
+    assert_eq!(partial["all_pairs_proven_clear"], false);
+    assert_eq!(partial["blockers"][0]["reason"], "missing_scope", "{partial}");
     let file = sc.model("cases.ink", &MOVING_PAIR.replace("(t-span", "(param offset 10 (cases 2))\n(t-span").replace("(+ 10 ", "(+ offset "));
     let cases = sc.ink(["check", &file, "--stage", "proof"]).ok();
     assert_eq!(cases["checks"]["clearance"]["verdict"], "passed");

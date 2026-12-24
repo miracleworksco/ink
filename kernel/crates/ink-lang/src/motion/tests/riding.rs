@@ -68,6 +68,32 @@ fn a_frame_reference_needs_a_fixed_offset_throughout_the_span() {
     }
 }
 
+/// Each names the drive for itself: a carriage on a slide, and the screw in it on the same slide.
+#[test]
+fn two_parts_on_one_slide_ride_it() {
+    let pair = |a: &str, b: &str| format!("(assembly root (instance a block {a}) (instance b pin {b}))");
+    let at = "(at (rot-x 30) (move 0.1 5 0.3))";
+    let slide = "(slide x (* 40 u))";
+    for a in ["(at)", "(at (move 7 0 0.1))", at, "(at (rot-x -90))"] {
+        assert_eq!(rides(&pair(&format!("{a} {slide}"), &format!("{at} {slide}"))), Some(1), "{a}");
+    }
+    let halves = format!("(assembly half (instance part block))\n(assembly root (instance l half (at) {slide}) (instance r half (at (move 9 0 0)) {slide}))");
+    assert_eq!(rides(&halves), Some(1));
+    let placed = "(at (move (* 40 u) 0 0))";
+    assert_eq!(rides(&pair(placed, placed)), Some(1));
+    for (a, b) in [
+        ("(at) (slide x (* 40 u))", "(at) (slide x (* 40.001 u))"),
+        ("(at) (slide x (* 40 u))", "(at) (slide y (* 40 u))"),
+        ("(at) (slide x (* 40 u))", "(at (rot-z 1e-6)) (slide x (* 40 u))"),
+        ("(at) (slide x (* 40 u))", "(at (rot-z 180)) (slide x (* 40 u))"),
+        ("(at) (slide x (* 40 u))", "(at (move (* 1e-9 u) 0 0)) (slide x (* 40 u))"),
+        // One turn about two axes.
+        ("(at) (turn z (* 80deg u))", "(at (move 5 0 0)) (turn z (* 80deg u))"),
+    ] {
+        assert_eq!(rides(&pair(a, b)), None, "{a} {b}");
+    }
+}
+
 #[test]
 fn two_followers_of_one_moving_frame_share_the_carrier() {
     let src = "(body arm (shape (box 20 10 1)) (frame end (at (move 10 0 0))))
@@ -102,18 +128,6 @@ fn the_carrier_frame_reads_each_solid_as_the_world_does_at_every_moment() {
             let (w, l) = (eval_point(&world, &at, p), eval_point(&local, &at, x));
             assert!((w - l).abs() < 1e-9, "{w} {l} at t = {t}");
         }
-    }
-}
-
-#[test]
-fn two_instances_written_alike_do_not_ride_each_other() {
-    // Equal numbers at every moment, on two nodes of the assembly: no one link carries both.
-    for rest in [
-        "(def d (* 40 u))\n(assembly root (instance a block (at (move d 0 0))) (instance b pin (at (move d 0 0))))",
-        "(assembly root (instance a block (at) (slide x (* 40 u))) (instance b pin (at) (slide x (* 40 u))))",
-        "(assembly half (instance part block))\n(assembly root (instance l half (at) (slide x (* 40 u))) (instance r half (at) (slide x (* 40 u))))",
-    ] {
-        assert_eq!(rides(rest), None, "{rest}");
     }
 }
 

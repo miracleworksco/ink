@@ -27,6 +27,8 @@ pub struct BuiltinTool {
     pub capability: &'static str,
     /// Other commands that run it (`ink draw` for `ink drawing`); the CLI's only, not MCP's.
     pub aliases: &'static [&'static str],
+    /// The command that is now the way to ask what this answers. It still runs, and no list for people has it.
+    pub now: Option<&'static str>,
     /// One line on what it is, for `ink help NAME`.
     pub summary: &'static str,
     /// What the command does, for `ink --help` and `ink help NAME`.
@@ -88,6 +90,7 @@ pub(crate) const fn test_tool(name: &'static str, writes: BuiltinWrites, spec_se
     BuiltinTool {
         name,
         capability: name,
+        now: None,
         aliases: &[],
         summary: "",
         help: "a built-in tool",

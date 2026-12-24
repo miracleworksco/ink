@@ -199,6 +199,37 @@ describe('locating a part in a resting picture', () => {
     const stale = p.pick(25, 28);
     p.orbit(3, 0);
     p.endInFlight();
-    expect(await stale).toBeNull();
+    expect(await stale).toBe('busy');
+  });
+
+  test('a click while the model plays is read once its frame is drawn, and one that cannot be says so', async () => {
+    const { p } = await shown();
+    picture(p);
+    p.selectInstances([1]);
+    // (Playing: every frame has just moved, and another is always being drawn.)
+    p.markDirty(true);
+    p.inFlight = true;
+    const playing = p.pick(25, 28);
+    p.endInFlight();
+    expect((await playing)?.instance).toBe(0);
+    expect(p.getSelectedInstances()).toEqual([0]);
+
+    // Empty space is what was drawn there. A flight, an unfinished pixel or a pick already under way is not.
+    clearFrame(p);
+    const [jx, jy] = p.lastJitter;
+    paint(p, 75, 55, { inst: 0, flags: 4 });
+    p.selectInstances([1]);
+    expect(await p.pick((75.5 + jx) / 2, (55.5 + jy) / 2)).toBe('busy');
+    p.inFlight = true;
+    p.fly = { from: p.getCameraState(), to: p.getCameraState(), t: 0 };
+    expect(await p.pick(25, 28)).toBe('busy');
+    p.fly = null;
+    p.endInFlight();
+    p.pickPending = true;
+    expect(await p.pick(25, 28)).toBe('busy');
+    p.pickPending = false;
+    expect(p.getSelectedInstances()).toEqual([1]);
+    expect(await p.pick(25, 28)).toBeNull();
+    expect(p.getSelectedInstances()).toEqual([]);
   });
 });

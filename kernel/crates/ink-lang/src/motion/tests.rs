@@ -218,11 +218,9 @@ fn a_periodic_drive_witness_is_confirmed_at_a_moment() {
     let mut v = view(&scene("(* 92160 (square (/ t 1s)))"), span);
     let claim = Claim::Disjoint(field(&v, "sa"), field(&v, "sb"));
     let opts_beside = ClaimOptions { beside: true, ..ClaimOptions::default() };
-    let sampled = over_span(&mut v, claim, None, span, opts_beside, None).unwrap().wait(&mut v).unwrap();
-    assert_ne!(sampled.status, Status::Fails);
-    let upgrade = v.upgrades.pop().expect("deferred search beside other claims");
-    let Later::Wait(search, then) = (upgrade.start)(&mut v).unwrap() else { panic!("expected a drive search") };
-    let c = then(&mut v, search.run()).unwrap().expect("confirmed collision");
+    let asked = over_span(&mut v, claim, None, span, opts_beside, None).unwrap();
+    assert!(matches!(asked, Asked::Wait(..)), "expected a drive search beside other claims");
+    let c = asked.wait(&mut v).unwrap();
     assert!(c.status == Status::Fails && c.accuracy.is_some(), "{c:?}");
     let t = witness_t(&c.evidence, v.t_param()).expect("real witness moment");
     assert!((0.025..0.04).contains(&t), "{t}");

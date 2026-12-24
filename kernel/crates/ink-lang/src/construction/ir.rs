@@ -296,6 +296,29 @@ impl Profile2D {
     }
 }
 
+/// A bounded plane/cone expression, or a standard feature whose field has
+/// no v1 primitive. Kept on the original graph leaf so older v1 readers
+/// still see an opaque field and can fall back without losing geometry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyticField {
+    Constant(f64),
+    PositiveInfinity,
+    Coordinate(Axis),
+    Radius(Axis),
+    Neg(Box<Self>),
+    Abs(Box<Self>),
+    Scale(f64, Box<Self>),
+    Divide(Box<Self>, f64),
+    VaryingRect { width: Box<Self>, height: Box<Self> },
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Min(Box<Self>, Box<Self>),
+    Max(Box<Self>, Box<Self>),
+    CornerFillet { u: Box<Self>, v: Box<Self>, radius: f64 },
+    ThreadIso { diameter: f64, pitch: f64, file: String },
+}
+
 /// Resolved 3D shape construction node with exact evaluated parameters and transforms.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -471,6 +494,8 @@ pub enum ShapeNode {
     OpaqueField {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        analytic: Option<Box<AnalyticField>>,
         reason: String,
     },
 }
@@ -751,6 +776,10 @@ pub struct DocConstruction {
     pub schema_version: u32,
     pub units: String,
     pub pose_s: f64,
+    /// Physical Ink sources for consumers verifying a thread substitution,
+    /// including intermediate imports, family templates and JSON data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_sources: Vec<String>,
     pub bodies: Vec<BodyConstruction>,
     pub instances: Vec<InstanceConstruction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

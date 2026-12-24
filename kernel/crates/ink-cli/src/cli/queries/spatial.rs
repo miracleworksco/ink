@@ -331,32 +331,77 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
     Ok(r)
 }
 
+/// The two targets `ink distance` is asked of: `--a` and `--b`, or the two names after the file.
+pub(crate) fn distance_targets(a: &Args) -> Result<[&str; 2], InkError> {
+    match (a.get("a"), a.get("b"), a.extra.as_slice()) {
+        (Some(p), Some(q), []) => Ok([p, q]),
+        (None, None, [p, q]) => Ok([p, q]),
+        _ => Err(InkError::msg("distance needs two targets: ink distance FILE A B (or --a A --b B)")),
+    }
+}
+
+/// Whether `fa` and `fb` keep `gap` apart, as `(require (clearance A B GAP))` and `ink interfere` decide it: at 0,
+/// that nothing deeper than the accuracy is inside both.
+fn keeps(s: &mut Session, fa: u32, fb: u32, gap: f64, opts: ink::claims::ClaimOptions) -> Result<J, InkError> {
+    let check = ink::claims::stand_apart(s, fa, fb, gap, opts)?;
+    let mut row = ink::lang::answer::check_json(&check, &param_names(s));
+    row["required"] = n(gap);
+    Ok(row)
+}
+
+/// Said of an overlap that passes: that it is one, how deep, and how to ask for a stricter answer.
+pub(crate) fn within_accuracy(depth: f64, accuracy: f64) -> String {
+    let [depth, accuracy] = [depth, accuracy].map(ink::claims::sig);
+    format!("They overlap, by at least {depth} mm. That passes at the accuracy asked, {accuracy} mm: a smaller --accuracy is stricter")
+}
+
 pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let union = |s: &mut Session, t: &str| -> Result<(u32, String), InkError> {
         let items = s.doc.items(t)?;
         let shapes: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
         Ok((s.doc.reduce(ink::graph::BinOp::Min, &shapes), t.to_string()))
     };
-    let (fa, la) = union(s, a.get("a").ok_or_else(|| InkError::msg("distance needs --a TARGET --b TARGET"))?)?;
-    let (fb, lb) = union(s, a.get("b").ok_or_else(|| InkError::msg("distance needs --a TARGET --b TARGET"))?)?;
+    let [ta, tb] = distance_targets(a)?;
+    let (fa, la) = union(s, ta)?;
+    let (fb, lb) = union(s, tb)?;
     let res = a.cell("res")?;
+    let accuracy = accuracy_asked(a)?;
+    let gap = a.f64("min-clearance")?;
+    if let Some(x) = gap.filter(|x| !(*x >= 0.0 && x.is_finite())) {
+        return Err(InkError::msg(format!("--min-clearance expects a gap of 0 or more, got '{x}'")));
+    }
+    let opts = ink::claims::ClaimOptions { res, accuracy, ..Default::default() };
     let (ra, rb) = (s.reach(fa), s.reach(fb));
     if let Err(e) = ra.check_stopped(&la).and_then(|()| rb.check_stopped(&lb)) {
         return Ok(json!({"a": la, "b": lb, "overlapping": null, "stopped": true, "reason": e.message, "boxes": 0,
             "distance": {"lower_proven": 0.0, "upper_witness": null},
             "witness": {"on_a": null, "on_b": null, "name_a": null, "name_b": null}}));
     }
-    let finest = res.unwrap_or(f64::INFINITY).min(s.accuracy());
+    let finest = res.unwrap_or(f64::INFINITY).min(accuracy.unwrap_or_else(|| s.accuracy()));
     ink::validity::refuse(&s.doc, &s.ctx, &[fa, fb], [(ra.lo, ra.hi), (rb.lo, rb.hi)], finest)?;
     let both = s.doc.g.max(fa, fb);
     let inexact = s.inexact(&[fa, fb], &s.certified());
     let (meet, all) = s.prove_with(both, &s.proof_options(res, 0.0));
     if meet.disproven() && !inexact.any() {
-        return Ok(json!({"a": la, "b": lb, "overlapping": true, "distance": 0, "overlap": proof_json(&meet, &Names { all: &param_names(s), read: &[] }, None)}));
+        let mut r = json!({"a": la, "b": lb, "overlapping": true, "distance": 0, "overlap": proof_json(&meet, &Names { all: &param_names(s), read: &[] }, None)});
+        let found = if let ink::query::Verdict::Disproven { value, .. } = &meet.verdict { *value } else { 0.0 };
+        let depth = -meet.deepest.map_or(found, |d| d.1);
+        r["overlap"]["depth"] = n(depth);
+        if let Some((at, _)) = meet.deepest {
+            r["overlap"]["depth_at"] = v3(at);
+        }
+        r["overlap_volume"] = json!({"estimate": ink::lang::interfere::shared_volume(s, fa, fb).map_or(J::Null, n)});
+        if let Some(gap) = gap {
+            r["clearance"] = keeps(s, fa, fb, gap, opts)?;
+            if r["clearance"]["status"] == "holds" {
+                r["clearance"]["note"] = json!(within_accuracy(depth, r["clearance"]["accuracy"].as_f64().unwrap_or(depth)));
+            }
+        }
+        return Ok(r);
     }
     let (ta, tb) = (Tape::new(&s.doc.g, fa), Tape::new(&s.doc.g, fb));
     let whole = ra.whole || rb.whole;
-    let d = ink::claims::distance(s, fa, fb, ink::claims::ClaimOptions { res, ..Default::default() })?;
+    let d = ink::claims::distance(s, fa, fb, opts)?;
     let mut distance = json!({"lower_proven": n(d.lower), "upper_witness": d.upper.map(|u| n(u.0))});
     if let Some(u) = d.undecided {
         distance["undecided_at"] = n(u);
@@ -371,8 +416,20 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     if !whole {
         r["unbounded"] = json!(true);
     }
+    if let Some(gap) = gap {
+        r["clearance"] = keeps(s, fa, fb, gap, opts)?;
+    }
     inexact_fields(&mut r, &inexact, &param_names(s));
     Ok(r)
+}
+
+/// `--accuracy`, a depth above 0.
+pub(crate) fn accuracy_asked(a: &Args) -> Result<Option<f64>, InkError> {
+    match a.f64("accuracy")? {
+        Some(x) if !(x > 0.0 && x.is_finite()) => Err(InkError::msg(format!("--accuracy expects a depth above 0, got '{}'", a.get("accuracy").unwrap_or_default()))),
+        Some(x) if ink::graph::wild(x) => Err(InkError::msg(format!("--accuracy {x:e} is outside ink's range (0, or 1e-100 to 1e100 in size)"))),
+        x => Ok(x),
+    }
 }
 
 pub(crate) fn cmd_components(s: &mut Session, a: &Args) -> Result<J, InkError> {

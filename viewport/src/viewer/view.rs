@@ -220,6 +220,8 @@ pub struct Viewer {
     said_prep: Option<(u32, u32)>,
     reshow: bool,
     pub stale: Option<String>,
+    /// Its loose wires are a guess: said beside its name.
+    pub guessed: bool,
     pub overlay: bool,
     said_gpu_loss: bool,
     pub slice: Option<([f64; 3], [f64; 3])>,
@@ -311,6 +313,7 @@ impl Viewer {
             said_prep: None,
             reshow: false,
             stale: None,
+            guessed: false,
             overlay: true,
             said_gpu_loss: false,
             slice: None,
@@ -451,7 +454,15 @@ impl Viewer {
 
     pub(crate) fn set_selected_instances(&mut self, instances: &[u32]) {
         let passes = self.model.as_ref().map(|model| &model.passes);
-        self.shade.set_selected(&self.gpu.device, &self.gpu.queue, passes, instances);
+        // (All of a belt, whichever of its pieces is given.)
+        let all: Vec<u32> = match &self.model {
+            Some(m) if m.piece_of.iter().any(Option::is_some) => {
+                let whole: std::collections::HashSet<u32> = instances.iter().map(|&i| m.whole(i)).collect();
+                (0..m.piece_of.len() as u32).filter(|&i| whole.contains(&m.whole(i))).collect()
+            }
+            _ => instances.to_vec(),
+        };
+        self.shade.set_selected(&self.gpu.device, &self.gpu.queue, passes, &all);
         self.reshow |= self.can_show_again();
     }
 

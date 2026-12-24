@@ -448,7 +448,7 @@ impl Loads {
                     || r.held.len() != sol.held.len()
                     || !r.held.iter().zip(&sol.held).all(|(a, b)| a.0 == b.0)
                     || r.surface_points.len() != sol.surface_points.len()
-                    || !r.surface_points.iter().zip(&sol.surface_points).all(|(a, b)| a.0 == b.0 && a.1.map(f64::to_bits) == b.1.map(f64::to_bits))
+                    || !r.surface_points.iter().zip(sol.surface_points.iter()).all(|(a, b)| a.0 == b.0 && a.1.map(f64::to_bits) == b.1.map(f64::to_bits))
                     || !r.cells.iter().zip(&sol.cells).all(|(rc, sc)| compatible_cell(rc, sc))
             })
         {

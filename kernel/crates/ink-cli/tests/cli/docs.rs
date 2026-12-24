@@ -406,7 +406,8 @@ fn task_examples() {
     if runtime.is_some() || std::path::Path::new(&skill).exists() {
         let text = std::fs::read_to_string(&skill).unwrap();
         let examples: Vec<_> = text.split('`').skip(1).step_by(2).filter(|s| s.starts_with("ink ")).collect();
-        assert!(!examples.is_empty() && examples.iter().all(|e| *e == "ink help syntax" || commands.contains(e)), "each example is one run below: {examples:?}");
+        let help = |e: &str| e.strip_prefix("ink help ").is_some_and(|topic| dir.ink(["help", topic]).run().code == Some(0));
+        assert!(!examples.is_empty() && examples.iter().all(|e| help(e) || commands.contains(e)), "each example is one run below, or a topic help has: {examples:?}");
     }
     dir.model(
         "model.ink",

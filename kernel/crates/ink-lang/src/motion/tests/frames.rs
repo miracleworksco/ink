@@ -81,7 +81,7 @@ fn a_charged_hold_is_never_outright() {
     let mut v = view(src, (0.0, 1.0));
     v.set_motion(v.doc.t_span).unwrap();
     let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-    let plan = crate::interfere::plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    let plan = crate::interfere::plan(&mut v, items, target.as_ref(), None, Some(0.05)).unwrap();
     let pairs = plan.run(&mut v, None, &|_| None).unwrap();
     let crate::interfere::Answer::Moving { check } = &pairs[0].answer else { panic!("a moving pair") };
     assert!(check.holds_guaranteed() && matches!(check.held, Some(claims::Held::ToAccuracy { .. })), "{check:?}");

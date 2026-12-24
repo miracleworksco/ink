@@ -43,7 +43,7 @@ pub(super) fn brief(cmd: &str) -> &'static str {
         "slice" => "Cross-section loops in a plane (or DXF with out).",
         "mesh" => "STL/3MF with mesh_extents (mm) and optional print-check, or GLB.",
         "components" => "Proven cavity count and mesh shells.",
-        "interfere" => "Do any parts overlap? Read all_pairs_proven_clear within verification_scope.",
+        "interfere" => "Do any parts overlap, or come closer than min-clearance? Read all_pairs_proven_clear within verification_scope.",
         "require" => "Check specific claims with witnesses. For collisions use command interfere.",
         "ray" => "First ray hits (point, normal, target).",
         "distance" => "Proven minimum distance between two targets.",
@@ -78,6 +78,11 @@ pub fn writes_file(a: &Args) -> bool {
     })
 }
 
+/// Whether lists name `cmd`. One that is an old name runs wherever it is called, and is offered nowhere.
+pub(crate) fn offered(cmd: &str) -> bool {
+    crate::help::old_name(cmd).is_none() && plugin::command(cmd).is_none_or(|(_, p)| p.now.is_none())
+}
+
 fn tool_commands(write: bool) -> Vec<&'static str> {
     let any = |c: &str, w: fn(Writes) -> bool| opts_of(c).iter().any(|o| w(o.writes));
     commands()
@@ -91,9 +96,12 @@ fn tool_commands(write: bool) -> Vec<&'static str> {
         .collect()
 }
 
-fn to_write() -> String {
+/// The calls that write a file, among those with no tool of their own.
+fn to_write(own: &[&str]) -> String {
     let calls: Vec<String> = tool_commands(true)
         .into_iter()
+        .filter(|c| !own.contains(c))
+        .filter(|c| offered(c))
         .map(|c| {
             let opts = opts_of(c);
             let given: Vec<&str> = opts.iter().filter(|o| o.writes == Writes::File).map(|o| o.name).collect();
@@ -109,38 +117,47 @@ fn to_write() -> String {
             }
         })
         .collect();
-    format!("A call that writes a file ({}) is the `{WRITE}` tool's, with the same arguments.", calls.join(", "))
+    calls.join(", ")
 }
 
-fn description(write: bool) -> String {
+/// Each command's line is said once: `ink_write` leaves out one `ink` has, and beside the declared
+/// tools both leave out a command with a tool of its own.
+fn description(write: bool, declared: bool) -> String {
+    let own = if declared { super::ops::commands() } else { Vec::new() };
     let mut d = match write {
-        false => format!("Read with ink (options in \"options\", units mm/g/N/MPa/s/deg). {}", to_write()),
-        true => format!("Write or overwrite a file. Arguments match `{READ}`."),
+        false => format!("Read with ink (options in \"options\", units mm/g/N/MPa/s/deg). A call that writes a file ({}) is `{WRITE}`'s.", to_write(&own)),
+        true => format!("Write or overwrite a file. Commands and arguments are `{READ}`'s."),
     };
-    let mine = tool_commands(write);
+    if declared && !write {
+        d += "\nA command with an ink_ tool of its own does what that says.";
+    }
+    let read = tool_commands(false);
+    let mut mine = tool_commands(write);
+    mine.retain(|c| offered(c) && !own.contains(c) && !(write && plugin::command(c).is_none() && read.contains(c)));
     for (name, _, _) in crate::COMMANDS.iter().filter(|c| mine.contains(&c.0) && c.0 != "help") {
         d += &format!("\n{name}: {}", brief(name));
     }
     for c in crate::registry().commands().filter(|c| mine.contains(&c.name)) {
         d += &format!("\n{}: {}", c.name, c.help);
     }
-    for (_, c) in plugin::commands().filter(|(_, c)| c.on_tool(write)) {
+    for (_, c) in plugin::commands().filter(|(_, c)| mine.contains(&c.name.as_str())) {
         d += &format!("\n{}: {}", c.name, if write { &c.write_help } else { &c.read_help });
     }
     if write { d } else { d + "\nhelp: file COMMAND gives its options." }
 }
 
-pub fn tool(write: bool) -> J {
+/// `declared`: whether the tools of one command each (`ops`) are listed beside it.
+pub fn tool(write: bool, declared: bool) -> J {
     let title = if write { "Write files with ink" } else { "Query models with ink" };
     let mut t = json!({
         "name": if write { WRITE } else { READ },
         "title": title,
-        "description": description(write),
+        "description": description(write, declared),
         "annotations": {"readOnlyHint": !write, "destructiveHint": write, "idempotentHint": true, "openWorldHint": false},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "enum": tool_commands(write)},
+                "command": {"type": "string", "enum": tool_commands(write).into_iter().filter(|c| offered(c)).collect::<Vec<_>>()},
                 "file": {"type": "string", "description": if reads_words() { "The .ink file (none for help, spec, std and commands that read words)." } else { "The .ink file (none for help, spec and std)." }},
                 "query": {"type": "string", "description": "The words for a command that reads words, not a file."},
                 "options": {"type": "object", "description": "Use true for flags and string lists to repeat options."},

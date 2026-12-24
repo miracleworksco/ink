@@ -62,6 +62,34 @@ pub(super) fn with_nodes(c: &Claim, f: &mut impl FnMut(u32) -> u32) -> Option<Cl
     })
 }
 
+/// A failure shown at one moment, as one over the motion.
+pub(crate) fn failed_at(span: (f64, f64), t: f64, c: Check) -> Check {
+    let m = Motion { t: Some(t), steps: 1, ..Motion::none(ink_kernel::ranged::Status::Disproven, span) };
+    Check { motion: Some(Stepped::of(m, false, None)), ..c }
+}
+
+/// The claim asked at one moment of the motion, as at a pose: its failure there is one over the motion, and so is
+/// its being too close to call. None where it holds there, which says nothing of the rest.
+pub(crate) fn at_one(v: &mut ModelView, claim: &Claim, t: f64, opts: ClaimOptions) -> Result<Option<Check>, InkError> {
+    use ink_kernel::ranged::Status as S;
+    let Some(span) = v.motion.take() else { return Ok(None) };
+    let t0 = v.ctx.t;
+    let c = v.set_moment(t).and_then(|()| claims::check(v, claim.clone(), None, opts)).map(|c| match c.status {
+        Status::Fails => Some(certified(v, claim, None, c, opts)).filter(|c| c.accuracy.is_some()),
+        Status::Unknown => Some(c),
+        Status::Holds => None,
+    });
+    v.motion = Some(span);
+    v.set_moment(t0)?;
+    Ok(c?.map(|c| match c.status {
+        Status::Fails => failed_at(span, t, c),
+        _ => {
+            let m = Motion { undecided: vec![(t, t)], steps: 1, stopped: usize::from(c.stopped()), ..Motion::none(S::Unknown, span) };
+            Check { motion: Some(Stepped::of(m, false, None)), ..c }
+        }
+    }))
+}
+
 pub(super) fn measured(v: &mut ModelView, claim: Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions) -> Check {
     use ink_kernel::ranged::Status as S;
     let roots: Vec<u32> = v.doc.claim_roots(&claim).into_iter().chain(bound).collect();
@@ -140,7 +168,7 @@ fn validate_at(v: &mut ModelView, claim: &Claim, bound: Option<u32>, opts: Claim
     }
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
     let at = Ctx { t_span: None, ..v.ctx.clone() };
-    claims::validate(v, claim, &roots, tol, opts.res, at, None)
+    claims::validate(v, claim, &roots, tol, opts.res, at, None, None)
 }
 
 fn past_limit(m: &mut Motion, s: (f64, f64)) {

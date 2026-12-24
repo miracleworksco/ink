@@ -5,12 +5,14 @@
 //! motion that means a pair riding one rigid carrier, asked once in that carrier's frame
 //! (`ink::lang::motion::carried`).
 
+mod threads;
+
 use crate::*;
 use ink::claims::{Check, ClaimOptions, Status};
 use ink::eval::Ctx;
-use ink::fastener::{FastenerPart, FastenerSpec, contact_zone, extract_fastener_spec, has_nylon_insert_tag};
+use ink::fastener::{FastenerPart, FastenerSpec, Meeting, contact_zone, extract_fastener_spec, has_nylon_insert_tag, other_nut, other_thread};
 use ink::graph::Fingerprint;
-use ink::lang::interfere::{Answer, Pair};
+use ink::lang::interfere::{Answer, Excuse, Pair, Plan};
 use ink::lang::motion::Carried;
 
 /// The catalog fastener spec of an instance: its body's record, file, own box, nylon-insert tag and seat frame.
@@ -31,18 +33,89 @@ fn spec_of(s: &mut Session, it: &Item) -> Option<FastenerSpec> {
     extract_fastener_spec(&rec, Some(&file), (lo, hi), nylon, seat)
 }
 
+/// [`ink::lang::interfere::plan`] with the one rule of what a declared contact may not excuse: a catalog screw inside a thread
+/// it does not turn into. It stands where the part has no thread the screw can reach, or none but its own ([`threads`]): where
+/// one is there and could not be read, an overlap leaves the pair undecided. Where the contact is set aside whole, [`exempt`]
+/// may still allow the screw's seat.
+pub(crate) fn plan(s: &mut Session, items: Vec<Item>, target: Option<&ink::lang::Target>, res: Option<f64>, accuracy: Option<f64>) -> Result<Plan, InkError> {
+    let moment = moment_of(s);
+    ink::lang::interfere::plan_where(s, items, target, res, accuracy, &mut |s, a, b, still| {
+        let (sa, sb) = (spec_of(s, a), spec_of(s, b));
+        let screw = |s: &Option<FastenerSpec>| s.as_ref().is_some_and(|s| ink::fastener::thread_of(s).is_some());
+        let ((spec, screw), (nut, mate)) = match (screw(&sa), screw(&sb)) {
+            (true, false) => ((sa, a), (sb, b)),
+            (false, true) => ((sb, b), (sa, a)),
+            _ => return Excuse::Stands,
+        };
+        let Some(spec) = spec else { return Excuse::Stands };
+        let places = isometry_of(s, screw, &moment).zip(isometry_of(s, mate, &moment));
+        if let Some((at, stands)) = places {
+            if nut.is_some_and(|nut| other_nut(&spec, &nut, at.det() * stands.det() < 0.0)) {
+                return Excuse::SetAside;
+            }
+            let tapes = [screw, mate].map(|it| Tape::new(&s.doc.g, it.shape));
+            let field = |k: usize, x: V3| ink::eval::eval_point(&tapes[k], &moment, x);
+            let meeting = Meeting { spec: &spec, screw: &|x| field(0, x), mate: &|x| field(1, x) };
+            if still && other_thread(meeting, &compose(&inverse(&stands), &at)) {
+                return Excuse::SetAside;
+            }
+        }
+        let found = places.and_then(|_| threads::reached(s, &spec, [screw, mate], still, &moment));
+        let found = found.unwrap_or_else(|| threads::Reached { other: vec![], unread: vec![s.doc.g.constant(-1.0)] });
+        let unread = (!found.unread.is_empty()).then_some(UNREAD_THREAD);
+        let Some(not) = found.other.into_iter().chain(found.unread).reduce(|a, b| s.doc.g.min(a, b)) else { return Excuse::Stands };
+        let not = match &mate.instance {
+            Some((_, xf)) => s.doc.warped(not, xf),
+            None => not,
+        };
+        Excuse::But { not, unread }
+    })
+}
+
+/// Why a pair is undecided whose contact would excuse a thread nobody could read.
+const UNREAD_THREAD: &str = "The part has a thread here that could not be read, or where the screw can stand is not known. Whether the thread is the screw's own cannot be told, \
+     and the contact declared here does not excuse another's. ink verify fastener-fit reads the joint as it is placed";
+
+/// What a pair whose declared contact [`plan`] set aside says of it.
+pub(crate) const OTHER_THREAD: &str = "The contact declared here does not excuse the thread: the part has one of another pitch or hand than the screw's";
+
+/// The moment a pose is read at: the start of a motion.
+fn moment_of(s: &Session) -> Ctx {
+    Ctx { t: s.motion.map_or(s.ctx.t, |m| m.0), t_span: None, ..s.ctx.clone() }
+}
+
 /// The placement of an instance at `at` (a moment, the params at their values), if a proper rigid one.
 pub(super) fn pose_of(s: &Session, it: &Item, at: &Ctx) -> Option<Rigid> {
+    isometry_of(s, it, at).filter(|r| r.det() > 0.0)
+}
+
+/// [`pose_of`], mirrored or not.
+fn isometry_of(s: &Session, it: &Item, at: &Ctx) -> Option<Rigid> {
     let Some((_, xf)) = &it.instance else { return Some(Rigid::IDENTITY) };
     let v: Vec<f64> = xf.r.iter().flatten().chain(&xf.t).map(|&n| s.doc.scalar(n, at)).collect();
     let r = Rigid::from_entries(v.try_into().ok()?);
-    proper(&r).then_some(r)
+    rigid(&r).then_some(r)
+}
+
+/// Whether `r` is finite, with no stretch.
+fn rigid(r: &Rigid) -> bool {
+    let ortho = (0..3).all(|i| (0..3).all(|j| ((0..3).map(|k| r.r[k][i] * r.r[k][j]).sum::<f64>() - f64::from(u8::from(i == j))).abs() < 1e-6));
+    r.t.iter().all(|x| x.is_finite()) && ortho
 }
 
 /// Whether `r` is a finite turn and move, with no mirror and no stretch.
 fn proper(r: &Rigid) -> bool {
-    let ortho = (0..3).all(|i| (0..3).all(|j| ((0..3).map(|k| r.r[k][i] * r.r[k][j]).sum::<f64>() - f64::from(u8::from(i == j))).abs() < 1e-6));
-    r.t.iter().all(|x| x.is_finite()) && ortho && r.det() > 0.0
+    rigid(r) && r.det() > 0.0
+}
+
+pub(super) fn inverse(p: &Rigid) -> Rigid {
+    let r: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| p.r[j][i]));
+    Rigid { r, t: std::array::from_fn(|i| -(0..3).map(|k| r[i][k] * p.t[k]).sum::<f64>()) }
+}
+
+/// `a` after `b`.
+fn compose(a: &Rigid, b: &Rigid) -> Rigid {
+    Rigid { r: std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a.r[i][k] * b.r[k][j]).sum())), t: a.apply(b.t) }
 }
 
 /// Where a proof found the overlap, and when.
@@ -79,7 +152,7 @@ impl Allowed {
     pub(crate) fn overlap_json(&self, names: &[String]) -> Option<J> {
         let row = ink::lang::answer::check_json(&self.raw, names);
         let mut out = json!({});
-        for key in ["witness", "depth", "params", "t"] {
+        for key in ["witness", "depth", "depth_at", "params", "t"] {
             if let Some(v) = row.get(key) {
                 out[key] = v.clone();
             }
@@ -177,7 +250,7 @@ pub(crate) fn exempt(s: &mut Session, items: &[Item], pairs: &mut [Pair], accura
 
 fn exempt_until(s: &mut Session, items: &[Item], pairs: &mut [Pair], accuracy: f64, stopped: impl Fn() -> bool) -> Vec<Allowed> {
     let mut done = Vec::new();
-    let moment = Ctx { t: s.motion.map_or(s.ctx.t, |m| m.0), t_span: None, ..s.ctx.clone() };
+    let moment = moment_of(s);
     for (k, p) in pairs.iter_mut().enumerate() {
         // A pair too close to call is asked as an overlapping one is: whatever the two share lies inside the zone
         // or it does not, wherever along the thread the mate sits. One the time limit left undecided stays so.

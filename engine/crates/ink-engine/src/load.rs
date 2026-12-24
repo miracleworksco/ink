@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
@@ -17,6 +17,7 @@ use ink_viewport::viewer::watch;
 
 use crate::assembly::{self, Assembly, PlacedPart};
 use crate::dto::StudyDto;
+use crate::engine::loader::SETTLE_SECONDS;
 
 /// Patches in a row at most before a scene is built whole again (each keeps the words of the
 /// bodies it built again, unread).
@@ -171,8 +172,13 @@ impl Shown {
     }
 
     /// The same scene to show as a revision of its own: sent whole (its bundle encoded once).
-    fn again(&self) -> Shown {
+    pub(crate) fn again(&self) -> Shown {
         Shown { revision: 0, delta: Mutex::new(None), patches: 0, drawn: self.drawn.clone() }
+    }
+
+    /// Whether its scene is still its own, not patched into the next.
+    pub(crate) fn drawable(&self) -> bool {
+        self.drawn.scene.read().unwrap().is_some()
     }
 
     #[cfg(test)]
@@ -376,12 +382,32 @@ pub(crate) fn load_progressive(
     let entry_target = path.canonicalize().ok();
     let opts = inputs.options(target)?;
     let mut preview: Option<(Arc<Shown>, PreviewMeta)> = None;
-    let opened = ink_open::open_progressive_tracked(path, &opts, cache, seconds, cancel, on_progress, |frame| {
+    // The picture it was last left as, its files unchanged since: shown as one still to be made exact, which
+    // the load behind it does. Nothing that load has on the way is better.
+    let kept = prev.is_none().then(|| ink_open::open_kept(path, &opts, cache)).flatten();
+    // (One that cannot be drawn is as none.)
+    let kept = kept.and_then(|opened| {
+        let made = finish_opened(path, opened, entry_target.as_deref(), t0, None, None, Some(&**cancel));
+        made.inspect_err(|e| eprintln!("ink: the picture kept was not drawn ({}), so the model is loaded", e.message)).ok()
+    });
+    let showing_kept = kept.is_some();
+    if let Some(loaded) = kept {
+        let meta = PreviewMeta::from_loaded(&loaded);
+        let shown = publish(loaded).map_err(|message| OpenFailure { message, files: Vec::new() })?;
+        preview = Some((shown, meta));
+    }
+    let mut before = None;
+    let mut show = |frame: ink_open::PreviewFrame| {
         let loaded = match frame {
-            ink_open::PreviewFrame::First(opened) => finish_opened(path, *opened, entry_target.as_deref(), t0, prev, Some(prev_watched), Some(&**cancel)).map_err(|e| e.message)?,
+            ink_open::PreviewFrame::First(opened) => {
+                // What was shown stays whole beside a guess, for the engine to show again should the model fail.
+                before = before.take().or_else(|| prev.filter(|_| opened.guessed > 0).map(|p| p.drawn.clone()));
+                let (base, watched) = base_of(&preview, prev, prev_watched);
+                finish_opened(path, *opened, entry_target.as_deref(), t0, base, Some(watched), Some(&**cancel)).map_err(|e| e.message)?
+            }
             ink_open::PreviewFrame::Fitted(batch) => {
                 let Some((base, meta)) = &preview else { return Ok(()) };
-                if base.patches + 1 >= MOST_PATCHES || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if base.patches + 1 >= MOST_PATCHES || cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let d = &base.drawn;
@@ -407,15 +433,73 @@ pub(crate) fn load_progressive(
             }
         };
         let meta = PreviewMeta::from_loaded(&loaded);
-        let shown = publish(loaded)?;
-        preview = Some((shown, meta));
+        preview = Some((publish(loaded)?, meta));
         Ok(())
-    })?;
-    let (base, watched) = match &preview {
-        Some((shown, meta)) => (Some(shown), meta.watched.as_slice()),
-        None => (prev, prev_watched),
     };
+    let open = |guess, show: &mut (dyn FnMut(ink_open::PreviewFrame) -> Result<(), String> + Send)| {
+        ink_open::open_progressive_tracked(path, &opts, cache, guess, seconds, cancel, on_progress, show)
+    };
+    let opened = if showing_kept {
+        open(None, &mut |_| Ok(()))?
+    } else if seconds >= SETTLE_SECONDS || inputs.sweep.is_some() {
+        // No preview is wanted, or the model's own load may refuse the sweep: no guess.
+        open(None, &mut show)?
+    } else {
+        // Loose wires that have not settled are first drawn where they may come to rest. The model itself is opened beside
+        // that, from when the first of them is guessed.
+        let (tell, told) = std::sync::mpsc::channel();
+        let guessing: ink_open::Guessing = Arc::new({
+            let tell = tell.clone();
+            move || _ = tell.send(true)
+        });
+        // Set once there is some of the model itself, or it has failed: no guess is shown after that.
+        let settled = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // (`tell` goes with the guess, also where that panics: the model waits for no more word then.)
+            let (open, settled, tell) = (&open, &settled, tell);
+            let model = s.spawn(move || {
+                let over = || settled.store(true, Ordering::Relaxed);
+                told.recv().is_ok_and(|guessed| guessed).then(|| {
+                    let there = &mut |_: ink_open::PreviewFrame| {
+                        over();
+                        Ok(())
+                    };
+                    open(None, there).inspect_err(|_| over())
+                })
+            });
+            // (The parts first: till they are fitted the wires settle one job at a time.)
+            let hold = ink_open::ink::lang::HoldAhead::new();
+            let guess = open(Some(guessing), &mut |frame| {
+                if matches!(&frame, ink_open::PreviewFrame::First(o) if o.guessed > 0) {
+                    _ = tell.send(true);
+                }
+                if settled.load(Ordering::Relaxed) { Err("the model itself is there".to_string()) } else { show(frame) }
+            });
+            drop(hold);
+            let guessed = guess.as_ref().is_ok_and(|o| o.guessed > 0);
+            _ = tell.send(guessed);
+            let guess = if guessed {
+                if let Ok(opened) = guess
+                    && !settled.load(Ordering::Relaxed)
+                {
+                    _ = show(ink_open::PreviewFrame::First(Box::new(opened)));
+                }
+                None
+            } else {
+                Some(guess)
+            };
+            // Whatever ended the guess, the model's own open says how it went.
+            let model = model.join().unwrap_or_else(|_| Some(Err(OpenFailure { message: format!("opening {} panicked", path.display()), files: Vec::new() })));
+            model.or(guess).expect("the model is opened behind a guess")
+        })?
+    };
+    let (base, watched) = base_of(&preview, prev, prev_watched);
     finish_opened(path, opened, entry_target.as_deref(), t0, base, Some(watched), Some(&**cancel))
+}
+
+/// What a picture is drawn over: the last one up, else what was shown before this load.
+fn base_of<'a>(preview: &'a Option<(Arc<Shown>, PreviewMeta)>, prev: Option<&'a Arc<Shown>>, prev_watched: &'a [watch::Entry]) -> (Option<&'a Arc<Shown>>, &'a [watch::Entry]) {
+    preview.as_ref().map_or((prev, prev_watched), |(shown, meta)| (Some(shown), meta.watched.as_slice()))
 }
 
 /// Builds the watched file table, reusing verified `Content::Key` stamps from `prev_watched` when
@@ -518,7 +602,8 @@ fn finish_opened(
     let timing = std::env::var_os("INK_ENGINE_TIMING").is_some();
     let t_finish = Instant::now();
     let studies: Vec<StudyDto> = opened.document_studies.iter().map(|s| StudyDto { name: s.name.clone(), kind: s.kind }).collect();
-    let pending_bodies = opened.fit.pending;
+    // (A kept picture waits for the load behind it as for one body more: neither is exact.)
+    let pending_bodies = opened.fit.pending + opened.checking as usize;
     let sources = opened.sources;
     let file_keys = std::mem::take(&mut opened.file_keys);
     let t_watch = Instant::now();

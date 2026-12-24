@@ -2,10 +2,11 @@ mod bridge;
 
 use super::mesh::{MeshHow, Meshed, mesh_items};
 use super::mesh_output::{PrintFormat, mesh_warnings, three_digits};
+use crate::cli::stage::readiness::{Evidence, Making, making};
 use crate::{Arc, Args, CliView, HashMap, InkError, Item, J, Mesh, Session, Tape, V3, extend, json, n};
 use ink::hash::MixHash;
 use ink::mesh::find;
-use ink::mesh::printability::{Bridge, FloatingRing, OverhangCluster, PrintCheckOpts, check, is_overhang_face};
+use ink::mesh::printability::{Bridge, FloatingRing, OverhangCluster, PrintCheckOpts, PrintReport, check, is_overhang_face};
 use ink::v3::{cross, dot, norm, normal, scale, sub};
 
 pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
@@ -17,11 +18,46 @@ pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> 
         .iter()
         .map(|m| ink::mesh::folded_faces(&m.mesh, ink::mesh::Coordinates::Binary, ink::stop::reached).map_err(|_| InkError::time_limit("checking folded triangles")))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut r = advice(s, &items, &meshed, opts, None, &mut warnings, &folds);
+    let made = made(s, &items, opts);
+    let mut r = advice(s, &items, &meshed, opts, None, made.as_ref(), &mut warnings, &folds);
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
     Ok(r)
+}
+
+/// What `ink verify dfm --process 3d-print` finds with the printer `opts` describe, or why it could not say. None in an
+/// `ink` without it.
+pub(super) fn made(s: &mut Session, items: &[Item], opts: PrintCheckOpts) -> Option<Result<J, String>> {
+    let how = Making { process: "3d-print", max_overhang: Some(opts.max_angle_deg), max_bridge: Some(opts.max_bridge), bead_width: Some(opts.nozzle_w), ..Default::default() };
+    Some(match making(s, items, how)? {
+        Ok(Evidence::Passed(v) | Evidence::Failed(v) | Evidence::Incomplete(v)) => Ok(v),
+        Ok(Evidence::NotApplicable) => return None,
+        Err(e) => Err(e),
+    })
+}
+
+/// What is wrong with `part`, and what only warns. The process check decides where there is one: it measures walls and
+/// holes, and a long bridge that may sag is a warning. What only the mesh shows stays an issue beside it: a fold, detached
+/// material, a surface that could not be read.
+fn found(part: &str, report: &PrintReport, fold: Option<[usize; 2]>, made: Option<&Result<J, String>>) -> (Vec<String>, Vec<String>) {
+    let fold = fold.map(super::mesh_output::fold_warning);
+    let said = |v: &J, fails: bool| -> Vec<String> {
+        v["findings"].as_array().into_iter().flatten().filter(|f| f["part"] == part && f["fails"] == fails).filter_map(|f| f["detail"].as_str().map(str::to_owned)).collect()
+    };
+    let (mut issues, warnings) = match made {
+        None => (report.summary_warnings(), Vec::new()),
+        Some(made) => {
+            let (mut issues, warnings) = match made {
+                Ok(v) => (said(v, true), said(v, false)),
+                Err(e) => (vec![format!("not checked: {e}")], Vec::new()),
+            };
+            issues.extend(report.unmeasured());
+            (issues, warnings)
+        }
+    };
+    issues.extend(fold);
+    (issues, warnings)
 }
 
 /// Standalone print-check uses the unrounded mesh. Each print file supplies
@@ -32,6 +68,7 @@ pub(super) fn advice(
     meshed: &[Meshed],
     opts: PrintCheckOpts,
     format: Option<PrintFormat>,
+    made: Option<&Result<J, String>>,
     warnings: &mut Vec<String>,
     folds: &[Option<[usize; 2]>],
 ) -> J {
@@ -64,6 +101,7 @@ pub(super) fn advice(
         if let Some(issue) = report.shells.and_then(|s| s.warning()) {
             warnings.push(format!("{}: {issue}", m.label));
         }
+        let (issues, warned) = found(&m.label, &report, fold, made);
         let mut j = json!({"target": m.label, "res": n(m.quality.res)});
         if format.is_some() {
             if matches!(format, Some(PrintFormat::Stl)) && meshed.len() > 1 && report.unread.is_none() {
@@ -80,7 +118,7 @@ pub(super) fn advice(
             };
             let status = if report.unread.is_some() || report.shells.is_none() {
                 "unchecked"
-            } else if report.has_issues() || fold.is_some() {
+            } else if !issues.is_empty() {
                 "issues"
             } else if review {
                 "review"
@@ -91,14 +129,15 @@ pub(super) fn advice(
             j["detail"] = json!(detail);
             j["status"] = json!(status);
         } else {
-            j["printable"] = json!(!report.has_issues() && fold.is_none());
+            j["printable"] = json!(issues.is_empty());
         }
-        let mut issues = report.summary_warnings();
         if let Some(pair) = fold {
             j["folded_faces"] = json!(pair);
-            issues.push(super::mesh_output::fold_warning(pair));
         }
         j["issues"] = json!(issues);
+        if made.is_some() {
+            j["warnings"] = json!(warned);
+        }
         extend(&mut j, serde_json::to_value(&report).unwrap_or_default());
         targets.push(j);
     }
@@ -112,6 +151,9 @@ pub(super) fn advice(
     let mut r = json!({});
     if format.is_none() {
         r["printable"] = json!(targets.iter().all(|t| t["printable"] == true));
+    }
+    if made.is_some() {
+        r["judged_by"] = json!("ink verify dfm --process 3d-print");
     }
     r["layer_height"] = n(opts.layer_h);
     r["max_overhang"] = n(opts.max_angle_deg);

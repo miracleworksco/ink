@@ -132,6 +132,7 @@ impl Viewer {
     pub fn pick(&mut self, x: f64, y: f64) {
         self.picked = match self.under_part(x, y) {
             Some((at, sure, Some(i))) => {
+                let i = self.model.as_ref().map_or(i, |m| m.whole(i));
                 let part = self.model.as_ref().and_then(|m| m.names.get(i as usize).cloned()).unwrap_or_else(|| format!("part {i}"));
                 Some(Picked { part, instance: i, at, sure })
             }

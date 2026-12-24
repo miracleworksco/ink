@@ -233,24 +233,6 @@ impl ParamProvider for PublishedMass {
 }
 
 impl PublishedMass {
-    pub(crate) fn can_remap(&self) -> bool {
-        self.own.iter().all(KnownBody::can_remap) && self.mass.params_read().is_empty() && self.shared.iter().all(|(t, _)| t.params_read().is_empty())
-    }
-
-    pub(crate) fn remap(&self, param_map: &[usize], map_node: &impl Fn(NodeId) -> NodeId) -> PublishedMass {
-        PublishedMass {
-            name: self.name.clone(),
-            shared: self.shared.clone(),
-            shared_shapes: self.shared_shapes.iter().map(|&(n, c)| (map_node(n), c)).collect(),
-            own: self.own.iter().map(|b| b.remap(map_node)).collect(),
-            mass: self.mass.clone(),
-            at: self.at.iter().map(|&(k, v)| (param_map[k], v)).collect(),
-            moment: self.moment,
-            owns: [param_map[self.owns[0]]],
-            uses_t: self.uses_t,
-        }
-    }
-
     fn at(&self, params: &[f64], t: f64, inputs: &[ProvidedParam]) -> Result<(Ctx, f64, I), String> {
         let mut values = params.to_vec();
         for &(k, v) in &self.at {

@@ -6,12 +6,11 @@ mod refine;
 #[cfg(test)]
 mod tests;
 
-use crate::cells::{AIR, ALL, K, MATERIAL, MAX_DEPTH, MIN_FRACTION, PROPERTY, THIN, cell_box, place, sample_chords};
+use crate::cells::{AIR, ALL, K, MATERIAL, MAX_DEPTH, MIN_FRACTION, PROPERTY, SLAB, THIN, cell_box, place, sample_chords};
 use crate::element::sample_xi;
 use crate::eval::{Ctx, eval_interval, eval_points};
 use crate::occupancy::{Classified, SECANT_STEPS, at_xi, center};
 use crate::octree::{Cell, descend};
-use crate::report::{NamedMessage, Subject};
 use crate::slivers::{Found, material_at, material_found};
 use crate::tape::Tape;
 use crate::{Boundary, Refinement, RegionSel};
@@ -23,6 +22,7 @@ use std::collections::BTreeMap;
 use std::mem::size_of_val;
 use std::sync::Arc;
 
+use super::parted::{barriers, hold_pieces, partable};
 use super::study::Study;
 use super::{SolveError, halt};
 pub(super) use refine::{child_tape, refine};

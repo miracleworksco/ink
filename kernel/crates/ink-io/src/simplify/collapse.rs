@@ -8,7 +8,6 @@ use super::planes::add_plane;
 use super::{Candidate, DEAD, Field, NONE, Plan, Proposal, State, centroid, ids, mid, passes_flat, probe};
 use check::{ProposeScratch, TrackScratch};
 use ink_core::V3;
-use ink_core::v3::normal;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -410,12 +409,11 @@ impl State<'_> {
     fn each_probe(&self, p: &Plan, tol: f64, edges: &mut Vec<(u32, V3)>, mut at: impl FnMut([V3; 2])) {
         let pv = self.pos[p.v as usize];
         edges.clear();
-        for &(_, t) in &p.rewrite {
+        for &(_, t, n) in &p.rewrite {
             if t == DEAD {
                 continue;
             }
             let c = self.tri(t);
-            let n = normal(c);
             at(probe(centroid(c), n, tol));
             for x in t {
                 if x == p.v {
@@ -536,7 +534,7 @@ impl State<'_> {
         for &t in &self.vt[u] {
             self.head[t as usize] = NONE;
         }
-        for &(t, tri) in &p.rewrite {
+        for &(t, tri, _) in &p.rewrite {
             if tri == DEAD {
                 for w in self.tris[t as usize] {
                     if w != p.u {

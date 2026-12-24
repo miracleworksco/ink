@@ -5,16 +5,17 @@ mod forms;
 mod geometry;
 mod hardening;
 mod imports;
+pub(crate) mod loose;
 mod moving;
 mod providers;
 mod quantities;
 mod strangers;
 mod warm;
 
-struct Scratch(std::path::PathBuf);
+pub(crate) struct Scratch(std::path::PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Scratch {
+    pub(crate) fn new(tag: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("ink-{tag}-{}", std::process::id()));
         _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -35,4 +36,4 @@ impl Drop for Scratch {
     }
 }
 
-static CORE: Registry = Registry::new(&[]);
+pub(crate) static CORE: Registry = Registry::new(&[]);

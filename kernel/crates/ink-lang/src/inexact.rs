@@ -1,4 +1,5 @@
 use super::*;
+use crate::graph::{MotionRead, OffsetRead};
 use std::sync::Arc;
 
 pub(super) const USE_IN_FIELDS: &str = "use it in fields (placements, shapes, claims), where answers that read it are measured. (A study's load may read it: \
@@ -40,29 +41,33 @@ impl Doc {
     /// polarity-aware: a grown shape too small makes a disjoint claim unsafe and a subset one safe, and "not proven,
     /// and why" is true of both.
     fn offsets_read(&self, roots: &[NodeId], ctx: &Ctx) -> Vec<String> {
-        let tests: Vec<(&check::Check, NodeId, NodeId, NodeId)> = self
-            .checks
+        let read: HashSet<OffsetRead> = roots
             .iter()
-            .filter_map(|c| match c.test {
-                check::Test::Offset { f, d, out, exact: false } if self.g.as_const(d) != Some(0.0) => Some((c, f, d, out)),
+            .flat_map(|&r| self.g.motion_reads(r))
+            .filter_map(|r| match *r {
+                MotionRead::Offset(o) if self.g.as_const(o.by) != Some(0.0) => Some(o),
                 _ => None,
             })
             .collect();
-        if tests.is_empty() {
-            return Vec::new();
-        }
-        let read = self.g.reachable(roots);
-        let mut out: Vec<String> = tests
+        let mut out: Vec<String> = read
             .into_iter()
-            .filter(|t| read.binary_search(&t.3).is_ok())
-            .filter_map(|(c, f, d, _)| {
-                let why = self.offset_shortfall(f, self.offset_distance(d, ctx), ctx)?;
+            .filter_map(|o| {
+                let ctx = &self.on_clock(o.clock, ctx);
+                let why = self.offset_shortfall(o.field, self.offset_distance(o.by, ctx), ctx)?;
+                let c = &self.checks[o.written as usize];
                 Some(format!("it reads an offset not shown to be the shape it says, {}: {}: {why}", c.site, c.text))
             })
             .collect();
         out.sort();
         out.dedup();
         out
+    }
+
+    /// `ctx` at the moments `clock` gives.
+    fn on_clock(&self, clock: Option<NodeId>, ctx: &Ctx) -> Ctx {
+        let Some(clock) = clock else { return ctx.clone() };
+        let t = eval::eval_interval_scope(&Tape::new(&self.g, clock), ctx, [ink_core::interval::I::ENTIRE; 3], None);
+        Ctx { t: t.mid(), t_span: (t.lo < t.hi).then_some((t.lo, t.hi)), ..ctx.clone() }
     }
 
     /// What `inexact` reads other than offsets, which no context changes: sampled data, solved values, typical strengths.

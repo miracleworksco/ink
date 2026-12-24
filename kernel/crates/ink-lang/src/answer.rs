@@ -55,6 +55,31 @@ fn witness_fields(r: &mut J, witness: V3, value: f64, params: &[(u32, f64)], nam
     }
 }
 
+/// Of a gap that is the one asked: the gap that holds, the points that are no farther apart than said, and what to do. A
+/// gap that holds is written as it was asked, one found rounded up.
+fn at_gap_fields(r: &mut J, g: &crate::claims::AtGap, all: &[String]) {
+    let found = check_json(&g.found, all);
+    let gap = found["value"].as_f64().unwrap_or(f64::INFINITY);
+    let shown = (gap * 1e5).ceil() / 1e5;
+    r["on_limit"] = json!({"proven": n(g.proven), "gap": n(gap)});
+    let t = found["t"].as_f64().or(found["motion"]["t"].as_f64());
+    let mut at: Vec<String> = t.map(|t| format!("t = {}", crate::claims::sig(t))).into_iter().collect();
+    if let Some(t) = t {
+        r["on_limit"]["t"] = n(t);
+    }
+    if let Some(params) = found["params"].as_object().filter(|p| !p.is_empty()) {
+        r["on_limit"]["params"] = json!(params);
+        at.extend(params.iter().map(|(name, x)| format!("{name} = {}", x.as_f64().map_or_else(|| x.to_string(), crate::claims::sig))));
+    }
+    r["witness_pair"] = found["witness_pair"].clone();
+    let at = if at.is_empty() { String::new() } else { format!(" at {}", at.join(", ")) };
+    r["hint"] = json!(format!(
+        "The two are exactly at the {} mm asked, as near as can be told: never under {less}, and {shown} found{at}. Ask {less} to have it proven, or draw more room",
+        g.asked,
+        less = g.proven
+    ));
+}
+
 fn attained_fields(r: &mut J, attained: Option<(f64, bool)>, means: &str) -> String {
     match attained {
         Some((a, false)) => {
@@ -177,7 +202,10 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
         Evidence::Empty(p) => {
             proof_fields(&mut r, p, names, c.attained());
             if let Verdict::Disproven { value, .. } = &p.verdict {
-                r["depth"] = n(-p.deepest.unwrap_or(*value));
+                r["depth"] = n(-p.deepest.map_or(*value, |d| d.1));
+                if let Some((at, _)) = p.deepest {
+                    r["depth_at"] = v3(at);
+                }
             }
         }
         Evidence::Print(p) => {
@@ -217,7 +245,7 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
                     });
                 }
             }
-            if let Some((q, p)) = pair {
+            if let Some((q, p)) = pair.as_ref().filter(|_| c.status != Status::Unknown) {
                 r["witness_pair"] = json!({"in_second": v3(*q), "in_first": v3(*p)});
                 if let Verdict::Disproven { .. } = verdict {
                     r["gap"] = n((0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt());
@@ -417,6 +445,9 @@ pub fn check_json(c: &Check, all: &[String]) -> J {
     if let Some(m) = &c.motion {
         motion_fields(&mut r, m);
         left_fields(&mut r, m, all);
+    }
+    if let Some(at_gap) = &c.at_gap {
+        at_gap_fields(&mut r, at_gap, all);
     }
     if let Some(w) = c.in_window {
         r["in_window"] = json!(w.as_str());

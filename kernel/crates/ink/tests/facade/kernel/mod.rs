@@ -18,9 +18,9 @@ mod jumps;
 mod language;
 mod mass_and_voids;
 mod meshing;
-mod overlap;
 mod print_overhangs;
 mod ranged;
+mod touching;
 
 fn check_doc(src: &str) -> ink::claims::AssertReport {
     let mut v = default_view(doc(src));

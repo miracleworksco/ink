@@ -9,6 +9,7 @@ pub(super) struct Library {
     pub(super) entries: Vec<(String, serde_json::Value)>,
     pub(super) aliases: Vec<(String, String)>,
     instead: Vec<(String, String)>,
+    stock_classes: Vec<(String, String)>,
 }
 
 /// A material's name: a bare word, or a string where the name reads as a number, as "17-4ph".
@@ -23,7 +24,7 @@ pub(super) fn library() -> &'static Library {
     static T: OnceLock<Library> = OnceLock::new();
     T.get_or_init(|| {
         let forms = parse(LIB).expect("std/materials.ink parses");
-        let mut lib = Library { entries: Vec::new(), aliases: Vec::new(), instead: Vec::new() };
+        let mut lib = Library { entries: Vec::new(), aliases: Vec::new(), instead: Vec::new(), stock_classes: Vec::new() };
         for f in &forms {
             let Some([def, name, value]) = f.list() else { panic!("std/materials.ink: {f}: every form is (def name (data ...))") };
             if let (Some("def"), Some(name), Some(to)) = (def.sym(), word(name), value.sym()) {
@@ -38,7 +39,11 @@ pub(super) fn library() -> &'static Library {
                 Some([k, v]) => Some((word(k)?, v)),
                 _ => None,
             });
-            if name == OTHER_NAMES {
+            if name == "stock-classes" {
+                for (k, v) in pairs {
+                    lib.stock_classes.push((k.to_owned(), word(v).expect("stock class name").to_owned()));
+                }
+            } else if name == OTHER_NAMES {
                 lib.instead.extend(pairs.filter_map(|(k, to)| Some((k.to_string(), word(to)?.to_string()))));
             } else {
                 let m = pairs.map(|(k, v)| (k.to_string(), v.to_json())).collect();
@@ -86,6 +91,95 @@ pub fn which(name: &str) -> String {
 
 pub fn fluids() -> Vec<&'static str> {
     library().entries.iter().filter(|(_, v)| v.get("viscosity").is_some()).map(|(n, _)| n.as_str()).collect()
+}
+
+/// A grade or family identified in a description. This supplies no grade-specific properties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Stock {
+    pub name: &'static str,
+    pub class: &'static str,
+}
+
+fn stock(name: &str) -> Option<Stock> {
+    let lib = library();
+    let Some(name) = instead(name) else {
+        let key = name.to_ascii_lowercase().replace(['_', ' '], "-");
+        let (name, family) = lib.stock_classes.iter().find(|(n, _)| *n == key)?;
+        return Some(match family.as_str() {
+            "aluminum" | "steel" => Stock { name: family, class: "metal" },
+            _ => Stock { name, class: family },
+        });
+    };
+    let canonical = lib.aliases.iter().find(|(n, _)| n == name).map_or(name, |(_, to)| to);
+    let (name, data) = lib.entries.iter().find(|(n, _)| n == canonical)?;
+    Some(Stock { name, class: data["class"].as_str()? })
+}
+
+/// A complete grade wins. In supplier prose read words and their pairs (FR-4,
+/// PET-G, 17-4PH), ignoring the plating on a named substrate.
+pub fn stocks(description: &str) -> Vec<Stock> {
+    if let Some(exact) = stock(description.trim()) {
+        return vec![exact];
+    }
+    let lower = description.to_ascii_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let plating = |i: usize| {
+        matches!(words[i], "zinc" | "nickel" | "tin" | "chrome" | "chromium" | "silver" | "gold" | "cadmium" | "copper")
+            && words.get(i + 1).is_some_and(|w| matches!(*w, "plated" | "coated" | "passivated" | "galvanized" | "galvanised" | "clad"))
+    };
+    let mut found = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if plating(i) {
+            continue;
+        }
+        found.extend(stock(word));
+        if let Some(next) = words.get(i + 1).filter(|_| !plating(i + 1)) {
+            found.extend(stock(&format!("{word}-{next}")).or_else(|| stock(&format!("{word}{next}"))));
+        }
+    }
+    found
+}
+
+/// A mixed description cannot certify a single stock class for pricing or purchasing.
+pub fn stock_class(description: &str) -> Option<&'static str> {
+    let found = stocks(description);
+    let first = found.first()?.class;
+    found.iter().all(|s| s.class == first).then_some(first)
+}
+
+/// What a pull may be reckoned on breaking a material at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Strength {
+    pub mpa: f64,
+    /// The entry it is from.
+    pub name: &'static str,
+    /// Is it a specification's minimum, and not a typical value?
+    pub minimum: bool,
+}
+
+/// The least tensile strength of the materials a description names (its yield, less, where the tensile is not known), each the weakest entry
+/// that fits what is said of it. `None` where one that bears load has none here.
+pub fn strength(description: &str) -> Option<Strength> {
+    // Stainless steel is no plain steel.
+    let lower = description.to_ascii_lowercase().replace("aluminium", "aluminum").replace("stainless steel", "stainless");
+    let said: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let bears = |s: &Stock| matches!(s.class, "metal" | "plastic" | "elastomer" | "composite");
+    let of = |stock: &Stock| {
+        let family = stock.name.split('-').next()?;
+        // The parts of an entry's name that were said, past its family.
+        let fits = |name: &str| name.split('-').skip(1).filter(|w| said.contains(w)).count();
+        // The nylons are entered as PA6, PA12 and PA66.
+        let nylon = |first: &str| matches!(family, "nylon" | "pa") && first.strip_prefix("pa").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+        let family = || library().entries.iter().filter(|(n, _)| n.split('-').next().is_some_and(|first| first == family || nylon(first)));
+        let most = family().map(|(n, _)| fits(n)).max()?;
+        let read = |(name, data): &'static (String, serde_json::Value)| {
+            let (key, mpa) = ["tensile", "yield"].iter().find_map(|k| Some((k, data[k].as_f64()?)))?;
+            Some(Strength { mpa, name, minimum: data["strength-kind"].as_str()?.contains(&format!("{key}: specification minimum")) })
+        };
+        family().filter(|(n, _)| fits(n) == most).filter_map(read).min_by(|a, b| a.mpa.total_cmp(&b.mpa))
+    };
+    let all: Option<Vec<Strength>> = stocks(&lower).iter().filter(|s| bears(s)).map(of).collect();
+    all?.into_iter().min_by(|a, b| a.mpa.total_cmp(&b.mpa))
 }
 
 pub fn lookup(name: &str) -> Option<serde_json::Value> {

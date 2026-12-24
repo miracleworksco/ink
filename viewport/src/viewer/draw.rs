@@ -38,6 +38,8 @@ pub struct Model {
     pub lamp_yaw: Option<f64>,
     slice: Option<([f64; 3], [f64; 3])>,
     pub names: Vec<String>,
+    /// `PartInfo::piece_of`, an instance.
+    pub piece_of: Vec<Option<u32>>,
     base_irec: Vec<[u32; 4]>,
     base_looks: Vec<[f32; 8]>,
     colors: Vec<Option<[f32; 3]>>,
@@ -112,6 +114,7 @@ impl Model {
             lamp_yaw: None,
             slice: None,
             names: Vec::new(),
+            piece_of: Vec::new(),
             base_irec: tables.irec,
             base_looks: tables.looks,
             colors: Vec::new(),
@@ -252,6 +255,11 @@ impl Model {
 
     pub fn instance_origins(&self) -> Vec<[f32; 3]> {
         self.scene.xf.iter().map(|x| [x[3], x[7], x[11]]).collect()
+    }
+
+    /// The instance that stands for the part `i` is of: a belt's, for a tooth.
+    pub(crate) fn whole(&self, i: u32) -> u32 {
+        self.piece_of.get(i as usize).copied().flatten().unwrap_or(i)
     }
 
     pub fn span(&self) -> Option<(f64, f64, usize)> {

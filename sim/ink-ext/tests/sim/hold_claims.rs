@@ -256,7 +256,7 @@ fn a_hold_slab_claims_band_holds_its_truth_or_says_why() {
         }
     }
     eprintln!("{read} read, {unknown} unknown, {refused} refused");
-    assert!(read >= 60, "expected at least 60 of 140 random hold slabs to settle, got {read} read, {unknown} unknown, {refused} refused");
+    assert!(read == slabs.len(), "expected every one of the {} random hold slabs to settle, got {read} read, {unknown} unknown, {refused} refused", slabs.len());
 }
 
 #[test]
@@ -372,10 +372,168 @@ fn overlapping_rigid_free_motion_and_fixed_value_fixes_balance_and_couple() {
     assert!(smir.report.buckle.as_ref().and_then(|b| b.answer()).is_some(), "{:?}", smir.report.buckle);
 }
 
+/// A slab's free sides are apart, so its loaded side reads as a clamp of everything behind the slab's
+/// near face does, which no cell is parted for: straight, tilted, curved, and written as three fixes.
+#[test]
+fn a_slab_thinner_than_a_cell_holds_as_the_clamp_of_all_behind_it() {
+    let study = |hold: &dyn Fn(&str) -> String, region: &str| {
+        format!(
+            "(def bar (move (box 20 4 4) 10 0 0))
+(study s (shape bar) (elastic (E 1000MPa) (nu 0.3)) {}
+  (load tip (force 0 0 -1N) (region (- 19.5 x))) (load tail (force 0 0.5N 0) (region (- x 0.5))))",
+            hold(region)
+        )
+    };
+    let one = |r: &str| format!("(fix wall {r})");
+    let three = |r: &str| format!("(fix wx {r} (dofs x)) (fix wy {r} (dofs y)) (fix wz {r} (dofs z))");
+    let w = 0.12;
+    let holds: [&dyn Fn(&str) -> String; 2] = [&one, &three];
+    for at in ["(- x 5.08)", "(+ (* 0.8 (- x 6)) (* 0.6 z))", "(- (sqrt (+ (square (+ x 6)) (+ (square y) (square z)))) 12)"] {
+        for hold in holds {
+            let (slab, clamp) = (solve(&study(hold, &format!("(- (abs {at}) {w})")), "s", 0.5), solve(&study(hold, &format!("(- {at} {w})")), "s", 0.5));
+            let (a, b) = (slab.max_nodal().unwrap().value, clamp.max_nodal().unwrap().value);
+            assert!((a / b - 1.0).abs() < 1e-3, "{at}: {a}, clamped behind {b}");
+            assert!(slab.report.incomplete.is_empty() && imbalance(&slab) < 1e-6 && moment_imbalance(&slab) < 1e-6, "{at}: {:?}", slab.report);
+        }
+    }
+    // Two fixes that meet across the bar are one slab, though each alone lets by.
+    let halves = |at: &str| format!("(fix wall (max {at} y)) (fix next (max {at} (- y)))");
+    let tip = |hold: &dyn Fn(&str) -> String| solve(&study(hold, "(- (abs (- x 5.08)) 0.12)"), "s", 0.5).max_nodal().unwrap().value;
+    let (split, whole) = (tip(&halves), tip(&one));
+    assert!((split / whole - 1.0).abs() < 2e-3, "a slab in halves: {split}, whole {whole}");
+    // Two bars apart, each parted by its hold: no web is missed between one's half and the other (each within the solve's 3e-5).
+    let bars = "(def one (move (box 20 4 4) 10 0 0)) (def two (move (box 20 4 4) 10 8 0)) (def bars (min one two))
+(study s (shape bars) (elastic (E 1000MPa) (nu 0))
+  (fix wall (min (max (- (abs (- x 0.07)) 0.04) (- y 3)) (max (- (abs (- x 0.14)) 0.06) (- 5 y))))
+  (load a (pressure -10MPa) (region (face one (normal 1 0 0)))) (load b (pressure -9.58048MPa) (region (face two (normal 1 0 0)))))";
+    let apart = solve(bars, "s", 1.0);
+    let tip = apart.max_nodal().unwrap().value;
+    assert!((tip / 0.1989 - 1.0).abs() < 1e-4 && apart.report.incomplete.is_empty(), "two bars: {tip} against 0.1989, {:?}", apart.report.incomplete);
+    // A slab that holds one axis lets the others through: its cells are never parted.
+    let roller = "(fix guide (- (abs (- x 5.08)) 0.12) (dofs x)) (fix end (- x 0.5) (dofs y z))";
+    let src = format!(
+        "(def bar (move (box 20 4 4) 10 0 0))
+(study s (shape bar) (elastic (E 1000MPa) (nu 0)) {roller} (load tip (force 0 0 -1N) (region (- 19.5 x))))"
+    );
+    let tip = |h: f64| solve(&src, "s", h).max_nodal().unwrap().value;
+    let (coarse, fine) = (tip(0.5), tip(0.25));
+    assert!((coarse / fine - 1.0).abs() < 0.02, "a roller slab: {coarse}, {fine} on half the cells");
+}
+
+/// Two supports whose fields are flat along their middles, one of them through sample centres, where no
+/// edge can be read off the field: a cell parted there left its far side all but loose, and a pulled
+/// bar's stress read 7.6e-8 MPa of 1.02, its buckling factor 259 of 30. Refused, or the truth in the band.
+#[test]
+fn a_parted_side_whose_hold_has_no_edge_to_trace_is_refused() {
+    let (a, b) = ("(- (square (- x 2.0625)) 1e-12)", "(- (square (- x 2.078125)) 1e-12)");
+    let one = |value: &str| format!("(fix wall (min {a} {b}){value})");
+    let two = |value: &str| format!("(fix wall {a}{value}) (fix next {b}{value})");
+    let elastic = "(elastic (E 1000MPa) (nu 0))";
+    let study = |physics: &str, walls: &str, rest: &str, claim: &str| {
+        format!("(import \"std\")\n(def bar (move (box 12 1 1) 6 0 0))\n(study s (shape bar) {physics} {walls} {rest})\n(require c ({claim}))")
+    };
+    let end = "(fix end (- 11.875 x))";
+    let pulled = format!("{end} (res 1)");
+    let pushed = format!("{end} (load push (force 0.01N 0 0) (region (- (abs (- x 3)) 0.5))) (res 0.25)");
+    let mid = format!("{end} (load mid (force 1N 0 0) (region (- (abs (- x 7)) 0.5))) (res 0.25)");
+    let ringing = format!("{end} (modes 3) (res 0.25)");
+    let hot = "(temperature end (- 11.875 x) 20degC) (source hot (power 1W) (region (- (abs (- x 7)) 0.5))) (res 0.25)";
+    let walls = format!("(temperature wall {a} 20degC) (temperature next {b} 20degC)");
+    let wall = format!("(temperature wall (min {a} {b}) 20degC)");
+    let cases = [
+        ("stress", study(elastic, &one(" (move -0.01 0 0)"), &pulled, "max-stress s < 0.5MPa"), 1.020734),
+        ("stress, two fixes", study(elastic, &two(" (move -0.01 0 0)"), &pulled, "max-stress s < 0.5MPa"), 1.020734),
+        (
+            "stress, a distance",
+            study(
+                elastic,
+                "(fix wall (- (abs (- x 2.406228670838717)) 2.1350511794828526e-05) (move -0.01 0 0)) (fix next (- (square (- x 2.421875)) 1.1653913073210029e-12) (move -0.01 0 0))",
+                "(fix end (- 11.875 x)) (res 1)",
+                "max-stress s < 0.5MPa",
+            ),
+            1.05785136,
+        ),
+        (
+            "stress, a scaled square",
+            study(
+                elastic,
+                "(fix wall (min (* 0.000001 (- (square (- x 2.062746981319042)) 6.0999771955866735e-08)) (- (square (square (- x 2.09375))) 2.9518323338758457e-18)) (move -0.01 0 0))",
+                "(fix end (- 11.875 x)) (res 1)",
+                "max-stress s < 0.5MPa",
+            ),
+            1.02236855,
+        ),
+        ("buckling", study(elastic, &one(" (move 0.01 0 0)"), &pushed, "min-buckling-factor s > 50"), 30.18),
+        ("displacement", study(elastic, &one(""), &mid, "max-displacement s < 0.003mm"), 0.002324),
+        ("frequency", study("(elastic (E 1000MPa) (nu 0) (density 7850kg/m3))", &one(""), &ringing, "min-frequency s > 1500Hz"), 3626.84),
+        ("temperature", study("(heat (k 1000W/m/K))", &wall, hot, "max-temperature s < 23degC"), 22.324),
+        ("temperature, two fixes", study("(heat (k 1000W/m/K))", &walls, hot, "max-temperature s < 23degC"), 22.324),
+    ];
+    for (name, src, truth) in cases {
+        let mut v = toleranced(&src, &[]).unwrap();
+        match ink::claims::run_asserts(&mut v, None, false, ink::claims::ClaimOptions::default()) {
+            Err(e) => assert!(e.message.contains("holds a slab of the part thinner than its cells resolve"), "{name}: {}", e.message),
+            Ok(r) => {
+                let c = &r.asserts[0].check;
+                if let Ok((x, lo, hi)) = claim_band(c) {
+                    assert!(lo <= truth && truth <= hi, "{name}: {:?} at {x} in [{lo}, {hi}] against {truth}", c.status);
+                }
+                assert_eq!(c.status, ink::claims::Status::Unknown, "{name}: {c:?}");
+            }
+        }
+    }
+}
+
+/// Two supports moved apart (or held at two temperatures) with a gap of the part between them too thin for
+/// its cells: left to the holds, the gap's 1 MPa read as nothing and the claim held.
+#[test]
+fn a_gap_two_supports_strain_too_thin_for_its_cells_is_refused() {
+    let study = |bar: &str, physics: &str, rest: &str, claim: &str| {
+        format!("(import \"std\")\n(def bar (move (box {bar}) {} 0 0))\n(study s (shape bar) {physics} {rest})\n(require c ({claim}))", if bar.starts_with("12") { 6 } else { 4 })
+    };
+    let elastic = "(elastic (E 1000MPa) (nu 0))";
+    let (a, b) = ("(- (abs (- x 2.05445)) 0.008)", "(- (abs (- x 2.07055)) 0.008)");
+    let stress = "max-stress s < 0.5MPa";
+    let cases = [
+        ("0.1 um", study("8 0.5 0.5", elastic, &format!("(fix left {a} (move -0.0000001 0 0)) (fix right {b}) (res 0.5)"), stress)),
+        ("0.5 um", study("12 1 1", elastic, "(fix left (- (abs (- x 2.03225)) 0.03) (move -0.0000005 0 0)) (fix right (- (abs (- x 2.09275)) 0.03)) (res 0.25)", stress)),
+        (
+            "5 um, a sixth of a cell",
+            study(
+                "8 1 1",
+                elastic,
+                "(fix left (- (abs (- x 2.2892449971626347)) 0.0083825235270196374) (move -5.0385743863782252e-06 0 0)) (fix right (- (abs (- x 2.3544843897885612)) 0.051818294712528634)) (res 0.25)",
+                stress,
+            ),
+        ),
+        ("one fix, its value stepped", study("8 0.5 0.5", elastic, &format!("(fix both (min {a} {b}) (move (select (- x 2.0625) -0.0000001mm 0mm) 0 0)) (res 0.5)"), stress)),
+    ];
+    for (name, src) in cases {
+        let mut v = toleranced(&src, &[]).unwrap();
+        match ink::claims::run_asserts(&mut v, None, false, ink::claims::ClaimOptions::default()) {
+            Err(e) => assert!(e.message.contains("too thin for them to carry") || e.message.contains("thinner than its cells resolve"), "{name}: {}", e.message),
+            Ok(r) => assert_ne!(r.asserts[0].check.status, ink::claims::Status::Holds, "{name}: {:?}", r.asserts[0].check),
+        }
+    }
+    // Two temperatures drive a flux through it, which no claim reads: the study itself is refused.
+    let hot = study("8 0.5 0.5", "(heat (k 1W/m/K))", &format!("(temperature left {a} 20degC) (temperature right {b} 21degC)"), "max-temperature s < 30degC");
+    let e = solve_err(&hot, Some(0.5));
+    assert!(e.contains("too thin for them to carry"), "two temperatures: {e}");
+    // At one value nothing strains the gap: the pull beside it reads as a clamp's.
+    let pull = |walls: &str| {
+        solve(&format!("(def bar (move (box 8 0.5 0.5) 4 0 0))\n(study s (shape bar) {elastic} {walls} (load tip (force 0.1N 0 0) (region (- 7.5 x))))"), "s", 0.5)
+            .max_nodal()
+            .unwrap()
+            .value
+    };
+    let (two, clamp) = (pull(&format!("(fix left {a}) (fix right {b})")), pull("(fix wall (- x 2.07855))"));
+    assert!((two / clamp - 1.0).abs() < 1e-3, "{two} against {clamp}");
+}
+
 #[test]
 fn thin_hold_slabs_settle_soundly_for_tension_and_bending() {
     // Pulled bar held over thin slabs thinner than 2 cells (resolved cleanly across grids, truth inside band).
-    for (c, w) in [(5.0196, 0.1173), (5.002, 0.19), (5.0115, 0.3323)] {
+    for (c, w) in [(5.0196, 0.1173), (5.002, 0.19), (5.0115, 0.3323), (5.002, 0.0468), (5.0187, 0.0494)] {
         let src = format!(
             "(def bar (move (box 20 4 4) 10 0 0))
 (study s (shape bar) (elastic (E 1000MPa) (nu 0))

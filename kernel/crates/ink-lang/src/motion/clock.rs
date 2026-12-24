@@ -27,7 +27,7 @@ pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, Space, Vec<Side
                     }
                 }
                 MotionRead::Drive(d) if seen.insert((d, b.map(|i| (i.lo.to_bits(), i.hi.to_bits())), sides.clone(), integrated)) => drives.push((d, b, sides.clone(), integrated)),
-                MotionRead::Drive(_) => {}
+                MotionRead::Drive(_) | MotionRead::Offset(_) => {}
             }
         }
     }

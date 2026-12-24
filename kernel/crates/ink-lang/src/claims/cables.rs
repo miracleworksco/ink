@@ -109,15 +109,56 @@ fn routed(g: &Graph, f: u32) -> bool {
     // cable-shape is the union of the tagged jackets. A tool that cuts
     // a wire's shape out of a guide must not turn the guide into a cable.
     let mut pending = vec![f];
+    let mut unions = HashSet::new();
     while let Some(n) = pending.pop() {
         match g.nodes[n as usize] {
             Node::Tag(t, _) if g.tag_names[t as usize] == "routed-cable" => {}
             Node::Tag(_, a) | Node::Lipschitz(a, _, _) => pending.push(a),
-            Node::Bin(BinOp::Min, a, b) => pending.extend([a, b]),
+            Node::Bin(BinOp::Min, a, b) => {
+                if unions.insert(n) {
+                    pending.extend([a, b]);
+                }
+            }
             _ => return false,
         }
     }
     true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CableRole {
+    Cable,
+    MovingHazard,
+    Other,
+}
+
+/// Interpret cable markers once at the requested pose. A malformed marker must
+/// neither hide a clearance pair nor silently put a wire on a print plate.
+pub fn cable_role(doc: &crate::Doc, ctx: &Ctx, it: &Item) -> Result<CableRole, InkError> {
+    let marked = |key: &str| {
+        let flag = match attr(it, key) {
+            None => Some(false),
+            Some(Value::Field(f, _)) if !doc.g.depends_on_spatial(*f) => match doc.scalar(*f, ctx) {
+                0. => Some(false),
+                1. => Some(true),
+                _ => None,
+            },
+            Some(Value::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "yes" | "true" | "1" => Some(true),
+                "no" | "false" | "0" => Some(false),
+                _ => None,
+            },
+            Some(Value::Data(d)) => d.value().as_bool(),
+            _ => None,
+        };
+        flag.ok_or_else(|| InkError::msg(format!("{}: {key} expects true or false at the selected pose", it.label)))
+    };
+    match (marked("flexible-cable")? || routed(&doc.g, it.shape), marked("moving-hazard")?) {
+        (true, true) => Err(InkError::msg(format!("{}: a cable cannot also be a moving-hazard", it.label))),
+        (true, false) => Ok(CableRole::Cable),
+        (false, true) => Ok(CableRole::MovingHazard),
+        (false, false) => Ok(CableRole::Other),
+    }
 }
 
 pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result<CableReport, InkError> {
@@ -132,14 +173,14 @@ pub fn cable_clearance(v: &mut ModelView, items: &[Item], margin: f64) -> Result
     let mut hazards = vec![];
     let mut bores = vec![];
     for it in items {
-        let marked = |key| matches!(attr(it,key), Some(Value::Field(f,_)) if v.doc.g.as_const(*f) == Some(1.));
-        if marked("flexible-cable") || routed(&v.doc.g, it.shape) {
+        let role = cable_role(&v.doc, &v.ctx, it)?;
+        if role == CableRole::Cable {
             report.cables.push(it.label.clone());
             plugs.push(attr(it, "cable-plug"));
             cables.push(v.doc.placed_field(it));
             continue;
         }
-        let moves = marked("moving-hazard")
+        let moves = role == CableRole::MovingHazard
             || attr(it, "carried").is_some()
             || it.links.iter().any(|l| moving.contains(l.path.as_str()))
             || it.instance.as_ref().is_some_and(|(_, xf)| reads_t(v, &xf.entries()))
@@ -233,6 +274,28 @@ mod tests {
         let mut v = ModelView::new(doc, ctx);
         let items = v.doc.default_items().unwrap();
         cable_clearance(&mut v, &items, 4.)
+    }
+
+    #[test]
+    fn parameterized_markers_cannot_hide_a_close_pair_among_clear_pairs() {
+        let model = r#"(import "std")
+          (param enabled 1)
+          (body wire (shape (box 1 1 30)) (attr flexible-cable enabled))
+          (body blade (shape (box 2 2 2)) (attr moving-hazard enabled))
+          (body fan (shape (box 2 2 2)) (attr moving-hazard true))
+          (body spare (shape (box 1 1 30)) (attr flexible-cable true))
+          (assembly root (instance lead wire) (instance cutter blade (at (move 2 0 0)))
+            (instance far fan (at (move 20 0 0))) (instance other spare (at (move -20 0 0))))"#;
+        let result = report(model).unwrap();
+        assert_eq!(result.findings.len(), 1);
+        let finding = &result.findings[0];
+        assert_eq!((&*finding.cable, &*finding.hazard, finding.status), ("root/lead", "root/cutter", "failed"));
+        for key in ["moving-hazard", "flexible-cable"] {
+            let legacy = model.replace(&format!("{key} enabled"), &format!(r#"{key} " Yes ""#));
+            assert_eq!(report(&legacy).unwrap().findings[0].status, "failed");
+            let bad = model.replace(&format!("{key} enabled"), &format!(r#"{key} "maybe""#));
+            assert!(report(&bad).unwrap_err().message.contains(key));
+        }
     }
 
     #[test]

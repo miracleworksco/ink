@@ -33,7 +33,7 @@ impl Viewport {
         Ok(())
     }
 
-    /// Never waits. Gives the result once. Fails if the model, file or size changes before its pictures are drawn.
+    /// Never waits. Gives the result once, and none while the loose wires shown are a guess (`ModelInfo::guessed`). Fails if the model, file or size changes before its pictures are drawn.
     pub fn poll_snapshot(&mut self) -> Option<Result<(Image, Option<FrameInfo>), String>> {
         let mut shot = match self.snapshot.take()? {
             Ok(shot) => shot,
@@ -99,6 +99,10 @@ impl Viewport {
     }
 
     fn step_snapshot(&mut self, shot: &mut Snapshot, wait: bool) -> Result<Option<(Image, Option<FrameInfo>)>, String> {
+        if self.v.guessed {
+            // A picture to keep is of the model itself.
+            return if wait || !self.refining() { Err("its loose wires have not settled".into()) } else { Ok(None) };
+        }
         let gpu = self.v.gpu.clone();
         let size = (shot.tex.width(), shot.tex.height());
         let mut drew = false;

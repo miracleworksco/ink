@@ -29,36 +29,36 @@ const WAVES: usize = 6;
 /// A run of the ribbon: flat, or turning about an axis. A bend turns about
 /// the ribbon's width; a fold about its crease, climbing along it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct Part {
-    a: V3,
+pub struct Part {
+    pub a: V3,
     /// Travel and pin row where the run starts.
     t: V3,
     w: V3,
-    length: f64,
-    turn: Option<Turn>,
+    pub length: f64,
+    pub turn: Option<Turn>,
     /// A flat run's ends beside a fold are cut along the crease: at y across
     /// the row they stand `cut * y` further along.
     cut: [f64; 2],
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-struct Turn {
-    centre: V3,
-    axis: V3,
-    radius: f64,
-    angle: f64,
+pub struct Turn {
+    pub centre: V3,
+    pub axis: V3,
+    pub radius: f64,
+    pub angle: f64,
     /// mm along the axis per radian: 0 for a bend.
-    climb: f64,
+    pub climb: f64,
 }
 
 fn turned(v: V3, axis: V3, angle: f64) -> V3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = libm::sincos(angle);
     add(add(scale(v, c), scale(cross(axis, v), s)), scale(axis, dot(axis, v) * (1. - c)))
 }
 
 impl Part {
     /// The centreline, travel and pin row where the run ends.
-    fn end(&self) -> (V3, V3, V3) {
+    pub fn end(&self) -> (V3, V3, V3) {
         match self.turn {
             None => (add(self.a, scale(self.t, self.length)), self.t, self.w),
             Some(k) => {
@@ -70,28 +70,6 @@ impl Part {
 
     fn fold(&self) -> bool {
         self.turn.is_some_and(|k| k.climb != 0.)
-    }
-
-    /// As std's path piece: 0 line, 1 arc, 2 fold.
-    pub(super) fn value(&self, g: &mut Graph) -> Value {
-        let number = |g: &mut Graph, x: f64| Value::Field(g.constant(x), None);
-        let point = |g: &mut Graph, p: V3| Value::list(p.into_iter().map(|x| number(g, x)).collect());
-        Value::list(match self.turn {
-            None => vec![number(g, 0.), number(g, self.length), point(g, self.a), point(g, self.end().0)],
-            Some(k) => {
-                let last = if self.fold() { k.climb } else { k.radius };
-                vec![
-                    number(g, if self.fold() { 2. } else { 1. }),
-                    number(g, self.length),
-                    point(g, k.centre),
-                    point(g, k.axis),
-                    number(g, k.radius),
-                    point(g, unit(sub(self.a, k.centre))),
-                    number(g, k.angle),
-                    number(g, last),
-                ]
-            }
-        })
     }
 }
 
@@ -193,12 +171,29 @@ struct Laid {
     length: f64,
 }
 
-/// Why no folded route: a message and what to do about it.
-pub(super) type No = (String, String);
+/// Why no folded route.
+#[derive(Clone, Copy, Debug)]
+pub enum No {
+    /// The ports' rows are this many degrees apart, neither parallel nor square.
+    Askew(f64),
+    /// They run opposite ways in one plane.
+    Opposed,
+    /// The far port is this far across the ribbon, and two folds need so much.
+    Aside(f64, f64),
+    /// None is clear: the shortest meets material here, if that is known.
+    Blocked(Option<V3>),
+    /// Cut too short: this lays out.
+    Short(f64),
+    /// Cut too short to reach at all: the shortest clear one.
+    Far(f64),
+    /// Its slack lies nowhere: the shortest clear one.
+    Slack(f64),
+}
 
-pub(super) struct Folder {
-    pub fields: Vec<Arc<Tape>>,
-    pub ctx: Ctx,
+/// A ribbon to fold from port to port: all that is asked of it but what is in its way.
+#[derive(Clone, Copy, Debug)]
+pub struct Ribbon {
+    pub ends: [Port; 2],
     pub width: f64,
     pub thickness: f64,
     pub gap: f64,
@@ -206,6 +201,28 @@ pub(super) struct Folder {
     /// The radius a fold rolls at.
     pub crease: f64,
     pub bias: V3,
+    /// Cut to this, where it is bought.
+    pub length: Option<f64>,
+}
+
+impl Ribbon {
+    pub fn route(&self, mut fields: Vec<Arc<Tape>>, ctx: &Ctx) -> Result<Vec<Part>, No> {
+        fields.sort_by_key(|t| t.len());
+        let Ribbon { ends: [a, b], width, thickness, gap, bend, crease, bias, length } = *self;
+        Folder { fields, ctx: ctx.clone(), width, thickness, gap, bend, crease, bias }.route(a, b, length)
+    }
+}
+
+struct Folder {
+    fields: Vec<Arc<Tape>>,
+    ctx: Ctx,
+    width: f64,
+    thickness: f64,
+    gap: f64,
+    bend: f64,
+    /// The radius a fold rolls at.
+    crease: f64,
+    bias: V3,
 }
 
 fn length(parts: &[Part]) -> f64 {
@@ -215,18 +232,18 @@ fn length(parts: &[Part]) -> f64 {
 /// Turn, straight, turn at radius r from the origin along x to `to` at
 /// heading `end`, as the first turn, the straight and the last turn.
 fn turns(to: [f64; 2], end: f64, r: f64, [first, last]: [f64; 2]) -> Option<(f64, f64, f64)> {
-    let (s, c) = end.sin_cos();
+    let (s, c) = libm::sincos(end);
     // The two turning circles' centres, and the line tangent to both.
     let d = [to[0] - last * r * s, to[1] + last * r * c - first * r];
-    let apart = d[0].hypot(d[1]);
+    let apart = libm::hypot(d[0], d[1]);
     let (heading, run) = if first == last {
-        (if apart < 1e-9 { 0. } else { d[1].atan2(d[0]) }, apart)
+        (if apart < 1e-9 { 0. } else { libm::atan2(d[1], d[0]) }, apart)
     } else {
         let lean = 2. * r / apart;
         if !(lean <= 1.) {
             return None;
         }
-        (d[1].atan2(d[0]) + first * lean.asin(), (apart * apart - 4. * r * r).max(0.).sqrt())
+        (libm::atan2(d[1], d[0]) + first * libm::asin(lean), (apart * apart - 4. * r * r).max(0.).sqrt())
     };
     // A turn a rounding short of a whole one is none.
     let wrap = |a: f64| {
@@ -302,11 +319,11 @@ impl Folder {
             None => Block { centre: add(p.a, add(scale(p.t, u), scale(p.w, v))), axes: [p.t, p.w, cross(p.t, p.w)], half: [hu, hv, ht] },
             Some(k) => {
                 let out = turned(scale(sub(p.a, k.centre), 1. / k.radius), k.axis, u);
-                let (near, far) = ((k.radius - ht) * hu.cos(), k.radius + ht);
+                let (near, far) = ((k.radius - ht) * libm::cos(hu), k.radius + ht);
                 Block {
                     centre: add(add(k.centre, scale(k.axis, v)), scale(out, 0.5 * (near + far))),
                     axes: [cross(k.axis, out), k.axis, out],
-                    half: [far * hu.sin(), hv, 0.5 * (far - near)],
+                    half: [far * libm::sin(hu), hv, 0.5 * (far - near)],
                 }
             }
         }
@@ -441,7 +458,7 @@ impl Folder {
     fn seen(&self, (p, t): (V3, V3), (q, u): (V3, V3), w: V3) -> ([f64; 2], f64) {
         let up = cross(w, t);
         let d = sub(q, p);
-        ([dot(d, t), dot(d, up)], dot(u, up).atan2(dot(u, t)))
+        ([dot(d, t), dot(d, up)], libm::atan2(dot(u, up), dot(u, t)))
     }
 
     /// The moves from one pose to another by the shortest turn, straight,
@@ -639,13 +656,8 @@ impl Folder {
             out
         };
         let side = |up: V3| if dot(up, self.bias) < -1e-9 { [-1., 1.] } else { [1., -1.] };
-        let ribbon = "a folded ribbon never twists: it bends about its width and folds a quarter turn";
         if turned > TRUE && facing.abs() > TRUE {
-            let deg = facing.abs().min(1.).acos().to_degrees();
-            return Err((
-                format!("the two ports' rows are {deg:.1} degrees apart, neither parallel nor square: {ribbon}"),
-                "turn a port so the rows are parallel or square, or leave out (folded ...) and the ribbon twists to meet the far row".into(),
-            ));
+            return Err(No::Askew(libm::acos(facing.abs().min(1.)).to_degrees()));
         }
         if turned > TRUE {
             let m = self.square(a, b).2;
@@ -669,16 +681,10 @@ impl Folder {
             if facing > 0. {
                 return Ok(vec![Plan::Flat]);
             }
-            return Err((
-                format!("the two ports' rows run opposite ways in one plane, so the ribbon's first pin would land on the last: {ribbon}"),
-                "turn one port half round about its exit so pin 1 meets pin 1, or move it across the ribbon so two folds can turn it back".into(),
-            ));
+            return Err(No::Opposed);
         }
         if over.abs() < need {
-            return Err((
-                format!("the far port is {} to the side, across the ribbon: two folds of {} mm radius need at least {}", mm(over.abs()), self.crease, mm(need)),
-                "line the ports up across the ribbon, move them further apart, or fold it tighter".into(),
-            ));
+            return Err(No::Aside(over.abs(), need));
         }
         let flat = sub(d, scale(a.row, over));
         let mut ways: Vec<V3> = Vec::new();
@@ -855,15 +861,7 @@ impl Folder {
             let runs = hops.iter().map(|h| self.moves(h, self.shapes(h).first()?.1)).collect::<Option<Vec<_>>>()?;
             self.blocked(&self.join(&hops, &creases, &runs)?, slots)
         });
-        Err((
-            format!(
-                "no clear folded route found with these leads, a {} mm bend radius and folds of {} mm radius{}",
-                self.bend,
-                self.crease,
-                near.map_or(String::new(), |p| format!(": the shortest meets material near ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
-            ),
-            "check port clearance (omit the mating housings), give the ribbon room to fold (its width and a little more either side of the corner), or use a smaller bend or fold radius".into(),
-        ))
+        Err(No::Blocked(near))
     }
 
     // ---- a bought length
@@ -881,11 +879,11 @@ impl Folder {
             let (mut lo, mut hi) = (0., FRAC_PI_2);
             for _ in 0..80 {
                 let m: f64 = 0.5 * (lo + hi);
-                if m / m.sin().max(f64::MIN_POSITIVE) < ratio { lo = m } else { hi = m }
+                if m / libm::sin(m).max(f64::MIN_POSITIVE) < ratio { lo = m } else { hi = m }
             }
             (hi, 0.)
         };
-        let r = base / (4. * angle.sin());
+        let r = base / (4. * libm::sin(angle));
         if !(r >= self.bend && r > 0.5 * self.thickness && wall.is_finite()) {
             return None;
         }
@@ -1022,7 +1020,7 @@ impl Folder {
     }
 
     /// The ribbon laid between two ports, cut to `length` where it is bought.
-    pub(super) fn route(&self, a: Port, b: Port, length: Option<f64>) -> Result<Vec<Part>, No> {
+    fn route(&self, a: Port, b: Port, length: Option<f64>) -> Result<Vec<Part>, No> {
         let mut slots = Vec::new();
         let (best, ranked) = self.shortest(a, b, &mut slots)?;
         let Some(want) = length else { return Ok(best.parts) };
@@ -1036,26 +1034,13 @@ impl Folder {
             let mut step = 0.1;
             for _ in 0..24 {
                 if self.cut(a, b, &best, &ranked, need, &mut slots).is_some() {
-                    return Err((
-                        format!("cable length {} is too short: the shortest clear folded route found needs {}", given(want, need), mm(need)),
-                        format!("use a ribbon at least {} long, or bring the ports closer", mm(need)),
-                    ));
+                    return Err(No::Short(need));
                 }
                 need = ((need + step) * 10.).round() / 10.;
                 step *= 1.5;
             }
-            return Err((
-                format!("cable length {} is too short to reach the far port folded: the shortest clear route found is {}", given(want, best.length), mm(best.length)),
-                "use a longer ribbon, or bring the ports closer".into(),
-            ));
+            return Err(No::Far(best.length));
         }
-        Err((
-            format!(
-                "cable length {} does not lay out folded: its slack would bend tighter than the {} mm bend radius, or meet an obstacle or the ribbon itself, every way tried",
-                given(want, f64::INFINITY),
-                self.bend
-            ),
-            format!("use a shorter ribbon (the shortest clear route found is {}), a smaller bend radius, or give the slack more room", mm(best.length)),
-        ))
+        Err(No::Slack(best.length))
     }
 }

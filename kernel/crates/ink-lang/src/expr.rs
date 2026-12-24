@@ -83,7 +83,7 @@ impl Doc {
         let m = ids.len() / 2;
         let a = self.reduce(op, &ids[..m]);
         let b = self.reduce(op, &ids[m..]);
-        self.g.bin(op, a, b)
+        self.binary_field(op, a, b)
     }
 
     pub(super) fn arg_names(&self, ps: &Sexp, what: &str) -> R<(Vec<String>, bool)> {
@@ -270,9 +270,10 @@ impl Doc {
         }
     }
 
-    pub(super) fn list(&mut self, e: &Sexp, env: &mut Env) -> R<Vec<Value>> {
+    /// Shared, not taken out of its `Arc`: what it holds stays counted (`lists`) while it is read.
+    pub(super) fn list(&mut self, e: &Sexp, env: &mut Env) -> R<Arc<Vec<Value>>> {
         match self.eval(e, env)? {
-            Value::Vec(v) => Ok(Arc::unwrap_or_clone(v)),
+            Value::Vec(v) => Ok(v),
             other => Err(self.err(e, format!("expected a list (vec), got a {}", other.kind()))),
         }
     }
@@ -286,37 +287,45 @@ impl Doc {
         self.load_number(e, f)?.ok_or_else(|| self.err_hint(e, "expected a number known at load time", Some("constants and params work here; x, y, z and t do not".into())))
     }
 
-    pub(super) fn json_value(&mut self, d: &Data) -> Result<Value, String> {
+    /// A place in a record as a value: `e` asked for it.
+    pub(super) fn json_value(&mut self, d: &Data, e: &Sexp) -> R<Value> {
         use serde_json::Value as J;
-        let at = |v: &J, place: &dyn Fn() -> Data, me: &mut Self| -> Result<Value, String> {
-            Ok(match v {
-                J::Number(n) => {
-                    // A record's 3.2 is the decimal a literal 3.2 is, not a double 1e-16 away.
-                    let plain = me.g.constant(n.as_f64().ok_or("number out of range")?);
-                    let f = match ink_core::exact::Ratio::of_decimal(&n.to_string()) {
-                        Some(r) => me.g.real_constant(plain, ink_core::exact::Exact::of(r)),
-                        None => plain,
-                    };
-                    Value::Field(f, None)
-                }
-                J::Bool(b) => Value::Field(me.g.constant(if *b { 1.0 } else { 0.0 }), None),
-                J::String(s) => Value::Str(s.clone()),
-                J::Array(_) | J::Object(_) => return me.json_value(&place()),
-                J::Null => return Err("null is not a value".into()),
-            })
-        };
         if d.is_object() {
             return Ok(Value::Data(d.clone()));
         }
         match d.value() {
-            J::Object(_) => Ok(Value::Data(d.clone())),
-            J::Array(a) => Ok(Value::list(a.iter().enumerate().map(|(i, v)| at(v, &|| d.nth(i), self)).collect::<Result<_, _>>()?)),
-            v => at(v, &|| d.clone(), self),
+            J::Array(a) => self.list_from(a.len(), "an array", e, |me, i| match &a[i] {
+                J::Array(_) | J::Object(_) => me.json_value(&d.nth(i), e),
+                v => me.json_scalar(v, e),
+            }),
+            v => self.json_scalar(v, e),
         }
     }
 
+    fn json_scalar(&mut self, v: &serde_json::Value, e: &Sexp) -> R<Value> {
+        use serde_json::Value as J;
+        Ok(match v {
+            J::Number(n) => {
+                // A record's 3.2 is the decimal a literal 3.2 is, not a double 1e-16 away.
+                let plain = self.g.constant(n.as_f64().ok_or_else(|| self.err(e, "number out of range"))?);
+                let f = match ink_core::exact::Ratio::of_decimal(&n.to_string()) {
+                    Some(r) => self.g.real_constant(plain, ink_core::exact::Exact::of(r)),
+                    None => plain,
+                };
+                Value::Field(f, None)
+            }
+            J::Bool(b) => Value::Field(self.g.constant(if *b { 1.0 } else { 0.0 }), None),
+            J::String(s) => {
+                self.text(s.len(), e)?;
+                Value::Str(s.clone())
+            }
+            _ => return Err(self.err(e, "null is not a value")),
+        })
+    }
+
     /// A record's value as JSON: constants, strings, vecs of them and records; a record is fixed when written.
-    fn record_json(&self, e: &Sexp, v: &Value) -> R<serde_json::Value> {
+    fn record_json(&mut self, e: &Sexp, v: &Value) -> R<serde_json::Value> {
+        self.json_copied(v, e)?;
         Ok(match v {
             Value::Field(f, _) => {
                 let n = self.g.as_const(*f).ok_or_else(|| self.err(e, "a record's numbers are constants: this one reads a param, t or x y z"))?;
@@ -348,6 +357,7 @@ impl Doc {
             Callable::Builtin(name) => self.apply_builtin(name, args, at),
             Callable::User(name, d) => self.call_user_fn(name, d, args, at),
             Callable::Closure(c) => {
+                self.env_copied(&c.env, at)?;
                 let mut env = Vec::with_capacity(c.env.len() + c.params.len());
                 env.extend_from_slice(&c.env);
                 self.call_body("lambda", &c.params, c.rest, &c.body, c.file.clone(), c.scope, c.assembly.clone(), env, args, at)
@@ -386,7 +396,7 @@ impl Doc {
     ) -> R<Value> {
         if rest && args.len() + 1 >= params.len() {
             let more = args.split_off(params.len() - 1);
-            args.push(Value::list(more));
+            args.push(self.counted(Value::list(more), at)?);
         }
         if args.len() != params.len() {
             let (n, ps) = if rest { (format!("{} or more", params.len() - 1), format!("{} ...", params.join(" "))) } else { (params.len().to_string(), params.join(" ")) };
@@ -401,12 +411,15 @@ impl Doc {
             return Err(self.err(at, format!("call depth exceeded {MAX_CALL_DEPTH} in '{label}' (recursion is not allowed)")));
         }
         self.spend(1, at)?;
+        let holds = env.len();
+        self.running(holds, at)?;
         self.depth += 1;
         self.inputs.push(env.len());
         self.calls.push((label.to_string(), self.file.clone(), at.line));
         let saved = (std::mem::replace(&mut self.file, file), std::mem::replace(&mut self.scope, scope));
         let local = std::mem::replace(&mut self.local_assembly, assembly);
         let r = self.eval(body, &mut env);
+        self.returned(holds);
         self.local_assembly = local;
         (self.file, self.scope) = saved;
         let (label, ..) = self.calls.pop().expect("pushed above");
@@ -416,6 +429,11 @@ impl Doc {
             e.called_from.push((label, self.file.to_string(), at.line, at.col));
             e
         })
+    }
+
+    /// The arguments `args` of the form `at`.
+    pub(super) fn eval_all(&mut self, args: &[Sexp], env: &mut Env, at: &Sexp) -> R<Vec<Value>> {
+        self.gather(args.len(), at, |d, i| d.eval(&args[i], env))
     }
 
     pub(super) fn eval(&mut self, e: &Sexp, env: &mut Env) -> R<Value> {
@@ -437,12 +455,23 @@ impl Doc {
                 });
                 return Ok(Value::Field(f, said));
             }
-            SK::Str(s) => return Ok(Value::Str(s.clone())),
-            SK::Sym(s) => return self.lookup(s, e, env),
+            SK::Str(s) => {
+                self.text(s.len(), e)?;
+                return Ok(Value::Str(s.clone()));
+            }
+            SK::Sym(s) => {
+                let r = self.lookup(s, e, env);
+                if let Ok(Value::Str(text)) = &r {
+                    self.text(text.len(), e)?;
+                }
+                return r;
+            }
             SK::For(_) => return Err(self.err(e, "for is a form, not an expression")),
             SK::BuiltIn(s) => return Err(self.err(e, format!("the built-in {s} is written only at the head of a form"))),
             SK::List(items) => items,
         };
+        // What it reads is gone once it is worked out (`Lists::back`).
+        let held = self.lists.mark();
         let Some(head) = items.first() else { return Err(self.err(e, "empty list () is not an expression")) };
         let args = &items[1..];
         let (name, shadowed) = match &head.k {
@@ -452,8 +481,10 @@ impl Doc {
                 let Value::Fn(f) = self.eval(head, env)? else {
                     return Err(self.err(head, format!("expected a function at the head of {e}")));
                 };
-                let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-                return self.call(&f, vals, e);
+                let vals = self.eval_all(args, env, e)?;
+                let r = self.call(&f, vals, e);
+                self.lists.back(held, &r);
+                return r;
             }
         };
         match name {
@@ -473,9 +504,10 @@ impl Doc {
                 }
                 let r = self.eval(body, env);
                 env.truncate(mark);
+                self.lists.back(held, &r);
                 return r;
             }
-            "vec" => return Ok(Value::list(args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?)),
+            "vec" => return self.list_from(args.len(), name, e, |d, i| d.eval(&args[i], env)),
             "unit" => {
                 let [v] = args else { return Err(self.err(e, "usage: (unit vec): the unit vector along a vec of fields")) };
                 let Value::Vec(items) = self.eval(v, env)? else { return Err(self.err(v, "unit expects a vec")) };
@@ -483,20 +515,28 @@ impl Doc {
                 let fs = fs.filter(|f| !f.is_empty()).ok_or_else(|| self.err(v, "unit expects a vec of fields (numbers)"))?;
                 let hint = "(unit v) is v / |v|, which needs v nonzero (a path's tangent is zero between two equal points, and a sweep's first normal where `up` lies along its first segment); where it reads a param or t, keep it nonzero over their ranges";
                 let (u, _) = self.unit(&fs, e, &format!("the vector of {e}"), hint, false)?;
-                return Ok(Value::list(u.into_iter().map(|f| Value::Field(f, None)).collect()));
+                return self.list_from(u.len(), name, e, |_, i| Ok(Value::Field(u[i], None)));
             }
-            "lambda" | "map" | "reduce" | "fold" | "flatten" | "apply" | "range" | "len" | "concat" | "char-codes" | "slice" | "if" | "read-json" | "get" | "diff" => {
-                return self.eval_author(name, e, args, env);
+            "if" | "reduce" | "fold" | "apply" | "len" | "diff" => {
+                let r = self.eval_author(name, e, args, env);
+                self.lists.back(held, &r);
+                return r;
+            }
+            "lambda" | "map" | "flatten" | "range" | "concat" | "char-codes" | "slice" | "read-json" | "get" => {
+                let r = self.eval_author(name, e, args, env);
+                self.lists.back(held, &r);
+                return self.counted(r?, e);
             }
             "nth" => {
                 let [v, i] = args else { return Err(self.err(e, "usage: (nth vec index)")) };
                 let Value::Vec(items) = self.eval(v, env)? else { return Err(self.err(v, "nth expects a vec")) };
                 let i = self.whole(i, env, "an nth index")?;
                 let k = if i < 0.0 { items.len() as f64 + i } else { i };
-                return (k >= 0.0)
-                    .then(|| items.get(k as usize).cloned())
-                    .flatten()
-                    .ok_or_else(|| self.err(e, format!("index {i} out of range for vec of length {}", items.len())));
+                let v =
+                    (k >= 0.0).then(|| items.get(k as usize).cloned()).flatten().ok_or_else(|| self.err(e, format!("index {i} out of range for vec of length {}", items.len())))?;
+                let r = self.text_read(v, e);
+                self.lists.back(held, &r);
+                return r;
             }
             "data" => {
                 // (data KEY VALUE ...), bare-name keys: a record of the values, as a relation's data clause.
@@ -513,7 +553,9 @@ impl Doc {
                     [single] => single.to_json(),
                     _ => serde_json::Value::Array(args.iter().map(|a| a.to_json()).collect()),
                 };
-                return Ok(Value::Data(Data::new(v)));
+                let r = Ok(Value::Data(Data::new(v)));
+                self.lists.back(held, &r);
+                return self.counted(r?, e);
             }
             "warp" => return self.eval_warp(e, args, env),
             "probe" => {
@@ -530,7 +572,7 @@ impl Doc {
                 }
                 return Ok(Value::Point(at));
             }
-            "tag" => return self.eval_tag(e, args, env),
+            "tag" => return self.eval_tag(e, args, env).and_then(|v| self.counted(v, e)),
             "real" => {
                 let [a] = args else { return Err(self.err(e, "usage: (real value) uses the value in real arithmetic")) };
                 let Value::Field(n, unit) = self.eval(a, env)? else { return Err(self.err(a, "real expects a scalar field")) };
@@ -558,35 +600,41 @@ impl Doc {
                 };
                 return Ok(Value::Field(self.g.corner_reach(a, b, r, guard), None));
             }
-            "attr-of" => return self.eval_attr_of(e, args),
-            "attr" => return self.eval_attr(e, args),
-            "grid-bake" | "import-stl" | "redistance" | "bounds" | "profile-reach" => return self.eval_services(name, e, args, env),
-            "route-pieces" if self.scope == Scope::STD => return self.route_pieces(e, args, env),
-            "fold-radius" if self.scope == Scope::STD => return self.fold_radius(e, args, env),
-            "route-folds" if self.scope == Scope::STD => return self.route_folds(e, args, env),
+            "attr-of" => return self.eval_attr_of(e, args).and_then(|v| self.counted(v, e)),
+            "attr" => return self.eval_attr(e, args).and_then(|v| self.counted(v, e)),
+            "grid-bake" | "import-stl" | "redistance" | "bounds" | "profile-reach" => return self.eval_services(name, e, args, env).and_then(|v| self.counted(v, e)),
+            "path-piece" if self.scope == Scope::STD => return self.route_piece(e, args, env).and_then(|v| self.counted(v, e)),
+            "route-pieces" if self.scope == Scope::STD => return self.route_pieces(e, args, env).and_then(|v| self.counted(v, e)),
+            "fold-radius" if self.scope == Scope::STD => return self.fold_radius(e, args, env).and_then(|v| self.counted(v, e)),
+            "route-loose" if self.scope == Scope::STD => return self.route_loose(e, args, env).and_then(|v| self.counted(v, e)),
+            "route-folds" if self.scope == Scope::STD => return self.route_folds(e, args, env).and_then(|v| self.counted(v, e)),
             "print-overhang" if self.scope == Scope::STD => return self.eval_print_overhang(e, args, env),
             "print-bridge" if self.scope == Scope::STD => return self.eval_print_bridge(e, args, env),
-            "material" | "by-body" => return self.eval_materials(name, e, args, env),
+            "material" | "by-body" => return self.eval_materials(name, e, args, env).and_then(|v| self.counted(v, e)),
             "check" => return self.eval_check(e, args, env),
             "offset-shape" => return self.eval_offset(e, args, env),
             "ranged" => return self.eval_ranged(e, args, env),
-            "estimate-when" => return estimate::read(self, env, e, args),
+            "estimate-when" => return estimate::read(self, env, e, args).and_then(|v| self.counted(v, e)),
             "error" => {
                 let usage = "usage: (error \"text\" [VALUE ...]): a load error saying text and the values after it (strings as written, numbers, records), where it is evaluated (a library refusing an input no part has)";
                 let [m, rest @ ..] = args else { return Err(self.err_hint(e, "bad error", Some(usage.into()))) };
                 let Value::Str(mut m) = self.eval(m, env)? else { return Err(self.err_hint(e, "an error's text is a string", Some(usage.into()))) };
                 for x in rest {
                     let v = self.eval(x, env)?;
-                    m += &self.value_text(&v);
+                    m += &self.said_text(&v, x)?;
                 }
                 return Err(self.err(e, m));
             }
             "met-by" => return self.eval_met_by(e, args),
-            "relation" => return self.eval_relation(e, args, env),
+            "relation" => {
+                let r = self.eval_relation(e, args, env);
+                self.lists.back(held, &r);
+                return self.counted(r?, e);
+            }
             "polygon" => return self.eval_polygon(e, args, env),
-            "font" | "glyph-2d" | "glyph-metrics" | "glyph-run" | "glyph-reach" => return self.eval_font(name, e, args, env),
+            "font" | "glyph-2d" | "glyph-metrics" | "glyph-run" | "glyph-reach" => return self.eval_font(name, e, args, env).and_then(|v| self.counted(v, e)),
             "revolve-z" => return self.eval_revolve(e, args, env),
-            "study-field" => return self.eval_result(e, args, env),
+            "study-field" => return self.eval_result(e, args, env).and_then(|v| self.counted(v, e)),
             "at" => {
                 let (xf, on) = self.eval_at(args, env)?;
                 return Ok(Value::Frame(xf, on));
@@ -612,6 +660,10 @@ impl Doc {
                 let [v, f] = args else { return Err(self.err_hint(e, "wrong arguments", Some("usage: (place SHAPE F): SHAPE, written in F's coordinates, put at F".into()))) };
                 let v = self.eval(v, env)?;
                 let f = self.frame_value(f, env, "place's second argument")?;
+                if let Value::Vec(_) = v {
+                    let map = self.inverse_map(&f);
+                    return self.mapped(&v, name, e, &mut |d, v| d.placed_value(v, &f, &map));
+                }
                 return Ok(self.to_world(&v, &f));
             }
             "shape-of" => return self.eval_shape_of(e, args, env),
@@ -619,20 +671,28 @@ impl Doc {
         }
         if let Some((_, Value::Fn(f))) = env.iter().rev().find(|(k, _)| k == name) {
             let f = f.clone();
-            let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-            return self.call(&f, vals, e);
+            let vals = self.eval_all(args, env, e)?;
+            let r = self.call(&f, vals, e);
+            self.lists.back(held, &r);
+            return r;
         }
         if !shadowed {
             if let Some(b) = builtin(name) {
-                return self.eval_builtin_fast(name, b, args, e, env);
+                let r = self.eval_builtin_fast(name, b, args, e, env);
+                self.lists.back(held, &r);
+                return r;
             }
             if is_comparison(name) {
-                return self.eval_cmp_fast(name, args, e, env);
+                let r = self.eval_cmp_fast(name, args, e, env);
+                self.lists.back(held, &r);
+                return r;
             }
         }
         if let Some((p, h)) = self.registry.value(name) {
-            let mut r = Reader::in_env(self, env.clone());
-            return p.value(&mut r, e, h, args);
+            self.env_copied(env, e)?;
+            let r = p.value(&mut Reader::in_env(self, env.clone()), e, h, args);
+            self.lists.back(held, &r);
+            return self.counted(r?, e);
         }
         // Resolve user calls in the writing file: syntax readers above must see their own words even if a module defines one as a fn.
         if let Some(mut err) = self.later(name, head) {
@@ -646,12 +706,14 @@ impl Doc {
             err
         };
         if let Some(d) = self.function(name).cloned() {
-            let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>().map_err(|err| by_position(err, &self.file, name, &d.params, d.rest, args))?;
+            let vals = self.eval_all(args, env, e).map_err(|err| by_position(err, &self.file, name, &d.params, d.rest, args))?;
             let path = if d.scope == Scope::STD { self.path_call(name, &vals) } else { None };
             if let Some(value) = path.as_ref().and_then(|k| self.path_calls.get(k)) {
                 return Ok(value.clone());
             }
-            let value = self.call_user_fn(name, &d, vals, e).map_err(|err| with_shadow(self, err))?;
+            let r = self.call_user_fn(name, &d, vals, e);
+            self.lists.back(held, &r);
+            let value = r.map_err(|err| with_shadow(self, err))?;
             if let Some(key) = path
                 && self.path_calls.len() < 1024
                 && key.rules == self.g.rules()
@@ -662,8 +724,10 @@ impl Doc {
             return Ok(value);
         }
         if let Some(Value::Fn(f)) = self.def(name).cloned() {
-            let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
-            return self.call(&f, vals, e).map_err(|err| with_shadow(self, err));
+            let vals = self.eval_all(args, env, e)?;
+            let r = self.call(&f, vals, e);
+            self.lists.back(held, &r);
+            return r.map_err(|err| with_shadow(self, err));
         }
         let shadow = shadowed.then(|| self.shadow_hint(name));
         if let Some(v) = self.def(name) {

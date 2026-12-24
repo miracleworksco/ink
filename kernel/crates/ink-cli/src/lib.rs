@@ -20,9 +20,10 @@ mod mcp;
 mod plugin;
 pub mod winpath;
 pub use builtin::{BuiltinTool, BuiltinWrites, builtin_tool, builtins};
+pub use cli::doctor::{SelfTest, set_self_test};
 pub use cli::plugins::set_plugin_hints;
 pub use cli::shop::{run_bench, store as shop_store};
-pub use cli::stage::readiness::{Evidence, Probe, set_readiness_probe};
+pub use cli::stage::readiness::{Evidence, Making, Probe, set_readiness_probe};
 use cli::*;
 pub(crate) use help::option;
 pub use help::{COMMANDS, MODEL_OPTIONS, NO_FILE, OPTION_HELP, commands, no_file, words};
@@ -148,7 +149,7 @@ fn respond(a: &Args, t0: Instant, standalone: bool) -> (String, i32) {
 fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn() -> bool + Sync)>) -> (String, i32) {
     let request = stage::Request::new(a);
     let mut clean;
-    let a = if request.enforce && request.supported() {
+    let a = if request.supported() && a.get("require-proven").is_some() {
         if a.get("require-proven") != Some("true") {
             return (failed(InkError::msg("--require-proven takes no value"), a), 1);
         }
@@ -169,7 +170,9 @@ fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn(
     }
     let text = match a.cmd.as_str() {
         "help" | "--help" | "-h" => Some(a.file.as_deref().map_or_else(|| Ok(usage()), usage_of).map(|mut t| {
-            if matches!(a.file.as_deref(), Some("check" | "interfere" | "require" | "print-check" | "inspect" | "parts")) {
+            if a.file.as_deref() == Some("interfere") {
+                t.push_str("\nExit 0 for passed, 3 for failed or incomplete, 1 for errors.\n");
+            } else if matches!(a.file.as_deref(), Some("check" | "require" | "print-check" | "inspect" | "parts")) {
                 t.push_str("\n--require-proven  Exit 0 for passed, 3 for failed or incomplete, 1 for errors. See ink help proof.\n");
             }
             (t, 0)
@@ -193,13 +196,15 @@ fn respond_with(a: &Args, t0: Instant, standalone: bool, local: Option<&(dyn Fn(
     answer(a, t0, &ink::stop::reached, &request)
 }
 
-fn set_deadline(timeout: Option<f64>) {
+/// Every search ends `timeout` seconds from now, or when the caller's own time does if that is sooner.
+pub fn set_deadline(timeout: Option<f64>) {
     let env_deadline = ink::lang::command::limit();
     let flag_deadline = timeout.map(|s| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) + s);
     if let Some(at) = flag_deadline {
         ink::lang::command::set_limit(at);
     }
-    let stop_at = match (env_deadline.map(|d| d - ANSWER_S), flag_deadline) {
+    // One already past is still a limit: 0 is none.
+    let stop_at = match (env_deadline.map(|d| (d - ANSWER_S).max(f64::MIN_POSITIVE)), flag_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
@@ -377,9 +382,25 @@ fn failed_with(e: InkError, a: &Args, inputs: J) -> String {
 }
 
 fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
-    let mut s = session(reg, a)?;
-    if let Some(Command { run: Run::Model(run), .. }) = reg.command(&a.cmd) {
-        return run(&mut s, a);
+    ask(&mut session(reg, a)?, a)
+}
+
+/// What `ink interfere FILE OPTIONS...` prints, for a tool built on this kernel: its verdict is the whole answer to whether
+/// parts clash, and no one else gives one. The file is loaded in the language `reg`.
+pub fn interfere(reg: &'static Registry, words: &[String]) -> Result<J, InkError> {
+    let t0 = Instant::now();
+    let a = Args::parse(&[&["interfere".to_owned()], words].concat());
+    check(reg, &a)?;
+    set_deadline(a.timeout()?);
+    let v = cmd_interfere(&mut session(reg, &a)?, &a)?;
+    Ok(publish(v, &a, t0.elapsed().as_secs_f64() * 1e3, &stage::Request::new(&a)))
+}
+
+/// What `ink CMD FILE ...` answers of a model already loaded, before the fields every answer shares: how a tool built
+/// on this kernel asks one of its commands without loading the file again.
+pub fn ask(s: &mut Session, a: &Args) -> Result<J, InkError> {
+    if let Some(Command { run: Run::Model(run), .. }) = s.doc.registry.command(&a.cmd) {
+        return run(s, a);
     }
     if matches!(a.cmd.as_str(), "eval" | "mass") {
         let r = Records::new(a);
@@ -399,10 +420,10 @@ fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
         }
         s.want(&fields)?;
     }
-    let mut out = run_command(&mut s, a)?;
+    let mut out = run_command(s, a)?;
     let items: Vec<Item> = match a.cmd.as_str() {
         "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" => s.items(a).unwrap_or_default(),
-        "distance" => ["a", "b"].iter().filter_map(|k| a.get(k)).filter_map(|t| s.doc.items(t).ok()).flatten().collect(),
+        "distance" => distance_targets(a)?.iter().filter_map(|t| s.doc.items(t).ok()).flatten().collect(),
         _ => vec![],
     };
     let mut roots = s.doc.placed_reads(&items);
@@ -411,7 +432,7 @@ fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
     }
     let mut seen = std::collections::HashSet::new();
     roots.retain(|&f| seen.insert(f) && s.doc.unmeasured(&[f]).is_empty());
-    ink::lang::command::inexact_reads(&s, &mut out, &roots);
+    ink::lang::command::inexact_reads(s, &mut out, &roots);
     Ok(out)
 }
 

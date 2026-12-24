@@ -229,15 +229,16 @@ pub(super) fn clip_poly(poly: &[V3], axis: usize, at: f64, way: f64) -> Vec<V3> 
 
 pub(crate) fn split_cells<T: Placed>(cells: &[T], dims: [i64; 3]) -> Vec<([i64; 3], u8)> {
     let mut split: Vec<([i64; 3], u8)> = cells
-        .iter()
-        .filter(|c| c.level() > 0)
-        .flat_map(|c| {
-            let (i, l) = (c.idx(), c.level());
-            (0..27).map(move |d| ([i[0] + d % 3 - 1, i[1] + d / 3 % 3 - 1, i[2] + d / 9 - 1], l))
+        .chunk_by(|a, b| a.idx() == b.idx())
+        .filter_map(|group| {
+            let level = group.iter().map(Placed::level).max()?;
+            (level > 0).then(|| (group[0].idx(), level))
         })
+        .flat_map(|(i, l)| (0..27).map(move |d| ([i[0] + d % 3 - 1, i[1] + d / 3 % 3 - 1, i[2] + d / 9 - 1], l)))
         .filter(|c| (0..3).all(|a| (0..dims[a]).contains(&c.0[a])))
         .collect();
     finest(&mut split);
+    split.shrink_to_fit();
     split
 }
 
@@ -264,6 +265,23 @@ pub(crate) fn part_surface_filtered(
     split: &[([i64; 3], u8)],
     regions: Option<&[&Tape]>,
 ) -> Vec<Facet> {
+    let mut out = Vec::new();
+    visit_part_surface(shape, local, ctx, grid, lo, hi, split, regions, &mut |batch| out.extend_from_slice(batch));
+    out
+}
+
+/// Base facets then refined blocks in grid order. A stress read needs only one batch at a time.
+pub(crate) fn visit_part_surface(
+    shape: &Arc<Tape>,
+    local: Option<&crate::octree::Local>,
+    ctx: &Ctx,
+    grid: &Grid,
+    lo: V3,
+    hi: V3,
+    split: &[([i64; 3], u8)],
+    regions: Option<&[&Tape]>,
+    visit: &mut dyn FnMut(&[Facet]),
+) {
     let h = grid.h;
     let index = |p: V3| -> [i64; 3] { std::array::from_fn(|a| ((p[a] - grid.origin[a]) / h).floor() as i64) };
     // A facet belongs to the cell holding the material just under its centroid, so one on a cell face is one cell's.
@@ -314,11 +332,15 @@ pub(crate) fn part_surface_filtered(
         out
     };
     let base = surface_facets(shape, ctx, lo, hi, h);
-    let mut out: Vec<Facet> = base.par_iter().flat_map_iter(|f| pieces(f, &|i| !is_split(i))).collect();
+    for chunk in base.chunks(65536) {
+        let batch: Vec<Facet> = chunk.par_iter().flat_map_iter(|f| pieces(f, &|i| !is_split(i))).collect();
+        visit(&batch);
+    }
+    drop(base);
     let mut blocks: Vec<([i64; 3], [i64; 3], u8)> = split.iter().map(|&(i, l)| (i.map(|x| x.div_euclid(SPLIT_BLOCK)), i, l)).collect();
     blocks.sort_unstable();
     let blocks: Vec<&[([i64; 3], [i64; 3], u8)]> = blocks.chunk_by(|a, b| a.0 == b.0).collect();
-    out.par_extend(blocks.par_iter().flat_map_iter(|cells| {
+    let refine = |cells: &&[([i64; 3], [i64; 3], u8)]| {
         let level = cells.iter().map(|c| c.2).max().unwrap_or(0);
         let step = h / f64::from(1u32 << level);
         let lo: V3 = std::array::from_fn(|a| cells.iter().map(|c| grid.pos(c.1)[a]).fold(f64::INFINITY, f64::min) - step);
@@ -343,8 +365,11 @@ pub(crate) fn part_surface_filtered(
             shape.clone()
         };
         surface_facets(&block_shape, ctx, lo, hi, step).iter().flat_map(|f| pieces(f, &ours)).collect::<Vec<Facet>>()
-    }));
-    out
+    };
+    for chunk in blocks.chunks(128) {
+        let batch: Vec<Facet> = chunk.par_iter().flat_map_iter(refine).collect();
+        visit(&batch);
+    }
 }
 
 pub(crate) const SPLIT_BLOCK: i64 = 4;

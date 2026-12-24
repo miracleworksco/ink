@@ -67,6 +67,27 @@ fn mcp_initializes_lists_its_tool_and_ends_with_its_input() {
 }
 
 #[test]
+fn an_oversized_inventory_keeps_the_proof_verdict_in_text() {
+    let s = Scratch::new("mcp-proof-inventory");
+    let mut src = String::from("(import \"std\") (param gap 0 (cases -2))\n");
+    let mut assembly = String::from("(assembly root");
+    for i in 0..125 {
+        let name = format!("pin{i}{}", "x".repeat(190));
+        src += &format!("(body {name} (shape (box 4 4 4)))\n");
+        let shift = if i == 0 { "0" } else { "gap" };
+        assembly += &format!(" (instance p{i} {name} (at (move (+ {} {shift}) 0 0)))", i as f64 * 4.5);
+    }
+    let file = s.model("pins.ink", &(src + &assembly + ")"));
+    let mut srv = Server::start(ROOT, &s, &[]);
+    let reply = srv.rpc(1, "tools/call", json!({"name":"ink_check","arguments":{"file":file,"stage":"proof"}}));
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let shown: Value = serde_json::from_str(text).unwrap();
+    assert!(text.len() <= 24000 && shown["shortened"].is_string());
+    assert_eq!(shown["verdict"], "incomplete", "{text}");
+    assert_eq!(shown["blockers"][0]["reason"], "missing_scope", "{text}");
+}
+
+#[test]
 fn mcp_answers_the_revision_asked_or_its_newest() {
     let s = Scratch::new("mcp-revisions");
     let mut srv = Server::start(ROOT, &s, &[]);

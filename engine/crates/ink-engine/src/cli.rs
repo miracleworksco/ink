@@ -6,6 +6,7 @@ use ink_cli::{BuiltinTool, BuiltinWrites};
 /// `ink engine` as `ink --help`, `ink help engine` and `ink doctor` describe it. It is a
 /// daemon, not a call, so `ink mcp` does not offer it.
 pub const BUILTIN: BuiltinTool = BuiltinTool {
+    now: None,
     name: "engine",
     capability: "engine",
     aliases: &[],

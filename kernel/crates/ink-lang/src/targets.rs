@@ -30,7 +30,8 @@ impl Doc {
             }
             if self.assembly(target).is_some() {
                 let id = self.identity();
-                return self.flatten(target, &id, target, &[]);
+                let items = self.flatten(target, &id, target, &[])?;
+                return self.held_once(items);
             }
             if let Some(v) = self.def(target) {
                 return Self::field_items(target, v);
@@ -62,11 +63,39 @@ impl Doc {
                 return Ok(vec![Item { label: target.to_string(), shape: b.shape, attrs: b.attrs.clone(), instance: Some((child, xf)), links: above }]);
             }
             if last {
-                return self.flatten(&child, &xf, target, &above);
+                let items = self.flatten(&child, &xf, target, &above)?;
+                return self.held_once(items);
             }
             asm_name = child;
         }
         unreachable!()
+    }
+
+    /// A mount or a tie stands once where it is, however many cables hold their wires in it: each cable's harness makes its own.
+    fn held_once(&self, items: Vec<Item>) -> Result<Vec<Item>, String> {
+        let hardware = items.iter().filter_map(|i| {
+            let kind = i.attrs.iter().find(|(k, _)| k == "harness").and_then(|(_, v)| if let Value::Str(s) = v { Some(s) } else { None }).filter(|k| *k != "wire")?;
+            Some((i, kind, i.instance.as_ref()?.1))
+        });
+        let at = |xf: &Xf| -> Vec<Result<f64, NodeId>> { xf.r.iter().flatten().chain(&xf.t).map(|&n| self.g.as_const(n).ok_or(n)).collect() };
+        let mut stand: HashMap<(&String, Vec<Result<i64, NodeId>>), &Item> = HashMap::new();
+        for (item, kind, xf) in hardware {
+            // To a ten-thousandth of a mm: one place worked out two ways.
+            let mut place: Vec<Result<i64, NodeId>> = at(&xf).into_iter().map(|x| x.map(|x| (1e4 * x).round() as i64)).collect();
+            // A mount is the same turned half round, its x and z both the other way.
+            let along = [2, 5, 8].into_iter().find_map(|k| place[k].ok().filter(|z| *z != 0));
+            if kind == "mount" && along.is_some_and(|z| z < 0) {
+                [0, 2, 3, 5, 6, 8].into_iter().for_each(|k| place[k] = place[k].map(|x| -x));
+            }
+            if let Some(first) = stand.insert((kind, place), item) {
+                return Err(format!(
+                    "two {kind}s stand in one place, {} and {}: two cables each bring their own. Settle their wires together, in one settle-wires, or give one cable the tie mount or tie, with \
+                     room for the other's wires in its rows, and the other a (hold FRAME GRIP (seat NAME X Y)) there",
+                    first.label, item.label
+                ));
+            }
+        }
+        Ok(items)
     }
 
     pub(super) fn flatten(&mut self, asm: &str, parent: &Xf, prefix: &str, links: &[Link]) -> Result<Vec<Item>, String> {
@@ -181,13 +210,25 @@ impl Doc {
         w
     }
 
-    pub(super) fn value_text(&self, v: &Value) -> String {
+    pub(super) fn write_value(&self, v: &Value, w: &mut dyn std::fmt::Write) -> std::fmt::Result {
         match v {
-            Value::Str(s) => s.clone(),
-            Value::Field(f, _) => self.load_value(*f).map_or_else(|| "(a field of x, y, z or t)".into(), |x| format!("{x}")),
-            Value::Vec(items) => format!("[{}]", items.iter().map(|x| self.value_text(x)).collect::<Vec<_>>().join(", ")),
-            Value::Data(d) => d.value().to_string(),
-            other => format!("(a {})", other.kind()),
+            Value::Str(s) => w.write_str(s),
+            Value::Field(f, _) => match self.load_value(*f) {
+                Some(x) => write!(w, "{x}"),
+                None => w.write_str("(a field of x, y, z or t)"),
+            },
+            Value::Vec(items) => {
+                w.write_str("[")?;
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        w.write_str(", ")?;
+                    }
+                    self.write_value(x, w)?;
+                }
+                w.write_str("]")
+            }
+            Value::Data(d) => write!(w, "{}", d.value()),
+            other => write!(w, "(a {})", other.kind()),
         }
     }
 

@@ -1006,7 +1006,7 @@ fn scene_bounds_and_motion_bounds_ignore_non_finite_transforms() {
     };
     let moved_ok = [1.0f32, 0.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let table = Table::from_tracks(vec![0.0, 1.0], vec![ok, inf_xf], vec![(vec![0], vec![ok, moved_ok]), (vec![1], vec![inf_xf, nan_xf])]);
-    motion::expand_motion_bounds(&table, &[(0, None), (0, None)], &[b2], &mut lo, &mut hi);
+    motion::expand_motion_bounds(&table, &|_| (b2.lo, b2.hi), &mut lo, &mut hi);
     assert!(lo.iter().chain(&hi).all(|v| v.is_finite()), "motion bounds poisoned: lo={lo:?} hi={hi:?}");
     assert!(hi[0] >= 21.0 && lo[0] <= 9.0, "expected swept finite bounds to include [9, 21], got lo={lo:?} hi={hi:?}");
 }

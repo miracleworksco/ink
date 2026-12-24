@@ -24,15 +24,19 @@ impl Doc {
         let Some(body) = self.body(&ch) else {
             return Err(self.err(c, format!("'{path}' is an assembly, and a relation reading its ends' attributes relates bodies: relate the one meshing by its path")));
         };
+        let mark = self.lists.mark();
         let mut m = serde_json::Map::new();
         for (k, v) in body.attrs.clone().iter() {
             let x = self.attr_json(c, path, k, v)?;
             m.insert(k.clone(), x);
         }
-        Ok(Value::Data(Data::new(serde_json::Value::Object(m))))
+        let made = Ok(Value::Data(Data::new(serde_json::Value::Object(m))));
+        self.lists.back(mark, &made);
+        self.counted(made?, c)
     }
 
     fn attr_json(&mut self, c: &Sexp, path: &str, k: &str, v: &Value) -> R<serde_json::Value> {
+        self.json_copied(v, c)?;
         let number = |me: &mut Self, f: NodeId| -> R<serde_json::Value> {
             let why = match me.load_number(c, f) {
                 Ok(Some(x)) => {
@@ -41,7 +45,9 @@ impl Doc {
                 Ok(None) => "a field of x y z or t",
                 Err(_) => "it reads a solved value or sampled data",
             };
-            Ok(serde_json::Value::String(format!("'{path}''s attribute '{k}' is no number a relation's kind can read: {why}")))
+            let said = format!("'{path}''s attribute '{k}' is no number a relation's kind can read: {why}");
+            me.text(said.len(), c)?;
+            Ok(serde_json::Value::String(said))
         };
         Ok(match v {
             Value::Field(f, _) => number(self, *f)?,
@@ -220,6 +226,9 @@ impl Doc {
             claims.push(name);
         }
         let site = format!("{}:{}", self.file, c.line);
+        // Copied out of the kind's value, which goes: its lists stay counted as they are.
+        self.env_copied(&r.data, c)?;
+        self.text(r.kind.len() + r.zone.as_ref().map_or(0, |z| z.0.len()), c)?;
         let kind = Kind { name: r.kind.clone(), skipped: r.zone.as_ref().map(|z| z.0.clone()), claims, data: r.data.clone(), clauses: r.clauses.clone(), site };
         let back = |me: &mut Self, z: NodeId, l: &Option<Xf>| {
             let Some(l) = l else { return z };

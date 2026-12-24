@@ -344,6 +344,9 @@ pub(crate) fn spec(a: &Args) -> Result<String, InkError> {
     if let Some(s) = spec_find(name, true)? {
         return Ok(s);
     }
+    // A guide's own command finds it too, so its section can be renamed: Bench is the guide of `ink bench`, now Shop.
+    let by_command = crate::plugin::commands().find(|(_, c)| c.name.eq_ignore_ascii_case(name)).and_then(|(p, _)| p.spec_section.as_deref());
+    let name = by_command.unwrap_or(name);
     for (section, guide) in guides() {
         let path = name.split_once('/').filter(|(s, _)| s.eq_ignore_ascii_case(section));
         if !section.eq_ignore_ascii_case(name) && path.is_none() {
@@ -569,6 +572,13 @@ mod tests {
             ("heat flux", HeatFlux),
             ("stiffness", Stiffness),
             ("inertia", Inertia),
+            ("energy", Torque),
+            ("current", Current),
+            ("voltage", Voltage),
+            ("resistance", Resistance),
+            ("charge", Charge),
+            ("capacitance", Capacitance),
+            ("inductance", Inductance),
         ];
         let spec = spec.replace("\r\n", "\n");
         let units = spec.split_once("\n## Units\n").expect("a Units section").1;

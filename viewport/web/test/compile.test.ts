@@ -1204,6 +1204,17 @@ describe('compiling a load', () => {
     expect(hi[2]).toBeCloseTo(2300, 3);
     // Initial t=0 transform must remain untouched after sweptBounds sampling.
     expect(state.baseXf[11]).toBe(0);
+
+    // Exploded, the carriage is fitted wherever its travel is drawn, and assembled again as before.
+    expect(state.drawnBounds()).toEqual([lo, hi]);
+    state.updateDirtyInstances(state.setOverrides([[0, { offset: [300, 0, -50] }]]).dirtyTransformInsts);
+    const drawn = state.drawnBounds();
+    expect(drawn[0]).toEqual([-100, -100, -50]);
+    expect(drawn[1][0]).toBeCloseTo(400, 3);
+    expect(drawn[1][2]).toBeCloseTo(2300, 3);
+    expect([state.baseXf[11], state.xf[3], state.xf[11]]).toEqual([0, 300, -50]);
+    state.updateDirtyInstances(state.clearOverrides().dirtyTransformInsts);
+    expect(state.drawnBounds()).toEqual([lo, hi]);
   });
 
   test('SceneState.refitTables updates moving AABBs in-place and falls back to full SAH on bloat', () => {

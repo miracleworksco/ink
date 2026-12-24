@@ -335,6 +335,9 @@ fn exact_point_results_stay_points() {
 fn fast_rounding_and_straddling_mul_are_bit_exact() {
     use super::round::{down, prod_err, up};
     let edge_vals = [
+        round::TINY.next_down(),
+        round::TINY,
+        round::TINY.next_up(),
         0.0,
         -0.0,
         f64::from_bits(1),
@@ -377,6 +380,16 @@ fn fast_rounding_and_straddling_mul_are_bit_exact() {
             }
         }
         for &b in &edge_vals {
+            // Hardware-directed endpoints must agree with the residual, even
+            // at cancellation, overflow and the product underflow cutoff.
+            if !r.is_nan() && !b.is_nan() && r != 0.0 && b != 0.0 {
+                let bits = |i: I| [i.lo.to_bits(), i.hi.to_bits()];
+                let (x, y) = (I::point(r), I::point(b));
+                assert_eq!(bits(add_o(x, y)), bits(I::new(add_dir(r, b, false), add_dir(r, b, true))), "{r} + {b}");
+                if r != 1.0 {
+                    assert_eq!(bits(mul_o(x, y)), bits(I::new(mul_dir(r, b, false), mul_dir(r, b, true))), "{r} * {b}");
+                }
+            }
             let ref_add = if r == 0.0 || b == 0.0 { r + b } else { (r + b).next_up() };
             let got_add = add_up(r, b);
             assert_eq!(got_add.is_nan(), ref_add.is_nan());

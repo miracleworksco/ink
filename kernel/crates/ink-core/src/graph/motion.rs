@@ -20,6 +20,19 @@ pub enum MotionRead {
     /// Never differentiate the map to find whether the original drive jumps: even a
     /// frozen clock can read a switch.
     Drive(DriveRead),
+    Offset(OffsetRead),
+}
+
+/// An offset of a field not shown to be a distance, wherever it has been moved since: moving a shape changes neither
+/// how far it was grown nor how true that is.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OffsetRead {
+    pub field: NodeId,
+    pub by: NodeId,
+    /// What it now reads as t, where that is not t.
+    pub clock: Option<NodeId>,
+    /// The caller's own number for where it was written.
+    pub written: u32,
 }
 
 #[derive(Clone, Default)]
@@ -109,6 +122,14 @@ impl Graph {
         id
     }
 
+    /// `value`, and all that is made of it, as reading `offset`.
+    pub fn as_offset(&mut self, value: NodeId, offset: OffsetRead) -> NodeId {
+        let mut reads = self.motion_reads(value).to_vec();
+        reads.push(MotionRead::Offset(offset));
+        let domain = self.domains.id(reads);
+        self.with_domain(value, domain)
+    }
+
     pub fn with_reads_of(&mut self, value: NodeId, from: NodeId) -> NodeId {
         self.keeping_inputs(value, &[value, from])
     }
@@ -144,6 +165,12 @@ impl Graph {
                         }
                     }
                     reads.push(MotionRead::Drive(DriveRead { field: f, at: (at != identity).then_some(at), ..d }));
+                }
+                MotionRead::Offset(o) => {
+                    let t = self.var(Var::T);
+                    let clock = self.rebuild(o.clock.unwrap_or(t), &replacements);
+                    let [field, by] = [o.field, o.by].map(|n| if params.is_empty() { n } else { self.rebuild(n, &params) });
+                    reads.push(MotionRead::Offset(OffsetRead { field, by, clock: (clock != t).then_some(clock), ..o }));
                 }
             }
         }
@@ -277,6 +304,7 @@ mod tests {
         check!(speed_read(t, &[marked]));
         check!(speed_read(zero, &[marked]));
         check!(with_reads_of(zero, marked));
+        check!(as_offset(marked, OffsetRead { field: x, by: one, clock: None, written: 0 }));
 
         let m = g.marker(7);
         assert_eq!(g.motion_reads(m), [MotionRead::Param(7)]);

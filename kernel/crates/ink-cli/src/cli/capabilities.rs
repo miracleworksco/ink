@@ -7,14 +7,18 @@ pub fn run(args: &[String]) -> i32 {
         crate::out(&topic("capabilities").unwrap());
         return i32::from(args != ["--help"] && args != ["-h"]);
     }
-    let mut commands: Vec<_> =
-        crate::plugin::own().into_iter().chain(crate::plugin::external().map(|(_, c)| c.name.as_str())).filter(|n| !n.starts_with('-')).chain(["capabilities"]).collect();
+    let mut commands: Vec<_> = crate::plugin::own()
+        .into_iter()
+        .chain(crate::plugin::external().map(|(_, c)| c.name.as_str()))
+        .filter(|n| !n.starts_with('-') && crate::mcp::tools::offered(n))
+        .chain(["capabilities"])
+        .collect();
     commands.sort_unstable();
     commands.dedup();
     let mut operations: Vec<J> = registry::all().iter().map(|op| op.describe()).collect();
     operations.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    let mut manifest =
-        json!({"ok":true,"schema_version":1,"binary_version":crate::version(),"mcp_profiles":["default","full","minimal"],"commands":commands,"operations":operations});
+    let mut manifest = json!({"ok":true,"schema_version":1,"binary_version":crate::version(),"mcp_profiles":["default","full","minimal"],"commands":commands,"operations":operations,
+            "old_names":registry::old_names().map(|(id, now)| (id.to_owned(), json!(now))).collect::<serde_json::Map<_, _>>()});
     manifest["manifest_digest"] = json!(digest(manifest.to_string().as_bytes()));
     crate::out(&format!("{manifest}\n"));
     0
@@ -116,27 +120,28 @@ pub fn topic(name: &str) -> Option<String> {
             "When available, use viewer_state, viewer_open and viewer_camera to show the design. Use viewer_inspect to check one pose and viewer_playback for motion. Reserve viewer_snapshot for individual checks."
         }
         "verification" => {
-            "ink check model.ink --stage proof answers overlaps over the motion, loose parts, requirements and, with verify installed, screws, and not_checked names each question left. While drafting, ink check model.ink --stage edit looks at one pose, and with verify installed, ink verify check model.ink --precision draft --skip-fasteners --connectivity looks at clearances. A skipped pair is unproved."
+            "ink check model.ink --stage proof answers overlaps over the motion, loose parts, requirements and, with verify installed, screws, and not_checked names each question left. While drafting, ink check model.ink --stage edit looks at one pose, and ink interfere model.ink --min-clearance 0.5 asks how close parts come. An undecided pair is unproved."
         }
-        "chain" => {
-            r#"Import the chain library as ch. Use (ch.chain-drive-moving "25" 16 16 (* 8 6.35) shift).
-Size is a string ("25", "35", "40", "06B"). Use at least nine teeth. For equal even wheels use a whole number of pitches between centres, otherwise use chain-drive-center. shift is travel in mm. Apply ch.chain-drive-moving-look with the same parameters and index 0, 1 or 2 for colour, metallic or roughness. Turn sprockets with ch.chain-path-phase-a and ch.chain-path-phase-b."#
-        }
-        "elevator" => {
-            "WCP-0897 elevator block. Seat tube-seat at z=0 facing -z. WCP-0212 rollers at x=±34.925 mm straddle the moving tube's two-inch depth. WCP-0498 side bearings face inward across the 0.5in stage gap. Mirror one block per side."
-        }
+        // Old names. A chain is a (drive ...), and one maker's bearing block is in the catalog with its own frames.
+        "chain" => return topic("chain-drive"),
+        "elevator" => "An elevator's bearing blocks, rollers and belts are catalog parts: ink parts elevator bearing block. Each record says how its frames sit, and ink help belt-drive or chain-drive how to drive it.",
         "wiring" => {
-            "Use (port-at frame lead) with +z out and +x across pins. Route (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]) or (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)] [(folded RADIUS)]). A ribbon twists to meet the far row; with (folded 1mm) it never does: it bends about its width and creases at 45 degrees, rolled at that radius, as few folds as the ports need. Pass inf for open space, chain routes with (min obstacles (cable-shape run)), and read centreline mm with (cut-lengths run). For a bought cable add (length 150): every wire is cut to it, pin centre to pin centre, its slack bows toward bias clear of obstacles, and a length too short is refused with the shortest that lays out. STEP export of twisted or folded ribbons needs --freeform. See ink spec --section \"Routed wiring\"."
+            "Give each end a port: (port-at frame lead), +z out and +x across its pins. Then say how the wires lie, and draw none by hand.
+Held to a route: (wire-bundle a b obstacles pitch radius gap bend colors [bias] [(length MM)]), or a flat (ribbon-cable a b obstacles width thickness gap bend color [bias] [(length MM)] [(folded RADIUS)]). A ribbon twists to meet the far row. With (folded 1mm) it creases at 45 degrees instead. Both follow a port that moves with t, but a folded ribbon.
+Loose, coming to rest by weight and stiffness: (settle-wires (vec (loose-wire a b (fep-wire 24) (length 130)) ...) obstacles).
+Clamped on its way: say each clamp among a wire's options where the wire meets it, (spare 4) (tie-mount FRAME) (spare 4), and every wire gets a place in it. In an assembly (harness NAME CABLE) makes each wire, mount and tie a part.
+Either is a cable: (cable-shape run) is its body, (cut-lengths run) its cut list. Pass inf for open space, and (min obstacles (cable-shape run)) to route the next one round it. (length 150) cuts to a bought cable's length, pin centre to pin centre. One too short is refused with the shortest that works. STEP export of twisted or folded ribbons needs --freeform.
+ink spec --section \"Routed wiring\", ink spec --section \"Loose wires\", ink spec --section \"Holds\""
         }
         "print" => {
             "Native SDF slicing and local print server (ink spec --section Slicer). Check fit with print.fit, slice verified G-code with print.slice, queue with print.submit, and inspect printers with print.discover, print.printers, print.queue and print.status."
         }
         "export" => {
-            "Keep target, pose and overrides fixed. Run `ink print-check fit.ink --target spacer --param bore=8 --t 1` then `ink mesh fit.ink --target spacer --param bore=8 --t 1 --out spacer.3mf`. Inspect warnings, objects and dimensions. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces) and drawing."
+            "Keep target, pose and overrides fixed. `ink mesh fit.ink --target spacer --param bore=8 --t 1 --print-check --out spacer.3mf` writes the file and looks over its own triangles. Inspect warnings, objects and dimensions. Whether the part can be made is ink verify dfm, asked first. See ink help mesh (STL, 3MF or GLB), ink help slice (DXF), ink help print (native SDF slicer), and step.export (add --freeform for twisted or folded ribbons, or non-elementary surfaces) and drawing."
         }
         "operations" => {
             return Some(
-                json!({"topics":(["syntax","wiring","print","chain","elevator","viewer","verification","export"].into_iter().chain(TASKS.iter().map(|t| t.0)).collect::<Vec<_>>()),"operations":registry::all().iter().map(|o|&o.id).collect::<Vec<_>>()}).to_string(),
+                json!({"topics":(["syntax","wiring","print","viewer","verification","export"].into_iter().chain(TASKS.iter().map(|t| t.0)).collect::<Vec<_>>()),"operations":registry::all().iter().map(|o|&o.id).collect::<Vec<_>>()}).to_string(),
             );
         }
         _ => return registry::find(name.strip_prefix("operation.")?).map(|op| op.describe().to_string()),

@@ -15,7 +15,7 @@ impl ModelView {
         if let Some(r) = self.answers.reaches.get(&key) {
             return *r;
         }
-        let ahead = if self.plane { None } else { self.ahead.take_if(|(k, _)| *k == key) };
+        let ahead = if self.plane { None } else { self.ahead.take_if(|(k, _)| *k == key) }.or_else(|| Some((key.clone(), self.known_reach(f, &self.ctx)?)));
         let r = match (ahead, self.slab(f)) {
             (Some((_, r)), _) => r,
             (None, Some(s)) => crate::plane_reach(&self.doc.g, self.doc.domain(), s, &self.ctx),
@@ -25,6 +25,46 @@ impl ModelView {
             self.answers.reaches.insert(key, r);
         }
         r
+    }
+
+    /// Where a pair's overlap lies at the moment (or over the span) of `ctx`, by the boxes its parts are known to
+    /// lie in there: no search, however hard its fields are to bound.
+    pub(super) fn known_reach(&self, f: u32, ctx: &Ctx) -> Option<Reach> {
+        fn meet(v: &ModelView, f: u32, (t0, t1): (f64, f64), depth: usize) -> Option<(V3, V3)> {
+            if let Some(pieces) = v.known.get(&f) {
+                return pieces.iter().filter(|(s, _)| s.0 <= t1 && t0 <= s.1).map(|p| p.1).reduce(ink_core::v3::box_union);
+            }
+            match v.doc.g.nodes[f as usize] {
+                Node::Tag(_, a) if depth > 0 => meet(v, a, (t0, t1), depth - 1),
+                Node::Bin(ink_core::graph::BinOp::Max, a, b) if depth > 0 => match (meet(v, a, (t0, t1), depth - 1), meet(v, b, (t0, t1), depth - 1)) {
+                    (Some(p), Some(q)) => Some((std::array::from_fn(|k| p.0[k].max(q.0[k])), std::array::from_fn(|k| p.1[k].min(q.1[k])))),
+                    (p, q) => p.or(q),
+                },
+                _ => None,
+            }
+        }
+        if self.plane || self.known.is_empty() {
+            return None;
+        }
+        let (lo, hi) = meet(self, f, ctx.t_span.unwrap_or((ctx.t, ctx.t)), 8)?;
+        // Boxes that only touch, or lie apart, still leave a cell to ask.
+        let (lo, hi): (V3, V3) = (std::array::from_fn(|k| lo[k].min(hi[k])), std::array::from_fn(|k| lo[k].max(hi[k])));
+        let pad = 1e-6 * max_extent(lo, hi).max(1e-9);
+        Some(Reach { lo: lo.map(|x| x - pad), hi: hi.map(|x| x + pad), whole: true, stopped: false })
+    }
+
+    /// `ask` with each field's region searched for, not read from the boxes it is known to lie in: a search that bounds
+    /// what two parts share often finds that they share nothing, where cells over their boxes cannot tell.
+    pub(crate) fn afresh<R>(&mut self, ask: impl FnOnce(&mut Self) -> R) -> R {
+        let of_boxes: std::collections::HashSet<u32> = self.answers.reaches.keys().map(|k| k.0).filter(|&f| self.known_reach(f, &self.ctx).is_some()).collect();
+        self.answers.reaches.retain(|k, _| !of_boxes.contains(&k.0));
+        self.answers.tapes.retain(|k, _| !of_boxes.contains(&k.0));
+        self.answers.boxes.retain(|k, _| !of_boxes.contains(&k.0));
+        self.forget_ahead();
+        let known = std::mem::take(&mut self.known);
+        let out = ask(self);
+        self.known = known;
+        out
     }
 
     /// Returns an already-cached reach (or pre-judged ahead reach) without running a new search.
@@ -373,10 +413,6 @@ impl ModelView {
 
     pub(crate) fn scope(&mut self, fs: &[u32]) -> Scope {
         Self::scope_in(&self.doc, &mut self.inputs, &self.ctx, fs)
-    }
-
-    pub(crate) fn scope_at(&mut self, ctx: &Ctx, fs: &[u32]) -> Scope {
-        Self::scope_in(&self.doc, &mut self.inputs, ctx, fs)
     }
 
     fn scope_in(doc: &Doc, inputs: &mut HashMap<u32, Vec<u32>>, ctx: &Ctx, fs: &[u32]) -> Scope {

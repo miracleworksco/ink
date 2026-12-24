@@ -56,7 +56,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("check", "readiness") => (json!({"type":"boolean"}), help),
         ("check", "stage") => (json!({"type":"string","enum":["edit","proof"]}), "Omit for the original model check."),
         ("check", "deadline-ms") => (json!({"type":"integer","minimum":0,"x-unit":"ms"}), "Stage time budget."),
-        ("check", "dfm-process") => (json!({"type":"string","enum":["sheet-metal","3dp"]}), "Manufacturing process."),
+        ("check", "dfm-process") => (json!({"type":"string","enum":["3d-print","cnc","cnc-turn","cnc-mill","sheet-metal","molded-plastic","3dp"]}), "Manufacturing process."),
         ("check", "min-bend-radius") => (json!({"type":["number","string"],"x-unit":"mm"}), "Minimum inside bend radius."),
         ("inspect", "targets") => (list(), "Instance paths or named bodies."),
         ("inspect", "frames" | "bounds" | "world" | "construction") => (
@@ -92,7 +92,10 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
         ("share", "verify") => (json!({"type":"string"}), "Read the verification badge from a JSON report."),
         ("share", "grid") => (json!({"type":["number","string"],"exclusiveMinimum":0}), "Grid cells across the longest scene dimension."),
         ("share", "no-fit") => (json!({"type":"boolean"}), "Disable fitting for the shared scene."),
-        ("interfere", "accuracy") => (json!({"type":["number","string"]}), "Minimum overlap depth to detect, mm."),
+        ("interfere", "accuracy") => {
+            (json!({"type":["number","string"]}), "How deep the parts may share a point and still pass, mm (default 0.001). Flat faces pass up to twice this.")
+        }
+        ("distance", "accuracy") => (json!({"type":["number","string"]}), "How closely the two bounds meet, mm."),
         (_, "accuracy") => (json!({"type":["number","string"]}), "Max simplification error, mm (0 = uniform)."),
         (_, "points") => (json!({"oneOf":[{"type":"string"}, vector, {"type":"array","items":vector}]}), help),
         ("ray", "rays") => (json!({"type":["array","string"],"items":{"type":"array","items":vector,"minItems":2,"maxItems":2}}), help),
@@ -101,11 +104,11 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             v["type"] = json!(["string", "array"]);
             (v, help)
         }
-        (_, "param" | "keys" | "hide" | "only") => (list(), help),
+        (_, "param" | "keys" | "hide" | "only" | "keepout-box" | "keepout-cyl") => (list(), help),
         (
             _,
-            "t" | "res" | "density" | "at" | "max-res" | "die-opening" | "cable-clearance" | "polygon-level" | "at-time" | "max-overhang" | "max-bridge" | "layer-height"
-            | "bead-width",
+            "t" | "res" | "min-clearance" | "density" | "at" | "max-res" | "die-opening" | "cable-clearance" | "polygon-level" | "at-time" | "max-overhang" | "max-bridge"
+            | "layer-height" | "bead-width",
         ) => (json!({"type":["number","string"]}), help),
         (_, "size") => (json!({"type":["integer","string"]}), help),
         (
@@ -117,6 +120,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             | "verbose"
             | "clean"
             | "no-labels"
+            | "no-contact-zones"
             | "show-unresolved"
             | "highlight-overhangs"
             | "print-check"
@@ -134,7 +138,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
     if let Some((unit, default)) = match (cmd, k) {
         (_, "t" | "at-time") => Some(("s", json!(0))),
         (_, "t-span") => Some(("s", J::Null)),
-        (_, "res" | "max-res" | "at" | "die-opening" | "cable-clearance" | "polygon-level" | "accuracy") => Some(("mm", J::Null)),
+        (_, "res" | "min-clearance" | "max-res" | "at" | "die-opening" | "cable-clearance" | "polygon-level" | "accuracy") => Some(("mm", J::Null)),
         (_, "max-overhang") => Some(("deg", json!(45))),
         (_, "layer-height") => Some(("mm", json!(0.2))),
         (_, "bead-width") => Some(("mm", json!(0.4))),
@@ -147,7 +151,7 @@ pub(super) fn schema(cmd: &str, k: &str) -> J {
             s["default"] = default;
         }
     }
-    if matches!(k, "points" | "rays" | "from" | "dir" | "param" | "cut" | "t-span" | "view")
+    if matches!(k, "points" | "rays" | "from" | "dir" | "param" | "cut" | "t-span" | "view" | "keepout-box" | "keepout-cyl")
         && let Ok(x) = serde_json::from_str::<J>(ex)
     {
         s["examples"] = json!([x]);
@@ -376,7 +380,7 @@ mod tests {
             ("plain", &["solve", "require"]),
             ("out", &["render", "mesh", "slice", "share"]),
             ("t-span", &["effort", "interfere", "require"]),
-            ("accuracy", &["mesh", "interfere"]),
+            ("accuracy", &["mesh", "interfere", "distance"]),
         ] {
             let descriptions = cases.iter().map(|cmd| schema(cmd, flag)["description"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
             assert_eq!(descriptions.len(), cases.len(), "{flag}: {descriptions:?}");

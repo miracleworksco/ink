@@ -28,13 +28,8 @@ impl Doc {
                         return Err(self.err(target, "std is imported as it is, (import \"std\"): your names shadow its names"));
                     }
                     if !self.std_imported {
-                        let fresh =
-                            self.g.nodes.is_empty() && self.defs.is_empty() && self.fns.is_empty() && self.params.is_empty() && !self.par.as_ref().is_some_and(|p| p.preadopted);
                         self.std_imported = true;
                         self.run_source_as(STD_SRC, "std", None, base, None, Vec::new())?;
-                        if fresh {
-                            self.seed_std_template();
-                        }
                     }
                 } else {
                     let given = self.import_values(values, usage)?;
@@ -64,19 +59,12 @@ impl Doc {
                         }
                         self.read_again(&path);
                         (i, Some(first))
-                    } else if as_.is_none()
-                        && given.is_empty()
-                        && member.is_none()
-                        && self.par.is_some()
-                        && let Some(i) = self.try_splice_lib_template(&path, &key.0, dir, ns.as_deref(), form.line)
-                    {
-                        (i, None)
                     } else {
                         let src = self.read_text(source).map_err(|e| {
                             if member.is_some() {
                                 return self.err(target, format!("cannot read {} for {}: {e}", shown(source), shown(&path)));
                             }
-                            let dirs = import_dirs();
+                            let dirs = installed_import_dirs();
                             let std = (!p.contains(['/', '.']) && crate::words::near(p, ["std"].into_iter()).len() == 1).then(|| "did you mean \"std\"?".to_string());
                             let hint = std::iter::once(path.clone()).chain(load::in_import_dirs(p)).find_map(|f| sibling(&f, p)).or(std).or_else(|| {
                                 let dirs_empty = dirs.is_empty();
@@ -91,6 +79,10 @@ impl Doc {
                                     }
                                 })
                             });
+                            let hint = match load::why_not_sent(p) {
+                                Some(why) => Some(hint.map_or(why.clone(), |h| format!("{why}. {h}"))),
+                                None => hint,
+                            };
                             self.files_read.push(index_read(&path.with_file_name(family::INDEX)));
                             self.err_hint(target, not_read(&path, &e), hint)
                         })?;
@@ -289,7 +281,7 @@ impl Doc {
                         (record, first)
                     }
                 };
-                let v = self.json_value(&Data::new(record)).map_err(|m| self.err(name, m))?;
+                let v = self.json_value(&Data::new(record), name)?;
                 self.defined(&w, name.line, BoundName::Def(self.defs.len()));
                 self.defs.push((n, v));
                 if let Some(its_name) = its_name {
@@ -567,14 +559,10 @@ impl Doc {
         let (env, texts) = self.def_args(&def, &n, Vec::new(), form)?;
         let depth = env.iter().any(|(_, v)| crate::value_carries_depth(v)).then_some(self.asm_depth);
         let site = (!body).then_some((self.scope, depth));
-        let key = (n.clone(), format!("{env:?}"), site, Vec::new());
-        let built_env = (!def.params.is_empty() && self.par.as_ref().is_some_and(|p| p.track)).then(|| env.clone());
+        let key = (n.clone(), self.env_key(&env, form)?, site, Vec::new());
         self.build(n.clone(), None, &def, env, texts, None, body, form, Vec::new())?;
         if !def.params.is_empty() {
             self.built.insert(key, n.clone());
-            if let (Some(par), Some(env)) = (&mut self.par, built_env) {
-                par.built_args.push(((n.clone(), env, site, Vec::new()), n.clone()));
-            }
         }
         // An assembly's definition is kept for a placement that swaps one of its instances; a body's only for its arguments.
         if !def.params.is_empty() || !body {
@@ -597,7 +585,7 @@ impl Doc {
             for (p, d) in &def.params {
                 let (v, text) = match args.next() {
                     Some(a) => a,
-                    None => (self.eval(d, &mut env)?, d.to_string()),
+                    None => (self.eval(d, &mut env)?, self.form_text(d)?),
                 };
                 env.push((p.clone(), v));
                 texts.push((p.clone(), text));

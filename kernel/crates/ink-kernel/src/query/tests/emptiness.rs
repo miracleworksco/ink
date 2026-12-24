@@ -555,6 +555,8 @@ fn a_step_a_ranged_param_moves_is_halved_where_its_seam_reaches() {
         Atan2,
     }
     let field = |travel: f64, step: Step| {
+        // A select is asked a side at a time, which settles a wall that is not close to the seam.
+        let bore = if matches!(step, Step::Select) { 1.79 } else { 1.5 };
         let mut b = B::new();
         let (x, y, p) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Param(0)));
         let radius = |b: &mut B, cx: f64| {
@@ -564,7 +566,7 @@ fn a_step_a_ranged_param_moves_is_halved_where_its_seam_reaches() {
             let d = b.bin(BinOp::Add, xx, yy);
             b.un(UnOp::Sqrt, d)
         };
-        let (one, less, two, by, bore) = (b.c(1.0), b.c(-1.0), b.c(2.0), b.c(travel), b.c(1.5));
+        let (one, less, two, by, bore) = (b.c(1.0), b.c(-1.0), b.c(2.0), b.c(travel), b.c(bore));
         let (ra, rb) = (radius(&mut b, 0.0), radius(&mut b, 0.2));
         let moved = b.bin(BinOp::Mul, by, p);
         let edge = b.bin(BinOp::Add, two, moved);

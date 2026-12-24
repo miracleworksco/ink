@@ -52,6 +52,9 @@ fn ink_shop_starts_from_a_preset_and_remembers() {
         (vec!["remember"], "nothing to remember"),
         (vec!["frobnicate"], "unknown action"),
         (vec!["read", "--bogus", "1"], "unknown option --bogus"),
+        (vec!["remember", "-x"], "unknown option -x"),
+        (vec!["read", "--section", "Notes"], "takes no --section"),
+        (vec!["list", "--json=no"], "takes no value"),
     ] {
         let r = shop(&s, &here, &args);
         assert!(r.code == Some(1) && r.stderr.contains(says), "{args:?}: {r:?}");

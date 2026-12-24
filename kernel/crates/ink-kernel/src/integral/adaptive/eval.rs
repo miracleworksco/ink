@@ -278,6 +278,7 @@ impl Integrals<'_> {
         (s, tight && (full || !self.moments), true, smear)
     }
 
+    #[cfg(test)]
     pub(in crate::integral) fn test(&self, tape: &Arc<Tape>, b: [I; 3], keep_ratio: f64) -> Option<Tested> {
         self.test_with(tape, b, keep_ratio, false, false)
     }

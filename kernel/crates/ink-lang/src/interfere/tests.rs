@@ -32,6 +32,16 @@ fn planned_to(src: &str, motion: Option<(f64, f64)>, accuracy: Option<f64>) -> (
     (v, plan)
 }
 
+/// The whole design planned as the view stands now.
+fn again(v: &mut ModelView) -> Plan {
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    plan(v, items, target.as_ref(), None, None).unwrap()
+}
+
+fn refused(plan: Plan, v: &mut ModelView) -> bool {
+    plan.run(v, None, &|_| None).err().is_some_and(|e| e.message.contains("plan them again"))
+}
+
 fn moving_cubes(at: f64) -> (ModelView, Result<Plan, InkError>) {
     let src = format!(
         "(import \"std\")\n(t-span 0 1s)\n(body cube (shape (box 2 2 2)))\n\
@@ -44,9 +54,10 @@ fn check_moving(v: &mut ModelView, plan: &Plan) -> Check {
     let (a, b) = placed_fields(v, &plan.items, (0, 1));
     let proven = plan.proven_box(v, 0, None);
     let opts = ClaimOptions { accuracy: Some(plan.tols[0]), beside: true, ..Default::default() };
-    match over_motion(v, (a, b), plan.zones[0], proven, opts).unwrap().wait(v).unwrap() {
-        Answer::Moving { check } => check,
-        _ => unreachable!("a moving pair's answer"),
+    let Answer::Moving { check } = over_motion(v, (a, b), plan.zones[0], proven, opts).unwrap().wait(v).unwrap() else { unreachable!("a moving pair's answer") };
+    match v.upgrades.pop() {
+        Some(up) => (up.start)(v).unwrap(),
+        None => check,
     }
 }
 
@@ -73,7 +84,7 @@ fn a_round_clash_in_a_shared_frame_is_checked_in_world_coordinates() {
     let k = v.doc.param_index("r").unwrap();
     v.doc.allowances.push((k, 0.016));
     let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-    let banded = super::plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    let banded = super::plan(&mut v, items, target.as_ref(), None, Some(0.05)).unwrap();
     let pairs = banded.run(&mut v, None, &|_| None).unwrap();
     assert_eq!(pairs[0].status(), Status::Unknown);
 }
@@ -146,7 +157,7 @@ const WORLD_WAIT: &str = "(import \"std\")\n(t-span 0 1s)\n\
         (assembly root (instance a b) (instance w wall (at (move blur 0 0))))";
 
 #[test]
-fn stopping_a_deferred_search_keeps_decided_pairs() {
+fn a_stop_keeps_the_clash_found_in_mid_travel_and_claims_nothing_else() {
     // The deadline is process-wide. Run alone with both serial and parallel searches.
     const CHILD: &str = "INK_TEST_STOP_UPGRADE";
     if std::env::var_os(CHILD).is_none() {
@@ -164,42 +175,55 @@ fn stopping_a_deferred_search_keeps_decided_pairs() {
         return;
     }
 
-    let src = WORLD_WAIT.replace("(instance a b)", "(instance a b) (instance clash b)");
+    // Beside the wall's search, two parts that clash where they stand and an arm that meets a post in mid travel only.
+    let src = WORLD_WAIT.replace(
+        "(instance a b)",
+        "(instance a b) (instance clash b) (instance post b (at (move 0 20 0)))\n(instance arm b (at (move (* 8 (- (/ t 1s) 0.4)) 20 (* 60 (- (/ t 1s) 0.4)))))",
+    );
     let (mut v, plan) = planned(&src, Some((0.0, 1.0)));
     let plan = plan.unwrap();
     assert!(!plan.planning_incomplete);
-    assert_eq!((plan.apart, plan.candidates.len()), (0, 3));
-    let guaranteed = |p: &Pair| match &p.answer {
-        Answer::Still { check, .. } | Answer::Moving { check } => check.accuracy.is_some(),
-        _ => false,
-    };
-    let mut decided = HashMap::new();
-    let mut entered = false;
+    let is = |p: &Pair, a: &str, b: &str| p.items == [format!("root/{a}"), format!("root/{b}")];
+    let mut told = false;
     let pairs = plan
-        .run_with(&mut v, None, &|_| None, false, |rows| {
-            assert!(rows.iter().all(Option::is_some), "every pair has an initial answer");
-            entered = true;
-            for p in rows.iter().flatten().filter(|p| p.status() != Status::Unknown) {
-                decided.insert(p.items.clone(), (p.status(), guaranteed(p)));
+        .run_watched(&mut v, None, &|_| None, &mut |_, rows, _| {
+            let open = |a, b| !rows.iter().flatten().any(|p| is(p, a, b));
+            assert!(open("a", "w"), "clashes are told before the first search over the motion");
+            // What stands still is told first, then what the looks found.
+            if !open("post", "arm") {
+                told = true;
+                ink_kernel::stop::now();
             }
-            ink_kernel::stop::now();
         })
         .unwrap();
-    assert!(entered && ink_kernel::stop::reached(), "no stop at a deferred search");
-    assert_eq!(decided.len(), 3, "all three initial answers must be decided");
-    assert!(decided.values().any(|&(s, exact)| s == Status::Fails && exact));
-    assert_eq!(pairs.len(), 3);
-    for p in pairs {
-        assert!(!matches!(p.answer, Answer::NotBegun | Answer::Unsolved(_)), "{:?} never began", p.items);
-        if let Some((was, exact)) = decided.remove(&p.items) {
-            assert_ne!(p.status(), Status::Unknown, "{:?}", p.items);
-            if was == Status::Fails {
-                assert_eq!(p.status(), Status::Fails, "{:?}", p.items);
-                assert!(!exact || guaranteed(&p), "downgraded failure: {:?}", p.items);
-            }
-        }
+    assert!(told && ink_kernel::stop::reached());
+    let status = |a: &str, b: &str| pairs.iter().find(|p| is(p, a, b)).unwrap_or_else(|| panic!("no row for {a} and {b}")).status();
+    assert_eq!((status("a", "clash"), status("post", "arm")), (Status::Fails, Status::Fails));
+    let hit = pairs.iter().find(|p| is(p, "post", "arm")).unwrap();
+    let Answer::Moving { check } = &hit.answer else { panic!("a moving pair's answer") };
+    let t = check.motion.as_ref().and_then(|m| m.motion.t).expect("the moment it hits");
+    assert!(check.accuracy.is_some() && (t - 0.4).abs() < 1.0 / 30.0, "at {t}: {check:?}");
+    for (a, b) in [("a", "w"), ("clash", "w")] {
+        assert_eq!(status(a, b), Status::Unknown, "{a} and {b} were never proven clear");
     }
-    assert!(decided.is_empty());
+}
+
+/// Two unit spheres 0.0495 mm into each other for all but the last thousandth of the motion, which no search calls
+/// either way, and one inside the other at its end.
+#[test]
+fn a_pose_too_close_to_call_hides_no_clash_at_the_end() {
+    let src = "(import \"std\")\n(t-span 0 1s)\n(body a (shape (sphere 1)))\n\
+        (body b (shape (move (sphere 1) (min 1.901 (* 1000 (- 1 (/ t 1s)))) 0 0)))\n(assembly root (instance a a) (instance b b))";
+    let (mut v, plan) = planned(src, Some((0.0, 1.0)));
+    let plan = plan.unwrap();
+    // As a look that saw only the first pose leaves it.
+    let (a, b) = placed_fields(&mut v, &plan.items, (0, 1));
+    let opts = ClaimOptions { accuracy: Some(plan.tols[0]), beside: true, level: Some(0.0), ..Default::default() };
+    let Answer::Moving { check } = over_motion(&mut v, (a, b), None, None, opts).unwrap().wait(&mut v).unwrap() else { panic!("moving") };
+    let check = v.upgrades.pop().map_or(Ok(check), |up| (up.start)(&mut v)).unwrap();
+    assert_eq!(check.status, Status::Fails, "{check:?}");
+    let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+    assert_eq!(pairs[0].status(), Status::Fails);
 }
 
 #[test]
@@ -226,18 +250,12 @@ fn world_frame_ranged_upgrade_reuses_proven_box_for_unbounded_partner() {
     let (aw, bw) = placed_fields(&mut vw, &planw.items, (0, 1));
     let pbw = planw.proven_box(&mut vw, 0, None).expect("proven box");
     let optsw = ClaimOptions { accuracy: Some(planw.tols[0]), beside: true, ..Default::default() };
-    let _ = over_motion(&mut vw, (aw, bw), None, Some(pbw), optsw).unwrap().wait(&mut vw).unwrap();
-    let up = vw.upgrades.pop().expect("deferred upgrade");
-    match (up.start)(&mut vw).unwrap() {
-        motion::Later::Wait(search, then) => {
-            assert_eq!(search.region(), planw.regions[0], "world upgrade must reuse plan's proven box, not [-500, 500]^3");
-            let found = search.run();
-            let upgraded = then(&mut vw, found).unwrap().expect("upgraded check");
-            assert_eq!(upgraded.status, Status::Holds);
-            assert!(upgraded.motion.as_ref().is_some_and(|m| m.ranged));
-        }
-        motion::Later::Now(_) => panic!("expected parallel world-frame upgrade search"),
-    }
+    let motion::Asked::Wait(search, then) = over_motion(&mut vw, (aw, bw), None, Some(pbw), optsw).unwrap() else { panic!("expected a world-frame search beside others") };
+    assert_eq!(search.region(), planw.regions[0], "the search must reuse plan's proven box, not [-500, 500]^3");
+    let found = search.run();
+    let Answer::Moving { check } = then(&mut vw, found).unwrap().wait(&mut vw).unwrap() else { panic!("moving") };
+    assert_eq!(check.status, Status::Holds);
+    assert!(check.motion.as_ref().is_some_and(|m| m.ranged));
 
     let zoned = "(import \"std\")\n(t-span 0 1s)\n\
         (body b (shape (box 2 2 2)))\n\
@@ -318,7 +336,7 @@ fn proven_box_is_ignored_when_field_span_or_frame_does_not_match() {
 }
 
 #[test]
-fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
+fn a_changed_param_or_motion_scope_refuses_the_plan_and_its_box_and_a_new_plan_finds_the_clash() {
     let param_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
         (body b (shape (box 2 2 2)))\n\
         (body wall (shape (- (+ 7.5 (* 4000 (* (- u 0.03125) (- u 0.03125)))) x)))\n\
@@ -328,8 +346,8 @@ fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
     assert_eq!(planp.candidates.len(), 1);
     assert!(planp.proven_box(&mut vp, 0, None).is_some());
     vp.set_param_spans(&[(0, (0.0, 8.0))]).unwrap();
-    assert!(planp.proven_box(&mut vp, 0, None).is_none(), "widened param scope must invalidate planned box");
-    let pairs_p = planp.run(&mut vp, None, &|_| None).unwrap();
+    assert!(refused(planp, &mut vp), "widened param scope must invalidate planned box");
+    let pairs_p = again(&mut vp).run(&mut vp, None, &|_| None).unwrap();
     let Answer::Moving { check: cp } = &pairs_p[0].answer else { panic!("moving") };
     assert_eq!(cp.status, Status::Fails, "collision under widened param range must not be hidden");
     assert!(cp.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
@@ -343,8 +361,8 @@ fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
     assert_eq!(planm.candidates.len(), 1);
     assert_eq!(planm.proven_box(&mut vm, 0, None).expect("proven box at planned span").span, (0.0, 0.5));
     vm.set_motion(Some((0.0, 1.0))).unwrap();
-    assert!(planm.proven_box(&mut vm, 0, None).is_none(), "widened motion span must invalidate planned box");
-    let pairs_m = planm.run(&mut vm, None, &|_| None).unwrap();
+    assert!(refused(planm, &mut vm), "widened motion span must invalidate planned box");
+    let pairs_m = again(&mut vm).run(&mut vm, None, &|_| None).unwrap();
     let Answer::Moving { check: cm } = &pairs_m[0].answer else { panic!("moving") };
     assert_eq!(cm.status, Status::Fails, "collision under widened motion span must not be hidden");
     assert!(cm.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
@@ -352,12 +370,12 @@ fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
     let (mut vpt, planpt) = planned(param_src, Some((0.0, 1.0)));
     let planpt = planpt.unwrap();
     vpt.ctx.params[0] = 8.0;
-    assert!(planpt.proven_box(&mut vpt, 0, None).is_none(), "mutated pointwise param must invalidate planned box");
+    assert!(refused(planpt, &mut vpt), "mutated pointwise param must invalidate planned box");
 
     let (mut vsw, plansw) = planned(param_src, Some((0.0, 1.0)));
     let plansw = plansw.unwrap();
     vsw.set_param_spans(&[(0, (0.0, 0.0))]).unwrap();
-    assert!(plansw.proven_box(&mut vsw, 0, None).is_none(), "pointwise-to-singleton-span mode switch must invalidate planned box");
+    assert!(refused(plansw, &mut vsw), "pointwise-to-singleton-span mode switch must invalidate planned box");
 
     let ranged_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
         (body b (shape (box 2 2 2)))\n\
@@ -373,17 +391,111 @@ fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
     let planr = plan(&mut vr, items_r, target_r.as_ref(), None, None).unwrap();
     assert!(planr.proven_box(&mut vr, 0, None).is_some());
     vr.set_param_spans(&[]).unwrap();
-    assert!(planr.proven_box(&mut vr, 0, None).is_none(), "singleton-span-to-pointwise mode switch must invalidate planned box");
+    assert!(refused(planr, &mut vr), "singleton-span-to-pointwise mode switch must invalidate planned box");
 
     let (mut vn, plann) = planned(motion_src, Some((0.0, 1.0)));
     let plann = plann.unwrap();
     vn.set_motion(Some((0.1, 0.4))).unwrap();
-    assert_eq!(plann.proven_box(&mut vn, 0, None).expect("narrowed span still covered").span, (0.0, 1.0));
+    assert!(refused(plann, &mut vn), "a narrower span is another");
+    assert_eq!(again(&mut vn).proven_box(&mut vn, 0, None).expect("proven box at the narrower span").span, (0.1, 0.4));
 
     let (mut vs, plans) = planned(motion_src, None);
     let plans = plans.unwrap();
     vs.set_motion(Some((0.0, 1.0))).unwrap();
-    assert!(plans.proven_box(&mut vs, 0, None).is_none(), "static plan must not certify a later motion span");
+    assert!(refused(plans, &mut vs), "static plan must not certify a later motion span");
+}
+
+/// A plan is of the numbers it was made under. Whichever has changed it is refused, and made again it finds what they bring.
+#[test]
+fn a_plan_run_under_other_numbers_is_refused() {
+    let arcs = "(extrude-z (polygon (vec (vec -2 -2) (vec 2 -2) (vec 2 2))) -2 2)";
+    let still = |first: &str, at: &str, zone: &str| {
+        format!(
+            "(import \"std\")\n(t-span 0 1s)\n(param p 6)\n(body first (shape {first}))\n(body second (shape (box 4 4 4)))\n\
+             (assembly root (instance a first) (instance b second (at (move {at} 0 0))) {zone})"
+        )
+    };
+    let riding = |src: &str| src.replace("(assembly root", "(assembly car") + "\n(assembly root (instance c car (at) (turn z (* 90deg/s t))))";
+    let span = Some((0.0, 1.0));
+    type Change = fn(&mut ModelView);
+    let widened: Change = |v| v.set_param_spans(&[(0, (0.2, 6.0))]).unwrap();
+    let written: Change = |v| v.ctx.params[0] = 0.2;
+    let later: Change = |v| v.set_moment(1.0).unwrap();
+    let moved: Change = |v| v.set_motion(Some((0.0, 1.0))).unwrap();
+    let changed = |src: &str, motion: Option<(f64, f64)>, change: Change| {
+        let (mut v, plan) = planned(src, motion);
+        assert!(plan.unwrap().run(&mut v, None, &|_| None).unwrap().iter().all(|p| p.status() == Status::Holds), "{src}");
+        let plan = again(&mut v);
+        change(&mut v);
+        assert!(refused(plan, &mut v), "{src}");
+        again(&mut v).run(&mut v, None, &|_| None).unwrap()[0].status()
+    };
+    for first in [arcs, "(box 4 4 4)"] {
+        // The zone shrinks off the overlap: at the numbers planned for there is none outside it.
+        let zoned = still(first, "3", "(contact a b (move (box p 6 6) 1.5 0 0))");
+        for (src, motion) in [(zoned.clone(), None), (riding(&zoned), span)] {
+            for change in [widened, written] {
+                assert_eq!(changed(&src, motion, change), Status::Fails, "{src}");
+            }
+        }
+        // The parts come together: out of a sliver they were known to meet in, or from where they were apart.
+        for at in ["(- p 2.0001)", "(+ p 1)"] {
+            assert_eq!(changed(&still(first, at, ""), None, widened), Status::Fails, "{at}");
+        }
+        for change in [later, moved] {
+            assert_eq!(changed(&still(first, "(- 3.9999 (* 3mm/s t))", ""), None, change), Status::Fails);
+        }
+    }
+    // An outline's own allowance is one of them, and so is a param there was not.
+    let touching = still(arcs, "3.9999", "");
+    assert_ne!(changed(&touching, None, |v| v.doc.allowances.iter_mut().for_each(|a| a.1 = 1.5)), Status::Holds);
+    changed(&touching, None, |v| {
+        v.doc.add_param(crate::Param { name: "late".into(), default: 0.0, tol: None });
+        v.ctx.params.push(0.0);
+    });
+    // Nor may what is shown the pairs as they are answered change them.
+    let (mut v, plan) = planned(&touching, None);
+    assert!(plan.unwrap().run_watched(&mut v, None, &|_| None, &mut |v, _, _| v.ctx.params[0] = 0.2).is_err());
+
+    // A rule asked of a contact while planning may not either, whatever it puts back after.
+    let (mut v, _) = planned(&still(arcs, "3", "(contact a b (move (box p 6 6) 1.5 0 0))"), None);
+    written(&mut v);
+    let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
+    let ruled = plan_where(&mut v, items, target.as_ref(), None, None, &mut |v, _, _, _| {
+        v.ctx.params[0] = 6.0;
+        Excuse::Stands
+    });
+    assert!(ruled.is_err());
+    // A plan is of its document, however alike another is, a copy too.
+    let (mut far, plan) = planned(&still(arcs, "10", ""), None);
+    let (mut near, _) = planned(&still(arcs, "1", ""), None);
+    assert!(refused(plan.unwrap(), &mut near));
+    let plan = again(&mut far);
+    far.doc = far.doc.clone();
+    assert!(refused(plan, &mut far));
+    // The boxes of a plan are of its numbers, and what is shown the pairs may ask of others. No answer is got from them.
+    let (mut v, plan) = planned(&still(arcs, "(+ p 4)", ""), span);
+    let items = v.doc.items("root").unwrap();
+    let (a, b) = (v.doc.placed_field(&items[0]), v.doc.placed_field(&items[1]));
+    let near = |v: &mut ModelView| {
+        v.set_param_spans(&[(0, (-3.0, -3.0))]).unwrap();
+        claims::check(v, Claim::Disjoint(a, b), None, Default::default()).unwrap().status
+    };
+    let mut seen = Vec::new();
+    assert!(plan.unwrap().run_watched(&mut v, None, &|_| None, &mut |v, _, _| seen.push(near(v))).is_err());
+    assert_eq!((seen, near(&mut v)), (vec![Status::Fails], Status::Fails));
+    // The same numbers set again are the same, those worked out from a range too (a density, from a published mass).
+    let weighed = still("(box 4 4 4)", "9", "").replace("4 4)))\n(body second", "4 4)) (attr mass (* p 0.05g)))\n(body second");
+    let (mut v, _) = planned(&weighed, None);
+    let density = v.doc.solves[0].owns[0] as u32;
+    let density = v.doc.g.var(ink_core::graph::Var::Param(density));
+    v.want(&[density]).unwrap();
+    let range = |v: &mut ModelView| v.set_param_spans(&[(0, (5.9, 6.1))]).unwrap();
+    range(&mut v);
+    assert!(v.ctx.p_spans.has_derivations());
+    let plan = again(&mut v);
+    range(&mut v);
+    assert!(plan.run(&mut v, None, &|_| None).is_ok());
 }
 
 #[test]
@@ -624,7 +736,7 @@ fn independent_allowances_give_the_same_boxes_and_answers_together_and_alone() {
     for (item, b) in items.iter().zip(boxes) {
         assert_eq!(motion::item_boxes(&mut v, std::slice::from_ref(item)), [b]);
     }
-    let run = |v: &mut ModelView, items| plan(v, items, None, None, None).unwrap().run(v, None, &|_| None).unwrap();
+    let run = |v: &mut ModelView, items| plan(v, items, None, None, Some(0.05)).unwrap().run(v, None, &|_| None).unwrap();
     let pairs = run(&mut v, items.clone());
     // The two pins have intersecting boxes but are clear even at maximum
     // size. Only the post still penetrates the block at minimum size.
@@ -667,7 +779,7 @@ fn an_allowance_still_applies_to_a_deferred_search_on_a_carrier() {
     let k = v.doc.param_index("r").unwrap();
     v.doc.allowances.push((k, 0.16));
     let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-    let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+    let plan = plan(&mut v, items, target.as_ref(), None, Some(0.05)).unwrap();
     assert!(plan.riding[0]);
     let pairs = plan.run(&mut v, None, &|_| None).unwrap();
     assert_eq!(pairs[0].status(), Status::Unknown);
@@ -690,7 +802,7 @@ fn a_turning_follower_in_a_sliding_carriage_checks_the_entire_arc() {
             (assembly car (instance sleeve sleeve {sleeve}) (instance arm arm {arm}))
             (assembly root (instance car car (at (move 25 0 0)) (slide x (ranged -150 150))))"#
             );
-            let (mut v, plan) = planned(&src, None);
+            let (mut v, plan) = planned_to(&src, None, Some(0.05));
             let plan = plan.unwrap();
             let world = plan.world_question(&mut v, 0).node;
             let pairs = plan.run(&mut v, None, &|_| None).unwrap();
@@ -1138,7 +1250,7 @@ fn a_moving_wire_can_leave_its_contact_zone_between_clear_ends() {
                 (instance wire lead)
                 (contact socket wire (rod-z .52 .5 1.1 0 0)))"#
         );
-        let (mut v, plan) = planned(&source, Some((0., 1.)));
+        let (mut v, plan) = planned_to(&source, Some((0., 1.)), Some(0.05));
         let pairs = plan.unwrap().run_ranged(&mut v, None, &|_| None).unwrap();
         let Answer::Moving { check } = &pairs[0].answer else { panic!("moving pair") };
         assert_eq!(check.status, want, "{check:?}");
@@ -1249,14 +1361,14 @@ fn riding_banded_with_contact_zone_proves_clear_and_catches_penetration_and_carr
         v.doc.allowances.push((k, tol));
         let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
         let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
-        let banded_carried = plan.banded_still.len() == 1 && plan.banded_still[0].carried.is_some();
+        let at_one_moment = plan.ready.len() == 1 && plan.asks.len() == 1;
         let pairs = plan.run(&mut v, None, &|_| None).unwrap();
-        (banded_carried, pairs)
+        (at_one_moment, pairs)
     };
 
     // Positive control: pin radius 4 +/- 0.05 stays strictly inside the 10x10 contact zone.
-    let (carried, pairs) = run_case(4.0, 0.05);
-    assert!(carried, "riding allowance-banded pair with local zone must enter banded_still with carried=Some");
+    let (at_one_moment, pairs) = run_case(4.0, 0.05);
+    assert!(at_one_moment, "a riding pair with an allowance and a zone of its carrier is asked beside the still ones");
     assert_eq!(pairs.len(), 1);
     let Answer::Still { check, .. } = &pairs[0].answer else { panic!("expected carrier-reduced Still answer") };
     assert!(check.holds_guaranteed(), "clear riding banded pair must hold guaranteed: {check:?}");
@@ -1274,8 +1386,8 @@ fn riding_banded_with_contact_zone_proves_clear_and_catches_penetration_and_carr
 #[test]
 fn ranged_first_catches_sliver_collision_strictly_between_moments() {
     // A block pulses briefly into a stationary post ONLY in a narrow window around t = 0.531 s,
-    // missing t = 0, t = 1, and every 1/16 s uniform sample. `Plan::run` (ranged_first = true)
-    // must NEVER falsely prove it clear.
+    // missing t = 0, t = 1, and every 1/16 s uniform sample. `Plan::run` must NEVER falsely
+    // prove it clear.
     let src = r#"(import "std")
 (t-span 0 1s)
 (body post (shape (box 2 2 2)))
@@ -1327,4 +1439,33 @@ fn banded_moving_wait_proves_clear_and_catches_allowance_corner_clash() {
     let pairs_hit = run_case(3.7, 0.1);
     assert_eq!(pairs_hit.len(), 1);
     assert_eq!(pairs_hit[0].status(), Status::Fails, "solid mid-motion overlap must FAIL");
+}
+
+#[test]
+fn a_zone_that_is_its_parts_own_piece_excuses_that_piece_and_no_other() {
+    // The nut's boss sits in the plate's pocket 0.2 mm too tight, and its flange `sunk` into the plate beside it.
+    let src = |sunk: f64| {
+        format!(
+            "(import \"std\")\n(def boss (extrude-z (circle-2d 5.2) -4 0.5))\n(def flange (extrude-z (circle-2d 9) (neg {sunk}) 2))\n(body nut (shape (min boss flange)))\n\
+             (body plate (shape (max (box 40 40 20) z (neg (circle-2d 5)))))\n(assembly root (instance n nut) (instance p plate) (contact n p boss))"
+        )
+    };
+    for (sunk, status) in [(0.0, Status::Holds), (0.01, Status::Fails)] {
+        let (mut v, plan) = planned_to(&src(sunk), None, Some(1e-3));
+        let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+        assert_eq!(pairs[0].status(), status, "{sunk} mm sunk");
+    }
+}
+
+#[test]
+fn a_clash_over_a_range_measures_what_overlaps_where_it_was_found() {
+    let src = "(import \"std\")\n(def out (ranged 0 3))\n(body cube (shape (box 2 2 2)))\n(assembly root (instance a cube) (instance b cube (at (move 3.5 0 0))) (instance c cube (at (move out 0 0))))\n";
+    let (mut v, plan) = planned(src, None);
+    let pairs = plan.unwrap().run(&mut v, None, &|_| None).unwrap();
+    let hit = pairs.iter().find(|p| p.items == ["root/a", "root/c"]).expect("they meet");
+    let Answer::Still { check, volume: Some(volume) } = &hit.answer else { panic!("it overlaps at rest") };
+    let claims::Evidence::Empty(p) = &check.evidence else { panic!("{check:?}") };
+    let ink_kernel::query::Verdict::Disproven { params, .. } = &p.verdict else { panic!("{p:?}") };
+    let shared = 4.0 * (2.0 - params[0].1);
+    assert!((volume.estimate - shared).abs() < 0.03 * shared, "{} at {params:?}", volume.estimate);
 }

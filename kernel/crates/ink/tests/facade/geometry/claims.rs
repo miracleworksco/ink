@@ -4,7 +4,7 @@ use super::*;
 fn claims_run_on_a_model_view() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
     let src = "(import \"std\")\n(body a (shape (box 10 10 10)))\n\
-               (body b (shape (move (box 10 10 10) (* 40 (/ t 1s)) 0 0)))\n(body c (shape (move (sphere 2) 12 12 0)))\n\
+               (body b (shape (move (box 10 10 10) (* 39 (/ t 1s)) 0 0)))\n(body c (shape (move (sphere 2) 12 12 0)))\n\
                (require clear (clearance (shape-of a) (shape-of c) 6))\n(require near (clearance (shape-of a) (shape-of c) 9))\n\
                (require meet (overlaps (shape-of a) (shape-of b)))\n(require slow (value (* (/ t 1s) (/ t 1s)) <= 0.25))\n\
                (require gone (empty (max x (- 600 (abs y)))))\n";

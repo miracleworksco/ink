@@ -33,7 +33,7 @@ impl Doc {
         if args.len() == 5 && !self.ext.is_empty() {
             estimate::retime(self, e, &v, &mut map)?;
         }
-        let warped = self.warp_value(&v, &map);
+        let warped = self.mapped(&v, "warp", e, &mut |d, v| d.warp_value(v, &map))?;
         if let (Value::Field(f, _), Value::Field(w, _)) = (&v, &warped)
             && f != w
         {

@@ -34,6 +34,15 @@ pub(crate) struct Terms {
 }
 
 impl Terms {
+    /// Identical after tying, including the sign of zero and the rounding bounds.
+    pub(crate) fn identical(&self, other: &Self) -> bool {
+        fn fields(t: &Terms) -> [&[f64]; 10] {
+            let Terms { kh, kuw, kww, gu, gu_abs, gw, gw_abs, mass, lift, lift_abs } = t;
+            [kh.as_slice(), kuw, kww, gu, gu_abs, gw, gw_abs, mass, lift, lift_abs]
+        }
+        fields(self).into_iter().zip(fields(other)).all(|(a, b)| a.iter().map(|v| v.to_bits()).eq(b.iter().map(|v| v.to_bits())))
+    }
+
     pub fn zero(ndof: usize) -> Terms {
         let ne = 8 * ndof;
         Terms {

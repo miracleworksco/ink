@@ -170,17 +170,17 @@ fn degenerate_routing_inputs_error_without_panicking() {
 }
 
 #[test]
-fn cyclic_imports_in_single_and_parallel_batches_report_cycle() {
+fn import_cycles_are_reported() {
     let dir = Scratch::new("import-cycles");
     std::fs::write(dir.join("self.ink"), "(import \"self.ink\" as s)\n").unwrap();
     let err = Doc::load_file_in(&CORE, &dir.join("self.ink"), &[]).err().expect("self-import should fail");
     assert!(err.message.contains("import cycle"), "{err:?}");
 
-    // Contiguous multi-import batch where one branch cycles back to root (exercises `par_import_run` fallback).
+    // The second of two imports leads back to the file itself.
     std::fs::write(dir.join("leaf.ink"), "(import \"std\")\n(body b (shape (box 5 5 5)))\n").unwrap();
     std::fs::write(dir.join("back.ink"), "(import \"main.ink\" as m)\n").unwrap();
     std::fs::write(dir.join("main.ink"), "(import \"std\")\n(import \"leaf.ink\" as l)\n(import \"back.ink\" as b)\n").unwrap();
-    let err = Doc::load_file_in(&CORE, &dir.join("main.ink"), &[]).err().expect("mutual cycle in par batch should fail");
+    let err = Doc::load_file_in(&CORE, &dir.join("main.ink"), &[]).err().expect("mutual cycle should fail");
     assert!(err.message.contains("import cycle"), "{err:?}");
 }
 
@@ -224,8 +224,8 @@ fn lazy_json_matches_serde_json_on_edge_cases() {
 }
 
 #[test]
-fn normal_mode_parallel_imports_preserve_requires_and_published_mass() {
-    let dir = Scratch::new("par-normal-mode");
+fn imports_keep_their_requires_and_published_mass() {
+    let dir = Scratch::new("imports-keep");
     std::fs::write(
         dir.join("part_a.ink"),
         r#"(import "std")
@@ -259,7 +259,7 @@ fn normal_mode_parallel_imports_preserve_requires_and_published_mass() {
 "#,
     )
     .unwrap();
-    let mut doc = Doc::load_file_in(&CORE, &dir.join("main.ink"), &[]).expect("normal mode par_import should succeed");
+    let mut doc = Doc::load_file_in(&CORE, &dir.join("main.ink"), &[]).unwrap();
     assert_eq!(doc.requires.len(), 2);
     assert!(doc.requires.iter().any(|r| r.name == "a.core-ok"));
     assert!(doc.requires.iter().any(|r| r.name == "b.shell-ok"));

@@ -94,7 +94,7 @@ pub(super) fn assemble(
     let mut remap = vec![u32::MAX; node_idx.len()];
     let mut final_idx: Vec<[i64; 3]> = Vec::new();
     let mut cells = Vec::new();
-    let mut cut_jobs: Vec<(usize, Option<Vec<f64>>)> = Vec::new();
+    let mut cut_jobs = Vec::new();
     let mut cell_at = vec![u32::MAX; total_cells as usize];
     let mut f = Vec::new();
     let mut f_abs = Vec::new();
@@ -151,7 +151,7 @@ pub(super) fn assemble(
         if cell_at[st.lin(c.idx)] == u32::MAX {
             cell_at[st.lin(c.idx)] = cells.len() as u32;
         }
-        held_geometry.push(free_material.remove(&ci).map(Box::new));
+        held_geometry.push(free_material.remove(&ci));
         classified_of.push(ci);
         let mat = mat_of(c.nu, c.level).unwrap_or(0);
         // Slivers included as in the stiffness: buckling's geometric stiffness is built from these
@@ -183,7 +183,7 @@ pub(super) fn assemble(
             super::halt()?;
             let c = &classified[ci];
             let mut ke = if let Some(kf) = free_mat {
-                kf
+                std::sync::Arc::unwrap_or_clone(kf)
             } else {
                 match &c.moments {
                     _ if c.lam.is_some() => {

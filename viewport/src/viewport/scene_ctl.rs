@@ -190,6 +190,7 @@ impl Viewport {
 
     pub(super) fn show_opened_model(&mut self, info: &ModelInfo) {
         let previous = self.info.replace(info.clone());
+        self.v.guessed = info.guessed > 0;
         self.v.set_sim_overlay_part_paths(info.parts.iter().map(|p| p.path.clone()).collect());
         if !self.selection.is_empty() {
             if let Some(previous) = previous {
@@ -259,7 +260,7 @@ impl Viewport {
     /// By the last picture drawn: the first solid part through any ghosts; None on sky or floor.
     pub fn pick(&mut self, x: f64, y: f64) -> Option<Picked> {
         let (at, sure, i) = self.v.under_part(x, y)?;
-        let i = i?;
+        let i = i.map(|i| self.v.model.as_ref().map_or(i, |m| m.whole(i)))?;
         let part = self.v.model.as_ref().and_then(|m| m.names.get(i as usize).cloned()).unwrap_or_else(|| format!("part {i}"));
         Some(Picked { part, instance: i, at, sure })
     }

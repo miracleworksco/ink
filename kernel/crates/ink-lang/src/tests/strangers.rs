@@ -16,7 +16,7 @@ fn load(file: &Path, src: &str, dirs: &[PathBuf]) -> Result<Doc, String> {
     whole
 }
 
-/// A form that reads `path`, of each kind there is, and two imports side by side (`par_import`).
+/// A form that reads `path`, of each kind there is, and two imports side by side.
 fn readers(path: &str) -> [String; 5] {
     [
         format!("(import \"{path}.ink\")"),
@@ -188,5 +188,181 @@ fn a_list_or_text_that_doubles_is_refused_before_it_fills_memory() {
         let src = format!("(def l (fold (lambda (a i) {doubled}) {from} (range 24)))");
         let e = Doc::load_str_in(&CORE, &src, "m", Path::new("."), &[]).err().unwrap_or_else(|| panic!("{src} loaded"));
         assert!(e.message.contains("(limit 1e6)"), "{e:?}");
+    }
+}
+
+fn refused(src: &str, says: &str) {
+    let e = Doc::load_str_in(&CORE, src, "m", Path::new("."), &[]).err().unwrap_or_else(|| panic!("{src} loaded"));
+    assert!(e.message.contains(says), "{src}: {e:?}");
+}
+
+/// Each level a list of the last twice: 60 lists held, 2^60 values written out.
+const SHARED: &str = "(fold (lambda (a i) (vec a a)) 1 (range 60))";
+
+#[test]
+fn a_model_that_keeps_more_values_than_a_load_may_hold_is_refused_before_it_fills_memory() {
+    let some = "(def some (range 2e5))";
+    for src in [
+        // List after list, each within the limit for one: in a list being made, in defs, down a recursion.
+        "(def big (range 5e5)) (def l (map (lambda (i) (concat big big)) (range 1e5)))".to_string(),
+        "(def few (range 5e3)) (def l (map (lambda (i) (concat few few)) (range 1e5)))".into(),
+        format!("{some} (for i (range 1e5) (def l-$i (concat some some)))"),
+        format!("{some} (fn r (n) (let ((l (concat some some))) (if (< n 1) 0 (+ (len l) (r (- n 1)))))) (def a (r 250))"),
+        // Lists not yet whole, each waiting for its last value.
+        "(fn r (n) (map (lambda (i) (if (< i 99999) i (r (- n 1)))) (range 1e5))) (def a (r 23))".into(),
+        // However a list is made of another.
+        format!("{some} (for i (range 25) (def l-$i (warp some x y z)))"),
+        format!("{some} (for i (range 25) (def l-$i (place (vec some) (at (move 1 0 0)))))"),
+        format!("{some} (for i (range 25) (def l-$i (+ some 1)))"),
+        format!("{some} (for i (range 25) (def l-$i (slice some 1)))"),
+        format!("{some} (for i (range 25) (def l-$i (flatten (vec some))))"),
+    ] {
+        refused(&src, "values at once (limit 2250000)");
+    }
+}
+
+#[test]
+fn a_list_small_until_it_is_written_out_or_too_deep_to_walk_is_refused() {
+    for src in [
+        format!("(def v {SHARED}) (for i v (def q-$i 1))"),
+        format!("(let ((v {SHARED})) (def q (len v)))"),
+        "(def f (fold (lambda (f i) (let ((g f)) (lambda (x) (g (f x))))) (lambda (x) x) (range 60)))".into(),
+    ] {
+        refused(&src, "written out (limit 2250000)");
+    }
+    // On a worker's stack, where 700,000 lists in lists overflow it.
+    let run = || {
+        for made in ["(vec a)", "(lambda () a)", "(data a a)"] {
+            let from = if made.starts_with("(data") { "(data a 1)" } else { "1" };
+            refused(&format!("(def v (fold (lambda (a i) {made}) {from} (range 700000))) (let ((a v)) (def q 1))"), "nests more than 512 deep");
+        }
+        Doc::load_str_in(&CORE, "(def v (fold (lambda (a i) (vec a)) 1 (range 400))) (let ((a v)) (def q a))", "m", Path::new("."), &[]).unwrap();
+    };
+    std::thread::Builder::new().stack_size(2 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn no_list_is_longer_than_one_may_be_however_it_is_made() {
+    let text = "(def s (fold (lambda (a i) (concat a a)) \"ab\" (range 18)))";
+    for src in [format!("{text} (for t (vec s) (def c (char-codes \"$t$t\")))"), format!("(def v (vec{}))", " 1".repeat(1_000_001))] {
+        refused(&src, "(limit 1e6)");
+    }
+}
+
+#[test]
+fn text_and_records_kept_over_and_over_are_refused_before_they_fill_memory() {
+    let dir = Scratch::new("text-kept");
+    let long = "ab".repeat(1 << 17);
+    write(&dir.join("texts.json"), &format!("[\"{long}\"]"));
+    write(&dir.join("part.json"), &format!("{{\"q\": [{{\"key\": \"{long}\"}}]}}"));
+    // A quarter of a megabyte, 1,000 times.
+    let text = "(def s (fold (lambda (a i) (concat a a)) \"ab\" (range 17))) (def ss (map (lambda (i) s) (range 100)))";
+    for kept in [
+        "(def l (map (lambda (i) s) (range 1000)))",
+        "(def l (map (lambda (i) (vec s)) (range 1000)))",
+        "(def l (map (lambda (i) (concat ss)) (range 10)))",
+        "(def l (map (lambda (i) (slice ss 0)) (range 10)))",
+        "(def l (flatten (map (lambda (i) ss) (range 10))))",
+        "(def l (map (lambda (i) (warp ss x y z)) (range 10)))",
+        "(def l (let ((w s)) (map (lambda (i) (lambda () w)) (range 1000))))",
+        "(def l (map (lambda (i) (data a s)) (range 1000)))",
+        "(def l (map (lambda (i) (data a ss)) (range 10)))",
+        "(def r (fold (lambda (r i) (data a r b r)) (data a 1) (range 60)))",
+        "(let ((w s)) (def l (map (lambda (i) (lambda () w)) (range 1000))))",
+        "(def d (read-json \"part.json\")) (def l (map (lambda (i) (get d \"q\")) (range 1000)))",
+        "(body p (shape x) (attr note (map (lambda (i) ss) (range 10)))) (assembly root (instance a p) (instance b p) (relate a b (lambda (f g u v m n) (relation ok))))",
+        "(body p (shape x)) (assembly root (instance a p) (instance b p) (for i (range 1000) (relate a b (lambda (f g u v) (relation ok (data k s))))))",
+        "(def r (map (lambda (i) ss) (range 10))) (body (root (note r)) (shape x))",
+        "(let ((w s)) (for i (range 1000) (fn f-$i () w)))",
+        "(def l (map (lambda (i) (read-json \"texts.json\")) (range 1000)))",
+        "(let ((w s)) (for i (range 1000) (def q-$i w)))",
+        "(for w (vec s) (for i (range 1000) (def q-$i \"$w\")))",
+        "(def l (map (lambda (i) (relation r (zone s (- x 1)))) (range 1000)))",
+        "(def l (map (lambda (i) (relation r (data note s))) (range 1000)))",
+        "(for i (range 1000) (body b-$i (shape (- x 1)) (attr note s)))",
+        "(for i (range 1000) (body (b-$i (note s)) (shape (- x 1))))",
+    ] {
+        let e = Doc::load_str_in(&CORE, &format!("{text} {kept}"), "m", &dir, &[]).err().unwrap_or_else(|| panic!("{kept} loaded"));
+        assert!(e.message.contains("bytes of text"), "{kept}: {e:?}");
+    }
+}
+
+#[test]
+fn what_a_model_drops_or_holds_of_another_kind_refuses_nothing() {
+    let full = "(def a (range 1e6)) (def b (range 1e6))";
+    let text = "(def s (fold (lambda (a i) (concat a a)) \"ab\" (range 17)))";
+    for src in [
+        // What was dropped is not counted, even where all made since the last count would be too much.
+        format!("{full} (def n (len (range 140000))) (def m (len (range 140000)))"),
+        // Text is no list.
+        format!("{full} (def s (fold (lambda (a i) (concat a a)) \"ab\" (range 18)))"),
+        // Text read again and again, and kept once.
+        "(def s (fold (lambda (a i) (concat a a)) \"ab\" (range 17))) (def n (fold (lambda (a i) (+ a (if (== s \"\") 1 0))) 0 (range 1000)))".into(),
+        "(def s (fold (lambda (a i) (concat a \"x\")) \"\" (range 12000)))".into(),
+        format!("{text} (for i (range 200) (body b-$i (shape (+ x (== s \"\")))))"),
+        format!("{text} (def n (len (vec (reduce (lambda (a b) (if (== a b) a b)) (map (lambda (i) s) (range 150))))))"),
+        format!("{text} (let ((w s)) (for i (range 200) (def q-$i (== w \"\"))))"),
+        format!("{text} (for i (range 200) (let ((w s)) (body b-$i (shape (+ x (== \"$w\" \"\"))))))"),
+        format!("{text} (for i (range 200) (let ((w (data a s b (error \"no\")))) (def q-$i 1)))"),
+    ] {
+        Doc::load_str_in(&CORE, &src, "m", Path::new("."), &[]).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    }
+}
+
+#[test]
+fn a_place_in_a_file_is_held_once_however_often_it_is_asked_for() {
+    let long = "ab".repeat(1 << 13);
+    let file = crate::Data::from_json_bytes(format!("{{\"a\": {{\"b\": {{\"c\": \"{long}\"}}}}}}").into_bytes().into()).unwrap();
+    // Through a place let go in between, too.
+    let place = || file.get("a").unwrap().get("b").unwrap();
+    let (one, two) = (place(), place());
+    assert!(one.same_place(&two) && !one.same_place(&file.get("a").unwrap()));
+}
+
+#[test]
+fn an_error_says_no_more_of_a_value_than_anyone_reads() {
+    // A quarter of a megabyte 2^20 times: 275 GB written out.
+    let src = "(def s (fold (lambda (a i) (concat a a)) \"ab\" (range 17))) (def r (fold (lambda (a i) (vec a a)) s (range 20))) (def a (error \"no: \" r))";
+    let e = Doc::load_str_in(&CORE, src, "m", Path::new("."), &[]).err().unwrap();
+    assert!(e.message.starts_with("no: [[") && e.message.ends_with(" ...") && e.message.len() < 11_000, "{} bytes", e.message.len());
+}
+
+#[test]
+fn a_load_may_make_more_than_it_holds() {
+    // 6 million values made, 300 thousand held at once.
+    let src = "(def n (fold (lambda (a i) (+ a (len (range 3e5)))) 0 (range 20)))";
+    let d = Doc::load_str_in(&CORE, src, "m", Path::new("."), &[]).unwrap();
+    assert_eq!(d.scalar(d.def("n").and_then(|v| if let Value::Field(f, _) = v { Some(*f) } else { None }).unwrap(), &d.load_ctx()), 6e6);
+}
+
+#[test]
+fn every_long_step_of_a_load_stops_once_nobody_waits_for_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Scratch::new("cancelled-step");
+    let (model, cancel) = (dir.join("m.ink"), Arc::new(AtomicBool::new(false)));
+    write(&model, "(def v (fold (lambda (a i) (vec a a)) 1 (range 16))) (def l (range 1e5)) (def s (fold (lambda (a i) (concat a a)) \"ab\" (range 17))) (def ss (vec s s s s))");
+    let mut d = Doc::load_drawing_swept(&CORE, &model, &[], true, &[], None, Some(&cancel)).map_err(|(e, _)| e).unwrap();
+    let (v, at) = (d.def("v").unwrap().clone(), parse("v").unwrap().remove(0));
+    assert!(d.load_literal(&v, &at).unwrap());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(d.load_literal(&v, &at).unwrap_err().message, "cancelled");
+    for step in
+        ["(range 1e6)", "(map (lambda (i) i) l)", "(map sin l)", "(+ l 1)", "(concat l l)", "(flatten (vec l l))", "(slice l 1)", "(warp l x y z)", "(data a l)", "(data a ss)"]
+    {
+        let (e, nodes) = (parse(step).unwrap().remove(0), d.g.nodes.len());
+        d.until_asked = load::ASK_EVERY;
+        assert_eq!(d.eval(&e, &mut Vec::new()).map(|v| v.kind()).unwrap_err().message, "cancelled", "{step}");
+        assert!(d.g.nodes.len() - nodes <= 2 * load::ASK_EVERY, "{step} went on");
+    }
+    // What writes a value out: an error, a part's arguments, a body's attributes as a relation reads them.
+    let long = d.def("ss").unwrap().clone();
+    assert_eq!(d.said_text(&long, &at).unwrap_err().message, "cancelled");
+    assert_eq!(d.env_key(&vec![("a".into(), long.clone())], &at).unwrap_err().message, "cancelled");
+    assert_eq!(d.form_text(&at).unwrap_err().message, "cancelled");
+    let related = "(body p (shape x) (attr note v)) (assembly root (instance a p) (instance b p) (relate a b (lambda (f g u v m n) (relation ok))))";
+    // A let reads past an error in a name nothing uses, but not past this one.
+    for form in [related, "(let ((v (map (lambda (i) i) (range 1e6)))) (def q 1))", "(for i v (def r-$i 1))", "(let ((w v)) (def u w))"] {
+        d.until_asked = load::ASK_EVERY;
+        assert_eq!(d.run_forms(&parse(form).unwrap(), Path::new(".")).unwrap_err().message, "cancelled", "{form}");
     }
 }

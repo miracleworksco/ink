@@ -202,6 +202,7 @@ pub(crate) fn checked(status: Status, evidence: Evidence) -> Check {
         inexact: Default::default(),
         motion: None,
         one_moment: None,
+        at_gap: None,
         held: None,
     }
 }

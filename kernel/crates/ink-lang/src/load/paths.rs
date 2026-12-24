@@ -9,6 +9,10 @@ thread_local! {
 
 struct Loading {
     dirs: std::rc::Rc<[PathBuf]>,
+    /// Where catalog parts asked of a server are kept (`remote::kept_dir`).
+    kept: Option<PathBuf>,
+    /// The directory of the model loaded.
+    model: PathBuf,
     /// `canonical` of each path asked.
     canonical: HashMap<PathBuf, PathBuf>,
     /// `real_dir` of each directory asked: none where it has no real path.
@@ -61,12 +65,17 @@ fn push_unique_dir(out: &mut Vec<PathBuf>, d: PathBuf, clean: bool) {
     }
 }
 
+/// Where this load finds the catalog parts kept from a server, after every import directory.
+pub(super) fn kept_dir() -> Option<PathBuf> {
+    LOADING.with_borrow(|l| l.as_ref().map(|l| l.kept.clone())).unwrap_or_else(remote::kept_dir)
+}
+
 /// Directories imports may resolve against for a file or project directory `path`:
 /// `import_dirs()` (`INK_PATH` or auto-discovered catalog roots) first, then ancestor
 /// directories holding a `parts/` or `catalog/parts/` catalog.
 pub fn import_dirs_for(path: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for d in import_dirs() {
+    for d in installed_import_dirs() {
         push_unique_dir(&mut dirs, d, true);
     }
     let start = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
@@ -78,6 +87,7 @@ pub fn import_dirs_for(path: &Path) -> Vec<PathBuf> {
             push_unique_dir(&mut dirs, a.join("catalog"), true);
         }
     }
+    dirs.extend(kept_import_dirs().iter().map(|d| clean_path(d)));
     dirs
 }
 
@@ -137,11 +147,56 @@ pub fn default_catalog_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// The directories imports are read from, in order: those installed here, then where catalog parts
+/// asked of a server are kept. Not all of those are made yet: the next load may make one.
 pub fn import_dirs() -> Vec<PathBuf> {
+    installed_import_dirs().into_iter().chain(kept_import_dirs()).collect()
+}
+
+/// `import_dirs` less the parts kept from a server: where a whole catalog may be.
+pub fn installed_import_dirs() -> Vec<PathBuf> {
     with_import_dirs(|d| d.to_vec())
 }
 
-/// `import_dirs`, read once a load.
+/// What decides where `file`'s imports are found besides the files that are there: the folders looked in, those of the
+/// parts kept from a server and that server (a later state of its catalog is another folder, and changes no file), and
+/// the published project the file may not reach out of.
+pub fn imports_rest_on(file: &Path) -> u128 {
+    let mut fp = crate::graph::Fingerprint::default();
+    let project = files::published(files::here(file.parent().unwrap_or(file)));
+    for dirs in [import_dirs_for(file), kept_import_dirs(), project.iter().map(|p| p.to_path_buf()).collect()] {
+        fp.word(dirs.len() as u64);
+        dirs.iter().for_each(|d| _ = fp.str(&d.to_string_lossy()));
+    }
+    fp.str(&catalog_server().unwrap_or_default()).word(remote::asked_for() as u64);
+    fp.value()
+}
+
+fn kept_import_dirs() -> Vec<PathBuf> {
+    kept_dir().filter(|d| remote::is_kept(d) || catalog_server().is_some()).map_or_else(Vec::new, |d| remote::generations(&d))
+}
+
+/// The parts catalog `dir` is in the checkout or project of: a parts/, or catalog/parts/, in it or a
+/// folder above it, with the catalog's notice. Without that, a parts/ may be a project's own.
+pub fn catalog_above(dir: &Path) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok()?;
+    let all = dir.ancestors().flat_map(|a| [a.to_path_buf(), a.join("catalog")]);
+    all.filter(|d| !remote::is_kept(d)).find(|d| d.join("parts").join("LICENSE.txt").is_file())
+}
+
+/// Whether a parts catalog is installed: a directory of the load's holds a parts/ with something in
+/// it, as `ink parts` finds one, or the model is in the checkout of one (`catalog_above`). A folder
+/// the model itself is in is no catalog otherwise.
+fn catalog_installed() -> bool {
+    let model = LOADING.with_borrow(|l| l.as_ref().and_then(|l| l.model.canonicalize().ok()));
+    model.as_ref().is_some_and(|m| catalog_above(m).is_some())
+        || with_import_dirs(|dirs| {
+            let own = |d: &PathBuf| model.as_ref().is_some_and(|m| m.starts_with(d));
+            dirs.iter().any(|d| !own(d) && d.join("parts").read_dir().is_ok_and(|mut d| d.next().is_some()))
+        })
+}
+
+/// `installed_import_dirs`, read once a load.
 fn with_import_dirs<T>(f: impl FnOnce(&[PathBuf]) -> T) -> T {
     match LOADING.with_borrow(|l| l.as_ref().map(|l| l.dirs.clone())) {
         Some(dirs) => f(&dirs),
@@ -151,7 +206,8 @@ fn with_import_dirs<T>(f: impl FnOnce(&[PathBuf]) -> T) -> T {
 
 fn read_import_dirs() -> Vec<PathBuf> {
     let dirs = std::env::var_os("INK_PATH").unwrap_or_default();
-    let mut ink_path: Vec<PathBuf> = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or(d)).collect();
+    // Kept parts come last, and only once lately asked about, wherever else they are named.
+    let mut ink_path: Vec<PathBuf> = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty() && !remote::is_kept(d)).map(|d| d.canonicalize().unwrap_or(d)).collect();
     if ink_path.is_empty() {
         ink_path = default_catalog_dirs();
     }
@@ -161,10 +217,13 @@ fn read_import_dirs() -> Vec<PathBuf> {
 pub(crate) struct ImportDirs(Vec<PathBuf>, Option<Loading>);
 
 impl ImportDirs {
-    pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>) -> Self {
-        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+    pub(crate) fn set(dirs: &[PathBuf], project: Option<&Arc<Path>>, model: &Path) -> Self {
+        let kept = remote::kept_dir();
+        let of_kept = |d: &Path| remote::is_kept(d) || kept.as_ref().is_some_and(|k| remote::generation(k, d).is_some());
+        let dirs = dirs.iter().filter(|d| !d.as_os_str().is_empty() && !of_kept(d)).map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
         let given = GIVEN.with_borrow_mut(|g| std::mem::replace(g, dirs));
-        let loading = Loading { dirs: read_import_dirs().into(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
+        let loading =
+            Loading { dirs: read_import_dirs().into(), kept, model: files::here(model).to_path_buf(), canonical: HashMap::new(), real: HashMap::new(), project: project.cloned() };
         Self(given, LOADING.with_borrow_mut(|l| l.replace(loading)))
     }
 }
@@ -202,7 +261,8 @@ pub(crate) fn real_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Where a file of `base` reads the file a model writes as `p`: beside it, else in the first import
-/// directory holding it, a part of a family or its record too; and each place tried before.
+/// directory holding it, a part of a family or its record too, else as the catalog's server has it
+/// (`remote::find`); and each place tried before.
 pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
     let member = |f: &Path| if f.extension().is_some_and(|x| x == "json") { family::has_member(&f.with_extension("ink")) } else { family::has_member(f) };
     let there = |f: &Path| f.exists() || !matches!(member(f), Ok(false));
@@ -211,11 +271,24 @@ pub fn import_path(base: &Path, p: &str) -> (PathBuf, Vec<PathBuf>) {
         return (beside, vec![]);
     }
     let mut tried = vec![beside.clone()];
+    // A part kept from a server is of one state of its catalog, and reads that.
+    if p.starts_with("parts/")
+        && let Some(f) = kept_dir().and_then(|k| remote::generation(&k, base)).map(|g| g.join(p)).filter(|f| there(f))
+    {
+        return (f, tried);
+    }
     for f in in_import_dirs(p) {
         if there(&f) {
             return (f, tried);
         }
         tried.push(f);
+    }
+    let elsewhere = |q: &str| there(&base.join(q)) || in_import_dirs(q).iter().any(|f| there(f));
+    if let Some(f) = remote::find(p, catalog_installed, elsewhere) {
+        return (f, tried);
+    }
+    if p.starts_with("parts/") {
+        tried.extend(kept_dir().iter().flat_map(|d| remote::generations(d)).map(|d| d.join(p)));
     }
     tried.remove(0);
     (beside, tried)
@@ -229,8 +302,10 @@ pub(crate) fn in_import_dirs(p: &str) -> Vec<PathBuf> {
 /// `path` below an import directory, the first holding it, written with `/`.
 fn under_import_dirs(path: &Path) -> Option<String> {
     let cleaned = clean_path(path);
+    let kept = kept_dir().and_then(|k| remote::generation(&k, path).or_else(|| remote::generation(&clean_path(&k), &cleaned)));
     with_import_dirs(|dirs| {
         dirs.iter()
+            .chain(&kept)
             .find_map(|d| path.strip_prefix(d).ok().or_else(|| cleaned.strip_prefix(clean_path(d)).ok()).filter(|r| !r.as_os_str().is_empty()))
             .map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
     })

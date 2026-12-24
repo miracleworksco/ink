@@ -1,4 +1,5 @@
 use super::*;
+use crate::graph::OffsetRead;
 use ink_core::v3::{cross, dot, norm, sub};
 use ink_kernel::ranged::Cmp;
 
@@ -23,13 +24,10 @@ pub enum Test {
         pts: Vec<[NodeId; 3]>,
         v: NodeId,
     },
-    /// `(offset-shape f d)`, built as `out` (f - d). `exact`: f is shown to be the distance on both sides of its
-    /// shape, so `out` is the spec's offset by any amount.
+    /// `(offset-shape f d)`, built as f - d.
     Offset {
         f: NodeId,
         d: NodeId,
-        out: NodeId,
-        exact: bool,
     },
 }
 
@@ -249,8 +247,14 @@ impl Doc {
         let out = self.g.sub(f, d);
         let reach = ink_core::distance::reach(&self.g, f);
         let exact = [1.0, -1.0].into_iter().all(|d| reach.grows((d, d), f64::INFINITY) == ink_core::distance::Grows::Exact);
+        self.state(Test::Offset { f, d }, format!("(offset-shape {fe} {de})"));
+        // Where f is shown to be the distance on both sides of its shape, this is the spec's offset by any amount. If
+        // not, all that reads it says so (`Doc::inexact`), wherever it is placed.
+        let out = match self.checks.iter().position(|c| matches!(c.test, Test::Offset { f: g, d: by } if (g, by) == (f, d))) {
+            Some(k) if !exact => self.g.as_offset(out, OffsetRead { field: f, by: d, clock: None, written: k as u32 }),
+            _ => out,
+        };
         self.record_offset_shape(f_orig, f, d, out, exact);
-        self.state(Test::Offset { f, d, out, exact }, format!("(offset-shape {fe} {de})"));
         Ok(Value::Field(out, None))
     }
 

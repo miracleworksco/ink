@@ -327,7 +327,7 @@ fn substitute_ends(v: &mut ModelView, n: u32, band: &[(usize, f64)], ends: &[f64
 
 // When each parameter moves the field in only one direction, ask first at
 // its fullest extent. Keep the opposite corner to confirm a penetration.
-fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> Option<(Claim, Vec<f64>)> {
+pub(super) fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> Option<(Claim, Vec<f64>)> {
     let ks: Vec<_> = band.iter().map(|&(k, _)| k as u32).collect();
     let ways = v.param_ways(f, &ks);
     let mut full = Vec::new();
@@ -341,204 +341,28 @@ fn extremes(v: &mut ModelView, claim: &Claim, f: u32, band: &[(usize, f64)]) -> 
         full.push(v.ctx.params[k] + delta);
         thin.push(v.ctx.params[k] - delta);
     }
-    let mut end = |n| substitute_ends(v, n, band, &full);
-    let claim = match *claim {
+    Some((at_ends(v, claim, band, &full)?, thin))
+}
+
+/// `claim` with each allowance at one end of its band.
+pub(super) fn at_ends(v: &mut ModelView, claim: &Claim, band: &[(usize, f64)], ends: &[f64]) -> Option<Claim> {
+    let mut end = |n| substitute_ends(v, n, band, ends);
+    Some(match *claim {
         Claim::Empty(a) => Claim::Empty(end(a)),
         Claim::Disjoint(a, b) => Claim::Disjoint(end(a), end(b)),
         Claim::Subset(a, b) => Claim::Subset(end(a), end(b)),
         _ => return None,
-    };
-    Some((claim, thin))
-}
-
-/// Prepared parallel proof question for a static allowance-banded `Disjoint` or `Subset` pair.
-/// Matches the exact first-pass search of [`estimated`] so any `Proven` result is bit-for-bit
-/// identical to [`claims::check`], while `Disproven`/`Unknown` fall back to [`claims::check`].
-pub(crate) struct BandedQuery {
-    pub node: u32,
-    pub except: Option<(u32, u32)>,
-    pub reach_target: u32,
-    pub ctx: Ctx,
-    pub uses_view_ctx: bool,
+    })
 }
 
 pub(crate) fn pair_claim(g: &mut ink_core::graph::Graph, (a, b): (u32, u32), zone: Option<u32>) -> Claim {
     match zone {
         None => Claim::Disjoint(a, b),
-        Some(z) => Claim::Subset(g.max(a, b), z),
-    }
-}
-
-/// A static allowance-banded pair as [`estimated`] first asks it, where `admit` lets it be: the roots it
-/// reads, its claim at the view's moment, the allowances that claim reads (none already ranged, each
-/// finite), and the field inside both parts (or the part outside its zone).
-fn banded_at_moment(
-    v: &mut ModelView,
-    (a, b): (u32, u32),
-    zone: Option<u32>,
-    admit: impl FnOnce(&mut ModelView, &Claim, &[u32]) -> bool,
-) -> Option<(Vec<u32>, Claim, Vec<(usize, f64)>, u32)> {
-    if v.ctx.t_span.is_some() || v.plane {
-        return None;
-    }
-    let claim = pair_claim(&mut v.doc.g, (a, b), zone);
-    let roots = v.doc.claim_roots(&claim);
-    if !v.doc.solves_read(&roots).is_empty()
-        || crate::motion::jumps(v, &claim, &roots).is_some()
-        || roots.iter().all(|&r| !v.doc.g.value_depends_on(r, |x| x == Var::Z))
-        || !admit(v, &claim, &roots)
-    {
-        return None;
-    }
-    let (a, b) = (crate::motion::at_moment(v, a), crate::motion::at_moment(v, b));
-    let zone = zone.map(|z| crate::motion::at_moment(v, z));
-    let claim = pair_claim(&mut v.doc.g, (a, b), zone);
-    let band: Vec<(usize, f64)> = allowances(v, &v.doc.claim_roots(&claim)).collect();
-    if band.is_empty() || band.iter().any(|&(k, w)| !w.is_finite() || v.ctx.p_spans.get(k as u32).is_some()) {
-        return None;
-    }
-    let inside = match claim {
-        Claim::Disjoint(x, y) => v.doc.g.max(x, y),
-        Claim::Subset(x, z) => subset_field(&mut v.doc.g, x, z),
-        _ => return None,
-    };
-    Some((roots, claim, band, inside))
-}
-
-/// Graph-only prefetch keys for [`prepare_banded_pair`]: `(inside, param_ks)` for `param_ways_batch`
-/// and the roots for `reach_all`, so tape compilation and reach searches run in parallel.
-pub(crate) fn banded_pair_prefetch(v: &mut ModelView, pair: (u32, u32), zone: Option<u32>) -> Option<((u32, Vec<u32>), Vec<u32>)> {
-    let (roots, _, band, inside) = banded_at_moment(v, pair, zone, |_, _, _| true)?;
-    Some(((inside, band.iter().map(|&(k, _)| k as u32).collect()), roots))
-}
-
-pub(crate) fn prepare_banded_pair(v: &mut ModelView, pair: (u32, u32), zone: Option<u32>, tol: f64, res: Option<f64>) -> Option<BandedQuery> {
-    let (_, claim, band, inside) = banded_at_moment(v, pair, zone, |v, claim, roots| {
-        if v.motion.is_some_and(|s| super::reads::moves(v, roots, s)) {
-            return false;
-        }
-        let (scope, span, _) = super::asking::judged_scope(v, roots, v.motion);
-        super::asking::validate(v, claim, roots, tol, res, scope, span).is_none()
-    })?;
-    let (claim, ctx, uses_view_ctx) = match extremes(v, &claim, inside, &band) {
-        Some((full, _)) => (full, v.ctx.clone(), true),
-        None => (claim, over_band(v, &band), false),
-    };
-    let (node, except, reach_target) = match claim {
-        Claim::Disjoint(fa, fb) => {
-            let f = v.doc.g.max(fa, fb);
-            (f, None, f)
-        }
-        Claim::Subset(fa, fz) => (subset_field(&mut v.doc.g, fa, fz), Some((fa, fz)), subset_reach(fa, fz)),
-        _ => return None,
-    };
-    Some(BandedQuery { node, except, reach_target, ctx, uses_view_ctx })
-}
-
-pub(crate) fn prove_banded_ahead(v: &mut ModelView, pairs: &[((u32, u32), Option<u32>, f64, Option<(V3, V3)>)], res: Option<f64>) {
-    let mut nominal_reaches = Vec::with_capacity(pairs.len());
-    let mut specs = Vec::with_capacity(pairs.len());
-    let mut way_reqs = Vec::with_capacity(pairs.len());
-    for &((fa, fb), zone, tol, region) in pairs {
-        if ink_kernel::stop::reached() {
-            return;
-        }
-        let known_reach = region.filter(|(lo, hi)| lo.iter().chain(hi).all(|x| x.is_finite()) && (0..3).all(|d| lo[d] <= hi[d])).map(|(lo, hi)| crate::Reach {
-            lo,
-            hi,
-            whole: true,
-            stopped: false,
-        });
-        let (claim, inside, except, nom_reach) = match zone {
-            None => {
-                let (a, b) = (crate::motion::at_moment(v, fa), crate::motion::at_moment(v, fb));
-                let f = v.doc.g.max(a, b);
-                (Claim::Disjoint(a, b), f, None, f)
-            }
-            Some(z) => {
-                let ab = v.doc.g.max(fa, fb);
-                let (a, b) = (crate::motion::at_moment(v, ab), crate::motion::at_moment(v, z));
-                let f = subset_field(&mut v.doc.g, a, b);
-                (Claim::Subset(a, b), f, Some((a, b)), subset_reach(a, b))
-            }
-        };
-        if let Some(r) = known_reach {
-            v.insert_reach(nom_reach, r);
-        } else {
-            nominal_reaches.push(nom_reach);
-        }
-        let roots = v.doc.claim_roots(&claim);
-        let (mut band, _) = error_bands(v, &roots);
-        band.extend(allowances(v, &roots));
-        if band.is_empty() || !band.iter().all(|b| b.1.is_finite()) || !band.iter().all(|b| v.ctx.p_spans.get(b.0 as u32).is_none()) {
-            continue;
-        }
-        let ks: Vec<u32> = band.iter().map(|&(k, _)| k as u32).collect();
-        way_reqs.push((inside, ks));
-        specs.push((claim, inside, except, band, tol, known_reach));
-    }
-    if !nominal_reaches.is_empty() {
-        v.reach_all(&nominal_reaches);
-    }
-    v.param_ways_batch(&way_reqs);
-    let mut targets = Vec::with_capacity(specs.len());
-    let mut meta = Vec::with_capacity(specs.len());
-    for (claim, inside, except, band, tol, known_reach) in specs {
-        if ink_kernel::stop::reached() {
-            return;
-        }
-        let opts = v.proof_options(res, tol);
-        match extremes(v, &claim, inside, &band) {
-            Some((Claim::Disjoint(a, b), thin)) => {
-                let f = v.doc.g.max(a, b);
-                targets.push((f, None, v.ctx.clone(), opts, known_reach));
-                meta.push((claim, inside, band, opts, true, vec![thin], f, None, v.ctx.clone(), known_reach));
-            }
-            Some((Claim::Subset(a, b), thin)) => {
-                let f = subset_field(&mut v.doc.g, a, b);
-                targets.push((f, Some((a, b)), v.ctx.clone(), opts, known_reach));
-                meta.push((claim, inside, band, opts, true, vec![thin], f, Some((a, b)), v.ctx.clone(), known_reach));
-            }
-            _ => {
-                let over = over_band(v, &band);
-                let ends = |up: bool| band.iter().map(|&(k, w)| v.ctx.params[k] + if up { w } else { -w }).collect();
-                let corners = vec![ends(false), ends(true)];
-                targets.push((inside, except, over.clone(), opts, known_reach));
-                meta.push((claim, inside, band, opts, false, corners, inside, except, over, known_reach));
-            }
+        Some(z) => {
+            let both = g.max(a, b);
+            Claim::Subset(beyond(g, both, z), z)
         }
     }
-    v.prove_batch_ahead(targets);
-    // Warm the second-pass corner proofs in parallel for pairs whose first pass did not hold.
-    let mut pass2 = Vec::new();
-    for (claim, inside, band, opts, monotone, corners, p1_f, p1_ex, p1_ctx, known_reach) in meta {
-        if ink_kernel::stop::reached() {
-            return;
-        }
-        let Some(p1) = v.prefetched_proof(p1_f, p1_ex, &p1_ctx) else { continue };
-        if matches!(p1.verdict, Verdict::Proven) {
-            continue;
-        }
-        let spent = monotone && matches!(p1.verdict, Verdict::Unknown { ended: query::Ended::Limit | query::Ended::Stopped, .. });
-        if spent {
-            continue;
-        }
-        match claim {
-            Claim::Subset(a, b) => {
-                let ends: Vec<(u32, u32)> = corners.iter().map(|e| (substitute_ends(v, a, &band, e), substitute_ends(v, b, &band, e))).collect();
-                let ca = v.doc.reduce(ink_core::graph::BinOp::Max, &ends.iter().map(|e| e.0).collect::<Vec<_>>());
-                let cb = v.doc.reduce(ink_core::graph::BinOp::Min, &ends.iter().map(|e| e.1).collect::<Vec<_>>());
-                let both = subset_field(&mut v.doc.g, ca, cb);
-                pass2.push((both, Some((ca, cb)), v.ctx.clone(), opts, known_reach));
-            }
-            _ => {
-                let ends: Vec<u32> = corners.iter().map(|e| substitute_ends(v, inside, &band, e)).collect();
-                let both = v.doc.reduce(ink_core::graph::BinOp::Max, &ends);
-                pass2.push((both, None, v.ctx.clone(), opts, known_reach));
-            }
-        }
-    }
-    v.prove_batch_ahead(pass2);
 }
 
 fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: ClaimOptions) -> Option<Check> {
@@ -701,11 +525,14 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
                 }
             }
         }
-        if monotone
-            && let Ok(c) = asked
-            && c.status == Status::Unknown
+        // Asked over the whole band, it is the search that could not tell: why is its own to say. A band far within the accuracy
+        // turns no answer either.
+        let slight = band.iter().map(|b| b.1).fold(0.0, f64::max) <= 0.01 * tol;
+        if let Ok(c) = asked
+            && (c.status == Status::Unknown && (monotone || c.stuck().is_some() || bounded && inside.is_some())
+                || c.status == Status::Fails && inside.is_some() && bounded && slight)
         {
-            return Some(c);
+            return Some(Check { status: Status::Unknown, ..c });
         }
     }
     let mut at = None;
@@ -727,7 +554,13 @@ fn estimated(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, opts: Cl
         }
         at = Some(x);
     }
-    let named = |b: &[(usize, f64)]| b.iter().map(|&(k, w)| format!("{} {:.6} within {w:.6}", v.doc.params[k].name, v.ctx.params[k])).collect::<Vec<_>>().join(", ");
+    let named = |b: &[(usize, f64)]| {
+        let one = |&(k, w): &(usize, f64)| format!("{} {:.6} within {w:.6}", v.doc.params[k].name, v.ctx.params[k]);
+        match b.iter().max_by(|x, y| x.1.total_cmp(&y.1)) {
+            Some(most) if b.len() > 3 => format!("{} of them, the largest {}", b.len(), one(most)),
+            _ => b.iter().map(one).collect::<Vec<_>>().join(", "),
+        }
+    };
     let (allowances, estimates): (Vec<(usize, f64)>, Vec<(usize, f64)>) = band.iter().partition(|b| allowed.iter().any(|a| a.0 == b.0));
     let what = match (allowances.is_empty(), estimates.is_empty()) {
         (true, _) => format!("it reads an estimate with a band either way ({}), from its own measure, not a bound (its note says how)", named(&estimates)),

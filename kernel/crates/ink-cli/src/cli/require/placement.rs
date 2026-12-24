@@ -27,7 +27,7 @@ pub(super) fn placement(view: &mut Session) -> Result<Placed, String> {
         if let Some(why) = many {
             return Ok(Placed { clashes: Err(why), contacts: vec![], loose, incomplete: false });
         }
-        let plan = ink::lang::interfere::plan(view, items.clone(), target.as_ref(), None, None)?;
+        let plan = crate::cli::fastener::plan(view, items.clone(), target.as_ref(), None, None)?;
         if plan.planning_incomplete || ink::stop::reached() {
             return Err(stopped());
         }

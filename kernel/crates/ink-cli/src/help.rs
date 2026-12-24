@@ -17,6 +17,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
             Opt::reads("polygon-level"),
             Opt::reads("brake-profile"),
             Opt::reads("cable-clearance"),
+            Opt::reads("target"),
             Opt::reads("die-opening"),
             Opt::reads("stage"),
             Opt::reads("readiness"),
@@ -28,7 +29,7 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     ),
     (
         "inspect",
-        "Inspect bodies and placed instances at one pose. A bare body is in its own coordinates. Use root/part for its placement.",
+        "What parts are there, and where? Bodies and placed instances at one pose, with the material, catalog part and motion of each. A bare body is in its own coordinates. Use root/part for its placement.",
         &[Opt::reads("targets"), Opt::reads("frames"), Opt::reads("bounds"), Opt::reads("world"), Opt::reads("pose"), Opt::reads("construction")],
     ),
     (
@@ -71,8 +72,17 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     ("components", "Count cavities by proof, as (cavities f < n) does, and list a mesh's shells.", &[Opt::reads("target"), Opt::reads("res")]),
     (
         "interfere",
-        "Assembly overlaps outside contact zones. all_pairs_proven_clear covers the selected pose or sweep to the requested accuracy. Check loose parts separately.",
-        &[Opt::reads("target"), Opt::reads("res"), Opt::reads("accuracy"), Opt::reads("t-span")],
+        "Do any parts overlap over the motion, or come closer than --min-clearance? It passes, and exits 0, only where every pair is proven clear at the pose or over the sweep asked. Where the file says two parts meet, they may (--no-contact-zones: not even there). It asks of two parts at a time: whether a screw holds, and turns through every part it is in, is ink verify fastener-fit's to say. Loose parts are named in loose.",
+        &[
+            Opt::reads("target"),
+            Opt::reads("min-clearance"),
+            Opt::reads("no-contact-zones"),
+            Opt::reads("keepout-box"),
+            Opt::reads("keepout-cyl"),
+            Opt::reads("res"),
+            Opt::reads("accuracy"),
+            Opt::reads("t-span"),
+        ],
     ),
     (
         "require",
@@ -80,7 +90,11 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
         &[Opt::reads("name"), Opt::reads("imports"), Opt::reads("plain"), Opt::reads("res"), Opt::reads("t-span"), Opt::reads("keys")],
     ),
     ("ray", "Where rays first hit each target: point, normal, name.", &[Opt::reads("target"), Opt::reads("rays"), Opt::reads("from"), Opt::reads("dir"), Opt::reads("keys")]),
-    ("distance", "Minimum distance between two targets: a proven lower bound and a witness pair of points.", &[Opt::reads("a"), Opt::reads("b"), Opt::reads("res")]),
+    (
+        "distance",
+        "How far apart are two targets, and where? ink distance FILE A B: a proven lower bound and a witness pair of points. --min-clearance MM also says whether they keep that far apart.",
+        &[Opt::reads("a"), Opt::reads("b"), Opt::reads("min-clearance"), Opt::reads("accuracy"), Opt::reads("res")],
+    ),
     (
         "render",
         "Labelled PNG from iso, top, front and right, or one view, with the res each target was meshed at. Clean by default: where a mesh may miss material is in left_out and warnings; --show-unresolved (--diagnostics) also boxes it on the PNG.",
@@ -127,7 +141,11 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("readiness", "true", "With --stage proof, add offline attachments, native sheet checks and order preflight. Read coverage and coverage_line for scope."),
     ("deadline-ms", "2000", "Budget for a staged check in milliseconds, including load."),
     ("pose", "0", "Moment in seconds for edit or inspect (alias --t, default 0)."),
-    ("dfm-process", r#""sheet-metal""#, "Edit only. Check native sheet bends (sheet-metal) or placed FDM printability (3dp)."),
+    (
+        "dfm-process",
+        r#""sheet-metal""#,
+        "Edit only. Also ask whether the parts can be made this way, as ink verify dfm --process does: 3d-print (or 3dp), cnc, sheet-metal, molded-plastic. An ink without verify checks sheet bends and a print's mesh.",
+    ),
     ("min-bend-radius", "0.9906", "Minimum inside radius in mm for sheet-metal, overriding the stock-thickness default."),
     ("targets", r#"["root/a","root/b"]"#, "Bodies, assemblies or instance paths. Repeat or separate with commas or spaces."),
     ("frames", "true", "Include named local frames."),
@@ -156,7 +174,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     (
         "accuracy",
         "0.02",
-        "How far simplifying may move the outline or mesh from the samples, mm (default: slice res / 2, STL and 3MF res / 30, GLB res / 4; 0 keeps it uniform). interfere: how deep an overlap may pass unseen, mm (default: the model's accuracy, as a claim's).",
+        "How far simplifying may move the outline or mesh from the samples, mm (default: slice res / 2, STL and 3MF res / 30, GLB res / 4; 0 keeps it uniform). interfere: how deep an overlap may pass unseen, mm (default: the model's accuracy, as a claim's). distance: how closely the two bounds meet, mm.",
     ),
     ("out", r#""part.stl""#, "The file written (-o for short), its format its extension's: mesh .stl/.3mf/.glb, slice .dxf (cut at the model's accuracy), render .png."),
     ("max-res", "1", "mesh: caps the cell size ink picks for a target (not a given --res)."),
@@ -170,8 +188,16 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("rays", "[[[0, 0, 50], [0, 0, -1]]]", "Rays [[[ox,oy,oz],[dx,dy,dz]],...], or @file.json, or - (stdin)."),
     ("from", "[0, 0, 50]", "One ray's origin, with dir."),
     ("dir", "[0, 0, -1]", "One ray's direction, with from."),
-    ("a", r#""root/arm""#, "The first target."),
-    ("b", r#""root/base""#, "The second target."),
+    ("a", r#""root/arm""#, "The first target, as the first name after the file."),
+    ("b", r#""root/base""#, "The second target, as the second name after the file."),
+    ("min-clearance", "0.5", "The least gap asked for, mm. Closer fails, and what is not proven is unknown, never clear."),
+    ("no-contact-zones", "true", "interfere: ask of the solids alone. No (contact ...) in the file and no fastener's own thread or seat excuses an overlap."),
+    (
+        "keepout-box",
+        r#""hand:0,0,50:80,80,90:1""#,
+        "NAME:X,Y,Z:X,Y,Z[:MM], a box between two corners of the whole design's space that every part must stay out of, by MM if given (repeatable).",
+    ),
+    ("keepout-cyl", r#""cable:0,0,0:0,0,1:6:40""#, "NAME:X,Y,Z:DX,DY,DZ:R:LENGTH[:MM], a cylinder from a point along an axis, kept out of like a box (repeatable)."),
     ("view", r#""back""#, "One view: iso top front right back left bottom, or [x,y,z] to look from."),
     ("cut", r#""z=25""#, "AXIS[=AT]: cut away the half toward the camera."),
     (
@@ -285,7 +311,8 @@ pub(super) fn usage_of(cmd: &str) -> Result<String, InkError> {
         return Err(InkError { hint, ..InkError::msg(format!("no command '{cmd}'")) });
     };
     let no_file = NO_FILE.contains(&cmd);
-    let mut s = format!("usage: ink {cmd}{} [options]\n{help}\n", if no_file { "" } else { " <file.ink>" });
+    let now = old_name(cmd).map_or_else(String::new, |now| format!("This is an old name: {now} answers it, and judges this one.\n"));
+    let mut s = format!("usage: ink {cmd}{} [options]\n{help}\n{now}", if no_file { "" } else { " <file.ink>" });
     let shared = MODEL_OPTIONS.iter().chain(PROCESS_OPTIONS).filter(|_| !no_file);
     let opts: Vec<&str> = own.iter().map(|o| o.name).chain(shared.copied()).collect();
     if !opts.is_empty() {
@@ -320,7 +347,7 @@ pub(super) fn usage() -> String {
     }
     s += "\ncommands:\n  capabilities --json  Installed commands, operations and MCP profiles.\n";
     let line = |name: &str, help: &str| format!("  {name:<11} {help}\n");
-    for (name, help, _) in COMMANDS {
+    for (name, help, _) in COMMANDS.iter().filter(|c| old_name(c.0).is_none()) {
         s += &line(name, help);
     }
     for (i, c) in registry().commands().enumerate() {
@@ -331,18 +358,23 @@ pub(super) fn usage() -> String {
     }
     if !builtins().is_empty() {
         s += "\nbuilt-in tools (ink help COMMAND: what each does):\n";
-        for t in builtins() {
+        for t in builtins().iter().filter(|t| t.now.is_none()) {
             s += &line(t.name, &gist(t.help));
         }
     }
     if plugin::external().next().is_some() {
         s += "\nplugins (ink help COMMAND: where each comes from):\n";
-        for (_, c) in plugin::external() {
+        for (_, c) in plugin::external().filter(|(_, c)| c.now.is_none()) {
             s += &line(&c.name, &gist(&c.help));
         }
     }
     s += "\nEvery command on a file takes --param NAME=VALUE and --t SECONDS; every JSON answer --compact and --timeout.\nUnits are mm, g, N, MPa, N mm, degC, s, deg, or as given: --res 0.01in (ink spec --section Units).\n\nNew to ink? Run ink spec --section Tour\n";
     s
+}
+
+/// The command that answers what `cmd` asks, in an `ink` that has it: `cmd` still runs, and no list has it.
+pub(crate) fn old_name(cmd: &str) -> Option<&'static str> {
+    (cmd == "print-check" && plugin::runs("verify")).then_some("ink verify dfm FILE --process 3d-print")
 }
 
 /// First-party plugins and the command names users may try.
@@ -358,7 +390,7 @@ const MEANS: &[(&[&str], &[(&str, &str)])] = &[
             ("mass", "mass, volume, centre of mass"),
             ("components", "cavities and shells"),
             ("check", "what the model defines"),
-            ("verify", "clearances, clashes, walls"),
+            ("verify", "build order, walls, screws, making"),
         ],
     ),
     (
@@ -415,7 +447,8 @@ pub const NO_FILE: &[&str] = &["help", "std", "spec", "doctor", "mcp", "shop", "
 const PROCESS_OPTIONS: &[&str] = &["compact", "timeout"];
 pub const MODEL_OPTIONS: &[&str] = &["param", "t", "nominal"];
 const REPEATED: &[&str] = &["param", "keys"];
-const REPEATED_BY: &[(&str, &str)] = &[("check", "name"), ("require", "name"), ("render", "hide"), ("render", "only"), ("inspect", "targets")];
+const REPEATED_BY: &[(&str, &str)] =
+    &[("check", "name"), ("require", "name"), ("render", "hide"), ("render", "only"), ("inspect", "targets"), ("interfere", "keepout-box"), ("interfere", "keepout-cyl")];
 
 pub(super) fn repeats(cmd: &str, k: &str) -> bool {
     REPEATED.contains(&k) || REPEATED_BY.contains(&(cmd, k))
@@ -476,6 +509,7 @@ pub(super) fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
     let x = match (reads_words, no_file, a.cmd.as_str()) {
         (true, _, _) => None,
         (_, _, "inspect") if a.get("targets").is_some() => None,
+        (_, _, "distance") if a.get("a").is_none() && a.get("b").is_none() => a.extra.get(2),
         (false, true, cmd) if cmd != "help" => a.file.as_ref(),
         _ => a.extra.first(),
     };
@@ -560,7 +594,7 @@ mod tests {
         );
         assert_eq!(
             pointer("stats", &names).unwrap(),
-            "'stats' is no command; for that: ink help bounds (bounding box), ink help mass (mass, volume, centre of mass), ink help components (cavities and shells), ink help check (what the model defines), ink verify (clearances, clashes, walls, at https://inkbuild.com)"
+            "'stats' is no command; for that: ink help bounds (bounding box), ink help mass (mass, volume, centre of mass), ink help components (cavities and shells), ink help check (what the model defines), ink verify (build order, walls, screws, making, at https://inkbuild.com)"
         );
         assert_eq!(pointer("info", &names), pointer("stats", &names).map(|h| h.replace("'stats'", "'info'")));
 

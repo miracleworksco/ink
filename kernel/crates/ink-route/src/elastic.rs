@@ -15,7 +15,7 @@ pub(super) fn station(path: &[Piece], mut s: f64) -> V3 {
             return match p.arc {
                 None => add(p.a, scale(unit(sub(p.b, p.a)), s)),
                 Some((c, axis, r, _)) => {
-                    let (sin, cos) = (s / r).sin_cos();
+                    let (sin, cos) = libm::sincos(s / r);
                     let d = sub(p.a, c);
                     add(c, add(scale(d, cos), scale(cross(axis, d), sin)))
                 }
@@ -89,7 +89,7 @@ fn gather(mut p: Spine, a: Port, b: Port, pin: usize, count: usize, pitch: f64, 
         let h = unit(add(t[i - 1], t[i]));
         row[i] = sub(row[i - 1], scale(h, 2. * dot(h, row[i - 1])));
     }
-    let roll = dot(cross(row[N], b.row), t[N]).atan2(dot(row[N], b.row));
+    let roll = libm::atan2(dot(cross(row[N], b.row), t[N]), dot(row[N], b.row));
     let d = pitch * (pin as f64 - (count - 1) as f64 / 2.);
     let (x, y) = if count == 2 {
         (spacing * (pin as f64 - 0.5), 0.)
@@ -102,7 +102,7 @@ fn gather(mut p: Spine, a: Port, b: Port, pin: usize, count: usize, pitch: f64, 
     for i in 0..=N {
         let u = (i as f64 - 1.) / (N - 2) as f64;
         let f = u.min(1. - u);
-        let (s, c) = (smooth(u) * roll).sin_cos();
+        let (s, c) = libm::sincos(smooth(u) * roll);
         let w = add(scale(row[i], c), scale(cross(t[i], row[i]), s));
         let along = d + (x - d) * smooth((f - 0.04) / 0.26);
         p[i] = add(p[i], add(scale(w, along), scale(cross(t[i], w), y * smooth(f / 0.16))));
@@ -128,7 +128,7 @@ fn arc(a: V3, tangent: V3, b: V3, bend: f64) -> Option<Piece> {
     }
     let axis = unit(n);
     let c = add(a, scale(cross(axis, tangent), r));
-    Some(Piece { a, b, arc: Some((c, axis, r, 2. * sin.atan2(dot(tangent, u)))) })
+    Some(Piece { a, b, arc: Some((c, axis, r, 2. * libm::atan2(sin, dot(tangent, u)))) })
 }
 
 fn fit(p: Spine, start: V3, end: V3, bend: f64) -> Option<Vec<Piece>> {
@@ -193,7 +193,7 @@ impl Router {
         let corridor = target;
         // A layout allowance, not a material model. Scale the load with
         // horizontal span, cap it in long runs and leave vertical leads alone.
-        let sag = (span[0].hypot(span[1]) * 0.045).min(2. * self.bend);
+        let sag = (libm::hypot(span[0], span[1]) * 0.045).min(2. * self.bend);
         for x in &mut target[2..N - 1] {
             x[2] -= sag;
         }
@@ -207,7 +207,8 @@ impl Router {
             for (i, original) in paths.iter().enumerate() {
                 let p = gather(spine, a, b, i, count, pitch, spacing);
                 let path = fit(p, original[0].a, original.last()?.b, self.bend)?;
-                if !self.separated(&path, &trial) {
+                let d = pitch * (i as f64 - (count - 1) as f64 / 2.);
+                if self.flaw(&path, a.beside(d), b.beside(d), None).is_some() || !self.clear_of(&path, &trial) {
                     return None;
                 }
                 trial.push(path);

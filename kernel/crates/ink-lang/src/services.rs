@@ -2,7 +2,7 @@ use super::*;
 use ink_core::interval::{self, I};
 
 mod cache;
-mod route;
+pub(crate) mod route;
 mod z_slab;
 
 use cache::{Snap, cached_stl_mesh, record_slab_grid};
@@ -12,7 +12,7 @@ const SIGNED: &str = "the distance to the mesh's triangles, negative inside the 
     signed distance unless triangles overlap in one plane (as where touching bodies share a face: parity cancels them, the distance still counts \
     them); sampled in floating point, with no error bound: measured_error is the deviation measured";
 
-struct LoadBounds {
+pub(super) struct LoadBounds {
     tape: Arc<Tape>,
     found: Option<(V3, V3, f64)>,
 }
@@ -52,7 +52,7 @@ impl Doc {
         named
     }
 
-    fn bounded_at_load(&mut self, e: &Sexp, name: &str, f: NodeId, ctx: &Ctx) -> R<LoadBounds> {
+    pub(super) fn bounded_at_load(&mut self, e: &Sexp, name: &str, f: NodeId, ctx: &Ctx) -> R<LoadBounds> {
         use ink_kernel::stop::Limit;
         let field = Arc::new(Tape::new(&self.g, f));
         // Catalog parts often ask for the same profile hundreds of times. Use
@@ -500,7 +500,8 @@ impl Doc {
     fn load_scope(&mut self, e: &Sexp, f: NodeId, what: &str) -> R<Ctx> {
         self.check_materialized_speed(e, f)?;
         let mut ctx = self.load_ctx_for(&[f]);
-        if self.g.value_depends_on(f, |v| v == Var::T) {
+        // (Its bounds say at once what never reads t: its value is walked, all of what is in a route's way.)
+        if self.g.depends_on_t(f) && self.g.value_depends_on(f, |v| v == Var::T) {
             let file = crate::Scope { file: self.running.last().copied().unwrap_or(self.scope.file) };
             let Some((a, b)) = self.span_of(file) else {
                 return Err(self.err_hint(

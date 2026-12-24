@@ -187,12 +187,16 @@ fn list(r: &Req) -> Result<(J, String), String> {
 
     let builtin: Vec<J> = crate::builtins()
         .iter()
+        .filter(|t| t.now.is_none())
         .map(|t| json!({"name": t.name, "commands": [t.name], "aliases": t.aliases, "summary": t.summary, "guide": t.spec_section, "source": "built in", "version": version}))
         .collect();
     let mut text = String::new();
     if !builtin.is_empty() {
-        let names: Vec<String> =
-            crate::builtins().iter().map(|t| if t.aliases.is_empty() { t.name.to_string() } else { format!("{} (also {})", t.name, t.aliases.join(", ")) }).collect();
+        let names: Vec<String> = crate::builtins()
+            .iter()
+            .filter(|t| t.now.is_none())
+            .map(|t| if t.aliases.is_empty() { t.name.to_string() } else { format!("{} (also {})", t.name, t.aliases.join(", ")) })
+            .collect();
         text += &format!("built into this ink ({version}):\n  {}\n", names.join(", "));
     }
 

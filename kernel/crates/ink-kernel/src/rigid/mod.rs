@@ -235,6 +235,18 @@ pub fn turn_bounds(g: &Graph, r: &[[NodeId; 3]; 3], ctx: &Ctx) -> Option<TurnBou
     skew.is_finite().then_some(TurnBounds { det, skew })
 }
 
+/// How near a turn every matrix with these entries is, the entries taken apart: what can be said of one the algebra
+/// does not read as a turn, over a span so short that its entries hardly move.
+pub fn turn_within(r: &[I]) -> TurnBounds {
+    let column = |i: usize, j: usize| {
+        (0..3).fold(I::point(if i == j { -1.0 } else { 0.0 }), |s, k| add_o(s, if i == j { interval::un(UnOp::Square, r[3 * k + i]) } else { mul_o(r[3 * k + i], r[3 * k + j]) }))
+    };
+    let minor = |a: usize, b: usize| sub_o(mul_o(r[3 + a], r[6 + b]), mul_o(r[3 + b], r[6 + a]));
+    let det = add_o(sub_o(mul_o(r[0], minor(1, 2)), mul_o(r[1], minor(0, 2))), mul_o(r[2], minor(0, 1)));
+    let skew = (0..3).map(|i| (0..3).fold(0.0, |s, j| interval::add_up(s, interval::mag(column(i, j))))).fold(0.0, f64::max);
+    TurnBounds { det, skew }
+}
+
 /// True iff `R^T R - I` (and `det(R) - 1` when `proper` is true) reduces
 /// identically to the zero polynomial using only `sin(a)^2 + cos(a)^2 = 1` for
 /// finite angles `a`, with no remaining symbolic atoms evaluated via scope
@@ -404,6 +416,8 @@ fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Va
     let mut map: HashMap<NodeId, NodeId> = HashMap::new();
     let mut reader = Reading::new(g, ctx);
     let mut values = HashMap::new();
+    // Nodes are only added, so what one was read as stays so: a sum built on another reads it once.
+    let mut read_as = HashMap::new();
     for &n in &nodes {
         if stopped() {
             break;
@@ -420,10 +434,13 @@ fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Va
         if a.hi < b.lo || b.hi < a.lo || !matches!(g.construction(n), Node::Bin(BinOp::Add | BinOp::Sub, ..)) {
             continue;
         }
-        let (p, met) = {
+        let p = {
             let mut read = Reading::new(g, ctx);
-            let Some(p) = read.poly_until(n, stopped) else { continue };
-            (p, read.atoms)
+            read.memo = std::mem::take(&mut read_as);
+            let p = read.poly_until(n, stopped);
+            read_as = read.memo;
+            let Some(p) = p else { continue };
+            p
         };
         if !p.0.iter().all(|(m, c)| {
             let iv = c.to_interval();
@@ -431,6 +448,11 @@ fn cancelled_until(g: &mut Graph, roots: &[NodeId], ctx: &Ctx, reads: &dyn Fn(Va
         }) {
             continue;
         }
+        let met = {
+            let mut read = Reading::new(g, ctx);
+            let Some(_) = read.poly_until(n, stopped) else { continue };
+            read.atoms
+        };
         let left: BTreeSet<Atom> = p.0.keys().flat_map(|m| m.iter().map(|&(a, _)| a)).collect();
         let finite = |a: &Atom| {
             if stopped() {

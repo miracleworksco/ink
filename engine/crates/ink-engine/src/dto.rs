@@ -358,19 +358,6 @@ mod schema {
     use super::*;
     use schemars::{JsonSchema, generate::SchemaSettings};
 
-    /// Motion verification verdict status.
-    /// This is a verify result, separate from the checks and build status in /state.
-    #[derive(JsonSchema)]
-    #[schemars(rename_all = "snake_case")]
-    #[allow(dead_code)]
-    enum MotionVerdict {
-        Certified,
-        Sampled,
-        Clash,
-        Failed,
-        Uncertified,
-    }
-
     /// An HTTP /state response or an /events message.
     #[derive(JsonSchema)]
     #[schemars(untagged)]
@@ -383,12 +370,10 @@ mod schema {
     #[test]
     fn engine_dto_schema() {
         // The serialize contract distinguishes required nullable values from omitted fields.
-        let mut generator = SchemaSettings::draft2020_12().for_serialize().into_generator();
-        generator.subschema_for::<MotionVerdict>();
+        let generator = SchemaSettings::draft2020_12().for_serialize().into_generator();
         let mut schema = serde_json::to_value(generator.into_root_schema_for::<EngineDto>()).unwrap();
         schema.sort_all_objects();
         let defs = &schema["$defs"];
-        assert_eq!(defs["MotionVerdict"]["enum"], serde_json::json!(["certified", "sampled", "clash", "failed", "uncertified"]));
         let mass = &defs["MassSummary"]["required"];
         for field in ["total_g", "weighed_parts", "center_of_mass_mm"] {
             assert!(mass.as_array().unwrap().iter().any(|key| key == field), "missing mass.{field}");

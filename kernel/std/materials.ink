@@ -15,6 +15,7 @@
 
 ; pla: Prusament PLA, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.
 (def pla-prusament-fff-horizontal (data
+  (class "plastic")
   (condition "Prusament PLA, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.")
   (evidence "std/material-sources.json#pla-prusament-fff-horizontal")
   (strength-kind "yield: datasheet typical")
@@ -29,6 +30,7 @@
 
 ; petg: Prusament PETG, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.
 (def petg-prusament-fff-horizontal (data
+  (class "plastic")
   (condition "Prusament PETG, FFF horizontal ISO 527-1 specimens; MK3, 0.20 mm layers, 100% rectilinear infill, 2 perimeters. See source p3 for full process; not across-layer Z strength.")
   (evidence "std/material-sources.json#petg-prusament-fff-horizontal")
   (strength-kind "yield: datasheet typical")
@@ -43,6 +45,7 @@
 
 ; abs: Ensinger TECARAN ABS grey, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def abs-tecaran-stock (data
+  (class "plastic")
   (condition "Ensinger TECARAN ABS grey, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#abs-tecaran-stock")
   (strength-kind "yield: datasheet typical")
@@ -57,6 +60,7 @@
 
 ; nylon-pa12: Ensinger TECAMID 12 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pa12-tecamid12-stock (data
+  (class "plastic")
   (condition "Ensinger TECAMID 12 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pa12-tecamid12-stock")
   (strength-kind "yield: datasheet typical")
@@ -72,6 +76,7 @@
 
 ; polycarbonate: Ensinger TECANAT natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pc-tecanat-stock (data
+  (class "plastic")
   (condition "Ensinger TECANAT natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pc-tecanat-stock")
   (strength-kind "yield: datasheet typical")
@@ -86,6 +91,7 @@
 
 ; polypropylene: Ensinger tecafine-pp, unfilled machined stock shapes; datasheet values, not valid for prints.
 (def polypropylene-tecafine-pp-stock (data
+  (class "plastic")
   (condition "Ensinger tecafine-pp, unfilled machined stock shapes; datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#polypropylene-tecafine-pp-stock")
   (strength-kind "yield: datasheet typical")
@@ -100,6 +106,7 @@
 
 ; hdpe: Ensinger tecafine-pe300, unfilled machined stock shapes; datasheet values, not valid for prints.
 (def hdpe-tecafine-pe300-stock (data
+  (class "plastic")
   (condition "Ensinger tecafine-pe300, unfilled machined stock shapes; datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#hdpe-tecafine-pe300-stock")
   (strength-kind "yield: datasheet typical")
@@ -114,6 +121,7 @@
 
 ; pet: Ensinger tecapet-white, unfilled machined stock shapes; datasheet values, not valid for prints.
 (def pet-tecapet-white-stock (data
+  (class "plastic")
   (condition "Ensinger tecapet-white, unfilled machined stock shapes; datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pet-tecapet-white-stock")
   (strength-kind "yield: datasheet typical")
@@ -128,6 +136,7 @@
 
 ; nylon-pa66: Ensinger TECAMID 66 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pa66-tecamid66-stock (data
+  (class "plastic")
   (condition "Ensinger TECAMID 66 natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pa66-tecamid66-stock")
   (strength-kind "yield: datasheet typical")
@@ -143,6 +152,7 @@
 
 ; pom: Ensinger TECAFORM AH natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pom-c-tecaform-ah-stock (data
+  (class "plastic")
   (condition "Ensinger TECAFORM AH natural, machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pom-c-tecaform-ah-stock")
   (strength-kind "yield: datasheet typical")
@@ -158,6 +168,7 @@
 
 ; ptfe: Ensinger tecaflon-ptfe, unfilled machined stock shapes; datasheet values, not valid for prints.
 (def ptfe-tecaflon-ptfe-stock (data
+  (class "plastic")
   (condition "Ensinger tecaflon-ptfe, unfilled machined stock shapes; datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#ptfe-tecaflon-ptfe-stock")
   (E 500) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
@@ -171,6 +182,7 @@
 
 ; peek: Ensinger tecapeek-natural, unfilled machined stock shapes; datasheet values, not valid for prints.
 (def peek-tecapeek-natural-stock (data
+  (class "plastic")
   (condition "Ensinger tecapeek-natural, unfilled machined stock shapes; datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#peek-tecapeek-natural-stock")
   (strength-kind "yield: datasheet typical")
@@ -185,6 +197,7 @@
 
 ; nylon-pa6-mc901: MC901 cast PA6, absolutely dry reference values; KHK Tables 11.1–11.2. Not printed.
 (def nylon-pa6-mc901 (data
+  (class "plastic")
   (condition "MC901 cast PA6, absolutely dry reference values; KHK Tables 11.1–11.2. Not printed.")
   (evidence "std/material-sources.json#nylon-pa6-mc901")
   (E 3432) ; khk-plastic; typical; Table 11.1: ASTM D638 E, D792 density, nu no standard; Table 11.2: ASTM C177 k, capacity 1.67 kJ/kg K converted to J/kg K.
@@ -196,6 +209,7 @@
 
 ; tpu: Polymaker PolyFlex TPU95 filament reference density. Small-strain E and other legacy properties remain unsourced; no as-printed strength is supplied.
 (def tpu-polyflex95-reference (data
+  (class "plastic")
   (condition "Polymaker PolyFlex TPU95 filament reference density. Small-strain E and other legacy properties remain unsourced; no as-printed strength is supplied.")
   (evidence "std/material-sources.json#tpu-polyflex95-reference")
   (E 26) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
@@ -208,6 +222,7 @@
 
 ; pmma: PLEXIGLAS GS 0F00/0Z09 cast acrylic (PMMA) sheet at 23 C and 50% relative humidity. Not extruded XT, impact-modified Resist or a print.
 (def pmma-plexiglas-gs-cast (data
+  (class "plastic")
   (condition "Roehm PLEXIGLAS GS 0F00/0Z09 cast acrylic (PMMA) sheet; typical values at 23 C and 50% relative humidity. Not extruded XT, impact-modified Resist or a print. Brittle: tensile is short-term strength at break, and the maker's maximum safety stress is 5 to 10 MPa.")
   (evidence "std/material-sources.json#pmma-plexiglas-gs-cast")
   (strength-kind "tensile: datasheet typical")
@@ -223,6 +238,7 @@
 
 ; polystyrene: Unfilled polystyrene, unspecified grade/process; legacy physical values are unsourced.
 (def polystyrene-unfilled-unspecified (data
+  (class "plastic")
   (condition "Unfilled polystyrene, unspecified grade/process; legacy physical values are unsourced.")
   (evidence "std/material-sources.json#polystyrene-unfilled-unspecified")
   (E 3200) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
@@ -236,13 +252,15 @@
 
 ; aluminum-6061: 6061-T6 extrusion, Hydro specified mechanical limits, wall <=25 mm. Physical properties typical; capacity at 100 C, other physical values at 20–25 C.
 (def aluminum-6061-t6-extrusion (data
+  (class "metal")
   (condition "6061-T6 extrusion, Hydro specified mechanical limits, wall <=25 mm. Physical properties typical; capacity at 100 C, other physical values at 20–25 C.")
   (evidence "std/material-sources.json#aluminum-6061-t6-extrusion")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 68900) ; nasa-6061; typical; Summary density 2.70 g/cm3; §7.21 nu; §7.222 modulus 10 million psi converted and rounded to 68.9 GPa.
   (nu 0.33) ; nasa-6061; typical; Summary density 2.70 g/cm3; §7.21 nu; §7.222 modulus 10 million psi converted and rounded to 68.9 GPa.
   (density 2700kg/m3) ; nasa-6061; typical; Summary density 2.70 g/cm3; §7.21 nu; §7.222 modulus 10 million psi converted and rounded to 68.9 GPa.
   (yield 240) ; hydro-6061; specification minimum; Extruded mechanical property limits, T6/T6511; minimum Rp0.2.
+  (tensile 260) ; hydro-6061; specification minimum; Extruded mechanical property limits, T6/T6511; minimum ultimate.
   (k 167) ; hydro-6061; typical; Typical thermal conductivity at 25 C.
   (capacity 896) ; kaiser-6061; typical; 6061 physical table, specific heat at 100 C; not a 20 C measurement.
 ))
@@ -250,13 +268,15 @@
 
 ; aluminum-6063: 6063-T5 extruded profiles, wall <=25 mm; lowest EN 755-2:2016 minimum across this wall range. Physical constants typical 20 C; T6 physical table used for E/density/capacity.
 (def aluminum-6063-t5-extrusion (data
+  (class "metal")
   (condition "6063-T5 extruded profiles, wall <=25 mm; lowest EN 755-2:2016 minimum across this wall range. Physical constants typical 20 C; T6 physical table used for E/density/capacity.")
   (evidence "std/material-sources.json#aluminum-6063-t5-extrusion")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 69000) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
   (nu 0.33) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (density 2700kg/m3) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
   (yield 110) ; hydro-6063-en; specification minimum; p1 EN 755-2:2016 minimum Rp0.2, lowest of <=10 and >10–25 mm bands.
+  (tensile 160) ; hydro-6063-en; specification minimum; p1 EN 755-2:2016 minimum Rm, lowest of <=10 and >10–25 mm bands.
   (k 209) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (capacity 901) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
 ))
@@ -264,13 +284,15 @@
 
 ; aluminum-6063-t6: 6063-T6 extruded profiles, wall <=25 mm; lowest EN 755-2:2016 minimum across this wall range. Physical constants typical 20 C; T6 physical table used for E/density/capacity.
 (def aluminum-6063-t6-extrusion (data
+  (class "metal")
   (condition "6063-T6 extruded profiles, wall <=25 mm; lowest EN 755-2:2016 minimum across this wall range. Physical constants typical 20 C; T6 physical table used for E/density/capacity.")
   (evidence "std/material-sources.json#aluminum-6063-t6-extrusion")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 69000) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
   (nu 0.33) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (density 2700kg/m3) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
   (yield 160) ; hydro-6063-en; specification minimum; p1 EN 755-2:2016 minimum Rp0.2, lowest of <=10 and >10–25 mm bands.
+  (tensile 195) ; hydro-6063-en; specification minimum; p1 EN 755-2:2016 minimum Rm, lowest of <=10 and >10–25 mm bands.
   (k 201) ; hydro-6063-en; typical; p2 T6, typical at 20 C.
   (capacity 901) ; hydro-6063-en; typical; p2 typical physical constants at 20 C, T6 row; E/density/capacity used also for T5 as stated in condition.
 ))
@@ -278,13 +300,15 @@
 
 ; aluminum-6005a-t5: 6005A-T5 extrusion, wall <=25 mm; Hydro North American limits; physical properties typical at 20–25 C.
 (def aluminum-6005a-t5-extrusion (data
+  (class "metal")
   (condition "6005A-T5 extrusion, wall <=25 mm; Hydro North American limits; physical properties typical at 20–25 C.")
   (evidence "std/material-sources.json#aluminum-6005a-t5-extrusion")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 70000) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
   (nu 0.33) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (density 2710kg/m3) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
   (yield 215) ; hydro-6005a-na; specification minimum; Extruded mechanical property limits, <=25 mm.
+  (tensile 260) ; hydro-6005a-na; specification minimum; Extruded mechanical property limits, <=25 mm, minimum ultimate.
   (k 193) ; hydro-6005a-na; typical; Extruded physical table, T5, 25 C.
   (capacity 898) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
 ))
@@ -292,13 +316,15 @@
 
 ; aluminum-6005a-t61: 6005A-T61 extrusion, wall <=25 mm; Hydro North American limits; physical properties typical at 20–25 C.
 (def aluminum-6005a-t61-extrusion (data
+  (class "metal")
   (condition "6005A-T61 extrusion, wall <=25 mm; Hydro North American limits; physical properties typical at 20–25 C.")
   (evidence "std/material-sources.json#aluminum-6005a-t61-extrusion")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 70000) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
   (nu 0.33) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (density 2710kg/m3) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
   (yield 240) ; hydro-6005a-na; specification minimum; Extruded mechanical property limits, <=25 mm.
+  (tensile 260) ; hydro-6005a-na; specification minimum; Extruded mechanical property limits, <=25 mm, minimum ultimate.
   (k 188) ; hydro-6005a-na; typical; Extruded physical table, T61, 25 C.
   (capacity 898) ; hydro-6005a-en; typical; p2 typical physical constants at 20 C; T6 physical row used as reference for T5/T61.
 ))
@@ -306,6 +332,7 @@
 
 ; aluminum-5052: 5052-H32 sheet, thickness >0.63 through 50 mm; BlueScope mechanical limits. Physical legacy values except where sourced remain unsourced.
 (def aluminum-5052-h32-sheet (data
+  (class "metal")
   (condition "5052-H32 sheet, thickness >0.63 through 50 mm; BlueScope mechanical limits. Physical legacy values except where sourced remain unsourced.")
   (evidence "std/material-sources.json#aluminum-5052-h32-sheet")
   (strength-kind "yield: specification minimum")
@@ -320,13 +347,15 @@
 
 ; aluminum-7075: Bare 7075-T6 sheet, 0.008–0.249 in thick. Yield is lowest minimum across that range; density/capacity typical alloy data; k is T651 plate reference, not measured T6 sheet.
 (def aluminum-7075-t6-sheet (data
+  (class "metal")
   (condition "Bare 7075-T6 sheet, 0.008–0.249 in thick. Yield is lowest minimum across that range; density/capacity typical alloy data; k is T651 plate reference, not measured T6 sheet.")
   (evidence "std/material-sources.json#aluminum-7075-t6-sheet")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 71700) ; nasa-7075; typical; §7.21 nu; §7.222 typical modulus10.4 million psi converted and rounded to71.7 GPa.
   (nu 0.33) ; nasa-7075; typical; §7.21 nu; §7.222 typical modulus10.4 million psi converted and rounded to71.7 GPa.
   (density 2800kg/m3) ; kaiser-7075; typical; p2, density at 20 C, specific heat at 100 C, k for T651 at 20 C (explicit temper proxy).
   (yield 434) ; kaiser-sheet-plate; specification minimum; Table 7.2, 63 ksi minimum in thinnest band; 63*6.894757293=434.3697 MPa, conservatively rounded down.
+  (tensile 510) ; kaiser-sheet-plate; specification minimum; Table 7.2, 74 ksi minimum in thinnest band; 74*6.894757293=510.2120 MPa, conservatively rounded down.
   (k 130) ; kaiser-7075; typical; p2, density at 20 C, specific heat at 100 C, k for T651 at 20 C (explicit temper proxy).
   (capacity 960) ; kaiser-7075; typical; p2, density at 20 C, specific heat at 100 C, k for T651 at 20 C (explicit temper proxy).
 ))
@@ -334,13 +363,15 @@
 
 ; steel: SSAB ASTM A36 hot rolled plate, thickness 2.54–152 mm. Typical physical references: maker E/nu/density and generic-steel handbook thermal values.
 (def steel-a36-hot-rolled-plate (data
+  (class "metal")
   (condition "SSAB ASTM A36 hot rolled plate, thickness 2.54–152 mm. Typical physical references: maker E/nu/density and generic-steel handbook thermal values.")
   (evidence "std/material-sources.json#steel-a36-hot-rolled-plate")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 200000) ; ssab-questions; typical; Questions 3,10,17; approximate room-temperature values for SSAB steels, not a certificate for a particular A36 heat.
   (nu 0.3) ; ssab-questions; typical; Questions 3,10,17; approximate room-temperature values for SSAB steels, not a certificate for a particular A36 heat.
   (density 7850kg/m3) ; ssab-questions; typical; Questions 3,10,17; approximate room-temperature values for SSAB steels, not a certificate for a particular A36 heat.
   (yield 248) ; ssab-a36; specification minimum; 36 ksi required minimum; 36*6.894757293=248.2113 MPa, conservatively rounded down.
+  (tensile 399) ; ssab-a36; specification minimum; 58 ksi, lower end of the required range; 58*6.894757293=399.8959 MPa, conservatively rounded down.
   (k 62) ; nist-thermal; typical; p16, generic steel thermal reference at 20 C; not a measured A36 heat. Density7850kg/m3.
   (capacity 480) ; nist-thermal; typical; p16, generic steel thermal reference at 20 C; not a measured A36 heat. Density7850kg/m3.
 ))
@@ -348,13 +379,15 @@
 
 ; stainless-304: Outokumpu Core 304/4301 hot rolled plate/sheet, EN 10088-2 limits in source Table 5. Not cold worked.
 (def stainless-304-4301-hot-rolled (data
+  (class "metal")
   (condition "Outokumpu Core 304/4301 hot rolled plate/sheet, EN 10088-2 limits in source Table 5. Not cold worked.")
   (evidence "std/material-sources.json#stainless-304-4301-hot-rolled")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 200000) ; outokumpu-core; typical; Physical properties table, typical 20 C except k/capacity as tabulated.
   (nu 0.265) ; nasa-snp; typical; p229, SS304 room-temperature reference; not a certificate for Outokumpu product.
   (density 7900kg/m3) ; outokumpu-core; typical; Physical properties table, typical 20 C except k/capacity as tabulated.
   (yield 210) ; outokumpu-core; specification minimum; Table 5 hot rolled strip/plate minimum Rp0.2.
+  (tensile 520) ; outokumpu-core; specification minimum; Table 5 hot rolled strip/plate, lower end of the Rm range.
   (k 15) ; outokumpu-core; typical; Physical properties table, typical 20 C except k/capacity as tabulated.
   (capacity 500) ; outokumpu-core; typical; Physical properties table, typical 20 C except k/capacity as tabulated.
 ))
@@ -362,6 +395,7 @@
 
 ; copper: KME Cu-ETP annealed physical reference at 20 C. No tensile yield minimum supplied: removed legacy 70 MPa, and no universal safety factor is available.
 (def copper-cu-etp-annealed (data
+  (class "metal")
   (condition "KME Cu-ETP annealed physical reference at 20 C. No tensile yield minimum supplied: removed legacy 70 MPa, and no universal safety factor is available.")
   (evidence "std/material-sources.json#copper-cu-etp-annealed")
   (E 130000) ; kme-c110; typical; Physical properties at 20 C, annealed.
@@ -375,13 +409,15 @@
 
 ; brass: Wieland C26000 H01 quarter-hard rod, diameter <=2.5 in stocked range. Yield is minimum at 0.5% extension, not0.2% proof stress. Physical values are maker references; nu remains unsourced.
 (def brass-c26000-h01-rod (data
+  (class "metal")
   (condition "Wieland C26000 H01 quarter-hard rod, diameter <=2.5 in stocked range. Yield is minimum at 0.5% extension, not0.2% proof stress. Physical values are maker references; nu remains unsourced.")
   (evidence "std/material-sources.json#brass-c26000-h01-rod")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 110317) ; wieland-c260; typical; Physical properties table,20 C, maker republishes CDA physical facts.
   (nu 0.34) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
   (density 8530kg/m3) ; wieland-c260; typical; Physical properties table,20 C, maker republishes CDA physical facts.
   (yield 140) ; wieland-c260; specification minimum; H01 rod >1 inch, lowest minimum across stocked diameter range <=2.5 in; ASTM B927/B927M-23.
+  (tensile 315) ; wieland-c260; specification minimum; H01 rod >1 inch, lowest minimum across stocked diameter range <=2.5 in; ASTM B927/B927M-23.
   (k 121.2) ; wieland-c260; typical; Physical properties table,20 C, maker republishes CDA physical facts.
   (capacity 377.1) ; wieland-c260; typical; Physical properties table,20 C, maker republishes CDA physical facts.
 ))
@@ -389,6 +425,7 @@
 
 ; cast-iron: KIPP EN-GJL-200 grey cast iron reference. Not an equivalence claim for FC200 or ASTM class30. Listed strength ranges are typical, not certified design allowables.
 (def cast-iron-en-gjl-200 (data
+  (class "metal")
   (condition "KIPP EN-GJL-200 grey cast iron reference. Not an equivalence claim for FC200 or ASTM class30. Listed strength ranges are typical, not certified design allowables.")
   (evidence "std/material-sources.json#cast-iron-en-gjl-200")
   (strength-kind "tensile: datasheet typical; compressive: datasheet typical")
@@ -404,6 +441,7 @@
 
 ; tungsten-carbide: Goodfellow WC94-Co6 rod. Physical ranges are reference values; no guaranteed strength supplied.
 (def wc94-co6-goodfellow-rod (data
+  (class "cemented-carbide")
   (condition "Goodfellow WC94-Co6 rod. Physical ranges are reference values; no guaranteed strength supplied.")
   (evidence "std/material-sources.json#wc94-co6-goodfellow-rod")
   (E 600000) ; goodfellow-wc6co; typical; Maker physical properties: nu upper endpoint0.21–0.22; k lower endpoint60–80 at 20 C; capacity lower endpoint200–480 at 25 C. Scalar endpoints are not uncertainty bounds propagated by ink.
@@ -418,6 +456,7 @@
 
 ; glass: Annealed soda-lime silicate glass, AGC SUNMAX reference per EN572. Bending is characteristic45 MPa, not tensile and not a design allowable.
 (def glass-soda-lime-annealed-en572 (data
+  (class "glass")
   (condition "Annealed soda-lime silicate glass, AGC SUNMAX reference per EN572. Bending is characteristic45 MPa, not tensile and not a design allowable.")
   (evidence "std/material-sources.json#glass-soda-lime-annealed-en572")
   (strength-kind "bending: datasheet")
@@ -433,6 +472,7 @@
 
 ; borosilicate-glass: SCHOTT BOROFLOAT33 flat borosilicate glass. Bending25 MPa per DIN52292T1, no tensile limit.
 (def glass-borofloat33-schott (data
+  (class "glass")
   (condition "SCHOTT BOROFLOAT33 flat borosilicate glass. Bending25 MPa per DIN52292T1, no tensile limit.")
   (evidence "std/material-sources.json#glass-borofloat33-schott")
   (strength-kind "bending: datasheet")
@@ -448,6 +488,7 @@
 
 ; water: NIST water, liquid293.15K at 1bar; reference thermophysical values.
 (def water-liquid-20c-1bar (data
+  (class "liquid")
   (condition "NIST water, liquid293.15K at 1bar; reference thermophysical values.")
   (evidence "std/material-sources.json#water-liquid-20c-1bar")
   (viscosity 0.0010016) ; nist-water; typical; Query293.15K,1bar. Cp4.18406J/gK converted to4184.06J/kgK.
@@ -459,6 +500,7 @@
 
 ; air: Legacy air reference, unspecified humidity/pressure; all four values unsourced. Supply measured/validated data for flow.
 (def air-unspecified-reference (data
+  (class "gas")
   (condition "Legacy air reference, unspecified humidity/pressure; all four values unsourced. Supply measured/validated data for flow.")
   (evidence "std/material-sources.json#air-unspecified-reference")
   (viscosity 1.81e-5) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
@@ -470,6 +512,7 @@
 
 ; oil: Legacy unspecified oil reference; no viscosity grade, maker or temperature. All four values unsourced; not a named real oil.
 (def oil-unspecified-reference (data
+  (class "liquid")
   (condition "Legacy unspecified oil reference; no viscosity grade, maker or temperature. All four values unsourced; not a named real oil.")
   (evidence "std/material-sources.json#oil-unspecified-reference")
   (viscosity 0.1) ; UNSOURCED; unsourced; Legacy physical reference value; no qualifying source located.
@@ -481,6 +524,7 @@
 
 ; stainless-17-4ph: Cleveland-Cliffs ARMCO 17-4 PH bar, solution treated and aged to Condition H1025 (552 C, 4 h, air cool), up to 200 mm.
 (def stainless-17-4ph-h1025-bar (data
+  (class "metal")
   (condition "Cleveland-Cliffs ARMCO 17-4 PH (UNS S17400) bar, Condition H1025, up to 200 mm (8 in). Yield is the bulletin's minimum acceptable for material specifications (Table 3). Density is the H900 value (H1025 is not tabulated; H1075 is 7.81 g/cm3); k is the lowest tabulated temperature, 149 C, H900.")
   (evidence "std/material-sources.json#stainless-17-4ph-h1025-bar")
   (strength-kind "yield: specification minimum")
@@ -496,12 +540,14 @@
 
 ; bronze: Wieland Concast C93200 (SAE 660) leaded tin bearing bronze, continuous cast; ASTM B505/B505M-23 mechanical minimums.
 (def bronze-c93200-continuous-cast (data
+  (class "metal")
   (condition "Wieland Concast C93200 (SAE 660) continuous-cast bearing bronze, ASTM B505/B505M-23. Yield is minimum at 0.5% extension under load, not 0.2% proof stress. Physical values are maker references at 20 C; nu remains absent: no qualifying source located.")
   (evidence "std/material-sources.json#bronze-c93200-continuous-cast")
-  (strength-kind "yield: specification minimum")
+  (strength-kind "yield: specification minimum; tensile: specification minimum")
   (E 100000) ; concast-c932; typical; Physical properties, modulus of elasticity in tension 100000 MPa (14500 ksi).
   (density 8910kg/m3) ; concast-c932; typical; Physical properties, 8.91 g/cm3 at 20 C.
   (yield 138) ; concast-c932; specification minimum; Mechanical properties per ASTM B505/B505M-23, 138 MPa (20 ksi) at 0.5% extension under load.
+  (tensile 241) ; concast-c932; specification minimum; Mechanical properties per ASTM B505/B505M-23, minimum tensile strength.
   (k 58.2) ; concast-c932; typical; Physical properties, 20 C.
   (capacity 377.1) ; concast-c932; typical; Physical properties, 20 C (the source prints the unit as J/kg).
 ))
@@ -511,6 +557,7 @@
 
 ; walnut: black walnut (Juglans nigra) clear wood at 12% moisture content, USDA FPL Wood Handbook FPL-GTR-282 chapter 5.
 (def walnut-black-12pct-mc (data
+  (class "wood")
   (condition "Black walnut (Juglans nigra), small clear specimens at 12% moisture content, USDA FPL Wood Handbook (FPL-GTR-282) Table 5-3a. Wood is orthotropic: E is the static-bending modulus along the grain. Density is specific gravity 0.55 (ovendry weight, volume at 12% MC) times 1.12 for the water held at 12% MC. No strength: clear-wood averages are not lumber allowables. nu, k and capacity are absent: not in the source.")
   (evidence "std/material-sources.json#walnut-black-12pct-mc")
   (E 11600) ; wood-handbook-ch5; typical; Table 5-3a, walnut black, 12%, modulus of elasticity 11600 MPa (static bending, along grain).
@@ -521,6 +568,7 @@
 
 ; silicone: Wacker ELASTOSIL R 401/60 S, peroxide-cured solid VMQ silicone rubber, 60 Shore A, BfR XV and FDA 21 CFR 177.2600 food contact.
 (def silicone-vmq-elastosil-r401-60s (data
+  (class "elastomer")
   (condition "Wacker ELASTOSIL R 401/60 S solid silicone rubber (VMQ), 60 Shore A, cured with curing agent E; listed for BfR XV and FDA 21 CFR 177.2600 food contact. Density is the maker's guide value. E is UNSOURCED: estimated from the 60 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.")
   (evidence "std/material-sources.json#silicone-vmq-elastosil-r401-60s")
   (E 3.6) ; UNSOURCED; unsourced; Gent's Shore A relation at the source's 60 Shore A; no measured small-strain modulus located.
@@ -530,6 +578,7 @@
 
 ; nylon-pa6: Ensinger TECAMID 6 natural, extruded PA 6 machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.
 (def pa6-tecamid6-stock (data
+  (class "plastic")
   (condition "Ensinger TECAMID 6 natural, extruded PA 6 machined stock shapes; specimens directly after machining under German standard climate. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#pa6-tecamid6-stock")
   (strength-kind "yield: datasheet typical")
@@ -544,6 +593,7 @@
 
 ; bronze-sae841: National Bronze SAE 841 (ASTM B438 Grade 1 Type II / MPIF CT-1000-K26) oil-impregnated sintered bronze, 19% min oil porosity.
 (def bronze-sae841-sintered (data
+  (class "metal")
   (condition "National Bronze SAE 841 (ASTM B438 Grade 1 Type II / MPIF CT-1000-K26) oil-impregnated sintered bronze, 19% min oil porosity by volume. Density is the midpoint of the 6.4-6.8 g/cm3 specification range. E is UNSOURCED: no primary elastic modulus in source. No tensile yield supplied.")
   (evidence "std/material-sources.json#bronze-sae841-sintered")
   (E 65000) ; UNSOURCED; unsourced; Typical porous sintered Cu-10Sn reference; no primary modulus in source.
@@ -555,6 +605,7 @@
 
 ; nbr: Freudenberg Sealing Technologies 70 NBR NB704816 sulfur-cured black nitrile rubber, 70 Shore A.
 (def nbr-fst-nb704816 (data
+  (class "elastomer")
   (condition "Freudenberg Sealing Technologies 70 NBR NB704816 sulfur-cured black nitrile rubber (NBR), 70 +/- 5 Shore A, laboratory 2 mm sheet test pieces. Density is typical ISO 2781 A at 23 C (nominal range 1.23 +/- 0.03 g/cm3). E is UNSOURCED: estimated from 70 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.")
   (evidence "std/material-sources.json#nbr-fst-nb704816")
   (E 5.5) ; UNSOURCED; unsourced; Gent's Shore A relation at the source's 70 Shore A; no measured small-strain modulus located.
@@ -566,6 +617,7 @@
 
 ; fkm: Parker O-Ring Division V0747-75 fluorocarbon elastomer (FKM / Viton), 75 Shore A, ASTM D2000 M2HK810 platens.
 (def fkm-parker-v0747-75 (data
+  (class "elastomer")
   (condition "Parker O-Ring Division V0747-75 fluorocarbon elastomer (FKM / Viton), 75 +/- 5 Shore A, ASTM D2000 M2HK810 platens (Report KT2156). Density is specific gravity 1.83 +/- 0.02. E is UNSOURCED: estimated from 75 Shore A hardness by Gent's relation, not measured. No strength: elastomer tensile at break is not a yield.")
   (evidence "std/material-sources.json#fkm-parker-v0747-75")
   (E 7.0) ; UNSOURCED; unsourced; Gent's Shore A relation at the source's 75 Shore A; no measured small-strain modulus located.
@@ -577,6 +629,7 @@
 
 ; stainless-440c: Aalco EN 1.4125 / AISI 440C (UNS S44004) martensitic stainless steel bar, up to 100 mm.
 (def stainless-440c-bar (data
+  (class "metal")
   (condition "Aalco EN 1.4125 / AISI 440C (UNS S44004) martensitic stainless steel bar, EN 10088-3:2005 up to 100 mm. Physical constants are typical reference values. No yield supplied: proof stress varies widely with heat treatment (448-1900 MPa).")
   (evidence "std/material-sources.json#stainless-440c-bar")
   (E 200000) ; aalco-440c; typical; Physical properties table, modulus of elasticity 200 GPa.
@@ -588,6 +641,7 @@
 
 ; stainless-420: Aalco EN 1.4021 / AISI 420 martensitic stainless steel bar, up to 160 mm.
 (def stainless-420-bar (data
+  (class "metal")
   (condition "Aalco EN 1.4021 / AISI 420 martensitic stainless steel bar, EN 10088-3:2005 up to 160 mm. Physical constants are typical reference values. No yield supplied: proof stress depends on heat-treated temper (500-600 MPa range).")
   (evidence "std/material-sources.json#stainless-420-bar")
   (E 200000) ; aalco-420; typical; Physical properties table, modulus of elasticity 200 GPa.
@@ -599,6 +653,7 @@
 
 ; uhmw-pe: Ensinger TECAFINE PE 1000 natural, unfilled UHMW-PE machined stock shapes. Datasheet values, not valid for prints.
 (def uhmw-pe-tecafine-pe1000-stock (data
+  (class "plastic")
   (condition "Ensinger TECAFINE PE 1000 natural, unfilled ultra-high-molecular-weight polyethylene (PE-UHMW) machined stock shapes. Datasheet values, not valid for prints.")
   (evidence "std/material-sources.json#uhmw-pe-tecafine-pe1000-stock")
   (strength-kind "yield: datasheet typical")
@@ -611,6 +666,7 @@
 
 ; pvc: Georg Fischer Piping Systems PVC-U unplasticized rigid polyvinyl chloride, EN ISO 15493.
 (def pvc-u-gfps-pipe (data
+  (class "plastic")
   (condition "Georg Fischer Piping Systems unplasticized polyvinyl chloride (PVC-U / rigid PVC) piping material per EN ISO 15493. E is the specification's >2400 N/mm2 threshold (EN ISO 527-1). No yield supplied.")
   (evidence "std/material-sources.json#pvc-u-gfps-pipe")
   (E 2400) ; gfps-pvcu; typical; Section 2.2, tensile E-modulus >2400 N/mm2 (EN ISO 527-1).
@@ -622,13 +678,15 @@
 
 ; aluminum-adc12: NADCA ANSI/AA 383.0 (JIS H 5302 ADC12 equivalent) die-cast aluminum alloy, as-cast separately die-cast specimens.
 (def aluminum-adc12-die-cast (data
+  (class "metal")
   (condition "NADCA ANSI/AA 383.0 (JIS H 5302 ADC12 equivalent) aluminum die casting alloy, Table A-3-2 typical as-cast values for separately die-cast specimens, not cut from production castings.")
   (evidence "std/material-sources.json#aluminum-adc12-die-cast")
-  (strength-kind "yield: datasheet typical")
+  (strength-kind "yield: datasheet typical; tensile: datasheet typical")
   (E 71000) ; nadca-a383; typical; Table A-3-2, Young's modulus 71 GPa (10.3 Mpsi).
   (nu 0.33) ; nadca-a383; typical; Table A-3-2, Poisson's ratio 0.33.
   (density 2740kg/m3) ; nadca-a383; typical; Table A-3-2, density 2.74 g/cm3 (0.099 lb/in3).
   (yield 150) ; nadca-a383; datasheet typical; Table A-3-2, typical 0.2% offset yield strength 150 MPa (22 ksi) on separately die-cast bars.
+  (tensile 310) ; nadca-a383; datasheet typical; Table A-3-2, typical ultimate tensile strength 310 MPa (45 ksi), separately cast specimens.
   (k 96.2) ; nadca-a383; typical; Table A-3-2, thermal conductivity 96.2 W/m K.
   (capacity 963) ; nadca-a383; typical; Table A-3-2, specific heat 963 J/kg C.
 ))
@@ -638,6 +696,7 @@
 
 ; g10-fr4: Atlas Fibre FR-4 / NEMA G-10 (MIL-I-24768/27 Type GEE-F) woven fiberglass epoxy laminate.
 (def g10-fr4-atlas-laminate (data
+  (class "composite")
   (condition "Atlas Fibre FR-4 (MIL-I-24768/27 Type GEE-F / NEMA G-10/FR-4) woven fiberglass epoxy laminate. Orthotropic thermoset composite: density is specific gravity 1.85; E is UNSOURCED typical laminate flexural modulus (~2.7 Mpsi); brittle fracture strengths are not isotropic yield.")
   (evidence "std/material-sources.json#g10-fr4-atlas-laminate")
   (E 18600) ; UNSOURCED; unsourced; Typical NEMA G-10/FR-4 flexural modulus (~2.7 Mpsi); source does not tabulate E.
@@ -648,20 +707,27 @@
 (def garolite-g10 g10-fr4-atlas-laminate) ; accepted compatibility alias
 
 (def stainless-316-ati (data
+  (class "metal")
   (condition "ATI 316 (UNS S31600) austenitic stainless steel.")
   (evidence "std/material-sources.json#stainless-316-ati")
+  (strength-kind "tensile: specification minimum")
   (density 8027kg/m3) ; ati-316-316l; typical; p7, Physical Properties, density 8.027 g/cm3.
+  (tensile 515) ; ati-316-316l; specification minimum; Annealed plate, sheet and strip, minimum required by ASTM A240.
 ))
 (def stainless-316 stainless-316-ati)
 
 (def stainless-316l-ati (data
+  (class "metal")
   (condition "ATI 316L (UNS S31603) low-carbon austenitic stainless steel.")
   (evidence "std/material-sources.json#stainless-316l-ati")
+  (strength-kind "tensile: specification minimum")
   (density 8030kg/m3) ; ati-316l-product; typical; UNS S31603 product data, Density table, 8.03 g/cm3.
+  (tensile 485) ; ati-316-316l; specification minimum; Annealed plate, sheet and strip, minimum required by ASTM A240.
 ))
 (def stainless-316l stainless-316l-ati)
 
 (def stainless-321-ati (data
+  (class "metal")
   (condition "ATI 321 (UNS S32100) titanium-stabilized austenitic stainless steel.")
   (evidence "std/material-sources.json#stainless-321-ati")
   (density 7920kg/m3) ; ati-321; typical; p4, Density table, ATI 321 row, 7.92 g/cm3.
@@ -669,11 +735,29 @@
 (def stainless-321 stainless-321-ati)
 
 (def bronze-c51000-wieland (data
+  (class "metal")
   (condition "Wieland Concast C51000 phosphor bronze, continuous cast and drawn.")
   (evidence "std/material-sources.json#bronze-c51000-wieland")
   (density 8860kg/m3) ; wieland-c510; typical; p4, Physical Properties table, density 8.86 g/cm3 at 20 C.
 ))
 (def bronze-c51000 bronze-c51000-wieland)
+
+; Family names and designations that identify stock, but give no grade-specific
+; properties. These do not redirect (material ...) to a representative grade.
+; A designation may name a metal family directly, e.g. 6061 is aluminum.
+(def stock-classes (data
+  (carbon-steel steel) (mild-steel steel) (steel-1018 steel)
+  (titanium metal) (iron metal) (zinc metal) (magnesium metal) (chromoly metal)
+  ("6061" aluminum) ("7075" aluminum) ("5052" aluminum) ("5052-h32" aluminum)
+  (rubber elastomer) (ceramic ceramic) (ferrite ceramic) (neodymium metal)
+  (g10 composite) (pcb composite) (carbon-fiber composite) (carbon-fibre composite) (cfrp composite)
+  (wood wood) (mdf wood) (plywood wood)
+  (alu aluminum) (zamak metal) ("6063" aluminum) ("6082" aluminum) ("6005" aluminum) ("5083" aluminum) ("2024" aluminum)
+  ("304" steel) ("316" steel) ("303" steel) ("420" steel) ("440c" steel) ("1018" steel)
+  ("1045" steel) ("4130" steel) ("4140" steel) (spcc steel) (s235 steel) (s355 steel) ("42crmo4" steel) (en1 steel)
+  (resin plastic) (plastic plastic) (nylon plastic) (asa plastic) (pe plastic) (tpe elastomer)
+  (pei plastic) (pps plastic) (ldpe plastic) (pa plastic) (pa11 plastic) (hips plastic)
+))
 
 (def other-names (data
   (aluminium-6061 aluminum-6061)

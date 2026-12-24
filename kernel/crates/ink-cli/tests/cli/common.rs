@@ -24,14 +24,16 @@ pub const PAST_CPU_S: f64 = 1.0;
 fn answered(what: &str, r: Run) -> Value {
     let d = r.json();
     let ok = d["ok"].as_bool() == Some(true);
+    // `interfere` exits 0 where it passed, and nowhere else.
+    let clear = !what.starts_with("interfere ") || d["verdict"] == "passed";
     let want = if !ok {
         1
-    } else if d["all_yes"] == Value::Bool(false) {
+    } else if d["all_yes"] == Value::Bool(false) || !clear {
         3
     } else {
         0
     };
-    assert_eq!(r.code, Some(want), "ink {what} -> ok={ok}, all_yes {}, exited {:?}:\n{}", d["all_yes"], r.code, r.stderr);
+    assert_eq!(r.code, Some(want), "ink {what} -> ok={ok}, all_yes {}, verdict {}, exited {:?}:\n{}", d["all_yes"], d["verdict"], r.code, r.stderr);
     d
 }
 
@@ -231,9 +233,15 @@ pub struct Ink {
 impl Ink {
     pub fn new<S: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = S>) -> Ink {
         let mut cmd = Command::new(INK);
-        let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
+        let mut args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
+        // An edit check stops at 2 s unless told otherwise, which a crowded machine can take over any model: what a test
+        // expects is the answer. One about the deadline gives its own.
+        if args.windows(2).any(|w| w == ["--stage", "edit"]) && !args.iter().any(|a| a == "--deadline-ms") {
+            args.extend(["--deadline-ms".into(), "600000".into()]);
+        }
         // No plugin from ~/.ink/plugins changes what a test sees; tests/cli/plugins.rs loads its own.
-        cmd.args(&args).current_dir(ROOT).env("RAYON_NUM_THREADS", THREADS).env("INK_NO_PLUGINS", "1");
+        // Nor does ink.parts: a test that asks a catalog server runs its own.
+        cmd.args(&args).current_dir(ROOT).env("RAYON_NUM_THREADS", THREADS).env("INK_NO_PLUGINS", "1").env("INK_NO_REMOTE_CATALOG", "1");
         Ink { cmd, args }
     }
     pub fn cwd(mut self, dir: impl AsRef<Path>) -> Ink {

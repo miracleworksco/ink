@@ -30,8 +30,8 @@ pub(crate) fn number(cells: &[Classified], dims: [i64; 3], depth: u8, taken: &[(
 }
 
 /// Optional per-cell barrier predicate: `(has_barrier, blocked(ci, cj))`.
-/// Cells with `has_barrier[ci]` receive per-cell slots and do not share nodes (or hang)
-/// across pairs `(ci, cj)` where `blocked(ci, cj)` returns true.
+/// Cells with `has_barrier[ci]` receive per-cell slots, as cut cells do; no nodes are shared (or
+/// hung) across pairs `(ci, cj)` where `blocked(ci, cj)` returns true.
 pub(crate) fn number_with_barriers(
     cells: &[Classified],
     dims: [i64; 3],
@@ -88,7 +88,7 @@ pub(crate) fn number_with_barriers(
     let mut cell_slots: Vec<[u32; 8]> = vec![[0; 8]; cells.len()];
     let mut off_grid: FxMap<[i64; 3], u32> = FxMap::default();
     let own_slots = |ci: usize| cells[ci].moments.is_some() || barriers.is_some_and(|(has, _)| has[ci]);
-    let blocked = |ci: usize, cj: usize| barriers.is_some_and(|(has, f)| has[ci] && has[cj] && f(ci, cj));
+    let blocked = |ci: usize, cj: usize| barriers.is_some_and(|(_, f)| f(ci, cj));
     for (ci, c) in cells.iter().enumerate() {
         if own_slots(ci) {
             let base = nslots as u32;

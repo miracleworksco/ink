@@ -65,6 +65,9 @@ pub(super) fn check_catalog(env: &DoctorEnv, exe_dir: Option<&Path>) -> CheckRes
         } else {
             (CheckStatus::Pass, summary, None)
         }
+    } else if let Some(server) = env.catalog_server.as_ref().filter(|_| ink::lang::catalog_server_asked_for() || ink::lang::catalog_above(&env.cwd).is_none()) {
+        details["server"] = json!(server);
+        (CheckStatus::Pass, format!("none installed: each part is asked of {server} when a model or a search first names it, then kept"), None)
     } else if let Some((dir, reach)) = unreachable_catalog(env) {
         let summary = format!("a catalog at {} is not on INK_PATH: `ink parts` cannot search it{reach}", dir.display());
         (CheckStatus::Warn, summary, Some(export_ink_path(env, &[dirs.as_slice(), &[dir]].concat())))
@@ -88,9 +91,10 @@ pub(super) fn check_catalog(env: &DoctorEnv, exe_dir: Option<&Path>) -> CheckRes
     CheckResult { id: "catalog", name: "catalog", status, summary, fix, details }
 }
 
-/// A non-empty `parts/` beneath `dir`: what `ink parts` takes for a catalog.
+/// A non-empty `parts/` beneath `dir`: what `ink parts` takes for a catalog. Parts kept from a
+/// server are not one.
 fn has_parts(dir: &Path) -> bool {
-    dir.join("parts").read_dir().is_ok_and(|mut d| d.next().is_some())
+    !ink::lang::is_kept_catalog(dir) && dir.join("parts").read_dir().is_ok_and(|mut d| d.next().is_some())
 }
 
 /// `ink::lang::default_catalog_dirs`, read from `env`: what imports and `ink parts` read when

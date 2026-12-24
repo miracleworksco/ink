@@ -13,7 +13,7 @@ mod tight;
 #[cfg(test)]
 mod tests;
 
-pub use crate::integral::{ACCURACY, Measured, OverlapVolume, Until, certify_overlap_volume, integrate, measured};
+pub use crate::integral::{ACCURACY, Measured, Until, integrate, measured};
 pub use bounds::{
     Bounds, Extent, REACH, bounds, bounds_quick, bounds_quick_with_limit, bounds_with_limit, extent, extent_with_limit, focus, max_extent, radial_extent, radial_extent_with_limit,
 };

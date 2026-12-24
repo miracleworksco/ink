@@ -1,8 +1,10 @@
 use super::*;
 
 use sexp::LoopBinding;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
+fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String], budget: &mut SubstBudget<'_>) -> Result<String, String> {
+    budget.text(s.len())?;
     let mut out = String::new();
     let mut rest = s;
     while let Some((prefix, tail)) = rest.split_once('$') {
@@ -13,6 +15,7 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
             .filter(|b| tail.strip_prefix(&b.name).is_some_and(|end| !end.starts_with(|c: char| c.is_alphanumeric() || c == '_')))
             .max_by_key(|b| b.name.len())
         {
+            budget.text(b.text.len())?;
             out.push_str(&b.text);
             rest = &tail[b.name.len()..];
         } else {
@@ -21,7 +24,7 @@ fn interpolate(s: &str, bindings: &[LoopBinding], hidden: &[String]) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Bounds structural `(for ...)` / `(let ...)` expansion against accidental or adversarial blowup.
@@ -39,7 +42,10 @@ struct Loop<'a> {
 }
 
 struct SubstBudget<'a> {
-    nodes: &'a mut usize,
+    nodes: usize,
+    /// Bytes of the words and strings written.
+    text: usize,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl SubstBudget<'_> {
@@ -47,11 +53,30 @@ impl SubstBudget<'_> {
         if depth > sexp::MAX_NESTING {
             return Err(format!("for/let expansion nested more than {} deep", sexp::MAX_NESTING));
         }
-        *self.nodes += 1;
-        if *self.nodes > MAX_SUBST_NODES {
+        self.nodes += 1;
+        if self.nodes > MAX_SUBST_NODES {
             return Err(format!("for/let expansion exceeded {MAX_SUBST_NODES} AST nodes"));
         }
+        if self.nodes.is_multiple_of(load::ASK_EVERY) && self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
         Ok(())
+    }
+
+    fn text(&mut self, n: usize) -> Result<(), String> {
+        self.text += n;
+        match self.text > lists::MOST_BYTES {
+            true => Err(format!("for/let expansion exceeded {} bytes of text", lists::MOST_BYTES)),
+            false => Ok(()),
+        }
+    }
+
+    /// `k` copied: its own text, as the forms in it are shared.
+    fn copy(&mut self, k: &SK) -> Result<SK, String> {
+        if let SK::Sym(s) | SK::Str(s) = k {
+            self.text(s.len())?;
+        }
+        Ok(k.clone())
     }
 
     fn count_tree(&mut self, e: &Sexp, depth: usize) -> Result<(), String> {
@@ -86,11 +111,11 @@ impl Loop<'_> {
         match &e.k {
             SK::Sym(s) if s.contains('$') => {
                 budget.take(depth)?;
-                Ok(Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden))))
+                Ok(Self::at(e, SK::Sym(interpolate(s, self.bindings, &self.hidden, budget)?)))
             }
             SK::Sym(_) => {
                 budget.take(depth)?;
-                Ok(e.clone())
+                Ok(Self::at(e, budget.copy(&e.k)?))
             }
             _ => self.sub(e, budget, depth),
         }
@@ -118,12 +143,12 @@ impl Loop<'_> {
             SK::Sym(s) => match self.value(s) {
                 Some(b) => {
                     budget.count_tree(&b.value, depth)?;
-                    b.value.k.clone()
+                    budget.copy(&b.value.k)?
                 }
-                None if s.contains('$') => SK::Sym(interpolate(s, self.bindings, &self.hidden)),
-                None => return Ok(e.clone()),
+                None if s.contains('$') => SK::Sym(interpolate(s, self.bindings, &self.hidden, budget)?),
+                None => budget.copy(&e.k)?,
             },
-            SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, self.bindings, &self.hidden)),
+            SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, self.bindings, &self.hidden, budget)?),
             SK::List(items) if for_parts(e).is_some() => {
                 let mut items = items.to_vec();
                 // A loop already given an enclosing one's bindings (a structural let's body) keeps them, under ours.
@@ -132,12 +157,13 @@ impl Loop<'_> {
                     _ => Vec::new(),
                 };
                 visible.extend(self.bindings.iter().filter(|b| !self.hidden.iter().any(|h| h == &b.name)).cloned());
+                budget.text(visible.iter().map(|b| 2 * b.text.len()).sum())?;
                 items[0].k = SK::For(visible.into());
                 items[2] = self.sub(&items[2], budget, depth + 1)?;
                 SK::List(items.into())
             }
             SK::List(items) => SK::List(self.list(items, budget, depth + 1)?.into()),
-            _ => return Ok(e.clone()),
+            _ => budget.copy(&e.k)?,
         };
         Ok(Self::at(e, k))
     }
@@ -246,11 +272,6 @@ impl Loop<'_> {
     }
 }
 
-fn substitute(e: &Sexp, bindings: &[LoopBinding], nodes: &mut usize) -> Result<Sexp, String> {
-    let mut budget = SubstBudget { nodes };
-    Loop { bindings, hidden: Vec::new() }.sub(e, &mut budget, 0)
-}
-
 pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Sexp])> {
     match it.list()? {
         [head, var, list, body @ ..] if head.sym() == Some("for") => {
@@ -261,6 +282,22 @@ pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Se
             Some((outer, var, list, body))
         }
         _ => None,
+    }
+}
+
+/// Whether a top-level form, once run, may keep the forms in it: a function's body, an assembly's clauses. A def and a
+/// body without arguments keep what they work out.
+pub(super) fn keeps_forms(f: &Sexp) -> bool {
+    fn makes_function(e: &Sexp) -> bool {
+        e.sym() == Some("lambda") || e.list().is_some_and(|l| l.iter().any(makes_function))
+    }
+    if let Some((.., body)) = for_parts(f) {
+        return body.iter().any(keeps_forms);
+    }
+    match f.list() {
+        Some([_, _, body @ ..]) if is_let(f) => body.iter().any(keeps_forms),
+        Some([head, name, ..]) => !matches!((head.sym(), &name.k), (Some("def" | "body"), SK::Sym(_))) || makes_function(f),
+        _ => true,
     }
 }
 
@@ -276,12 +313,18 @@ impl Doc {
         bindings.push(LoopBinding { name: var.to_string(), value, text });
         let mut out = Vec::with_capacity(body.len());
         for b in body {
-            let mut nodes = self.subst_nodes;
-            let made = substitute(b, &bindings, &mut nodes).map_err(|m| self.err(at, m))?;
-            self.subst_nodes = nodes;
-            out.push(made);
+            out.push(self.substitute(b, &bindings, at)?);
         }
         Ok(out)
+    }
+
+    fn substitute(&mut self, e: &Sexp, bindings: &[LoopBinding], at: &Sexp) -> R<Sexp> {
+        let mut budget = SubstBudget { nodes: self.subst_nodes, text: 0, cancel: self.canceller().map(|c| &**c) };
+        let made = Loop { bindings, hidden: Vec::new() }.sub(e, &mut budget, 0).map_err(|m| self.err(at, m))?;
+        let SubstBudget { nodes, text, .. } = budget;
+        self.subst_nodes = nodes;
+        self.text_expanded(text, at)?;
+        Ok(made)
     }
 
     pub(super) fn charge_expand(&mut self, at: &Sexp, count: usize) -> R<()> {
@@ -322,9 +365,9 @@ impl Doc {
     pub(super) fn for_values_in(&mut self, var: &Sexp, list: &Sexp, env: &mut Env) -> R<(String, Vec<(Sexp, String)>)> {
         let usage = "usage: (for var list form ...): repeats the forms for each element, with var and $var in names replaced";
         let var = var.sym().ok_or_else(|| self.err_hint(var, "for needs a variable name", Some(usage.into())))?.to_string();
-        let values = match self.eval(list, env)? {
-            Value::Vec(v) => Arc::unwrap_or_clone(v),
-            v => vec![v],
+        let values = match self.eval_expanded(list, env)? {
+            Value::Vec(v) => v,
+            v => Arc::new(vec![v]),
         };
         let literals = values.iter().map(|v| self.literal(v, list)).collect::<R<Vec<_>>>()?;
         Ok((var, literals))
@@ -351,14 +394,12 @@ impl Doc {
             if is_reserved(n) {
                 return Err(self.err_hint(b, format!("'{n}' is a built-in name"), Some(reserved_hint())));
             }
-            let mut nodes = self.subst_nodes;
-            let v = substitute(v, &bindings, &mut nodes).map_err(|m| self.err(b, m))?;
-            self.subst_nodes = nodes;
+            let v = self.substitute(v, &bindings, b)?;
             // A value not known until its clause runs (a frame-of an instance these clauses place) stands as its
             // expression too, any error it makes raised where it is used.
-            let val = self.eval(&v, env);
+            let val = self.eval_expanded(&v, env);
             let (value, text) = match &val {
-                Ok(x) if self.load_literal(x) => self.literal(x, &v)?,
+                Ok(x) if self.load_literal(x, &v)? => self.literal(x, &v)?,
                 _ => (v, format!("${n}")),
             };
             if let Ok(x) = val {
@@ -369,25 +410,31 @@ impl Doc {
         self.charge_expand(it, body.len().max(1))?;
         let mut out = Vec::with_capacity(body.len());
         for c in body {
-            let mut nodes = self.subst_nodes;
-            let made = substitute(c, &bindings, &mut nodes).map_err(|m| self.err(it, m))?;
-            self.subst_nodes = nodes;
-            out.push(made);
+            out.push(self.substitute(c, &bindings, it)?);
         }
         Ok(out)
     }
 
-    fn load_literal(&self, v: &Value) -> bool {
-        match v {
+    pub(super) fn load_literal(&mut self, v: &Value, at: &Sexp) -> R<bool> {
+        self.spend(1, at)?;
+        Ok(match v {
             Value::Field(f, _) => self.g.as_const(*f).is_some(),
             Value::Str(_) => true,
-            Value::Vec(items) => items.iter().all(|i| self.load_literal(i)),
+            Value::Vec(items) => {
+                for i in items.iter() {
+                    if !self.load_literal(i, at)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
             _ => false,
-        }
+        })
     }
 
     fn literal(&mut self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
         self.spend(1, at)?;
+        self.text_expanded(std::mem::size_of::<Sexp>(), at)?;
         let mk = |k: SK| Sexp { k, line: at.line, col: at.col };
         Ok(match v {
             Value::Field(f, said) => {
@@ -398,7 +445,10 @@ impl Doc {
                 let text = if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") };
                 (mk(SK::Num(x, said.as_ref().map(|s| crate::sexp::Written::From(Box::new((**s).clone()))), None)), text)
             }
-            Value::Str(t) => (mk(SK::Str(t.clone())), t.clone()),
+            Value::Str(t) => {
+                self.text_expanded(2 * t.len(), at)?;
+                (mk(SK::Str(t.clone())), t.clone())
+            }
             Value::Vec(items) => {
                 let mut parts = vec![mk(SK::BuiltIn("vec".into()))];
                 let mut texts = Vec::new();
@@ -407,6 +457,7 @@ impl Doc {
                     parts.push(s);
                     texts.push(t);
                 }
+                self.text_expanded(texts.iter().map(|t| t.len() + 1).sum(), at)?;
                 (mk(SK::List(parts.into())), texts.join("-"))
             }
             _ => return Err(self.err(at, "for iterates over numbers, strings and vectors")),
@@ -415,7 +466,7 @@ impl Doc {
 
     fn reduce_values(&mut self, f: &Callable, items: &[Value], at: &Sexp) -> R<Value> {
         if items.len() == 1 {
-            return Ok(items[0].clone());
+            return self.copy(&items[0], at);
         }
         if let Callable::Builtin(name) = f
             && let Some(Builtin::Variadic(_)) = builtin(name)
@@ -425,10 +476,12 @@ impl Doc {
                 return self.apply_builtin(name, items.to_vec(), at);
             }
         }
-        let m = items.len() / 2;
+        let (m, mark) = (items.len() / 2, self.lists.mark());
         let a = self.reduce_values(f, &items[..m], at)?;
         let b = self.reduce_values(f, &items[m..], at)?;
-        self.call(f, vec![a, b], at)
+        let r = self.call(f, vec![a, b], at);
+        self.lists.back(mark, &r);
+        r
     }
 
     pub(super) fn eval_author(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
@@ -436,6 +489,7 @@ impl Doc {
             "lambda" => {
                 let [ps, body] = args else { return Err(self.err(e, "usage: (lambda (arg ...) body)")) };
                 let (params, rest) = self.arg_names(ps, "lambda")?;
+                self.env_copied(env, e)?;
                 return Ok(Value::Fn(Callable::Closure(Arc::new(Closure {
                     params,
                     rest,
@@ -456,11 +510,13 @@ impl Doc {
                     let lens: Vec<usize> = lists.iter().map(|l| l.len()).collect();
                     return Err(self.err(e, format!("map over lists of different lengths {lens:?}")));
                 }
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    out.push(self.call(&f, lists.iter().map(|l| l[i].clone()).collect(), e)?);
-                }
-                return Ok(Value::list(out));
+                return self.list_from(n, name, e, |d, i| {
+                    let mark = d.lists.mark();
+                    let args = lists.iter().map(|l| d.copy(&l[i], e)).collect::<R<_>>()?;
+                    let r = d.call(&f, args, e);
+                    d.lists.back(mark, &r);
+                    r
+                });
             }
             "reduce" => {
                 let [f, l] = args else { return Err(self.err(e, "usage: (reduce f list); f must be associative (reduced as a balanced tree)")) };
@@ -475,29 +531,29 @@ impl Doc {
                 let [f, init, l] = args else { return Err(self.err(e, "usage: (fold f init list) left fold: (f (f init a) b) ...")) };
                 let f = self.callable(f, env)?;
                 let mut acc = self.eval(init, env)?;
-                for item in self.list(l, env)? {
-                    acc = self.call(&f, vec![acc, item], e)?;
+                let items = self.list(l, env)?;
+                let mark = self.lists.mark();
+                for item in items.iter() {
+                    let item = self.copy(item, e)?;
+                    let r = self.call(&f, vec![acc, item], e);
+                    self.lists.back(mark, &r);
+                    acc = r?;
                 }
                 return Ok(acc);
             }
             "flatten" => {
                 let [l] = args else { return Err(self.err(e, "usage: (flatten list-of-lists)")) };
                 let items = self.list(l, env)?;
-                self.room(items.iter().map(|i| if let Value::Vec(v) = i { v.len() } else { 1 }).sum(), name, e)?;
-                let mut out = Vec::new();
-                for item in items {
-                    match item {
-                        Value::Vec(v) => out.extend(v.iter().cloned()),
-                        other => out.push(other),
-                    }
-                }
-                return Ok(Value::list(out));
+                let n = items.iter().map(|i| if let Value::Vec(v) = i { v.len() } else { 1 }).sum();
+                let mut all = items.iter().flat_map(|i| if let Value::Vec(v) = i { v.as_slice() } else { std::slice::from_ref(i) });
+                return self.list_from(n, name, e, |d, _| d.copy(all.next().expect("as many as counted"), e));
             }
             "apply" => {
                 let [f, l] = args else { return Err(self.err(e, "usage: (apply f list)")) };
                 let f = self.callable(f, env)?;
                 let items = self.list(l, env)?;
-                return self.call(&f, items, e);
+                let args = self.gather(items.len(), e, |d, i| d.copy(&items[i], e))?;
+                return self.call(&f, args, e);
             }
             "range" => {
                 let nums = args.iter().map(|a| self.const_num(a, env)).collect::<R<Vec<_>>>()?;
@@ -523,9 +579,7 @@ impl Doc {
                 if count > 1e6 {
                     return Err(self.err(e, format!("{name} would produce {} elements (limit 1e6)", if count < 1e12 { count.to_string() } else { format!("{count:e}") })));
                 }
-                self.spend(count as usize, e)?;
-                let vals: Vec<f64> = (0..count as usize).map(|i| start + step * i as f64).collect();
-                return Ok(Value::list(vals.into_iter().map(|v| Value::Field(self.g.constant(v), None)).collect()));
+                return self.list_from(count as usize, name, e, |d, i| Ok(Value::Field(d.g.constant(start + step * i as f64), None)));
             }
             "len" => {
                 let [l] = args else { return Err(self.err(e, "usage: (len list)")) };
@@ -533,25 +587,28 @@ impl Doc {
                 return Ok(Value::Field(self.g.constant(n as f64), None));
             }
             "concat" => {
-                let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
+                let vals = self.eval_all(args, env, e)?;
                 if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
-                    self.room(vals.iter().map(|v| if let Value::Str(s) = v { s.len() } else { 0 }).sum(), name, e)?;
+                    let n = vals.iter().map(|v| if let Value::Str(s) = v { s.len() } else { 0 }).sum();
+                    self.no_longer(n, name, e)?;
+                    self.text(n, e)?;
                     return Ok(Value::Str(vals.iter().map(|v| if let Value::Str(s) = v { s.as_str() } else { "" }).collect()));
                 }
-                self.room(vals.iter().map(|v| if let Value::Vec(v) = v { v.len() } else { 0 }).sum(), name, e)?;
-                let mut out = Vec::new();
-                for (v, a) in vals.into_iter().zip(args) {
+                let mut lists = Vec::with_capacity(vals.len());
+                for (v, a) in vals.iter().zip(args) {
                     match v {
-                        Value::Vec(v) => out.extend(v.iter().cloned()),
+                        Value::Vec(v) => lists.push(v),
                         other => return Err(self.err(a, format!("concat takes lists, or strings: got a {}", other.kind()))),
                     }
                 }
-                return Ok(Value::list(out));
+                let mut all = lists.iter().flat_map(|l| l.iter());
+                return self.list_from(lists.iter().map(|l| l.len()).sum(), name, e, |d, _| d.copy(all.next().expect("as many as counted"), e));
             }
             "char-codes" => {
                 let [a] = args else { return Err(self.err(e, "usage: (char-codes \"text\")")) };
                 let Value::Str(s) = self.eval(a, env)? else { return Err(self.err(a, "char-codes takes a string")) };
-                return Ok(Value::list(s.chars().map(|c| Value::Field(self.g.constant(c as u32 as f64), None)).collect()));
+                let mut chars = s.chars();
+                return self.list_from(s.chars().count(), name, e, |d, _| Ok(Value::Field(d.g.constant(chars.next().expect("as many as counted") as u32 as f64), None)));
             }
             "slice" => {
                 let usage = "usage: (slice list start [end]); negative indices count from the end";
@@ -567,7 +624,7 @@ impl Doc {
                     [a, b] => (idx(self, a, env)?, idx(self, b, env)?),
                     _ => return Err(self.err(e, usage)),
                 };
-                return Ok(Value::list(if a < b { items[a..b].to_vec() } else { Vec::new() }));
+                return self.list_from(b.saturating_sub(a), name, e, |d, i| d.copy(&items[a + i], e));
             }
             "if" => {
                 let [c, a, b] = args else { return Err(self.err(e, "usage: (if constant-condition then else)")) };
@@ -592,40 +649,16 @@ impl Doc {
                 let key = canonical(&path);
                 let data = match self.json.get(&key).cloned() {
                     Some(d) => {
-                        let f_start = self.files_read.len();
-                        let s_start = self.sources_read.len();
                         self.read_json_again(&path);
-                        if self.files_read.len() > f_start
-                            && let Some(par) = self.par.as_mut().filter(|p| p.track)
-                        {
-                            par.json_reads.push(drawing::JsonRead {
-                                path: path.clone(),
-                                canon: key.clone(),
-                                files: f_start..self.files_read.len(),
-                                source: (self.sources_read.len() > s_start).then_some(s_start),
-                                member: false,
-                            });
-                        }
                         d
                     }
                     None => {
-                        let f_start = self.files_read.len();
-                        let s_start = self.sources_read.len();
                         if let Some(record) = self.member_record(&path).map_err(|m| self.err(p, m))? {
-                            if let Some(par) = self.par.as_mut().filter(|p| p.track) {
-                                par.json_reads.push(drawing::JsonRead {
-                                    path: path.clone(),
-                                    canon: key.clone(),
-                                    files: f_start..self.files_read.len(),
-                                    source: (self.sources_read.len() > s_start).then_some(s_start),
-                                    member: true,
-                                });
-                            }
                             let d = crate::Data::new(record);
                             self.json.insert(key, d.clone());
                             d
                         } else {
-                            let (bytes, d, content_key, source_fp) = read_json_cached(&path).map_err(|er| match er {
+                            let (_, d, content_key, source_fp) = read_json_cached(&path).map_err(|er| match er {
                                 JsonReadErr::Io(e) => {
                                     self.files_read.push((path.clone(), None));
                                     self.err(p, format!("cannot read {}: {e}", shown(&path)))
@@ -635,20 +668,8 @@ impl Doc {
                                     self.err(p, format!("invalid JSON in {}: {e}", shown(&path)))
                                 }
                             })?;
-                            let _ = bytes;
-                            let f_idx = self.files_read.len();
-                            let s_idx = self.sources_read.len();
                             self.files_read.push((path.clone(), Some(content_key)));
                             self.sources_read.push(source_fp);
-                            if let Some(par) = self.par.as_mut().filter(|p| p.track) {
-                                par.json_reads.push(drawing::JsonRead {
-                                    path: path.clone(),
-                                    canon: key.clone(),
-                                    files: f_idx..self.files_read.len(),
-                                    source: (self.sources_read.len() > s_idx).then_some(s_idx),
-                                    member: false,
-                                });
-                            }
                             self.json.insert(key, d.clone());
                             d
                         }
@@ -660,7 +681,7 @@ impl Doc {
                 }) {
                     self.json_by_loc.entry(loc).or_insert_with(|| data.clone());
                 }
-                return self.json_value(&data).map_err(|m| self.err(p, m));
+                return self.json_value(&data, p);
             }
             "get" => {
                 let (d, k, default) = match args {
@@ -692,7 +713,7 @@ impl Doc {
                     let keys = obj.keys();
                     return Err(self.err_hint(k, format!("no key '{key}'"), Some(format!("its keys: {}", keys.join(", ")))));
                 };
-                let v = self.json_value(&v).map_err(|m| self.err(e, m))?;
+                let v = self.json_value(&v, e)?;
                 return Ok(self.typical_strength(&obj, &key, v));
             }
             "diff" => {
@@ -703,10 +724,10 @@ impl Doc {
                     Value::Field(g, Some(_)) if v.sym() == Some("t") => {
                         let second =
                             Value::Field(*g, Some(Arc::new(crate::units::Said::worked(crate::units::unit("s").expect("the second is a unit"), None, None, &self.file, e.line))));
-                        let (said, times) = self.product_said("/", &[of.clone(), second], e)?;
-                        Some((said, times))
+                        let (said, ten) = self.product_said("/", &[of.clone(), second], e)?;
+                        Some((said, ten))
                     }
-                    Value::Field(_, Some(_)) => Some((Some(Arc::new(crate::units::Said::worked(&crate::units::OTHER, None, None, &self.file, e.line))), 1.0)),
+                    Value::Field(_, Some(_)) => Some((Some(Arc::new(crate::units::Said::worked(&crate::units::OTHER, None, None, &self.file, e.line))), 0)),
                     _ => None,
                 };
                 let f = self.as_field(of, f)?;
@@ -730,8 +751,7 @@ impl Doc {
                 let rate = self.derivative(f, var);
                 let rate = if matches!(var, Var::Param(_)) { self.g.along_param(rate, f) } else { rate };
                 return Ok(match lost {
-                    Some((said, times)) if times != 1.0 => Value::Field(self.scaled(rate, times), said),
-                    Some((said, _)) => Value::Field(rate, said),
+                    Some((said, ten)) => Value::Field(self.scaled(rate, ten), said),
                     None => Value::Field(rate, None),
                 });
             }

@@ -1,3 +1,14 @@
+/// A quantity's powers of the base quantities: mass, length, time, temperature, angle, current.
+pub type Dimension = [i32; 6];
+
+const ANGLE: usize = 4;
+
+/// `d` with its angle set aside: what is left says which quantity it is, the angle how to read it.
+pub(crate) fn but_angle(mut d: Dimension) -> Dimension {
+    d[ANGLE] = 0;
+    d
+}
+
 macro_rules! quantities {
     ($($(#[$doc:meta])* $q:ident => ($name:literal, $unit:literal, $dim:expr, $scale:expr),)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,45 +33,52 @@ macro_rules! quantities {
             }
         }
 
-        pub fn dimension(q: Quantity) -> ([i32; 5], f64) {
+        /// `q`'s powers, and its unit in SI as a power of ten: a whole number, so that no rounding enters a conversion.
+        pub fn dimension(q: Quantity) -> (Dimension, i32) {
             match q {
                 $($q => ($dim, $scale),)*
-                Other => ([0; 5], 1.0),
+                Other => (Dimension::default(), 0),
             }
         }
 
-        pub fn quantity_of(dim: [i32; 5]) -> Option<Quantity> {
+        pub fn quantity_of(dim: Dimension) -> Option<Quantity> {
             [$($q),*].into_iter().find(|q| dimension(*q).0 == dim)
         }
     };
 }
 
 quantities! {
-    Length => ("a length", "mm", [0, 1, 0, 0, 0], 1e-3),
-    Area => ("an area", "mm2", [0, 2, 0, 0, 0], 1e-6),
-    Volume => ("a volume", "mm3", [0, 3, 0, 0, 0], 1e-9),
-    Mass => ("a mass", "g", [1, 0, 0, 0, 0], 1e-3),
-    Density => ("a density", "g/mm3", [1, -3, 0, 0, 0], 1e6),
-    Force => ("a force", "N", [1, 1, -2, 0, 0], 1.0),
-    Pressure => ("a pressure or stress", "MPa", [1, -1, -2, 0, 0], 1e6),
-    Torque => ("a torque", "N*mm", [1, 2, -2, 0, 0], 1e-3),
-    Temperature => ("a temperature", "degC", [0, 0, 0, 1, 0], 1.0),
-    Time => ("a time", "s", [0, 0, 1, 0, 0], 1.0),
-    Frequency => ("a frequency", "Hz", [0, 0, -1, 0, 0], 1.0),
-    Power => ("a power", "W", [1, 2, -3, 0, 0], 1.0),
-    Speed => ("a speed", "mm/s", [0, 1, -1, 0, 0], 1e-3),
-    Angle => ("an angle", "deg", [0, 0, 0, 0, 1], 1.0),
-    AngularSpeed => ("a turning rate", "deg/s", [0, 0, -1, 0, 1], 1.0),
-    AngularAcceleration => ("a turning acceleration", "deg/s2", [0, 0, -2, 0, 1], 1.0),
-    Acceleration => ("an acceleration", "m/s2", [0, 1, -2, 0, 0], 1.0),
-    FlowRate => ("a flow rate", "mm3/s", [0, 3, -1, 0, 0], 1e-9),
-    Viscosity => ("a viscosity", "Pa*s", [1, -1, -1, 0, 0], 1.0),
-    Conductivity => ("a thermal conductivity", "W/m/K", [1, 1, -3, -1, 0], 1.0),
-    Capacity => ("a specific heat", "J/kg/K", [0, 2, -2, -1, 0], 1.0),
-    FilmCoefficient => ("a convection coefficient", "W/m2/K", [1, 0, -3, -1, 0], 1.0),
-    HeatFlux => ("a heat flux", "W/mm2", [1, 0, -3, 0, 0], 1e6),
-    Stiffness => ("a stiffness", "N/mm", [1, 0, -2, 0, 0], 1e3),
-    Inertia => ("a moment of inertia", "g*mm2", [1, 2, 0, 0, 0], 1e-9),
+    Length => ("a length", "mm", [0, 1, 0, 0, 0, 0], -3),
+    Area => ("an area", "mm2", [0, 2, 0, 0, 0, 0], -6),
+    Volume => ("a volume", "mm3", [0, 3, 0, 0, 0, 0], -9),
+    Mass => ("a mass", "g", [1, 0, 0, 0, 0, 0], -3),
+    Density => ("a density", "g/mm3", [1, -3, 0, 0, 0, 0], 6),
+    Force => ("a force", "N", [1, 1, -2, 0, 0, 0], 0),
+    Pressure => ("a pressure or stress", "MPa", [1, -1, -2, 0, 0, 0], 6),
+    Torque => ("a torque", "N*mm", [1, 2, -2, 0, 0, 0], -3),
+    Temperature => ("a temperature", "degC", [0, 0, 0, 1, 0, 0], 0),
+    Time => ("a time", "s", [0, 0, 1, 0, 0, 0], 0),
+    Frequency => ("a frequency", "Hz", [0, 0, -1, 0, 0, 0], 0),
+    Power => ("a power", "W", [1, 2, -3, 0, 0, 0], 0),
+    Speed => ("a speed", "mm/s", [0, 1, -1, 0, 0, 0], -3),
+    Angle => ("an angle", "deg", [0, 0, 0, 0, 1, 0], 0),
+    AngularSpeed => ("a turning rate", "deg/s", [0, 0, -1, 0, 1, 0], 0),
+    AngularAcceleration => ("a turning acceleration", "deg/s2", [0, 0, -2, 0, 1, 0], 0),
+    Acceleration => ("an acceleration", "m/s2", [0, 1, -2, 0, 0, 0], 0),
+    FlowRate => ("a flow rate", "mm3/s", [0, 3, -1, 0, 0, 0], -9),
+    Viscosity => ("a viscosity", "Pa*s", [1, -1, -1, 0, 0, 0], 0),
+    Conductivity => ("a thermal conductivity", "W/m/K", [1, 1, -3, -1, 0, 0], 0),
+    Capacity => ("a specific heat", "J/kg/K", [0, 2, -2, -1, 0, 0], 0),
+    FilmCoefficient => ("a convection coefficient", "W/m2/K", [1, 0, -3, -1, 0, 0], 0),
+    HeatFlux => ("a heat flux", "W/mm2", [1, 0, -3, 0, 0, 0], 6),
+    Stiffness => ("a stiffness", "N/mm", [1, 0, -2, 0, 0, 0], 3),
+    Inertia => ("a moment of inertia", "g*mm2", [1, 2, 0, 0, 0, 0], -9),
+    Current => ("a current", "A", [0, 0, 0, 0, 0, 1], 0),
+    Voltage => ("a voltage", "V", [1, 2, -3, 0, 0, -1], 0),
+    Resistance => ("a resistance", "ohm", [1, 2, -3, 0, 0, -2], 0),
+    Charge => ("a charge", "C", [0, 0, 1, 0, 0, 1], 0),
+    Capacitance => ("a capacitance", "F", [-1, -2, 4, 0, 0, 2], 0),
+    Inductance => ("an inductance", "H", [1, 2, -2, 0, 0, -2], 0),
 }
 
 use Quantity::*;
@@ -171,6 +189,12 @@ pub const UNITS: &[Unit] = &[
     f("lbf*ft", Torque, LBF * FT),
     f("in*lbf", Torque, LBF * IN),
     f("ft*lbf", Torque, LBF * FT),
+    // An energy is a force times a length too: one dimension, so one quantity.
+    p("J", Torque, 3),
+    p("kJ", Torque, 6),
+    f("Wh", Torque, 3.6e6),
+    f("mWh", Torque, 3.6e3),
+    f("kWh", Torque, 3.6e9),
     p("degC", Temperature, 0),
     u("degF", Temperature, Scale::Offset { zero: 32.0, factor: 1.0 / F_PER_K }),
     u("K", Temperature, Scale::Offset { zero: 273.15, factor: 1.0 }),
@@ -226,10 +250,57 @@ pub const UNITS: &[Unit] = &[
     p("g*mm2", Inertia, 0),
     p("kg*m2", Inertia, 9),
     f("lb*in2", Inertia, LB * IN * IN),
+    p("A", Current, 0),
+    p("mA", Current, -3),
+    p("uA", Current, -6),
+    p("kA", Current, 3),
+    p("V", Voltage, 0),
+    p("mV", Voltage, -3),
+    p("uV", Voltage, -6),
+    p("kV", Voltage, 3),
+    p("ohm", Resistance, 0),
+    p("mohm", Resistance, -3),
+    p("kohm", Resistance, 3),
+    p("Mohm", Resistance, 6),
+    p("C", Charge, 0),
+    f("Ah", Charge, 3600.0),
+    f("mAh", Charge, 3.6),
+    p("F", Capacitance, 0),
+    p("mF", Capacitance, -3),
+    p("uF", Capacitance, -6),
+    p("nF", Capacitance, -9),
+    p("pF", Capacitance, -12),
+    p("H", Inductance, 0),
+    p("mH", Inductance, -3),
+    p("uH", Inductance, -6),
+    p("nH", Inductance, -9),
 ];
 
 pub fn unit(name: &str) -> Option<&'static Unit> {
     UNITS.iter().find(|u| u.name == name)
+}
+
+/// SI's prefixes, each with its power of ten.
+const PREFIXES: &[(char, i32)] =
+    &[('a', -18), ('f', -15), ('p', -12), ('n', -9), ('u', -6), ('µ', -6), ('μ', -6), ('m', -3), ('c', -2), ('d', -1), ('k', 3), ('M', 6), ('G', 9), ('T', 12), ('P', 15)];
+
+/// `name` as an SI prefix on a unit that has none, and the power of ten it says: `MA` is 6 and `A`, `mm2` -6 and `m2`.
+pub(crate) fn prefixed(name: &str) -> Option<(i32, &'static Unit)> {
+    let prefix = name.chars().next()?;
+    let rest = &name[prefix.len_utf8()..];
+    let (of, whole) = (unit(rest)?, unit(name));
+    if prefixed(rest).is_some() || whole.is_some_and(|u| u.quantity != of.quantity) {
+        return None;
+    }
+    let first = rest.split(['*', '/']).next()?;
+    let power = first.chars().next_back().and_then(|c| c.to_digit(10)).unwrap_or(1) as i32;
+    PREFIXES.iter().find(|p| p.0 == prefix).map(|p| (p.1 * power, of))
+}
+
+/// Whether `name`, taken for a slip of `meant`, would turn a large prefix into a small one: `MAH` is not `mAh`.
+pub(crate) fn shrinks(name: &str, meant: &str) -> bool {
+    let of = |s: &str| PREFIXES.iter().find(|p| s.starts_with(p.0)).map_or(0, |p| p.1);
+    prefixed(meant).is_some() && of(name) > 3 && of(meant) < 0
 }
 
 pub fn names() -> impl Iterator<Item = &'static str> {
@@ -399,15 +470,15 @@ pub struct Said {
     pub written: f64,
     pub file: std::sync::Arc<str>,
     pub line: u32,
-    pub powers: Option<([i32; 5], f64)>,
+    pub powers: Option<(Dimension, i32)>,
 }
 
 impl Said {
-    pub(crate) fn worked(unit: &'static Unit, powers: Option<([i32; 5], f64)>, explicit_when: Option<ink_core::graph::NodeId>, file: &str, line: u32) -> Said {
+    pub(crate) fn worked(unit: &'static Unit, powers: Option<(Dimension, i32)>, explicit_when: Option<ink_core::graph::NodeId>, file: &str, line: u32) -> Said {
         Said { explicit_when, unit, written: f64::NAN, file: std::sync::Arc::from(file), line, powers }
     }
 
-    pub fn dims(&self) -> Option<([i32; 5], f64)> {
+    pub fn dims(&self) -> Option<(Dimension, i32)> {
         if self.unit.quantity == Quantity::Other { self.powers } else { Some(dimension(self.unit.quantity)) }
     }
 
@@ -455,8 +526,8 @@ impl Said {
                 self.line
             ));
         }
-        let ((of, one), Some((d, si))) = (dimension(q), self.powers) else { return Ok(1.0) };
-        if d[..4] != of[..4] {
+        let ((of, one), Some((d, ten))) = (dimension(q), self.powers) else { return Ok(1.0) };
+        if but_angle(d) != but_angle(of) {
             if matches!(q, Quantity::Length | Quantity::Area | Quantity::Volume | Quantity::Angle | Other) {
                 return Ok(1.0);
             }
@@ -470,7 +541,7 @@ impl Said {
                 q.name()
             ));
         }
-        if of[4] != 0 || q == Frequency {
+        if of[ANGLE] != 0 || q == Frequency {
             let turn = if q == Frequency { ": a cycle is not a radian, so say which is meant by dividing by 360deg (turns) or 1rad" } else { "" };
             return Err(format!(
                 "{what} takes {} ({}), but the value worked out at {}:{} is {} with another power of angle{turn}",
@@ -481,16 +552,14 @@ impl Said {
                 q.name()
             ));
         }
-        Ok(si * (std::f64::consts::PI / 180.0).powi(d[4]) / one)
+        Ok(10f64.powi(ten - one) * (std::f64::consts::PI / 180.0).powi(d[ANGLE]))
     }
 
     pub fn read(&self) -> Option<(Quantity, f64)> {
         if self.unit.quantity != Quantity::Other {
             return Some((self.unit.quantity, 1.0));
         }
-        let mut rest = self.powers?.0;
-        rest[4] = 0;
-        let q = quantity_of(rest).filter(|q| !matches!(q, Quantity::Frequency | Quantity::Temperature))?;
+        let q = quantity_of(but_angle(self.powers?.0)).filter(|q| !matches!(q, Quantity::Frequency | Quantity::Temperature))?;
         Some((q, self.read_as(q, "").ok()?))
     }
 
@@ -509,11 +578,11 @@ impl Said {
     }
 }
 
-pub(crate) fn base_units(d: [i32; 5]) -> String {
-    let term = |name: &str, p: i32| if p.abs() == 1 { name.to_string() } else { format!("{name}{}", p.abs()) };
-    let names = ["g", "mm", "s", "K", "deg"];
-    let over: Vec<String> = (0..5).filter(|&i| d[i] > 0).map(|i| term(names[i], d[i])).collect();
-    let under: Vec<String> = (0..5).filter(|&i| d[i] < 0).map(|i| term(names[i], d[i])).collect();
+pub(crate) fn base_units(d: Dimension) -> String {
+    let term = |name: &str, p: i32| if p.unsigned_abs() == 1 { name.to_string() } else { format!("{name}{}", p.unsigned_abs()) };
+    let powers = ["g", "mm", "s", "K", "deg", "A"].into_iter().zip(d);
+    let over: Vec<String> = powers.clone().filter(|p| p.1 > 0).map(|(name, p)| term(name, p)).collect();
+    let under: Vec<String> = powers.filter(|p| p.1 < 0).map(|(name, p)| term(name, p)).collect();
     let top = if over.is_empty() { "1".to_string() } else { over.join(" ") };
     if under.is_empty() { top } else { format!("{top}/{}", under.join("/")) }
 }
@@ -531,7 +600,7 @@ mod tests {
         for u in UNITS {
             assert_eq!(quantity_of(dimension(u.quantity).0), Some(u.quantity), "{}", u.name);
         }
-        let si = |x: f64, name: &str| from(x, unit(name).unwrap()) * dimension(unit(name).unwrap().quantity).1;
+        let si = |x: f64, name: &str| from(x, unit(name).unwrap()) * 10f64.powi(dimension(unit(name).unwrap().quantity).1);
         for (a, b) in [(si(1.0, "kg") * si(1.0, "m/s2"), si(1.0, "N")), (si(1.0, "MPa") * si(1.0, "mm2"), si(1.0, "N")), (si(1.0, "N") * si(1.0, "m"), si(1.0, "N*m"))] {
             assert!((a - b).abs() <= 1e-12 * b, "{a} {b}");
         }
@@ -590,5 +659,36 @@ mod tests {
         assert!(close(r("1gpm", FlowRate), 63090.20));
         assert!(close(r("1cfm", FlowRate), 471947.4));
         assert!(close(r("1ft/s2", Acceleration), 0.3048));
+        for (s, q, is) in [
+            ("250mA", Current, 0.25),
+            ("7uA", Current, 7e-6),
+            ("2kA", Current, 2000.0),
+            ("3.3V", Voltage, 3.3),
+            ("5mV", Voltage, 5e-3),
+            ("5uV", Voltage, 5e-6),
+            ("1kV", Voltage, 1000.0),
+            ("50mohm", Resistance, 0.05),
+            ("4.7kohm", Resistance, 4700.0),
+            ("1Mohm", Resistance, 1e6),
+            ("1.5C", Charge, 1.5),
+            ("2Ah", Charge, 7200.0),
+            ("2000mAh", Charge, 7200.0),
+            ("2F", Capacitance, 2.0),
+            ("3mF", Capacitance, 3e-3),
+            ("100nF", Capacitance, 100e-9),
+            ("47uF", Capacitance, 47e-6),
+            ("22pF", Capacitance, 22e-12),
+            ("2H", Inductance, 2.0),
+            ("3mH", Inductance, 3e-3),
+            ("10uH", Inductance, 10e-6),
+            ("8nH", Inductance, 8e-9),
+            ("1J", Torque, 1e3),
+            ("1kJ", Torque, 1e6),
+            ("1Wh", Torque, 3.6e6),
+            ("1000mWh", Torque, 3.6e6),
+            ("1kWh", Torque, 3.6e9),
+        ] {
+            assert_eq!(r(s, q), is, "{s}");
+        }
     }
 }

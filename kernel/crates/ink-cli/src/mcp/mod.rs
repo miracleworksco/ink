@@ -21,7 +21,7 @@ mod protocol;
 pub(crate) mod registry;
 mod shorten;
 mod tasks;
-mod tools;
+pub(crate) mod tools;
 pub mod worker;
 
 pub use worker::WORKER;
@@ -78,11 +78,11 @@ fn route(mode: ToolMode, name: &J, args: &J) -> Option<Result<(J, Option<bool>),
 }
 
 fn listed(mode: ToolMode) -> Vec<J> {
-    let base = [false, true].into_iter().map(tools::tool);
+    let base = [false, true].into_iter().map(|write| tools::tool(write, mode == ToolMode::Full));
     match mode {
         ToolMode::Default => registry::defaults(),
         ToolMode::Minimal => base.collect(),
-        ToolMode::Full => base.chain(ops::commands().into_iter().map(ops::full_tool)).chain(crate::cli::shop::tools()).collect(),
+        ToolMode::Full => base.chain(ops::commands().into_iter().filter(|c| tools::offered(c)).map(ops::full_tool)).chain(crate::cli::shop::tools()).collect(),
     }
 }
 

@@ -16,6 +16,48 @@ pub(crate) fn subset_field(g: &mut ink_core::graph::Graph, a: u32, b: u32) -> u3
     g.max(a, nb)
 }
 
+/// `f` without the pieces of it that `zone` is made of too: what is inside one of those is inside the zone, so what
+/// lies outside the zone is the same without them. A contact zone is most often a piece of its own part.
+pub(crate) fn beyond(g: &mut ink_core::graph::Graph, f: u32, zone: u32) -> u32 {
+    use ink_core::graph::{BinOp, Node};
+    let mut pieces = std::collections::HashSet::new();
+    let mut stack = vec![zone];
+    while let Some(n) = stack.pop() {
+        let n = g.peel_tags(n);
+        if pieces.insert(n)
+            && let Node::Bin(BinOp::Min, a, b) = g.nodes[n as usize]
+        {
+            stack.extend([a, b]);
+        }
+    }
+    let mut known = std::collections::HashMap::new();
+    // Holding nothing at all, it lies nowhere.
+    rest(g, f, &pieces, &mut known).unwrap_or_else(|| g.constant(1.0))
+}
+
+/// What is left of `n` once `pieces` are gone from it: none where they are all of it.
+fn rest(g: &mut ink_core::graph::Graph, n: u32, pieces: &std::collections::HashSet<u32>, known: &mut std::collections::HashMap<u32, Option<u32>>) -> Option<u32> {
+    use ink_core::graph::{BinOp, Node};
+    let at = g.peel_tags(n);
+    if pieces.contains(&at) {
+        return None;
+    }
+    if let Some(&r) = known.get(&at) {
+        return r;
+    }
+    let r = match g.nodes[at as usize] {
+        Node::Bin(op @ (BinOp::Min | BinOp::Max), a, b) => match (rest(g, a, pieces, known), rest(g, b, pieces, known)) {
+            (Some(x), Some(y)) if (x, y) == (a, b) => Some(n),
+            (Some(x), Some(y)) => Some(if op == BinOp::Min { g.min(x, y) } else { g.max(x, y) }),
+            (x, y) if op == BinOp::Min => x.or(y),
+            _ => None,
+        },
+        _ => Some(n),
+    };
+    known.insert(at, r);
+    r
+}
+
 pub(crate) fn subset_reach(a: u32, _b: u32) -> u32 {
     a
 }
@@ -329,7 +371,7 @@ pub fn distance(v: &mut ModelView, fa: u32, fb: u32, opts: ClaimOptions) -> Resu
     let (Some((alo, ahi, _)), Some((blo, bhi, _))) = (v.bounds(fa), v.bounds(fb)) else { return Err(InkError::msg("a target is empty")) };
     let far = ink_core::interval::norm(std::array::from_fn(|k| (ahi[k] - blo[k]).max(bhi[k] - alo[k]).next_up()));
     let (ta, tb) = (Arc::new(Tape::new(&v.doc.g, fa)), Arc::new(Tape::new(&v.doc.g, fb)));
-    let tol = v.accuracy();
+    let tol = opts.accuracy.unwrap_or_else(|| v.accuracy());
     let finest = opts.res.map_or(v.finest(), |r| r.min(v.finest())).min(if tol > 0.0 { 0.5 * tol } else { f64::INFINITY });
     let ways = clearance_ways(v, (fa, &ta), (fb, &tb), far).unwrap_or_default();
     let mut found = query::min_distance(&ways, &v.ctx, far, None, tol, finest, query::BOXES);

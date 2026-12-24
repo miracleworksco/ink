@@ -14,7 +14,7 @@ use interval::{add_o, div_o, hull, mag, mul_o, sub_o};
 /// Each stretch of the motion is a polynomial of this degree.
 const DEGREE: usize = 8;
 /// How far a drawn conductor may be from the length it is cut to, mm.
-pub(super) const OFF: f64 = 0.02;
+pub const OFF: f64 = 0.02;
 /// Poses are laid out a little inside the bend limit, which the arcs
 /// between them are then held to.
 const EASE: f64 = 1.01;
@@ -24,7 +24,7 @@ const NARROW: f64 = 1. / 512.;
 const STRETCHES: usize = 96;
 /// Motions between these have a rate that is a number, in full, over every
 /// stretch of them.
-pub(super) const LONG: [f64; 2] = [1e-140, 1e307];
+pub const LONG: [f64; 2] = [1e-140, 1e307];
 /// A conductor's arcs, the fewest first: each costs the viewer two pieces to
 /// draw at every moment, and a cable pressed close to its bend limit or an
 /// obstacle can need more to follow it.
@@ -34,13 +34,13 @@ const ARCS: [usize; 2] = [12, 24];
 /// model loads, `tol` how far about its value obstacles read it, where it is
 /// a param with a tolerance: from 0 or less to 0 or more, as they are drawn
 /// at the value.
-#[derive(Clone)]
-pub(super) struct Drive {
-    pub(super) var: Var,
-    pub(super) lo: f64,
-    pub(super) hi: f64,
-    pub(super) at: f64,
-    pub(super) tol: (f64, f64),
+#[derive(Clone, Debug)]
+pub struct Drive {
+    pub var: Var,
+    pub lo: f64,
+    pub hi: f64,
+    pub at: f64,
+    pub tol: (f64, f64),
 }
 
 impl Drive {
@@ -110,18 +110,18 @@ fn cells(a: f64, b: f64, n: usize) -> Vec<(f64, f64)> {
 }
 
 /// A cable's port as formulas of the drive: point, exit, row.
-pub(super) struct End {
-    pub(super) nodes: [[NodeId; 3]; 3],
-    pub(super) lead: f64,
+pub struct End {
+    pub nodes: [[NodeId; 3]; 3],
+    pub lead: f64,
     tapes: Vec<Tape>,
 }
 
 impl End {
-    pub(super) fn new(g: &Graph, nodes: [[NodeId; 3]; 3], lead: f64) -> End {
+    pub fn new(g: &Graph, nodes: [[NodeId; 3]; 3], lead: f64) -> End {
         End { nodes, lead, tapes: nodes.iter().flatten().map(|&n| Tape::new(g, n)).collect() }
     }
 
-    pub(super) fn port(&self, ctx: &Ctx) -> Port {
+    pub fn port(&self, ctx: &Ctx) -> Port {
         let [point, exit, row] = std::array::from_fn(|i| std::array::from_fn(|j| eval_point(&self.tapes[3 * i + j], ctx, [0.0; 3])));
         Port { point, exit: unit(exit), lead: self.lead, row: unit(row) }
     }
@@ -177,7 +177,7 @@ trait Calc {
 }
 
 fn slew(q: f64) -> f64 {
-    if q < 0.02 { 1. - q * (1. / 3. - q * (1. / 5. - q * (1. / 7. - q * (1. / 9. - q * (1. / 11. - q / 13.))))) } else { q.sqrt().atan() / q.sqrt() }
+    if q < 0.02 { 1. - q * (1. / 3. - q * (1. / 5. - q * (1. / 7. - q * (1. / 9. - q * (1. / 11. - q / 13.))))) } else { libm::atan(q.sqrt()) / q.sqrt() }
 }
 
 fn slew_rate(q: f64) -> f64 {
@@ -348,34 +348,34 @@ fn tip<C: Calc>(c: &mut C, [point, exit, row]: [[C::N; 3]; 3], offset: f64, lead
 /// A stretch of the motion: each conductor's joints between its leads,
 /// their numbers' Chebyshev coefficients in turn. A joint is its place and
 /// tangent and, for a lone path, its row; then comes the whole roll.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct Stretch {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Stretch {
     a: f64,
     b: f64,
     wires: Vec<Vec<[f64; DEGREE + 1]>>,
 }
 
 /// A cable that follows its ports, as kept.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct Followed {
-    pub(super) length: f64,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Followed {
+    pub length: f64,
     /// The most any conductor is off its length, and its tightest bend: proven.
-    pub(super) off: f64,
-    pub(super) bend: f64,
+    pub off: f64,
+    pub bend: f64,
     /// How fast a lone path's row turns along it, at most, per mm.
-    turn: f64,
+    pub turn: f64,
     stretches: Vec<Stretch>,
 }
 
 /// Where the motion is lost, and why.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Lost {
-    pub(super) at: f64,
-    pub(super) why: Loss,
+pub struct Lost {
+    pub at: f64,
+    pub why: Loss,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Loss {
+pub enum Loss {
     /// No layout there.
     Pose(Why),
     /// It has one just before and just after, but goes from one to the
@@ -440,7 +440,7 @@ pub(super) struct Follower<'a> {
 impl Router {
     /// The obstacles as they are in a scope, their own motion worked out once.
     fn held_all(&self, fields: &[Arc<Tape>]) -> Vec<Arc<Tape>> {
-        fields.iter().map(|f| if f.ssa.iter().any(|i| matches!(i.op, crate::tape::Op::Var(Var::T | Var::Param(_)))) { Arc::new(f.held(&self.ctx)) } else { f.clone() }).collect()
+        fields.iter().map(|f| if f.ssa.iter().any(|i| matches!(i.op, tape::Op::Var(Var::T | Var::Param(_)))) { Arc::new(f.held(&self.ctx)) } else { f.clone() }).collect()
     }
 
     fn held(&self, ctx: Ctx) -> Router {
@@ -518,23 +518,8 @@ impl<'a> Follower<'a> {
                 .collect();
             (ks.ok_or(Why::Reach)?, twist)
         };
-        if spans.iter().zip(&ks).any(|(s, k)| !s.goal.met(k, s.rod)) {
-            return Err(Why::Reach);
-        }
-        if spans.iter().zip(&ks).any(|(s, k)| k.chunks(2).any(|c| c[0].hypot(c[1]) > s.limit(router.bend))) {
-            return Err(Why::Bend);
-        }
-        let mut paths: Vec<Vec<Piece>> = Vec::with_capacity(self.count);
-        for (s, k) in spans.iter().zip(&ks) {
-            let path = s.pieces(k);
-            if !router.separated(&path, &paths) {
-                return Err(Why::Crowded);
-            }
-            paths.push(path);
-        }
-        if router.blocked_in(&paths, &mut Vec::new(), &mut Vec::new()).is_some() {
-            return Err(Why::Blocked);
-        }
+        let paths: Vec<Vec<Piece>> = spans.iter().zip(&ks).map(|(s, k)| s.pieces(k)).collect();
+        router.checked(&paths, a, b, self.pitch, Some(self.length))?;
         let numbers = (spans.iter().zip(&ks))
             .map(|(s, k)| {
                 let (walk, n) = (s.rod.walk(k), k.len() / 2);
@@ -544,7 +529,7 @@ impl<'a> Follower<'a> {
                     out.extend(s.world(walk.points[i * SUB]));
                     out.extend(t);
                     if self.count == 1 {
-                        let (sin, cos) = (roll * i as f64 / n as f64).sin_cos();
+                        let (sin, cos) = libm::sincos(roll * i as f64 / n as f64);
                         out.extend(add(scale(x, cos), scale(y, sin)));
                     }
                 }
@@ -634,7 +619,7 @@ impl<'a> Follower<'a> {
         let at = |j: usize| match j {
             0 => b,
             DEGREE => a,
-            _ => mid + 0.5 * (b - a) * (std::f64::consts::PI * j as f64 / DEGREE as f64).cos(),
+            _ => mid + 0.5 * (b - a) * libm::cos(std::f64::consts::PI * j as f64 / DEGREE as f64),
         };
         let from = poses.iter().map(|p| p.u).min_by(|x, y| (x - mid).abs().total_cmp(&(y - mid).abs())).expect("the first pose");
         let mut order: Vec<usize> = (0..=DEGREE).collect();
@@ -649,8 +634,9 @@ impl<'a> Follower<'a> {
                     .map(|i| {
                         std::array::from_fn(|k| {
                             let end = |j: usize| if j == 0 || j == DEGREE { 0.5 } else { 1. };
-                            let sum: f64 =
-                                (0..=DEGREE).map(|j| end(j) * poses[found[j]].numbers[w][i] * (std::f64::consts::PI * (j * k % (2 * DEGREE)) as f64 / DEGREE as f64).cos()).sum();
+                            let sum: f64 = (0..=DEGREE)
+                                .map(|j| end(j) * poses[found[j]].numbers[w][i] * libm::cos(std::f64::consts::PI * (j * k % (2 * DEGREE)) as f64 / DEGREE as f64))
+                                .sum();
                             2. / DEGREE as f64 * end(k) * sum
                         })
                     })
@@ -665,8 +651,8 @@ impl<'a> Follower<'a> {
         use rayon::prelude::*;
         const CELLS: usize = 16;
         let all = Asked::all(self.count, self.pieces(s));
-        let spent = std::sync::atomic::AtomicUsize::new(0);
-        let found: Vec<Result<Shown, Miss>> = cells(s.a, s.b, CELLS).into_par_iter().map(|at| self.cell(s, at, all.clone(), &spent)).collect();
+        // Each has its own steps to spend: of one purse, who came first would say what is proven.
+        let found: Vec<Result<Shown, Miss>> = cells(s.a, s.b, CELLS).into_par_iter().map(|at| self.cell(s, at, all.clone(), &mut 0)).collect();
         found.into_iter().try_fold(Shown::NONE, |a, b| b.map(|b| a.and(b)))
     }
 
@@ -676,7 +662,7 @@ impl<'a> Follower<'a> {
         2 * ((s.wires[0].len() - 1) / per + 1) + 2
     }
 
-    fn cell(&self, s: &Stretch, (a, b): (f64, f64), mut asked: Asked, spent: &std::sync::atomic::AtomicUsize) -> Result<Shown, Miss> {
+    fn cell(&self, s: &Stretch, (a, b): (f64, f64), mut asked: Asked, spent: &mut usize) -> Result<Shown, Miss> {
         let (mid, half, more) = halved(a, b);
         let router = Router { ctx: self.drive.around(&self.router.ctx, a, b), fields: vec![], ..*self.router };
         let miss = |why: Loss| Miss { at: mid, why };
@@ -718,7 +704,7 @@ impl<'a> Follower<'a> {
             let mut blocked = vec![false; asked.clear.len()];
             for f in &router.held_all(&self.router.fields) {
                 choices.clear();
-                choices.resize(f.len(), crate::tape::BOTH);
+                choices.resize(f.len(), tape::BOTH);
                 if eval::eval_interval_plain_in(f, &router.ctx, bounds, Some(choices.as_mut_slice()), &mut slots).lo > clear + most {
                     continue;
                 }
@@ -727,7 +713,7 @@ impl<'a> Follower<'a> {
                     let (piece, reach) = (drawn[w].pieces[i], clear + drawn[w].stray[i]);
                     // Another cable is a hundred pieces, of which a few are near this one.
                     choices.clear();
-                    choices.resize(f.len(), crate::tape::BOTH);
+                    choices.resize(f.len(), tape::BOTH);
                     if eval::eval_interval_plain_in(&f, &router.ctx, piece.bounds(reach), Some(choices.as_mut_slice()), &mut slots).lo > reach {
                         continue;
                     }
@@ -744,8 +730,8 @@ impl<'a> Follower<'a> {
             return Ok(shown);
         }
         // Too wide an interval, or not so at all: its middle alone says.
-        let spent_now = spent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if !more || half < 2e-3 * (s.b - s.a) || spent_now > 4000 {
+        *spent += 1;
+        if !more || half < 2e-3 * (s.b - s.a) || *spent > 4000 {
             let point = self.router.held(self.drive.around(&self.router.ctx, mid, mid));
             let hits = asked.clear.iter().any(|&(w, i)| point.fields.iter().any(|f| !point.clear(f, drawn[w].pieces[i], clear, 13, &mut Vec::new())));
             let still = |&((w, i), (x, j)): &((usize, usize), (usize, usize))| {
@@ -759,7 +745,7 @@ impl<'a> Follower<'a> {
             if !asked.pairs.iter().all(still) {
                 return Err(miss(Loss::Pose(Why::Crowded)));
             }
-            if !more || half < 1e-5 * (s.b - s.a) || spent_now > 40_000 {
+            if !more || half < 1e-5 * (s.b - s.a) || *spent > 40_000 {
                 return Err(miss(match (asked.clear.is_empty(), asked.pairs.is_empty()) {
                     (false, _) => Loss::Pose(Why::Blocked),
                     (_, false) => Loss::Pose(Why::Crowded),
@@ -915,20 +901,10 @@ impl Asked {
 
 /// Whether the ports stay where they are loaded at every moment looked at:
 /// a cable that may as well be still, and is claimed to be.
-pub(super) fn holds(drive: &Drive, ends: [&End; 2], still: &Ctx) -> bool {
+pub fn holds(drive: &Drive, ends: [&End; 2], still: &Ctx) -> bool {
     let at = |u: f64| ends.map(|e| e.port(&drive.at(still, u)));
     let first = at(drive.at);
     looks(drive).all(|u| at(u).iter().zip(&first).all(|(p, q)| norm(sub(p.point, q.point)).max(norm(sub(p.exit, q.exit))).max(norm(sub(p.row, q.row))) < 1e-9))
-}
-
-/// What a cable is followed for: how many wires how far apart, which way
-/// its slack bows, and the length it is cut to, if it is.
-#[derive(Clone, Copy)]
-pub(super) struct Order {
-    pub(super) count: usize,
-    pub(super) pitch: f64,
-    pub(super) bias: V3,
-    pub(super) length: Option<f64>,
 }
 
 /// Moments a motion is looked at to choose a length or say what is short.
@@ -940,7 +916,7 @@ fn looks(d: &Drive) -> impl Iterator<Item = f64> {
 /// Follow one cable, cut to `order.length` or to the length its motion
 /// asks for, over the whole motion. By the obstacles' value first, then by
 /// their solid, as a still cable is; bowing each way in turn.
-pub(super) fn follow(routers: [&Router; 2], drive: &Drive, ends: [&End; 2], order: Order) -> Result<Followed, (Lost, Option<(f64, f64)>)> {
+pub(super) fn follow(routers: [&Router; 2], drive: &Drive, ends: [&End; 2], order: Cable) -> Result<Followed, (Lost, Option<(f64, f64)>)> {
     use rayon::prelude::*;
     if let Some(lost) = (0..2).find_map(|i| leans(ends[i], i, drive, &routers[0].ctx)) {
         return Err((lost, None));
@@ -1076,11 +1052,35 @@ pub(super) fn follow(routers: [&Router; 2], drive: &Drive, ends: [&End; 2], orde
     Err((lost.expect("a length tried"), None))
 }
 
+/// A bow as formulas of the drive: as the arc it is, its ends with their tangents and its curvature, and a lone
+/// path's row where it begins, in its middle and where it ends.
+pub struct Bowed {
+    pub arc: Arced,
+    pub ends: [[[NodeId; 3]; 2]; 2],
+    pub curve: [NodeId; 3],
+    pub row: Option<[[NodeId; 3]; 2]>,
+}
+
+pub struct Arced {
+    pub length: NodeId,
+    pub centre: [NodeId; 3],
+    pub axis: [NodeId; 3],
+    pub radius: NodeId,
+    /// To where it begins.
+    pub from: [NodeId; 3],
+    pub angle: NodeId,
+}
+
+/// A conductor as formulas of the drive: its leads, end to end, with its bows between them.
+pub struct Conductor {
+    pub leads: [(f64, [[NodeId; 3]; 2]); 2],
+    pub bows: Vec<Bowed>,
+    pub roll: NodeId,
+}
+
 impl Followed {
-    /// The cable as formulas of the drive: for each conductor its length and
-    /// roll, its pieces as any path's, its bows, and its tightest bend and
-    /// how fast its row turns (std's moving-path).
-    pub(super) fn values(&self, g: &mut Graph, drive: &Drive, ends: [&End; 2], order: Order, radius: f64) -> Vec<Value> {
+    /// The cable as formulas of the drive, each conductor in turn.
+    pub fn drawn(&self, g: &mut Graph, drive: &Drive, ends: [&End; 2], order: Cable) -> Vec<Conductor> {
         let u = g.var(drive.var);
         // Each stretch's own coordinate, held at its ends past them: a
         // number is the first's plus what each later one adds, so it never jumps.
@@ -1122,10 +1122,8 @@ impl Followed {
             }
             sum
         };
-        let lead = (ends[0].lead.max(radius), ends[1].lead.max(radius));
+        let lead = (ends[0].lead.max(order.radius), ends[1].lead.max(order.radius));
         let per = if order.count == 1 { 9 } else { 6 };
-        let field = |n: NodeId| Value::Field(n, None);
-        let point = |p: [NodeId; 3]| Value::list(p.map(field).to_vec());
         (0..order.count)
             .map(|w| {
                 let offset = order.pitch * (w as f64 - (order.count - 1) as f64 / 2.);
@@ -1143,8 +1141,6 @@ impl Followed {
                 }
                 joints.push(last);
                 turned.push(rows[1]);
-                let line = |g: &mut Graph, l: f64, a, b| Value::list(vec![field(g.constant(0.)), field(g.constant(l)), point(a), point(b)]);
-                let mut pieces = vec![line(g, lead.0, pin_a, first.at)];
                 let mut drawn = Vec::new();
                 for (i, j) in joints.windows(2).enumerate() {
                     let half = g.constant(0.5);
@@ -1153,15 +1149,11 @@ impl Followed {
                         [turned[i], g.times(sum, half), turned[i + 1]]
                     });
                     for (e, bow) in bows(g, j[0], j[1]).into_iter().enumerate() {
-                        pieces.push(arc(g, &bow));
-                        let mut b: Vec<Value> = [bow.a, bow.t, bow.k, bow.b, bow.u].map(point).to_vec();
-                        b.extend(row.iter().flat_map(|r| [point(r[e]), point(r[e + 1])]));
-                        drawn.push(Value::list(b));
+                        let arc = arc(g, &bow);
+                        drawn.push(Bowed { arc, ends: [[bow.a, bow.t], [bow.b, bow.u]], curve: bow.k, row: row.map(|r| [r[e], r[e + 1]]) });
                     }
                 }
-                pieces.push(line(g, lead.1, last.at, pin_b));
-                let (length, roll, bend, turn) = (g.constant(self.length), number(g, w, n), g.constant(self.bend), g.constant(self.turn));
-                Value::list(vec![Value::list([length, roll].map(field).to_vec()), Value::list(pieces), Value::list(drawn), Value::list([bend, turn].map(field).to_vec())])
+                Conductor { leads: [(lead.0, [pin_a, first.at]), (lead.1, [last.at, pin_b])], bows: drawn, roll: number(g, w, n) }
             })
             .collect()
     }
@@ -1169,7 +1161,7 @@ impl Followed {
 
 /// A bow as a path's arc. One that is straight has no centre: a curve of a
 /// thousand kilometres' radius stands in for it, a nanometre off.
-fn arc(g: &mut Graph, bow: &Bow<NodeId>) -> Value {
+fn arc(g: &mut Graph, bow: &Bow<NodeId>) -> Arced {
     let one = g.constant(1.);
     let any = [0.36, 0.48, 0.8].map(|x| g.constant(x));
     let along = g.dot(bow.t, any);
@@ -1191,10 +1183,7 @@ fn arc(g: &mut Graph, bow: &Bow<NodeId>) -> Value {
     });
     let from = n.map(|x| g.neg(x));
     let angle = g.mul(bow.length, size);
-    let field = |n: NodeId| Value::Field(n, None);
-    let point = |p: [NodeId; 3]| Value::list(p.map(field).to_vec());
-    let kind = g.constant(1.);
-    Value::list(vec![field(kind), field(bow.length), point(centre), point(axis), field(r), point(from), field(angle), field(r)])
+    Arced { length: bow.length, centre, axis, radius: r, from, angle }
 }
 
 #[cfg(test)]

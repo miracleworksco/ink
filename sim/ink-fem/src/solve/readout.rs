@@ -32,27 +32,27 @@ pub(super) struct SurfaceReads {
     pub(super) held_from: Vec<Option<(usize, V3)>>,
 }
 
-pub(super) fn surface_reads(model: &Model, sys: &System, surf: &mut Surfaces) -> SurfaceReads {
+pub(super) fn surface_reads(model: &Model, sys: &System, surf: &Surfaces) -> SurfaceReads {
     let Model { st, holds, mesh, .. } = *model;
     let Study { s, ctx, ref grid, ref distributing, .. } = *st;
     type Held = Option<((u8, [f64; 3]), (usize, V3))>;
-    let mut pts: Vec<((u32, V3), (u32, V3), V3, Held)> = {
-        let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
-        let finest_level = sys.cells.iter().map(|c| c.level).max().unwrap_or(0);
-        let active_field_fixes: Vec<(usize, &crate::tape::Tape, u8)> = holds
-            .field
-            .iter()
-            .copied()
-            .filter(|&fi| !distributing[fi] && s.fixes[fi].free.is_empty())
-            .filter_map(|fi| {
-                let fx = &s.fixes[fi];
-                let RegionSel::Field(rt) = &fx.region else { return None };
-                let mask = (0..3).fold(0u8, |m, d| if fx.dofs[d] { m | 1 << d } else { m });
-                Some((fi, rt.as_ref(), mask))
-            })
-            .collect();
-        let all_mask: u8 = if st.ndof == 3 { 0b111 } else { 0b1 };
-        facets
+    let finest_level = sys.cells.iter().map(|c| c.level).max().unwrap_or(0);
+    let active_field_fixes: Vec<(usize, &crate::tape::Tape, u8)> = holds
+        .field
+        .iter()
+        .copied()
+        .filter(|&fi| !distributing[fi] && s.fixes[fi].free.is_empty())
+        .filter_map(|fi| {
+            let fx = &s.fixes[fi];
+            let RegionSel::Field(rt) = &fx.region else { return None };
+            let mask = (0..3).fold(0u8, |m, d| if fx.dofs[d] { m | 1 << d } else { m });
+            Some((fi, rt.as_ref(), mask))
+        })
+        .collect();
+    let all_mask: u8 = if st.ndof == 3 { 0b111 } else { 0b1 };
+    let mut out = SurfaceReads::default();
+    let mut read = |facets: &[crate::surface::Facet]| {
+        let pts: Vec<_> = facets
             .par_chunks(256)
             .flat_map_iter(|chunk| {
                 let mut found: Vec<((u32, V3), (u32, V3), V3, V3)> = Vec::with_capacity(chunk.len());
@@ -126,24 +126,79 @@ pub(super) fn surface_reads(model: &Model, sys: &System, surf: &mut Surfaces) ->
                 }
                 found.into_iter().zip(held).map(|((stress, own, normal, _), h)| (stress, own, normal, h))
             })
-            .collect()
+            .collect();
+        for (point, own, normal, held) in pts {
+            out.points.push(point);
+            out.own.push(own);
+            out.normals.push(normal);
+            out.held.push(held.map(|h| h.0));
+            if s.transient.is_some() {
+                out.held_from.push(held.map(|h| h.1));
+            }
+        }
     };
-    pts.sort_by_key(|p| p.0.0);
-    let mut out = SurfaceReads {
-        points: Vec::with_capacity(pts.len()),
-        own: Vec::with_capacity(pts.len()),
-        normals: Vec::with_capacity(pts.len()),
-        held: Vec::with_capacity(pts.len()),
-        held_from: Vec::with_capacity(pts.len()),
-    };
-    for (point, own, normal, held) in pts {
-        out.points.push(point);
-        out.own.push(own);
-        out.normals.push(normal);
-        out.held.push(held.map(|h| h.0));
-        out.held_from.push(held.map(|h| h.1));
+    if let Some(facets) = &surf.facets {
+        for batch in facets.chunks(65536) {
+            read(batch);
+        }
+    } else {
+        crate::surface::visit_part_surface(&s.shape, Some(&st.local), ctx, grid, s.lo, s.hi, &surf.split, None, &mut read);
     }
+    out.group_by_cell(sys.cells.len());
     out
+}
+
+impl SurfaceReads {
+    /// Stable counting sort. Ties keep facet order, including the first of
+    /// equal peaks. Reorder one column at a time instead of sorting and
+    /// copying a second full set of point, normal and hold records.
+    fn group_by_cell(&mut self, cells: usize) {
+        let mut next = vec![0; cells + 1];
+        for &(ci, _) in &self.points {
+            next[ci as usize + 1] += 1;
+        }
+        for i in 0..cells {
+            next[i + 1] += next[i];
+        }
+        let mut order = vec![0; self.points.len()];
+        for (i, &(ci, _)) in self.points.iter().enumerate() {
+            let slot = &mut next[ci as usize];
+            order[*slot] = i;
+            *slot += 1;
+        }
+        fn reorder<T: Copy>(values: &mut Vec<T>, order: &[usize]) {
+            *values = order.iter().map(|&i| values[i]).collect();
+        }
+        reorder(&mut self.points, &order);
+        reorder(&mut self.own, &order);
+        reorder(&mut self.normals, &order);
+        reorder(&mut self.held, &order);
+        if !self.held_from.is_empty() {
+            reorder(&mut self.held_from, &order);
+        }
+    }
+}
+
+#[test]
+fn grouping_surface_reads_keeps_facet_order_and_transient_holds_together() {
+    let mut reads = SurfaceReads::default();
+    for (i, cell) in [3, 0, 3, 2, 0].into_iter().enumerate() {
+        let p = [i as f64; 3];
+        reads.points.push((cell, p));
+        reads.own.push((i as u32, p));
+        reads.normals.push(p);
+        reads.held.push(Some((1, p)));
+        reads.held_from.push(Some((i, p)));
+    }
+    reads.group_by_cell(4);
+    for (k, (cell, i)) in [(0, 1), (0, 4), (2, 3), (3, 0), (3, 2)].into_iter().enumerate() {
+        let p = [i as f64; 3];
+        assert_eq!(reads.points[k], (cell, p));
+        assert_eq!(reads.own[k], (i as u32, p));
+        assert_eq!(reads.normals[k], p);
+        assert_eq!(reads.held[k], Some((1, p)));
+        assert_eq!(reads.held_from[k], Some((i, p)));
+    }
 }
 
 pub(super) struct Reactions {

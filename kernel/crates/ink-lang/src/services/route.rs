@@ -1,535 +1,92 @@
-//! Find a clear corridor for a row of pins, then relax the loom inside it.
-//! Both passes check the actual pieces, including the leads, over their
-//! whole length. No sampling pitch to step over a thin wall.
-mod elastic;
-mod folds;
-mod moving;
-mod slack;
+//! Cables, ribbons and loose wires as a model asks for them: what it says of each is read here, and laid by `ink_route`.
+pub(crate) mod ahead;
+mod holds;
+mod pieces;
+mod said;
+mod solids;
 use super::*;
 use ink_core::v3::{add, cross, direction, dot, mid, norm, scale, sub, unit};
+use ink_route::{Cable, Piece, Port, folds, loose, moving};
+use said::{given, mm};
 
-#[derive(Clone, Copy)]
-struct Port {
-    point: V3,
-    exit: V3,
-    lead: f64,
-    row: V3,
+static KEPT: std::sync::Mutex<Vec<(u128, Arc<dyn std::any::Any + Send + Sync>)>> = std::sync::Mutex::new(Vec::new());
+const KEPT_MAX: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread found what was not kept.
+    pub(crate) static FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-struct Piece {
-    a: V3,
-    b: V3,
-    // For a bend, (centre, unit axis, radius, positive angle in radians).
-    arc: Option<(V3, V3, f64, f64)>,
-}
-
-impl Piece {
-    fn length(self) -> f64 {
-        self.arc.map_or_else(|| norm(sub(self.b, self.a)), |(_, _, r, angle)| r * angle)
+/// What was laid for this key by this code, in memory or on disk, or is now and kept.
+fn kept_route<T: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static, E>(
+    code: u128,
+    key: Option<u128>,
+    find: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(key) = key.map(|k| ink_kernel::cache::key(code, k)) else { return find() };
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = kept().iter().find(|k| k.0 == key).and_then(|k| k.1.downcast_ref::<T>()) {
+        return Ok(hit.clone());
     }
-
-    fn split(self) -> (Self, Self) {
-        let mut half = self;
-        let centre = match self.arc {
-            None => mid(self.a, self.b),
-            Some((c, axis, r, angle)) => {
-                half.arc = Some((c, axis, r, angle / 2.0));
-                add(c, scale(unit(add(sub(self.a, c), sub(self.b, c))), r))
-            }
-        };
-        (Self { b: centre, ..half }, Self { a: centre, ..half })
-    }
-
-    // Each point of an arc (< pi) is within the sagitta of its chord.
-    fn bounds(self, pad: f64) -> [I; 3] {
-        let sag = self.arc.map_or(0.0, |(_, _, r, angle)| 2.0 * r * (angle * 0.25).sin().powi(2));
-        std::array::from_fn(|i| {
-            let e = sag + pad + 1e-10 * (1.0 + self.a[i].abs() + self.b[i].abs() + self.length());
-            I::new(self.a[i].min(self.b[i]) - e, self.a[i].max(self.b[i]) + e)
-        })
-    }
-
-    fn value(self, g: &mut Graph) -> Value {
-        fn number(g: &mut Graph, x: f64) -> Value {
-            Value::Field(g.constant(x), None)
-        }
-        fn point(g: &mut Graph, p: V3) -> Value {
-            Value::list(p.into_iter().map(|x| number(g, x)).collect())
-        }
-        Value::list(match self.arc {
-            None => vec![number(g, 0.0), number(g, self.length()), point(g, self.a), point(g, self.b)],
-            Some((c, axis, r, angle)) => {
-                vec![number(g, 1.0), number(g, self.length()), point(g, c), point(g, axis), number(g, r), point(g, unit(sub(self.a, c))), number(g, angle), number(g, r)]
-            }
-        })
-    }
-}
-
-fn rounded(points: &[V3], a: Port, b: Port, radius: f64) -> Option<Vec<Piece>> {
-    let mut pieces = Vec::new();
-    let mut start = points[0];
-    for corner in points.windows(3) {
-        let [p, q, s] = [corner[0], corner[1], corner[2]];
-        let u = direction(sub(q, p))?;
-        let v = direction(sub(s, q))?;
-        let n = cross(u, v);
-        let cos = dot(u, v);
-        if cos <= -1.0 + 1e-12 {
-            return None;
-        }
-        if norm(n) < 1e-12 {
-            continue;
-        }
-        let axis = unit(n);
-        let trim = radius * norm(n) / (1.0 + cos);
-        let end = sub(q, scale(u, trim));
-        if !(dot(sub(end, start), u) > 1e-8) {
-            return None;
-        }
-        pieces.push(Piece { a: start, b: end, arc: None });
-        start = add(q, scale(v, trim));
-        let centre = add(end, scale(cross(axis, u), radius));
-        pieces.push(Piece { a: end, b: start, arc: Some((centre, axis, radius, norm(n).atan2(cos))) });
-    }
-    let end = *points.last()?;
-    pieces.push(Piece { a: start, b: end, arc: None });
-    let first = pieces.first()?;
-    let last = pieces.last()?;
-    if dot(sub(first.b, first.a), a.exit) < a.lead
-        || dot(sub(last.a, last.b), b.exit) < b.lead
-        || (pieces.len() == 1 && first.length() < a.lead + b.lead)
-        || pieces.iter().any(|p| !p.length().is_finite() || p.length() <= 1e-8)
-    {
-        return None;
-    }
-    Some(pieces)
-}
-
-// Prove separation by recursively bounding pairs of subarcs. On the same
-// wire, stations less than half a bend circumference apart are local:
-// bounded curvature keeps their normal discs disjoint for reach < bend.
-fn apart(a: Piece, b: Piece, gap: f64, local: f64, depth: u32) -> bool {
-    if local >= a.length() + b.length() {
-        return true;
-    }
-    let x = a.bounds(0.0);
-    let y = b.bounds(0.0);
-    if (0..3).map(|i| (x[i].lo - y[i].hi).max(y[i].lo - x[i].hi).max(0.0).powi(2)).sum::<f64>() > gap * gap {
-        return true;
-    }
-    if depth == 0 {
-        return false;
-    }
-    if a.length() > b.length() {
-        let (l, r) = a.split();
-        apart(l, b, gap, local - r.length(), depth - 1) && apart(r, b, gap, local, depth - 1)
-    } else {
-        let (l, r) = b.split();
-        apart(a, l, gap, local, depth - 1) && apart(a, r, gap, local - l.length(), depth - 1)
-    }
-}
-
-/// Why a route was refused: a bought length's trouble (and the shortest clear route found), where the straight
-/// run meets material, or, between turned pin rows, the wire (from 0) of how many that finds no route clear of
-/// those before it.
-struct Refusal {
-    why: Option<(slack::Why, Option<f64>)>,
-    near: Option<V3>,
-    wire: Option<(usize, usize)>,
-}
-
-/// A route as it is kept: a bundle's wires, one folded ribbon, or a bundle followed as its ends move.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-enum Laid {
-    Wires(Vec<Vec<Piece>>),
-    Folded(Vec<folds::Part>),
-    /// A cable whose ends move (`moving`).
-    Followed(moving::Followed),
-}
-
-static ROUTE_CACHE: std::sync::Mutex<Vec<(u128, Laid)>> = std::sync::Mutex::new(Vec::new());
-const ROUTE_CACHE_MAX: usize = 64;
-
-/// The route kept for this key, in memory or on disk, or found now and kept.
-fn kept_route<E>(key: Option<u128>, find: impl FnOnce() -> Result<Laid, E>) -> Result<Laid, E> {
-    let Some(key) = key else { return find() };
-    let cache = || ROUTE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = cache().iter().find(|k| k.0 == key) {
-        return Ok(hit.1.clone());
-    }
-    let disk_key = ink_kernel::cache::enabled().then(|| {
-        let mut fp = graph::Fingerprint::default();
-        fp.key(crate::code()).key(key);
-        fp.value()
-    });
-    let laid = match disk_key.and_then(|k| ink_kernel::cache::load::<Laid>("route-pieces", k)) {
+    let laid = match ink_kernel::cache::load("route-pieces", key) {
         Some(laid) => laid,
         None => {
+            #[cfg(test)]
+            FOUND.with(|n| n.set(n.get() + 1));
             let laid = find()?;
-            if let Some(k) = disk_key {
-                ink_kernel::cache::store("route-pieces", k, &laid);
-            }
+            ink_kernel::cache::store("route-pieces", key, &laid);
             laid
         }
     };
-    let mut cache = cache();
-    if !cache.iter().any(|k| k.0 == key) {
-        if cache.len() >= ROUTE_CACHE_MAX {
-            cache.remove(0);
+    let mut kept = kept();
+    if !kept.iter().any(|k| k.0 == key) {
+        if kept.len() >= KEPT_MAX {
+            kept.remove(0);
         }
-        cache.push((key, laid.clone()));
+        kept.push((key, Arc::new(laid.clone())));
     }
     Ok(laid)
 }
 
-struct Router {
-    fields: Vec<Arc<Tape>>,
-    ctx: Ctx,
-    radius: f64,
-    gap: f64,
-    bend: f64,
-    /// Clear where no material lies within reach of a piece, shown by the field's sign in cells of space; else
-    /// where the field's value exceeds the reach. A cut's value in its mouth is the tool's overshoot, a lower
-    /// bound of the distance to the metal: the value test refuses a box's open top that the sign test passes.
-    by_solid: bool,
+/// Whether two boxes have a place in common.
+fn meet(a: &[I; 3], b: &[I; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.lo <= b.hi && b.lo <= a.hi)
 }
 
-/// Cells of space a piece's clearance by the field's sign may take before it is called blocked.
-const SOLID_CELLS: usize = 1 << 14;
-
-struct RouteState {
-    last_blocker: usize,
-    slots: Vec<I>,
-    choices: Vec<u8>,
-}
-
-impl Router {
-    fn clear(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
-        if self.by_solid {
-            let (a, b) = (eval_point(field, &self.ctx, p.a), eval_point(field, &self.ctx, p.b));
-            // The value's proof holds by the solid too: where its box holds no material, no material is in reach.
-            return a > 0.0 && b > 0.0 && ((a > reach && b > reach && self.clear_rec(field, p, reach, depth, slots)) || self.clear_solid(field, p, reach));
-        }
-        if !(eval_point(field, &self.ctx, p.a) > reach && eval_point(field, &self.ctx, p.b) > reach) {
-            return false;
-        }
-        self.clear_rec(field, p, reach, depth, slots)
+/// What of a loose wire's two ends gives it no room to bend between them, and what would.
+fn cramped(wire: &loose::Loose) -> Option<(String, String)> {
+    if !wire.stops.is_empty() {
+        return None;
     }
-
-    /// No material within reach of the piece: its padded box cut into cells of space, the longest side halved,
-    /// each dropped where the field shows no material in it or the cell lies farther than reach from the piece.
-    /// A cell still open at a sixty-fourth of the reach, or past SOLID_CELLS, is blocked: this can refuse a
-    /// clear piece, never pass a blocked one.
-    fn clear_solid(&self, field: &Tape, p: Piece, reach: f64) -> bool {
-        let floor = reach / 64.0;
-        // The least distance from x to the piece: a line's, or for an arc the more of its circle's and its
-        // chord's less the sagitta, each no more than the arc's.
-        let near = |x: V3| -> f64 {
-            let seg = |a: V3, b: V3| {
-                let (d, w) = (sub(b, a), sub(x, a));
-                let t = (dot(w, d) / dot(d, d).max(1e-300)).clamp(0.0, 1.0);
-                norm(sub(w, scale(d, t)))
-            };
-            match p.arc {
-                None => seg(p.a, p.b),
-                Some((c, axis, r, angle)) => {
-                    let q = sub(x, c);
-                    let h = dot(q, axis);
-                    let ring = (norm(sub(q, scale(axis, h))) - r).hypot(h);
-                    let sag = 2.0 * r * (angle * 0.25).sin().powi(2);
-                    ring.max(seg(p.a, p.b) - sag)
-                }
-            }
-        };
-        let mut cells = vec![p.bounds(reach)];
-        let mut spent = 0;
-        while let Some(cell) = cells.pop() {
-            spent += 1;
-            if spent > SOLID_CELLS {
-                return false;
-            }
-            let v = eval::eval_interval(field, &self.ctx, cell, None);
-            if v.lo > 0.0 {
-                continue;
-            }
-            let centre: V3 = std::array::from_fn(|i| 0.5 * (cell[i].lo + cell[i].hi));
-            let half = 0.5 * (0..3).map(|i| (cell[i].hi - cell[i].lo).powi(2)).sum::<f64>().sqrt();
-            let d = near(centre);
-            if d - half > reach {
-                continue;
-            }
-            // Material throughout a cell wholly within reach of a line (an arc's distance here is only a bound).
-            if v.hi < 0.0 && p.arc.is_none() && d + half <= reach {
-                return false;
-            }
-            let k = (0..3).max_by(|&i, &j| (cell[i].hi - cell[i].lo).total_cmp(&(cell[j].hi - cell[j].lo))).unwrap();
-            let (lo, hi) = (cell[k].lo, cell[k].hi);
-            if hi - lo < floor {
-                return false;
-            }
-            let m = 0.5 * (lo + hi);
-            let (mut a, mut b) = (cell, cell);
-            a[k] = I::new(lo, m);
-            b[k] = I::new(m, hi);
-            cells.extend([a, b]);
+    let (bend, free) = (wire.kind.bend, |p: Port| add(p.point, scale(p.exit, p.lead)));
+    let way = sub(free(wire.b), free(wire.a));
+    let far = norm(way);
+    // Ends in line with each other: a wire between them is an S of two arcs, or of two quarter turns.
+    if dot(wire.a.exit, wire.b.exit) < -0.99 {
+        let along = dot(way, wire.a.exit);
+        let aside = (far * far - along * along).max(0.0).sqrt();
+        let need = if aside < 2.0 * bend { (aside * (4.0 * bend - aside)).sqrt() } else { 2.0 * bend };
+        if along < need && along > -bend {
+            return Some((
+                format!(
+                    "Between its leads its two ends are {} apart and {} aside of each other, and a wire that bends to {bend:.1} mm needs {} for that",
+                    mm(along.max(0.0)),
+                    mm(aside),
+                    mm(need)
+                ),
+                format!("move them {} farther apart, or into line", mm(need - along)),
+            ));
         }
-        true
     }
-
-    fn clear_rec(&self, field: &Tape, p: Piece, reach: f64, depth: u32, slots: &mut Vec<I>) -> bool {
-        // Test the field on the centreline and the solid on the expanded
-        // box. A user field need not be a Euclidean distance function.
-        let expanded = p.bounds(reach);
-        if eval::eval_interval_plain_in(field, &self.ctx, expanded, None, slots).lo > reach {
-            return true;
-        }
-        let lower = eval::eval_interval(field, &self.ctx, expanded, None).lo;
-        if lower > reach {
-            return true;
-        }
-        if lower > 0.0 {
-            let core = p.bounds(0.0);
-            if eval::eval_interval_plain_in(field, &self.ctx, core, None, slots).lo > reach || eval::eval_interval(field, &self.ctx, core, None).lo > reach {
-                return true;
-            }
-        }
-        let (l, r) = p.split();
-        depth > 0 && eval_point(field, &self.ctx, l.b) > reach && self.clear_rec(field, l, reach, depth - 1, slots) && self.clear_rec(field, r, reach, depth - 1, slots)
-    }
-
-    fn separated(&self, path: &[Piece], paths: &[Vec<Piece>]) -> bool {
-        for (j, &piece) in path.iter().enumerate() {
-            let mut local = std::f64::consts::PI * self.bend;
-            for &prev in path[..j].iter().rev() {
-                if !apart(prev, piece, 2.0 * self.radius, local, 26) {
-                    return false;
-                }
-                local -= prev.length();
-            }
-            if paths.iter().flatten().any(|&other| !apart(other, piece, 2.0 * self.radius + self.gap, 0.0, 26)) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// The loom's wires along one corridor: the same corners, each moved along its pins' rows. Each kept its gap
-    /// from the wires before it and from those `placed` already.
-    fn loom(&self, a: Port, b: Port, pins: usize, pitch: f64, extra: f64, offset: V3, ramp: f64, placed: &[Vec<Piece>]) -> Option<Vec<Vec<Piece>>> {
-        let mut paths: Vec<Vec<Piece>> = placed.to_vec();
-        for i in 0..pins {
-            let d = pitch * (i as f64 - (pins - 1) as f64 / 2.0);
-            let start = add(a.point, scale(a.row, d));
-            let end = add(b.point, scale(b.row, d));
-            let p = add(start, scale(a.exit, a.lead + extra));
-            let q = add(end, scale(b.exit, b.lead + extra));
-            let mut corners = vec![start, p];
-            if offset != [0.0; 3] {
-                corners.push(add(add(p, scale(sub(q, p), ramp)), offset));
-                corners.push(add(add(q, scale(sub(p, q), ramp)), offset));
-            }
-            corners.extend([q, end]);
-            let path = if norm(sub(a.exit, unit(sub(end, start)))) < 1e-12 && norm(add(b.exit, a.exit)) < 1e-12 && offset == [0.0; 3] {
-                rounded(&[start, end], a, b, self.bend)?
-            } else {
-                rounded(&corners, a, b, self.bend)?
-            };
-            if !self.separated(&path, &paths) {
-                return None;
-            }
-            paths.push(path);
-        }
-        Some(paths.split_off(placed.len()))
-    }
-
-    fn candidate_with(
-        &self,
-        state: &mut RouteState,
-        a: Port,
-        b: Port,
-        pins: usize,
-        pitch: f64,
-        extra: f64,
-        offset: V3,
-        ramp: f64,
-        placed: &[Vec<Piece>],
-    ) -> Option<Vec<Vec<Piece>>> {
-        let paths = self.loom(a, b, pins, pitch, extra, offset, ramp, placed)?;
-        (!self.is_blocked_route(state, &paths)).then_some(paths)
-    }
-
-    fn field_blocks(&self, f: &Tape, bounds: [I; 3], paths: &[Vec<Piece>], slots: &mut Vec<I>, choices: &mut Vec<u8>) -> Option<(usize, Piece)> {
-        let reach = self.radius + self.gap;
-        // Fast reject without initializing or writing branch choices for distant obstacles.
-        if eval::eval_interval_plain_in(f, &self.ctx, bounds, None, slots).lo > reach {
-            return None;
-        }
-        choices.clear();
-        choices.resize(f.len(), crate::tape::BOTH);
-        if eval::eval_interval_plain_in(f, &self.ctx, bounds, Some(choices.as_mut_slice()), slots).lo > reach {
-            return None;
-        }
-        let sub = f.simplify(choices);
-        paths.iter().find_map(|path| path.iter().enumerate().find(|&(_, &p)| !self.clear(&sub, p, reach, 13, slots)).map(|(i, p)| (i, *p)))
-    }
-
-    fn is_blocked_route(&self, state: &mut RouteState, paths: &[Vec<Piece>]) -> bool {
-        use rayon::prelude::*;
-        let reach = self.radius + self.gap;
-        let Some(bounds) = paths.iter().flatten().map(|p| p.bounds(reach)).reduce(|a, b| std::array::from_fn(|i| interval::hull(a[i], b[i]))) else {
-            return false;
-        };
-        let n = self.fields.len();
-        if n == 0 {
-            return false;
-        }
-        // In route() only the boolean blocked/clear outcome matters: checking the
-        // previous blocker first rejects consecutive binary-search trials immediately.
-        let first = state.last_blocker.min(n - 1);
-        if self.field_blocks(&self.fields[first], bounds, paths, &mut state.slots, &mut state.choices).is_some() {
-            return true;
-        }
-        if n >= 64 {
-            if let Some(hit) = (0..n).into_par_iter().find_any(|&i| {
-                if i == first {
-                    return false;
-                }
-                let mut slots = Vec::new();
-                let mut choices = Vec::new();
-                self.field_blocks(&self.fields[i], bounds, paths, &mut slots, &mut choices).is_some()
-            }) {
-                state.last_blocker = hit;
-                return true;
-            }
-            return false;
-        }
-        for i in 0..n {
-            if i == first {
-                continue;
-            }
-            if self.field_blocks(&self.fields[i], bounds, paths, &mut state.slots, &mut state.choices).is_some() {
-                state.last_blocker = i;
-                return true;
-            }
-        }
-        false
-    }
-
-    // Bound the whole loom once. Discard only branches proved inactive
-    // throughout this box, then run the same recursive tests on every piece.
-    pub(super) fn blocked_in(&self, paths: &[Vec<Piece>], slots: &mut Vec<I>, choices: &mut Vec<u8>) -> Option<(&Tape, usize, Piece)> {
-        use rayon::prelude::*;
-        let reach = self.radius + self.gap;
-        let bounds = paths.iter().flatten().map(|p| p.bounds(reach)).reduce(|a, b| std::array::from_fn(|i| interval::hull(a[i], b[i])))?;
-        if self.fields.len() >= 64 {
-            // `find_first` preserves the exact lowest blocking obstacle index deterministically.
-            let found = self.fields.par_iter().enumerate().find_first(|(_, f)| {
-                let mut s = Vec::new();
-                let mut c = Vec::new();
-                self.field_blocks(f, bounds, paths, &mut s, &mut c).is_some()
-            });
-            let (idx, f) = found?;
-            let (i, p) = self.field_blocks(f, bounds, paths, slots, choices)?;
-            let _ = idx;
-            return Some((f.as_ref(), i, p));
-        }
-        self.fields.iter().find_map(|f| self.field_blocks(f, bounds, paths, slots, choices).map(|(i, p)| (f.as_ref(), i, p)))
-    }
-
-    fn route(&self, a: Port, b: Port, pins: usize, pitch: f64, bias: V3) -> Option<Vec<Vec<Piece>>> {
-        self.route_with(a, b, pins, pitch, bias, &[])
-    }
-
-    /// A loom of pins between two ports, clear of the obstacles and of the wires `placed` already.
-    fn route_with(&self, a: Port, b: Port, pins: usize, pitch: f64, bias: V3, placed: &[Vec<Piece>]) -> Option<Vec<Vec<Piece>>> {
-        let span = norm(sub(b.point, a.point));
-        let extra = self.bend.min(span * 0.1);
-        let mut state = RouteState { last_blocker: 0, slots: Vec::new(), choices: Vec::new() };
-        for lead in [extra, extra * 0.25, self.bend * 2.0] {
-            if let Some(path) = self.candidate_with(&mut state, a, b, pins, pitch, lead, [0.0; 3], 0.0, placed) {
-                return Some(path);
-            }
-        }
-        // Grow detours in the preferred direction first, then around
-        // the port-to-port axis. Vary ramp length for obstacles near a port.
-        let along = direction(sub(b.point, a.point))?;
-        let side = direction(cross(along, bias)).or_else(|| direction(cross(along, a.row)))?;
-        let up = unit(cross(side, along));
-        for ramp in [0.24, 0.14, 0.36] {
-            for dir in [up, side, scale(side, -1.0), scale(up, -1.0), unit(add(up, side)), unit(sub(up, side)), unit(sub(side, up)), scale(unit(add(up, side)), -1.0)] {
-                let mut lo = 0.0;
-                for factor in [0.1, 0.17, 0.25, 0.36, 0.5, 0.75, 1.0] {
-                    let mut hi = span * factor;
-                    if let Some(mut paths) = self.candidate_with(&mut state, a, b, pins, pitch, self.bend, scale(dir, hi), ramp, placed) {
-                        // Refine the last blocked/clear bracket. Keep the
-                        // actual successful trial even for non-monotone gaps.
-                        for _ in 0..9 {
-                            let h = (lo + hi) / 2.0;
-                            if let Some(shorter) = self.candidate_with(&mut state, a, b, pins, pitch, self.bend, scale(dir, h), ramp, placed) {
-                                hi = h;
-                                paths = shorter;
-                            } else {
-                                lo = h;
-                            }
-                        }
-                        return Some(paths);
-                    }
-                    lo = hi;
-                }
-            }
-        }
-        None
-    }
-
-    /// Each wire a route of its own, in pin order, clear of the wires before it: where the pin rows are not
-    /// parallel the loom's one corridor crosses its wires, and here a later wire bridges an earlier one. Else
-    /// the first wire, from 0, that finds no route.
-    fn route_each(&self, a: Port, b: Port, pins: usize, pitch: f64, bias: V3) -> Result<Vec<Vec<Piece>>, usize> {
-        let mut placed: Vec<Vec<Piece>> = Vec::with_capacity(pins);
-        for i in 0..pins {
-            let d = pitch * (i as f64 - (pins - 1) as f64 / 2.0);
-            let (ai, bi) = (Port { point: add(a.point, scale(a.row, d)), ..a }, Port { point: add(b.point, scale(b.row, d)), ..b });
-            let mut path = self.route_with(ai, bi, 1, 0.0, bias, &placed).ok_or(i)?;
-            placed.push(path.remove(0));
-        }
-        Ok(placed)
-    }
-
-    /// Where the straight run between the ports first meets material: the point along its first blocked piece
-    /// where the blocking field reads least, sampled. For saying where, not for a proof.
-    fn blocked_near(&self, a: Port, b: Port, pins: usize, pitch: f64) -> Option<V3> {
-        let span = norm(sub(b.point, a.point));
-        let paths = self.loom(a, b, pins, pitch, self.bend.min(span * 0.1), [0.0; 3], 0.0, &[])?;
-        let (field, _, piece) = self.blocked_in(&paths, &mut Vec::new(), &mut Vec::new())?;
-        let at = |k: usize| {
-            let t = k as f64 / 64.0;
-            match piece.arc {
-                None => add(piece.a, scale(sub(piece.b, piece.a), t)),
-                Some(_) => {
-                    let mut p = piece;
-                    let mut u = t;
-                    for _ in 0..12 {
-                        let (l, r) = p.split();
-                        (p, u) = if u < 0.5 { (l, 2.0 * u) } else { (r, 2.0 * u - 1.0) };
-                    }
-                    p.a
-                }
-            }
-        };
-        (0..=64).map(at).min_by(|x, y| eval_point(field, &self.ctx, *x).total_cmp(&eval_point(field, &self.ctx, *y)))
-    }
-}
-
-/// A length a cable needs, rounded up to a tenth.
-fn mm(x: f64) -> String {
-    if x < 1e12 { format!("{:.1} mm", (x * 10.0 - 1e-9).ceil() / 10.0) } else { format!("{x:e} mm") }
-}
-
-/// The length a cable was given, in the fewest decimals that say it to the nanometre and as less than what it needs.
-fn given(x: f64, need: f64) -> String {
-    let says = |s: &String| s.parse().is_ok_and(|v: f64| (v - x).abs() < 1e-6 && v < need);
-    if x < 1e12 { (1..=17).map(|d| format!("{x:.d$}")).find(says).unwrap_or_else(|| x.to_string()) + " mm" } else { format!("{x:e} mm") }
+    let away = [("first", wire.a, way), ("last", wire.b, scale(way, -1.0))].into_iter().find(|(_, p, to)| dot(p.exit, *to) < -0.3 * far);
+    away.map(|(which, p, _)| {
+        let faces = p.exit.map(|x| if x.abs() < 5e-3 { 0.0 } else { x });
+        (
+            format!("Its {which} end faces ({:.2}, {:.2}, {:.2}), away from its other end", faces[0], faces[1], faces[2]),
+            format!("turn that end to where the wire goes, or give it some {} more to come round in", mm(std::f64::consts::PI * bend)),
+        )
+    })
 }
 
 impl Doc {
@@ -571,8 +128,16 @@ impl Doc {
     /// A connector's port where the model loads, and its point, exit and row as formulas. What params it reads are
     /// noted as a cable's (`by_cable`).
     fn route_port(&mut self, e: &Sexp, env: &mut Env) -> R<(Port, [[NodeId; 3]; 3])> {
-        let port = self.list(e, env)?;
-        let [point, exit, lead, row] = port.as_slice() else { return Err(self.err(e, "expected (cable-port point exit lead row)")) };
+        let port = Value::Vec(self.list(e, env)?);
+        self.route_port_value(e, &port)
+    }
+
+    fn route_port_value(&mut self, e: &Sexp, port: &Value) -> R<(Port, [[NodeId; 3]; 3])> {
+        let Value::Vec(port) = port else { return Err(self.err(e, "expected (cable-port point exit lead row)")) };
+        // A terminal is a port with its name after it.
+        let ([point, exit, lead, row] | [point, exit, lead, row, Value::Str(_)]) = port.as_slice() else {
+            return Err(self.err(e, "expected (cable-port point exit lead row), or a terminal"));
+        };
         let lead = self.route_number(e, lead)?;
         self.by_cable(|me| {
             let (point, p) = me.route_live(e, point, true)?;
@@ -754,22 +319,12 @@ impl Doc {
 
     /// A cable followed over all its drive takes: formulas of it.
     #[allow(clippy::too_many_arguments)]
-    fn route_followed(
-        &mut self,
-        e: &Sexp,
-        drive: moving::Drive,
-        around: Ctx,
-        ends: [moving::End; 2],
-        nodes: &[NodeId],
-        [radius, gap, bend]: [f64; 3],
-        order: moving::Order,
-    ) -> R<Value> {
+    fn route_followed(&mut self, e: &Sexp, drive: moving::Drive, around: Ctx, ends: [moving::End; 2], nodes: &[NodeId], cable: Cable) -> R<Value> {
         let key = {
             let mut fp = graph::Fingerprint::default();
-            fp.str("route-followed-v3").f64(around.t).word(order.count as u64).word((drive.var == Var::T) as u64);
-            for (a, b) in [around.t_span.unwrap_or((f64::NAN, f64::NAN)), drive.tol] {
-                fp.f64(a).f64(b);
-            }
+            // Which param it is, and the values of the rest, are held below.
+            let by = moving::Drive { var: if drive.var == Var::T { Var::T } else { Var::Param(0) }, ..drive.clone() };
+            fp.str("a cable followed").str(&format!("{:?}", (cable, by, ends.each_ref().map(|x| x.lead), around.t, around.t_span)));
             // A param is known by its value, so one that takes many by which of them it is: two at one value now are
             // not one later.
             let mut params = around.params.clone();
@@ -782,28 +337,21 @@ impl Doc {
             if let Var::Param(k) = drive.var {
                 stands(k, 0);
             }
-            for x in [radius, gap, bend, order.pitch, drive.lo, drive.hi, drive.at, ends[0].lead, ends[1].lead].into_iter().chain(order.bias).chain(order.length) {
-                fp.f64(x);
-            }
             let roots: Vec<NodeId> = ends.iter().flat_map(|x| x.nodes.concat()).chain(nodes.iter().copied()).collect();
             for x in self.g.fingerprint_roots(&roots, &params, false) {
                 fp.key(x);
             }
             fp.value()
         };
-        let fields = self.route_fields(nodes);
-        let value = Router { fields, ctx: around, radius, gap, bend, by_solid: false };
-        let solid = Router { fields: value.fields.clone(), ctx: value.ctx.clone(), radius, gap, bend, by_solid: true };
         let ends = [&ends[0], &ends[1]];
-        let found = kept_route(Some(key), || moving::follow([&value, &solid], &drive, ends, order).map(Laid::Followed));
-        let Laid::Followed(cable) = found.map_err(|(lost, need)| self.route_lost(e, &drive, lost, need, order.length, bend))? else {
-            return Err(self.err(e, "a moving cable's route was kept as a still one's"));
-        };
+        let found = kept_route(ink_route::code(), Some(key), || cable.follow(&drive, ends, self.route_fields(nodes), &around));
+        let followed = found.map_err(|(lost, need)| self.route_lost(e, &drive, lost, need, cable.length, cable.bend))?;
         if drive.var == Var::T {
             self.load_t.push(((drive.lo, drive.hi), self.form_at.clone()));
         }
-        self.route_kept_length(&cable, &drive);
-        Ok(Value::list(cable.values(&mut self.g, &drive, ends, order, radius)))
+        self.route_kept_length(&followed, &drive);
+        let drawn = followed.drawn(&mut self.g, &drive, ends, cable);
+        Ok(Value::list(drawn.iter().map(|c| self.route_moved(&followed, c)).collect()))
     }
 
     /// How a drive is said: "t", or the param swept.
@@ -845,8 +393,8 @@ impl Doc {
     }
 
     fn route_lost(&self, e: &Sexp, drive: &moving::Drive, lost: moving::Lost, need: Option<(f64, f64)>, length: Option<f64>, bend: f64) -> InkError {
+        use ink_route::Why;
         use moving::Loss;
-        use slack::Why;
         let name = self.drive_name(drive);
         let when = |u: f64| if u.abs() < 1e12 { format!("{name} = {}", (u * 1e4).round() / 1e4) } else { format!("{name} = {u:e}") };
         let over = format!("over {name} in [{}, {}]", drive.lo, drive.hi);
@@ -861,7 +409,7 @@ impl Doc {
         let (trouble, hint) = match lost.why {
             Loss::Pose(Why::Short) => ("it is too short to reach the far port".to_string(), "use a longer cable, or bring the ports closer there"),
             Loss::Pose(Why::Long) => (
-                format!("it is more than this router lays out with a {bend} mm bend radius: {} arcs of at most 2.5 radians", slack::MOST_ARCS),
+                format!("it is more than this router lays out with a {bend} mm bend radius: {} arcs of at most 2.5 radians", ink_route::MOST_ARCS),
                 "check the length's units, or route it as shorter cables joined at a connector",
             ),
             Loss::Pose(Why::Leads) => (
@@ -886,9 +434,9 @@ impl Doc {
         self.err_hint(e, format!("{cable} does not follow its ports {over}: at {} {trouble}", when(lost.at)), Some(hint.into()))
     }
 
-    fn route_refusal(&self, e: &Sexp, no: Refusal, length: Option<f64>, bend: f64) -> InkError {
-        use slack::Why;
-        let Refusal { why, near, wire } = no;
+    fn route_refusal(&self, e: &Sexp, no: ink_route::Refusal, length: Option<f64>, bend: f64) -> InkError {
+        use ink_route::Why;
+        let ink_route::Refusal { why, near, wire } = no;
         let (msg, hint) = match (why, length) {
             (Some((Why::Short, need)), Some(l)) => (
                 match need {
@@ -904,8 +452,8 @@ impl Doc {
                 format!(
                     "cable length {} is more than this router lays out with a {bend} mm bend radius: {} arcs of at most 2.5 radians, about {} of free run",
                     given(l, f64::INFINITY),
-                    slack::MOST_ARCS,
-                    mm(slack::MOST_ARCS as f64 * 2.5 * bend)
+                    ink_route::MOST_ARCS,
+                    mm(ink_route::MOST_ARCS as f64 * 2.5 * bend)
                 ),
                 "check the length's units, or route it as shorter cables joined at a connector".into(),
             ),
@@ -958,7 +506,7 @@ impl Doc {
         let (a, a_live) = self.route_port(from, env)?;
         let (b, b_live) = self.route_port(to, env)?;
         let obstacles_at = self.field(obstacles, env)?;
-        let (nodes, ctx) = self.by_cable(|me| me.route_obstacles(obstacles, obstacles_at))?;
+        let (nodes, ctx) = self.by_cable(|me| me.route_obstacles(obstacles, obstacles_at, Some(16)))?;
         let mut number = |s: &Sexp| {
             let v = self.eval(s, env)?;
             self.route_number(s, &v)
@@ -973,68 +521,442 @@ impl Doc {
             return Err(self.err(e, "expected 1 to 256 pins with pitch greater than wire diameter plus clearance"));
         }
         let length = self.route_length(bought, env)?;
+        let cable = Cable { radius, gap, bend, count: count as usize, pitch, bias, length };
         if let Some((drive, still, around)) = self.route_drive(e, &[a_live, b_live], &nodes, &ctx)? {
             let (from, to) = (self.route_end(a_live, a.lead, &drive, &still), self.route_end(b_live, b.lead, &drive, &still));
             if !moving::holds(&drive, [&from, &to], &still) || drive.var != Var::T {
-                let order = moving::Order { count: count as usize, pitch, bias, length };
-                return self.route_followed(e, drive, around, [from, to], &nodes, [radius, gap, bend], order);
+                return self.route_followed(e, drive, around, [from, to], &nodes, cable);
             }
         }
-        let key = self.route_key("route-pieces-v2", &nodes, &ctx, [a, b], bias, length, &[radius, gap, bend, count, pitch]);
-        let mut compute = || -> Result<Vec<Vec<Piece>>, Refusal> {
-            let fields = self.route_fields(&nodes);
-            let pins = count as usize;
-            let value = Router { fields, ctx: ctx.clone(), radius, gap, bend, by_solid: false };
-            let solid = Router { fields: value.fields.clone(), ctx: ctx.clone(), radius, gap, bend, by_solid: true };
-            // Clearance by the obstacles' value first: every route that finds is the route it always was. Only
-            // where it finds none, by their solid; then, for a bundle whose one corridor crosses its wires, each
-            // wire a route of its own.
-            let mut each = None;
-            // Pin rows that are parallel and run the same way keep a loom's wires apart; any others cross them.
-            let turned = norm(sub(a.row, b.row)) > 1e-9;
-            let found = match value.route(a, b, pins, pitch, bias) {
-                Some(p) => Some((p, &value, true)),
-                None => match solid.route(a, b, pins, pitch, bias) {
-                    Some(p) => Some((p, &solid, true)),
-                    None if pins > 1 && turned => match solid.route_each(a, b, pins, pitch, bias) {
-                        Ok(p) => Some((p, &solid, false)),
-                        Err(i) => {
-                            each = Some(i);
-                            None
-                        }
-                    },
-                    None => None,
-                },
-            };
-            if let Some(length) = length {
-                let (corridor, router) = match &found {
-                    Some((p, r, _)) => (Some(p.as_slice()), *r),
-                    None => (None, &solid),
-                };
-                let refused = |why| Refusal { why: Some(why), near: None, wire: None };
-                return match router.fixed(a, b, corridor, pins, pitch, bias, length) {
-                    Ok(p) => Ok(p),
-                    Err(_) if !router.by_solid => solid.fixed(a, b, corridor, pins, pitch, bias, length).map_err(refused),
-                    Err(why) => Err(refused(why)),
-                };
-            }
-            match found {
-                // Tight passages may have no room to gather or drape. Keep the
-                // already certified route if any constraint rejects the new one.
-                Some((paths, router, true)) => Ok(router.elastic(a, b, &paths, pitch).unwrap_or(paths)),
-                Some((paths, _, false)) => Ok(paths),
-                None => {
-                    let wire = each.filter(|&i| i > 0).map(|i| (i, pins));
-                    Err(Refusal { why: None, near: wire.is_none().then(|| solid.blocked_near(a, b, pins, pitch)).flatten(), wire })
-                }
-            }
-        };
-        let Laid::Wires(paths) = kept_route(key, || compute().map(Laid::Wires)).map_err(|no| self.route_refusal(e, no, length, bend))? else {
-            return Err(self.err(e, "a wire's route was kept as another's"));
-        };
+        let key = self.route_key("a cable", &(cable, [a, b]), &nodes, &ctx);
+        let paths = kept_route(ink_route::code(), key, || cable.route([a, b], self.route_fields(&nodes), &ctx)).map_err(|no| self.route_refusal(e, no, length, bend))?;
         self.route_held([a, b], [a_live, b_live]);
         let [near, far] = self.route_rows([a, b], [a_live, b_live]);
-        Ok(Value::list(paths.into_iter().map(|p| Value::list(vec![near.clone(), far.clone(), Value::list(p.into_iter().map(|s| s.value(&mut self.g)).collect())])).collect()))
+        Ok(Value::list(paths.iter().map(|p| Value::list(vec![near.clone(), far.clone(), self.route_path(p)])).collect()))
+    }
+
+    /// Wires let go and settled together (`loose`), parted where a hold clamps them (`holds`): each one's rows,
+    /// pieces, radius, colour, name and stock, then each tie's middle, way and radius, then each hold's frame, its
+    /// wires' places and its name, then each wire as it is drawn. Wires and options may lie in lists within the lists, so that a model can work them out.
+    pub(crate) fn route_loose(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
+        let [wires, obstacles, options] = args else { return Err(self.err(e, "usage: (route-loose wires obstacles options)")) };
+        let f = self.field(obstacles, env)?;
+        let (mut nodes, ctx) = self.route_obstacles(obstacles, f, None)?;
+        // Known by what they are: a part that two files each import, each its own copy, is there once.
+        let still = ctx.t_span.is_none() && ctx.p_spans.is_empty();
+        if still {
+            self.route_known(&nodes, &ctx);
+            let mut seen = HashSet::new();
+            nodes.retain(|n| seen.insert(self.route_fps.1[n]));
+            // In an order of their own: the union's is by when each was made, which an edit to any part moves.
+            nodes.sort_by_key(|n| self.route_fps.1[n]);
+        }
+        let given = Value::Vec(self.list(wires, env)?);
+        let (mut given_wires, mut holds): (Vec<holds::Given>, Vec<holds::Hold>) = (Vec::new(), Vec::new());
+        for (tag, parts) in self.route_tagged(e, &given)? {
+            let ("loose-wire", [a, b, make, options]) = (tag.as_str(), parts.as_slice()) else {
+                return Err(self.err(wires, "settle-wires takes wires: (loose-wire a b make option ...), or lists of them"));
+            };
+            let wire = self.route_loose_wire(e, [a, b, make, options], given_wires.len(), (&nodes, &ctx), &mut holds)?;
+            given_wires.push(wire);
+        }
+        let given = self.eval(options, env)?;
+        let (mut down, mut gap, mut ties) = (None, None, Vec::new());
+        for (tag, parts) in self.route_tagged(e, &given)? {
+            let twice = match (tag.as_str(), parts.as_slice()) {
+                ("hangs", [d]) => down.replace(unit(self.route_vector(e, d)?)).is_some(),
+                ("clearance", [mm]) => gap.replace(self.route_number(e, mm)?).is_some(),
+                ("tied", [Value::Vec(which), at]) => {
+                    let mut on = Vec::new();
+                    for w in which.iter() {
+                        let name = if let Value::Str(n) = w { format!("'{n}'") } else { format!("{}", self.route_number(e, w)?) };
+                        let Some(i) = given_wires.iter().position(|w| w.name == name) else { return Err(self.err(e, format!("a tie names wire {name}, which is none of these"))) };
+                        on.push(i);
+                    }
+                    let at = if let Value::Vec(_) = at { Ok(self.route_vector(e, at)?) } else { Err(self.route_number(e, at)?) };
+                    let long = |i: usize| given_wires[i].legs.iter().find_map(|l| if let Some(loose::Cut::To(l)) = l.cut { Some(l) } else { None }).unwrap_or(f64::INFINITY);
+                    if on.is_empty() || at.is_err_and(|mm| !(0.0..=long(on[0])).contains(&mm)) {
+                        return Err(self.err(e, "a tie is (tied WIRES MM), MM along the first of its wires and no farther than its end, or (tied-at WIRES FRAME)"));
+                    }
+                    let wide = self.std_field("tie-wide", Vec::new(), e)?;
+                    ties.push(loose::Tie { wires: on, at, wide: self.const_of(e, wide)? });
+                    false
+                }
+                _ => {
+                    return Err(self.err_hint(
+                        e,
+                        format!("settle-wires: '{tag}' is no option of it, or takes something else"),
+                        Some("(tied WIRES MM), (tied-at WIRES FRAME), (hangs X Y Z), (clearance MM)".into()),
+                    ));
+                }
+            };
+            if twice {
+                return Err(self.err(e, format!("settle-wires: {tag} is given twice")));
+            }
+        }
+        let (down, gap) = (down.unwrap_or([0.0, 0.0, -1.0]), gap.unwrap_or(0.0));
+        if down == [0.0; 3] || gap < 0.0 {
+            return Err(self.err(e, "loose wires need a direction their weight pulls and a clearance of 0 or more"));
+        }
+        // They are settled once, for the params they load with.
+        let ports: Vec<NodeId> = given_wires.iter().flat_map(|w| &w.ends).flat_map(|(_, n)| n.concat()).collect();
+        self.pin(&self.params_read(&ports));
+        let (places, rooms) = self.route_places(e, &given_wires, &holds, gap)?;
+        let mut number = |x: f64| Value::Field(self.g.constant(x), None);
+        let held = holds.iter().enumerate().map(|(h, hold)| {
+            let frame = Value::list([hold.at, hold.axes[0], hold.axes[1], hold.axes[2]].map(|v| Value::list(v.map(&mut number).to_vec())).to_vec());
+            let through = places.iter().filter(|((k, _), _)| *k == h).map(|(&(_, w), (p, _))| {
+                let radius = given_wires[w].kind.radius;
+                Value::list(vec![number(p.at[0]), number(p.at[1]), number(radius), Value::Str(given_wires[w].called.clone())])
+            });
+            let mut through: Vec<Value> = through.collect();
+            through.extend(rooms[h].iter().map(|(p, r)| Value::list(vec![number(p.at[0]), number(p.at[1]), number(*r), Value::Str(String::new())])));
+            Value::list(vec![frame, Value::list(through), Value::Str(hold.name.clone()), Value::Str(hold.drawn.clone())])
+        });
+        let held: Vec<Value> = held.collect();
+        // What each is made of, before any wire that is to go round it; and each has room there.
+        let mut solids = Vec::new();
+        for (h, (hold, value)) in holds.iter().zip(&held).enumerate() {
+            if !hold.drawn.is_empty() {
+                solids.extend(self.route_solids(e, "hold-solids", value.clone(), &hold.name, Some(h), &ctx)?);
+            }
+        }
+        let all = holds::Loom { wires: given_wires, holds, solids, places, nodes, ctx, down, gap };
+        // (That a hold has room is a claim on the model: a guess is a picture until it is asked.)
+        if !self.may_guess() {
+            self.route_stands(e, &all)?;
+        }
+        let (paths, ties) = self.route_settled(e, &all, &ties)?;
+        let given_wires = all.wires;
+
+        let (mut out, mut drawn) = (Vec::new(), Vec::new());
+        for ((path, node), wire) in paths.into_iter().zip(&given_wires) {
+            drawn.push(Value::Field(node, None));
+            let [near, far] = self.route_rows([wire.ends[0].0, wire.ends[1].0], [wire.ends[0].1, wire.ends[1].1]);
+            let pieces = self.route_path(&path);
+            let radius = Value::Field(self.g.constant(wire.kind.radius), None);
+            let dark = Value::list([0.03, 0.03, 0.035].map(|c| Value::Field(self.g.constant(c), None)).to_vec());
+            let look = wire.look.clone().unwrap_or(dark);
+            let [from, to] = &wire.on;
+            let why = wire.also.iter().map(|(more, why)| format!("{} {why}", mm(*more))).collect::<Vec<_>>().join(", ");
+            let more = Value::Field(self.g.constant(wire.also.iter().map(|a| a.0).sum()), None);
+            let mut facts = vec![Value::list(vec![near, far, pieces]), radius, look];
+            facts.extend([&wire.called, &wire.stock, from, to].map(|s| Value::Str(s.clone())));
+            let (whole, [k, n]) = &wire.whole;
+            let [k, n] = [k, n].map(|x| Value::Field(self.g.constant(*x), None));
+            facts.extend([more, Value::Str(why), Value::Str(whole.clone()), k, n]);
+            out.push(Value::list(facts));
+        }
+        let ties = ties.iter().map(|t| self.route_tie(t)).collect();
+        Ok(Value::list(vec![Value::list(out), Value::list(ties), Value::list(held), Value::list(drawn)]))
+    }
+
+    /// One wire as it is given: its ends, make and options, in stretches from hold to hold.
+    fn route_loose_wire(&mut self, e: &Sexp, [a, b, make, options]: [&Value; 4], count: usize, (nodes, ctx): (&[NodeId], &Ctx), holds: &mut Vec<holds::Hold>) -> R<holds::Given> {
+        let options = self.route_tagged(e, options).map_err(|mut no| {
+            // By its name, where that much can be read.
+            let named = |v: &Value| matches!(v, Value::Vec(v) if matches!(v.first(), Some(Value::Str(t)) if t == "called"));
+            let name = if let Value::Vec(v) = options { v.iter().find(|v| named(v)) } else { None };
+            let name = if let Some(Value::Vec(v)) = name
+                && let Some(Value::Str(n)) = v.get(1)
+            {
+                format!("'{n}'")
+            } else {
+                format!("{count}")
+            };
+            no.message = format!("loose wire {name}: {}", no.message);
+            no
+        })?;
+        let (mut options, mut name, mut called) = (options, format!("{count}"), String::new());
+        if let Some(i) = options.iter().position(|o| o.0 == "called") {
+            let given = options.remove(i).1;
+            let [Value::Str(n)] = given.as_slice() else { return Err(self.err(e, "(called NAME) takes a text")) };
+            (name, called) = (format!("'{n}'"), n.clone());
+        }
+        let ends = [self.route_port_value(e, a)?, self.route_port_value(e, b)?];
+        if ends.iter().any(|(_, live)| self.ports_read_t(live)) {
+            return Err(self.err_hint(
+                e,
+                format!("loose wire {name} has an end that moves with t: loose wires are settled once, where the model loads"),
+                Some("hold both ends still, or give a cable that follows its ports: wire-bundle".into()),
+            ));
+        }
+        let (make, stock) = match make {
+            Value::Vec(v) if let [numbers @ .., Value::Str(stock)] = v.as_slice() => (Value::list(numbers.to_vec()), stock.clone()),
+            _ => (make.clone(), String::new()),
+        };
+        let mut make = self.route_numbers(e, &make)?;
+        let stock = match make.pop() {
+            Some(awg) if make.len() == 5 && !stock.is_empty() => format!("{awg} AWG {stock}"),
+            last => {
+                make.extend(last);
+                stock
+            }
+        };
+        let &[radius, bend, weight, least, most] = make.as_slice() else {
+            return Err(self.err(e, format!("loose wire {name}: a make is (wire-make RADIUS BEND GRAMS-PER-METRE EI-LEAST EI-MOST [STOCK])")));
+        };
+        let (mut stiff, mut look, mut also, mut whole) = (None, None, Vec::new(), (String::new(), [0.0; 2]));
+        let (mut legs, mut through, mut enters) = (vec![holds::Leg::default()], Vec::new(), Vec::new());
+        for (tag, parts) in options {
+            let leg = legs.last_mut().expect("a wire has a stretch");
+            let twice = match (tag.as_str(), parts.as_slice()) {
+                ("length", [mm]) => leg.cut.replace(loose::Cut::To(self.route_number(e, mm)?)).is_some(),
+                ("spare", [mm]) => leg.cut.replace(loose::Cut::Spare(self.route_number(e, mm)?)).is_some(),
+                ("stiffness", [u]) => stiff.replace(self.route_number(e, u)?).is_some(),
+                ("coloured", [c]) => look.replace(c.clone()).is_some(),
+                ("also", [mm, Value::Str(why)]) => {
+                    let mm = self.route_number(e, mm)?;
+                    if !(mm > 0.0) {
+                        return Err(self.err(e, format!("loose wire {name}: (also MM WHERE) takes the length of it that lies elsewhere, over 0")));
+                    }
+                    also.push((mm, why.clone()));
+                    false
+                }
+                ("stretch-of", [Value::Str(of), k, n]) => {
+                    let which = [self.route_number(e, k)?, self.route_number(e, n)?];
+                    if of.trim().is_empty() || which.iter().any(|x| x.fract() != 0.0) || !(1.0..=which[1]).contains(&which[0]) || which[1] < 2.0 {
+                        return Err(self.err(e, format!("loose wire {name}: (stretch-of NAME K N) says it is the K-th of the N stretches of wire NAME: 1 to N, of 2 or more")));
+                    }
+                    !std::mem::replace(&mut whole, (of.clone(), which)).0.is_empty()
+                }
+                ("via", [p]) => {
+                    leg.stops.push(loose::Stop::Via(self.route_vector(e, p)?));
+                    false
+                }
+                ("clipped", [p, d]) => {
+                    leg.stops.push(loose::Stop::Clip(self.route_vector(e, p)?, unit(self.route_vector(e, d)?)));
+                    false
+                }
+                ("hold", parts) => {
+                    let h = self.route_hold(e, parts, holds)?;
+                    if through.contains(&h) {
+                        return Err(self.err(e, format!("loose wire {name} goes through {} twice: one hold has one place for it", holds[h].name)));
+                    }
+                    through.push(h);
+                    legs.push(holds::Leg::default());
+                    false
+                }
+                ("out-of" | "into", [shape, mm]) => {
+                    let (mm, f) = (self.route_number(e, mm)?, self.as_field(shape.clone(), e)?);
+                    if !(mm > 0.0) {
+                        return Err(self.err(e, format!("loose wire {name}: ({tag} SHAPE MM) takes how far from its end it may be in there, over 0")));
+                    }
+                    // Of the obstacles or refused, so what they were asked need not be asked of it again.
+                    let parts = self.route_parts(f, None);
+                    let of: Vec<usize> = if ctx.t_span.is_none() && ctx.p_spans.is_empty() {
+                        self.route_known(&parts, ctx);
+                        let known: HashSet<u128> = parts.iter().map(|n| self.route_fps.1[n]).collect();
+                        (0..nodes.len()).filter(|&k| known.contains(&self.route_fps.1[&nodes[k]])).collect()
+                    } else {
+                        (0..nodes.len()).filter(|&k| parts.contains(&nodes[k])).collect()
+                    };
+                    if of.is_empty() {
+                        return Err(self.err_hint(
+                            e,
+                            format!("loose wire {name} goes {tag} a shape that is none of the obstacles"),
+                            Some("give a part, or parts, of the obstacles' union".into()),
+                        ));
+                    }
+                    enters.extend(of.into_iter().map(|k| (k, if tag == "into" { -mm } else { mm })));
+                    false
+                }
+                _ => {
+                    return Err(self.err_hint(
+                        e,
+                        format!("loose wire {name}: '{tag}' is no option of a wire, or takes something else"),
+                        Some(
+                            "(length MM) or (spare MM), (via X Y Z), a hold, (clipped FRAME), (out-of SHAPE MM), (into SHAPE MM), (called NAME), (coloured COLOR), (stiffness SHARE), (also MM WHERE), (stretch-of NAME K N)"
+                                .into(),
+                        ),
+                    ));
+                }
+            };
+            if twice {
+                let within = if legs.len() > 1 && tag == "spare" { ", in one stretch" } else { "" };
+                return Err(self.err(e, format!("loose wire {name}: its {} is given twice{within}", if tag == "spare" { "length" } else { &tag })));
+            }
+        }
+        let last = legs.len() - 1;
+        if last == 0 && legs[0].cut.is_none() {
+            return Err(self.err(e, format!("loose wire {name} needs a (length MM), or (spare MM) over the way it is laid")));
+        }
+        if legs.iter().filter(|l| matches!(l.cut, Some(loose::Cut::To(_)))).count() > 1 {
+            return Err(self.err(e, format!("loose wire {name}: its length is given twice. It is the whole wire's, and the stretch it stands in takes what the others leave")));
+        }
+        if let Some(k) = [0, last].into_iter().find(|&k| legs[k].cut.is_none()) {
+            let (from, to) = if k == 0 { ("its start".to_string(), holds[through[0]].name.clone()) } else { (holds[through[last - 1]].name.clone(), "its end".to_string()) };
+            return Err(self.err_hint(
+                e,
+                format!("loose wire {name} needs a (spare MM) from {from} to {to}: pulled tight there, it would pull on what it is fixed to"),
+                Some("write it among the wire's options on that side of the hold".into()),
+            ));
+        }
+        let stiff = stiff.unwrap_or(0.5);
+        let sizes = legs.iter().filter_map(|l| l.cut).all(|(loose::Cut::To(x) | loose::Cut::Spare(x) | loose::Cut::Drawn(x))| x > 0.0);
+        if !(radius > 0.0 && bend > radius && weight >= 0.0 && least > 0.0 && most >= least && sizes && (0.0..=1.0).contains(&stiff)) {
+            return Err(self.err(
+                e,
+                format!("loose wire {name} needs a positive radius, length and stiffness, a bend radius over its own, and a stiffness share from 0, its least, to 1, its most"),
+            ));
+        }
+        let ei = least * (most / least).powf(stiff);
+        let on = [a, b].map(|port| match port {
+            Value::Vec(v) if let [_, _, _, _, Value::Str(name)] = v.as_slice() => name.clone(),
+            _ => String::new(),
+        });
+        Ok(holds::Given { name, called, stock, on, also, whole, look, ends, kind: loose::Kind { radius, bend, ei, weight }, legs, through, enters })
+    }
+
+    /// Every (tag value ...) in a list, or in lists within it; a list of one number is std's (length MM).
+    fn route_tagged(&mut self, e: &Sexp, v: &Value) -> R<Vec<(String, Vec<Value>)>> {
+        let v = match v {
+            Value::Vec(v) => v,
+            other => {
+                let what = if let Value::Str(s) = other { format!("the text \"{s}\"") } else { format!("a {}", other.kind()) };
+                return Err(self.err_hint(
+                    e,
+                    format!("{what} stands where an option of a wire, a wire or a list of them does"),
+                    Some("a text or number by itself says nothing: (coloured COLOR), (called NAME), (spare MM), (length MM)".into()),
+                ));
+            }
+        };
+        match v.as_slice() {
+            [Value::Str(tag), rest @ ..] => Ok(vec![(tag.clone(), rest.to_vec())]),
+            [mm @ Value::Field(..)] => Ok(vec![("length".into(), vec![mm.clone()])]),
+            all => {
+                let mut out = Vec::new();
+                for v in all {
+                    out.extend(self.route_tagged(e, v)?);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn route_numbers(&mut self, e: &Sexp, v: &Value) -> R<Vec<f64>> {
+        let Value::Vec(v) = v else { return Err(self.err(e, "expected a list of numbers")) };
+        v.iter().map(|x| self.route_number(e, x)).collect()
+    }
+
+    /// Trouble in words: `names` the wires', and `laid` what each obstacle is that is no part.
+    fn route_tangled(
+        &self,
+        e: &Sexp,
+        t: loose::Trouble,
+        names: &[String],
+        gap: f64,
+        nodes: &[NodeId],
+        laid: &dyn Fn(usize) -> Option<String>,
+        wires: &[loose::Loose],
+        ties: &[loose::Tie],
+    ) -> InkError {
+        use loose::Trouble;
+        let at = |p: V3| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]);
+        let n = |i: usize| &names[i];
+        let obstacle = |k: usize| laid(k).unwrap_or_else(|| self.route_named(nodes[k]).map_or("a part".to_string(), |n| format!("the part '{n}'")));
+        let tie = |t: usize| {
+            format!("the tie round {}", ties[t].wires.iter().map(|&w| format!("wire {}", n(w).split(", from ").next().unwrap_or_default())).collect::<Vec<_>>().join(" and "))
+        };
+        let (msg, hint) = match t {
+            Trouble::Long(i) => {
+                (format!("loose wire {} is longer than is settled at its bend radius", n(i)), "check the length's units, or give it as shorter wires joined at a connector")
+            }
+            Trouble::Short(i, need, has) => (
+                format!("loose wire {} is too short: it is pulled straight and needs about {}, {} more than it has", n(i), mm(need), mm(need - has)),
+                "give it a longer (length MM), or that much more (spare MM)",
+            ),
+            Trouble::Bend(i, p, r) => (
+                format!("loose wire {} would bend to {r:.2} mm at {}, under its {:.2} mm", n(i), at(p), wires[i].kind.bend),
+                "give it more length or room there, or turn its ends to face where it goes",
+            ),
+            Trouble::Part(i, p, k, solid) => {
+                let part = obstacle(k);
+                if solid {
+                    (
+                        format!("loose wire {} finds no rest {gap} mm clear of {part}, which is at {}", n(i), at(p)),
+                        "lay it another way with (via X Y Z), give it more or less length, or, where that part is what it comes out of, say (out-of SHAPE MM) or (into SHAPE MM)",
+                    )
+                } else {
+                    (
+                        format!("loose wire {} is not shown to be {gap} mm clear of {part} at {}: its field reads 0 there, though it is under 0 nowhere by it", n(i), at(p)),
+                        "a cut that ends flush with a face, or two that only meet, leave such a film: run each cut a little past",
+                    )
+                }
+            }
+            Trouble::Stopped => unreachable!("it is no fault of the wires"),
+            Trouble::Many => (
+                "there are more loose wires here than are settled at once: some 200 m of AWG 24 in all, and not all in one place".into(),
+                "settle them in several goes, each with the wires before it among its obstacles: (min PARTS (cable-shape RUN))",
+            ),
+            Trouble::Stub(i, free) => (
+                format!("loose wire {}'s leads leave it {} between them, too little to bend in", n(i), mm(free)),
+                "give it shorter leads or more length, or, if it is straight, exactly its ends' distance",
+            ),
+            Trouble::Buried(i, k) => (
+                format!("loose wire {} would be in {} all its way", n(i), self.route_named(nodes[k]).map_or("what it comes out of".to_string(), |n| format!("the part '{n}'"))),
+                "say how far from its end it is in there: (out-of SHAPE MM), (into SHAPE MM)",
+            ),
+            Trouble::Tie(t, p, by) => {
+                let by = match by {
+                    Ok(k) => obstacle(k),
+                    Err(loose::Beside::Wire(w)) => format!("wire {}", n(w)),
+                    Err(loose::Beside::Tie(s)) => tie(s),
+                };
+                (
+                    format!("{} has no room at {}: whichever way its lock is turned, it would be in {by}", tie(t), at(p)),
+                    "move it along the wires, (tied WIRES MM) or (tied-at WIRES FRAME), or tie what is in its way in with them",
+                )
+            }
+            Trouble::Beyond(t, l) => (
+                format!("loose wire {} is {} long, and a tie is to hold it farther along than that", n(ties[t].wires[0]), mm(l)),
+                "say how far along the first of its wires a tie is: (tied WIRES MM)",
+            ),
+            Trouble::Free(i, p) => (
+                format!("loose wire {} does not pass through the clip or tie at {}, or not in the order they are given", n(i), at(p)),
+                "give it more length, or move what holds it to where it runs: its clips in order from its first end, each facing the way it goes",
+            ),
+            Trouble::Restless(i) => (
+                format!("the loose wires are not at rest after all the steps they have, wire {} least", n(i)),
+                "it may be pressed into a place too narrow for it: lay it another way with (via X Y Z), or give it less length",
+            ),
+            Trouble::Wires(i, j, p) if i == j => (format!("loose wire {} crosses itself at {}", n(i), at(p)), "say where its spare length lies with (via X Y Z), or give it less"),
+            Trouble::Wires(i, j, p) => (
+                format!("loose wires {} and {} find no rest {gap} mm clear of each other at {}", n(i), n(j), at(p)),
+                "lay one of them another way with (via X Y Z), or give their ends more room",
+            ),
+            Trouble::Shape(i, p) => (
+                format!("loose wire {} finds no rest within its {:.2} mm bend: it is bent too far at {}", n(i), wires[i].kind.bend, at(p)),
+                "give it more length or room, or lay it a simpler way with (via X Y Z)",
+            ),
+        };
+        // Where its ends leave it no way to go, that is what is wrong.
+        let bent = match t {
+            Trouble::Short(i, ..) | Trouble::Bend(i, ..) | Trouble::Shape(i, _) => cramped(&wires[i]),
+            _ => None,
+        };
+        match bent {
+            Some((why, hint)) => self.err_hint(e, format!("{msg}. {why}"), Some(hint)),
+            None => self.err_hint(e, msg, Some(hint.into())),
+        }
+    }
+
+    /// The part an obstacle belongs to, by its path in its assembly.
+    fn route_named(&self, n: NodeId) -> Option<String> {
+        let holds = |mut open: Vec<NodeId>| {
+            while let Some(f) = open.pop() {
+                if f == n {
+                    return true;
+                }
+                match self.g.nodes[f as usize] {
+                    graph::Node::Tag(_, a) => open.push(a),
+                    graph::Node::Bin(BinOp::Min, a, b) => open.extend([a, b]),
+                    _ => {}
+                }
+            }
+            false
+        };
+        self.placed_labels.iter().filter(|(f, _)| holds(vec![**f])).map(|(_, l)| l.clone()).min()
     }
 
     /// The radius of the one pair among a ribbon's options, which has to be std's (folded RADIUS).
@@ -1058,7 +980,7 @@ impl Doc {
         let (a, a_live) = self.route_port(from, env)?;
         let (b, b_live) = self.route_port(to, env)?;
         let f = self.field(obstacles, env)?;
-        let (nodes, ctx) = self.route_obstacles(obstacles, f)?;
+        let (nodes, ctx) = self.route_obstacles(obstacles, f, Some(16))?;
         // It is folded once, for the params it loads with.
         let ports: Vec<NodeId> = [a_live, b_live].iter().flatten().flatten().copied().collect();
         self.pin(&self.params_read(&ports));
@@ -1082,38 +1004,41 @@ impl Doc {
             }
         }
         let length = self.route_length(bought, env)?;
-        let key = self.route_key("route-folds-v1", &nodes, &ctx, [a, b], bias, length, &[width, thickness, gap, bend, crease]);
-        let mut fold = || folds::Folder { fields: self.route_fields(&nodes), ctx: ctx.clone(), width, thickness, gap, bend, crease, bias }.route(a, b, length);
-        let laid = kept_route(key, || fold().map(Laid::Folded)).map_err(|(msg, hint)| self.err_hint(e, msg, Some(hint)))?;
-        let Laid::Folded(parts) = laid else { return Err(self.err(e, "a ribbon's route was kept as a wire's")) };
+        let ribbon = folds::Ribbon { ends: [a, b], width, thickness, gap, bend, crease, bias, length };
+        let key = self.route_key("a ribbon", &ribbon, &nodes, &ctx);
+        let parts = kept_route(ink_route::code(), key, || ribbon.route(self.route_fields(&nodes), &ctx)).map_err(|no| self.route_unfolded(e, &ribbon, no))?;
         self.route_held([a, b], [a_live, b_live]);
         let [near, far] = self.route_rows([a, b], [a_live, b_live]);
-        Ok(Value::list(vec![near, far, Value::list(parts.iter().map(|p| p.value(&mut self.g)).collect())]))
+        Ok(Value::list(vec![near, far, self.route_ribbon(&parts)]))
     }
 
     /// The obstacles as fields of their own, and where they are read. Check simple obstacles first: a tight
     /// interval near one heat sink must not re-evaluate every wire at every subdivision.
-    fn route_obstacles(&mut self, e: &Sexp, f: NodeId) -> R<(Vec<NodeId>, Ctx)> {
-        fn split_union_nodes(g: &Graph, f: NodeId, depth: u32, seen: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
-            // A named assembly can hide hundreds of independent parts.
-            if depth > 0
-                && let graph::Node::Tag(_, child) = g.nodes[f as usize]
-            {
-                split_union_nodes(g, child, depth - 1, seen, out);
-            } else if depth > 0
-                && let graph::Node::Bin(BinOp::Min, a, b) = g.nodes[f as usize]
-            {
-                split_union_nodes(g, a, depth - 1, seen, out);
-                split_union_nodes(g, b, depth - 1, seen, out);
-            } else if seen.insert(f) {
-                out.push(f);
-            }
-        }
+    fn route_obstacles(&mut self, e: &Sexp, f: NodeId, depth: Option<usize>) -> R<(Vec<NodeId>, Ctx)> {
         self.exact_at_load(e, f)?;
         let ctx = self.load_scope(e, f, "routing around moving obstacles")?;
-        let mut nodes = Vec::new();
-        split_union_nodes(&self.g, f, 16, &mut HashSet::new(), &mut nodes);
-        Ok((nodes, ctx))
+        Ok((self.route_parts(f, depth), ctx))
+    }
+
+    /// The parts of a union, taken apart DEPTH deep, or all the way.
+    fn route_parts(&self, f: NodeId, depth: Option<usize>) -> Vec<NodeId> {
+        let (mut nodes, mut seen, mut walked) = (Vec::new(), HashSet::new(), HashSet::new());
+        let mut left = vec![(f, depth)];
+        while let Some((f, depth)) = left.pop() {
+            // Unions share parts: each is taken apart once, not once for every way to it.
+            if !walked.insert((f, depth)) {
+                continue;
+            }
+            let under = depth.map(|d| d.saturating_sub(1));
+            match self.g.nodes[f as usize] {
+                // A named assembly can hide hundreds of independent parts.
+                graph::Node::Tag(_, child) if depth != Some(0) => left.push((child, under)),
+                graph::Node::Bin(BinOp::Min, a, b) if depth != Some(0) => left.extend([(b, under), (a, under)]),
+                _ if seen.insert(f) => nodes.push(f),
+                _ => {}
+            }
+        }
+        nodes
     }
 
     fn route_length(&mut self, bought: Option<&Sexp>, env: &mut Env) -> R<Option<f64>> {
@@ -1126,11 +1051,23 @@ impl Doc {
         Ok(Some(l))
     }
 
-    /// What a route depends on, as a key to keep it by; none where the obstacles are read over a span.
-    fn route_key(&mut self, kind: &str, nodes: &[NodeId], ctx: &Ctx, ends: [Port; 2], bias: V3, length: Option<f64>, sizes: &[f64]) -> Option<u128> {
+    /// What a route depends on, as a key to keep it by: all that is asked, as the solver is given it, and what is in
+    /// its way. None where the obstacles are read over a span.
+    fn route_key(&mut self, kind: &str, asked: &dyn std::fmt::Debug, nodes: &[NodeId], ctx: &Ctx) -> Option<u128> {
         if ctx.t_span.is_some() || !ctx.p_spans.is_empty() {
             return None;
         }
+        self.route_known(nodes, ctx);
+        let mut fp = graph::Fingerprint::default();
+        fp.str(kind).str(&format!("{asked:?}")).f64(ctx.t);
+        for n in nodes {
+            fp.key(self.route_fps.1[n]);
+        }
+        Some(fp.value())
+    }
+
+    /// What each obstacle is where it is read, by its formula and the values of what it reads (`route_fps`).
+    fn route_known(&mut self, nodes: &[NodeId], ctx: &Ctx) {
         let mut pfp = graph::Fingerprint::default();
         pfp.word(ctx.params.len() as u64);
         for &p in &ctx.params {
@@ -1147,26 +1084,9 @@ impl Doc {
                 self.route_fps.1.insert(n, fp_val);
             }
         }
-        let mut fp = graph::Fingerprint::default();
-        fp.str(kind).f64(ctx.t);
-        for &x in sizes.iter().chain(&[ends[0].lead, ends[1].lead]) {
-            fp.f64(x);
-        }
-        for v in ends.iter().flat_map(|p| [p.point, p.exit, p.row]).chain([bias]) {
-            for x in v {
-                fp.f64(x);
-            }
-        }
-        for n in nodes {
-            fp.key(self.route_fps.1[n]);
-        }
-        if let Some(l) = length {
-            fp.str("length").f64(l);
-        }
-        Some(fp.value())
     }
 
-    /// The obstacles' tapes, the shortest first.
+    /// The obstacles' tapes.
     fn route_fields(&mut self, nodes: &[NodeId]) -> Vec<Arc<Tape>> {
         use rayon::prelude::*;
         let missing: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_tapes.contains_key(n)).collect();
@@ -1175,136 +1095,18 @@ impl Doc {
             let compiled: Vec<(NodeId, Arc<Tape>)> = missing.into_par_iter().map(|n| (n, Arc::new(Tape::new(g, n)))).collect();
             self.route_tapes.extend(compiled);
         }
-        let mut fields: Vec<Arc<Tape>> = nodes.iter().map(|n| self.route_tapes[n].clone()).collect();
-        fields.sort_by_key(|t| t.len());
-        fields
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cable_routing_rounds_before_it_checks_clearance() {
-        let mut g = Graph::new();
-        let x = g.var(Var::X);
-        let offset = g.constant(1.2345);
-        let dx = g.sub(x, offset);
-        let wall = g.un(UnOp::Abs, dx);
-        let z = g.var(Var::Z);
-        let height = g.constant(8.0);
-        let top = g.sub(z, height);
-        let post = g.max(wall, top);
-        let a = Port { point: [-50., 0., 0.], exit: [1., 0., 0.], lead: 5., row: [0., 1., 0.] };
-        let b = Port { point: [50., 0., 0.], exit: [-1., 0., 0.], ..a };
-        let mut router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 1., gap: 0.4, bend: 8., by_solid: false };
-        let route = |r: &Router| r.route(a, b, 3, 3., [0., 0., 1.]).unwrap();
-        for path in route(&router) {
-            assert_eq!(path.len(), 1);
-            assert_eq!(path[0].length(), 100.);
-        }
-        router.fields.push(Arc::new(Tape::new(&g, post)));
-        let paths = route(&router);
-        for (i, path) in paths.into_iter().enumerate() {
-            let first = path[0];
-            let last = path[path.len() - 1];
-            assert_eq!(first.a, [-50., 3. * (i as f64 - 1.), 0.]);
-            assert_eq!(last.b, [50., first.a[1], 0.]);
-            assert_eq!(unit(sub(first.b, first.a)), a.exit);
-            assert_eq!(unit(sub(last.a, last.b)), b.exit);
-            assert!(first.length() >= a.lead && last.length() >= b.lead);
-            assert!(path.iter().any(|p| p.arc.is_some()));
-            let mut tangent = a.exit;
-            let mut point = first.a;
-            for p in path {
-                assert!(norm(sub(p.a, point)) < 1e-9);
-                let at = |t: f64| match p.arc {
-                    Some((c, n, r, theta)) => {
-                        assert!(r >= router.bend);
-                        let f = sub(p.a, c);
-                        let (s, cs) = (theta * t).sin_cos();
-                        let radial = add(scale(f, cs), scale(cross(n, f), s));
-                        (add(c, radial), unit(cross(n, radial)))
-                    }
-                    None => (add(p.a, scale(sub(p.b, p.a), t)), unit(sub(p.b, p.a))),
-                };
-                assert!(norm(sub(tangent, at(0.).1)) < 1e-9);
-                (point, tangent) = at(1.);
-                for j in 0..=500 {
-                    let sample = at(j as f64 / 500.).0;
-                    assert_eq!(sample[1], first.a[1]);
-                    assert!(eval_point(&router.fields[0], &router.ctx, sample) >= router.radius + router.gap);
-                }
-            }
-        }
-        router.fields.push(Arc::new(Tape::new(&g, wall)));
-        assert!(router.route(a, b, 1, 0., [0., 0., 1.]).is_none());
+        nodes.iter().map(|n| self.route_tapes[n].clone()).collect()
     }
 
-    /// A box's field as std's box-bounds gives it.
-    fn block(g: &mut Graph, lo: V3, hi: V3) -> NodeId {
-        let sides: Vec<NodeId> = (0..3)
-            .flat_map(|i| {
-                let v = g.var([Var::X, Var::Y, Var::Z][i]);
-                let (l, h) = (g.constant(lo[i]), g.constant(hi[i]));
-                [g.sub(l, v), g.sub(v, h)]
-            })
-            .collect();
-        sides[1..].iter().fold(sides[0], |m, &s| g.max(m, s))
-    }
-
-    /// Dogfood round 3, P1-1: an open tray, its pocket cut 1 mm past the rim. In the mouth its value is the cut's
-    /// overshoot, under the wire's reach though the walls are 47 mm off, so the value's test refuses the straight run
-    /// out; the solid's passes it. With a lid, both refuse.
-    #[test]
-    fn a_cable_leaves_an_open_box_by_its_solid() {
-        let a = Port { point: [0., 0., 20.], exit: [0., 0., 1.], lead: 4., row: [1., 0., 0.] };
-        let b = Port { point: [0., 0., 90.], exit: [0., 0., -1.], ..a };
-        for (top, open) in [(41., true), (39., false)] {
-            let mut g = Graph::new();
-            let outer = block(&mut g, [-50., -59., 0.], [50., 59., 40.]);
-            let pocket = block(&mut g, [-47.5, -56.5, 3.], [47.5, 56.5, top]);
-            let pocket = g.neg(pocket);
-            let tray = g.max(outer, pocket);
-            let mut router = Router { fields: vec![Arc::new(Tape::new(&g, tray))], ctx: Ctx::new(0., vec![]), radius: 0.7, gap: 0.4, bend: 8., by_solid: false };
-            assert!(router.route(a, b, 1, 0., [0., 0., 1.]).is_none(), "top {top}: the value's test");
-            router.by_solid = true;
-            match router.route(a, b, 1, 0., [0., 0., 1.]) {
-                Some(paths) => {
-                    assert!(open, "top {top}: a lid is no way out");
-                    assert_eq!(paths[0].len(), 1);
-                    assert_eq!(paths[0][0].length(), 70.);
-                }
-                None => {
-                    assert!(!open, "top {top}: the open mouth is clear");
-                    let near = router.blocked_near(a, b, 1, 0.).unwrap();
-                    assert!(near[0] == 0. && near[1] == 0. && (37.0..42.0).contains(&near[2]), "{near:?}");
-                }
-            }
-        }
-    }
-
-    /// Dogfood round 3, P1-2: two wires from a header to its twin facing it (rows opposite), to one turned 90 degrees
-    /// in the rows' plane, and to one turned 90 degrees about its exit. The loom's one corridor crosses its wires; each
-    /// wire routed on its own keeps the bundle's gap from the other along both, piece by piece.
-    #[test]
-    fn each_wire_between_turned_rows_keeps_its_gap() {
-        let a = Port { point: [-50., 0., 0.], exit: [1., 0., 0.], lead: 4., row: [0., 1., 0.] };
-        let router = Router { fields: vec![], ctx: Ctx::new(0., vec![]), radius: 0.8, gap: 0.35, bend: 8., by_solid: false };
-        for b in [
-            Port { point: [50., 0., 0.], exit: [-1., 0., 0.], lead: 4., row: [0., -1., 0.] },
-            Port { point: [0., 50., 0.], exit: [0., -1., 0.], lead: 4., row: [1., 0., 0.] },
-            Port { point: [50., 0., 0.], exit: [-1., 0., 0.], lead: 4., row: [0., 0., 1.] },
-        ] {
-            assert!(router.route(a, b, 2, 2.5, [0., 0., 1.]).is_none(), "{:?}", b.row);
-            let paths = router.route_each(a, b, 2, 2.5, [0., 0., 1.]).unwrap();
-            for (i, path) in paths.iter().enumerate() {
-                let d = 2.5 * (i as f64 - 0.5);
-                assert!(norm(sub(path[0].a, add(a.point, scale(a.row, d)))) < 1e-9 && norm(sub(path[path.len() - 1].b, add(b.point, scale(b.row, d)))) < 1e-9);
-                assert!(path.iter().all(|p| p.arc.is_none_or(|(_, _, r, _)| r >= router.bend)));
-            }
-            assert!(paths[0].iter().all(|&p| paths[1].iter().all(|&q| apart(p, q, 2. * router.radius + router.gap, 0., 26))), "{:?}", b.row);
-        }
+    /// Which of the obstacles may have something in one of these boxes: the rest are shown to have nothing there.
+    fn route_near(&mut self, nodes: &[NodeId], boxes: &[[I; 3]], ctx: &Ctx) -> Vec<bool> {
+        use rayon::prelude::*;
+        let others: Vec<NodeId> = nodes.iter().copied().filter(|n| !self.route_wires.contains_key(n)).collect();
+        self.route_fields(&others);
+        let near = |n: &NodeId| match self.route_wires.get(n) {
+            Some((path, radius)) => path.iter().any(|p| boxes.iter().any(|b| meet(&p.bounds(*radius), b))),
+            None => boxes.iter().any(|b| !(ink_core::eval::eval_interval(&self.route_tapes[n], ctx, *b, None).lo > 0.0)),
+        };
+        nodes.par_iter().map(near).collect()
     }
 }

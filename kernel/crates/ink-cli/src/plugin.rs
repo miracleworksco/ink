@@ -43,6 +43,8 @@ pub enum Writes {
 
 pub struct Cmd {
     pub name: String,
+    /// The command that is now the way to ask what this answers (`BuiltinTool::now`).
+    pub now: Option<String>,
     pub help: String,
     pub read_help: String,
     pub write_help: String,
@@ -127,6 +129,7 @@ fn builtin_plugin(t: &'static crate::BuiltinTool, executable: PathBuf, root: Pat
         root,
         commands: vec![Cmd {
             name: t.name.to_string(),
+            now: t.now.map(str::to_string),
             help: t.help.to_string(),
             read_help: or_help(t.read_help),
             write_help: or_help(t.write_help),
@@ -393,6 +396,7 @@ fn parse_manifest(file: &Path, is_windows: bool, m: J) -> Result<Plugin, String>
             write_help: text(c, "write_help").unwrap_or_else(|| help.clone()),
             reads_words: c["reads_words"] == true,
             image_fields: words(&c["image_fields"]),
+            now: text(c, "now"),
             name,
             help,
             writes,

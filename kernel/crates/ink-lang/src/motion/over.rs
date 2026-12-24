@@ -182,8 +182,8 @@ pub fn rigid_group(v: &ModelView, it: &crate::Item, span: (f64, f64)) -> Option<
     if claims::moves(v, &[it.shape], span) {
         return None;
     }
-    let moves = |l: &crate::Link| claims::moves(v, &l.at.r.iter().flatten().chain(&l.at.t).copied().collect::<Vec<u32>>(), span);
-    let k = it.links.iter().rposition(moves).map_or(0, |i| i + 1);
-    let over = Ctx { t_span: Some(span), ..v.ctx.clone() };
+    let k = it.links.iter().rposition(|l| claims::moves(v, &l.at.entries(), span)).map_or(0, |i| i + 1);
+    let bands = claims::banded_reads(v, &it.links[..k].iter().flat_map(|l| l.at.entries()).collect::<Vec<_>>());
+    let over = Ctx { t_span: Some(span), ..claims::over_band(v, &bands) };
     it.links[..k].iter().all(|l| v.doc.isometry_over(&l.at, &over)).then_some(k)
 }

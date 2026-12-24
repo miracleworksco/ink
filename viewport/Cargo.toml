@@ -1,6 +1,6 @@
 [package]
 name = "ink-viewport"
-version = "0.3.9"
+version = "0.3.10"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -29,6 +29,8 @@ ink-core = { path = "../kernel/crates/ink-core" }
 # A .ink file opened directly (src/ink_open.rs): the kernel's loader, its
 # bounds and its looks, with the sim's packages (`gravity`, `study`, ...).
 ink = { package = "ink-ext", path = "../sim/ink-ext" }
+# What a belt or a chain is made of along its path (src/ink_open/pieces.rs), as std says it.
+ink-carried = { path = "../sim/ink-carried" }
 # A catalog part's record beside its file (ink_open/catalog.rs), the JSON
 # the kernel read: the kernel's own serde_json.
 serde = { version = "1", features = ["derive"] }
@@ -91,7 +93,7 @@ overflow-checks = true
 
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+debug = false
 codegen-units = 16
 incremental = true
 debug-assertions = false

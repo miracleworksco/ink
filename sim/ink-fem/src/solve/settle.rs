@@ -36,6 +36,8 @@ pub(super) struct Cells {
     pub(super) taken_alone: bool,
     /// Pre-barrier material component ID per cell (populated only when rigid hold barriers decouple nodes).
     pub(super) material_comp: Vec<u32>,
+    /// Per cell, whether it is a piece of a cell its holds part (`parted`; empty where none is).
+    pub(super) parted: Vec<bool>,
     pub(super) counted: memory::Cells,
     pub(super) slivers: Slivers,
     pub(super) missed: Option<(V3, String)>,
@@ -315,6 +317,7 @@ pub(super) fn settle(st: &Study, cur: Vec<Classified>, short: bool, said: bool, 
         taken_pairs,
         taken_alone,
         material_comp: Vec::new(),
+        parted: Vec::new(),
         counted,
         slivers,
         missed,

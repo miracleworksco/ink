@@ -152,9 +152,14 @@ pub fn reads_t(v: &ModelView, nodes: &[u32]) -> bool {
     nodes.iter().any(|&f| v.doc.g.depends_on_t(f)) || v.doc.solves_read(nodes).iter().any(|&i| v.doc.solves[i].on_t)
 }
 
+/// Whether any of `nodes` may change over `span`, at any value its allowances take: at the one number written for each,
+/// a motion that only another of its values has would be missed.
 pub fn moves(v: &ModelView, nodes: &[u32], span: (f64, f64)) -> bool {
     v.doc.solves_read(nodes).iter().any(|&i| v.doc.solves[i].on_t)
-        || nodes.iter().filter(|&&f| v.doc.g.depends_on_t(f)).any(|&f| !ink_kernel::motion::still(&Tape::new(&v.doc.g, f), &v.ctx, [I::ENTIRE; 3], span))
+        || nodes.iter().filter(|&&f| v.doc.g.depends_on_t(f)).any(|&f| {
+            let bands = banded_reads(v, &[f]);
+            !bands.iter().all(|b| b.1.is_finite()) || !ink_kernel::motion::still(&Tape::new(&v.doc.g, f), &over_band(v, &bands), [I::ENTIRE; 3], span)
+        })
 }
 
 pub(crate) fn in_window(status: Status, whole: bool, evidence: Evidence) -> Check {

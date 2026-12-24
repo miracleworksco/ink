@@ -4,11 +4,9 @@ mod cells;
 mod clipping;
 mod extrude;
 mod faces;
-mod overlap;
 mod sampling;
 
 pub use cells::PASS_CELLS;
-pub use overlap::{OverlapVolume, certify_overlap_volume};
 
 use adaptive::{integrate_kept, integrate_within};
 use ink_core::V3;
@@ -369,8 +367,6 @@ pub fn integrate(shape: &Arc<Tape>, gs: &[Option<&Tape>], moments: bool, ctx: &C
     integrate_within(shape, gs, moments, ctx, lo, hi, until, BOXES, None, false).0
 }
 
-#[cfg(test)]
-mod overlap_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

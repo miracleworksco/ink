@@ -486,7 +486,8 @@ fn touching_surfaces_are_proven_to_the_models_accuracy() {
 fn a_narrow_gap_around_a_whole_part_is_refined_to_the_floor() {
     use ink::ranged::{ProofOptions, prove};
     use std::sync::Arc;
-    let part = "(max (rotate-z (box 14 14 20) 30) (neg (box 19.1344 19.1344 22)))";
+    // A curve 0.005 over its own tangent: what is between them is told only where a small piece of it is as good as flat.
+    let part = "(max (- z (+ 0.095 (* 6 x))) (- (* 0.1 (exp (* 60 x))) z) (- (abs x) 0.05) (- (abs y) 1) (- (abs z) 1))";
     let (lo, hi) = ([-12.0; 3], [12.0; 3]);
     let finest = ink::lang::ACCURACY / 2.0 * 24.0;
     for (shape, most) in [(part.to_string(), 64.0), (format!("(rotate-x {part} 10)"), 32.0)] {
@@ -498,6 +499,10 @@ fn a_narrow_gap_around_a_whole_part_is_refined_to_the_floor() {
         assert!(p.verdict == ink::query::Verdict::Proven && p.exact() && p.res > finest && p.res <= most * finest, "{shape}: {p:?}, floor {finest}");
         assert_eq!(format!("{:?}", at(4)), format!("{p:?}"));
     }
+    // A turned block's four edges as near the walls round it take no small cells: three faces meet there.
+    let (_, t) = field("(def f (max (rotate-z (box 14 14 20) 30) (neg (box 19.1344 19.1344 22))))", "f");
+    let p = prove(&Arc::new(t), &CTX, lo, hi, &ProofOptions { res: None, finest, depth: 0, tol: 0.0, boxes: ink::query::BOXES });
+    assert!(p.verdict == ink::query::Verdict::Proven && p.exact(), "{p:?}");
 }
 
 #[test]
@@ -690,8 +695,8 @@ fn an_attained_bound_in_the_window_says_nothing_past_it() {
     let (a, b) = (field("a"), field("b"));
     let mut v = default_view(doc);
     assert!(!v.whole(a) && !v.whole(b));
-    let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 3.5), None, ClaimOptions::default()).unwrap();
-    assert!(c.status == Status::Unknown && c.unbounded && matches!(c.attained(), Some((_, true))), "{c:?}");
+    let c = ink::claims::check(&mut v, ink::lang::Claim::Clearance(a, b, 4.2498), None, ClaimOptions::default()).unwrap();
+    assert!(c.status == Status::Unknown && c.unbounded && matches!(c.attained(), Some((_, true))) && c.at_gap.is_none(), "{c:?}");
     let d = ink::claims::distance(&mut v, a, b, ClaimOptions::default()).unwrap();
     assert_eq!(d.lower, 0.0, "they overlap past the window: {} proven", d.lower);
 }

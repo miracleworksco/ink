@@ -433,7 +433,7 @@ impl Viewer {
 
     fn draw_corner(&mut self, pass: &mut wgpu::RenderPass, f: &Frame, ms: f64) {
         let stale = if self.stale.is_some() { "edit failed  " } else { "" };
-        let corner = format!("{stale}{}  {}  {}", self.name, self.say(f, ms), f.look.name());
+        let corner = format!("{stale}{}{}  {}  {}", self.name, self.said_guess(), self.say(f, ms), f.look.name());
         self.said_prep = f.prep;
         let dot = (2.0 * self.dpi).round() as u32;
         self.readout.draw(&self.gpu.queue, pass, &corner, dot);
@@ -451,6 +451,10 @@ impl Viewer {
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         self.encode_target(&mut enc, target, Some((f, (now, scale, (0.0, 0.0), floor, Keep::Nothing))), true, false);
         self.submit(enc)
+    }
+
+    fn said_guess(&self) -> &'static str {
+        if self.guessed { "  loose wires a guess until they settle" } else { "" }
     }
 
     fn say(&self, f: &Frame, ms: f64) -> String {
@@ -485,7 +489,7 @@ impl Viewer {
             Some(f) if !self.loading => {
                 let stale = self.stale.as_ref().map_or(String::new(), |why| format!("  (the last save would not open: {})", why.lines().next().unwrap_or("")));
                 let picked = self.picked.as_ref().map_or(String::new(), |p| format!("  picked {}", p.say()));
-                format!("ink: {}  {}  {} on {}{picked}{stale}", self.name, self.say(f, f.ms()), f.look.name(), self.gpu.name())
+                format!("ink: {}{}  {}  {} on {}{picked}{stale}", self.name, self.said_guess(), self.say(f, f.ms()), f.look.name(), self.gpu.name())
             }
             _ => format!("ink: loading {}  ({} shaders made)", self.name, crate::lit::SHADERS_MADE.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.shaders_before)),
         }

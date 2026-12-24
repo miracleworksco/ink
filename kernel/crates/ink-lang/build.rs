@@ -3,7 +3,7 @@ include!("../ink-core/build/code.rs");
 fn main() {
     Code {
         also: &["../../std"],
-        ours: &["ink-core", "ink-kernel", "ink-io"],
+        ours: &["ink-core", "ink-route", "ink-kernel", "ink-io"],
         theirs: &[
             ("rayon", "rayon::iter::Empty<()>"),
             SERDE,

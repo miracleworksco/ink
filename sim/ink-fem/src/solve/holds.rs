@@ -35,7 +35,7 @@ use surface::{film_fix, surface_fix};
 pub(super) struct Clamp {
     pub(super) cell: usize,
     pub(super) fix: usize,
-    pub(super) t: hold::Terms,
+    pub(super) t: std::sync::Arc<hold::Terms>,
     /// Held volume (mm^3) and int N_i over it per held axis (first fix only): no mass there.
     pub(super) vol: f64,
     pub(super) hn: [[f64; 8]; 3],
@@ -55,7 +55,7 @@ pub(super) struct Cross {
 }
 
 pub(super) fn clamp(cell: usize, fix: usize, t: hold::Terms) -> Clamp {
-    Clamp { cell, fix, t: t.tie(), vol: 0.0, hn: [[0.0; 8]; 3], other: None, whole: false, spring: None }
+    Clamp { cell, fix, t: std::sync::Arc::new(t.tie()), vol: 0.0, hn: [[0.0; 8]; 3], other: None, whole: false, spring: None }
 }
 
 /// A fix's held material in one cell and the free material's boundary with it.
@@ -68,6 +68,8 @@ pub(super) struct HeldPart {
     pub(super) vol: f64,
     pub(super) hn: [[f64; 8]; 3],
     pub(super) traces: Vec<hold::Trace>,
+    /// The sample each trace of a field's lies in.
+    pub(super) samples: Vec<usize>,
     /// Each trace's lender (usize::MAX: none).
     pub(super) lenders: Vec<usize>,
     /// Every material sample wholly held, decided by samples: moments less held parts left
@@ -76,7 +78,7 @@ pub(super) struct HeldPart {
 }
 
 fn held_part(ne: usize, cell: usize, fix: usize, traces: Vec<hold::Trace>) -> HeldPart {
-    HeldPart { cell, fix, m: [0.0; 64], g: vec![0.0; ne], g_abs: vec![0.0; ne], vol: 0.0, hn: [[0.0; 8]; 3], traces, lenders: Vec::new(), whole: false }
+    HeldPart { cell, fix, m: [0.0; 64], g: vec![0.0; ne], g_abs: vec![0.0; ne], vol: 0.0, hn: [[0.0; 8]; 3], traces, samples: Vec::new(), lenders: Vec::new(), whole: false }
 }
 
 /// Bit k: `CellHolds::fixes[k]`.
@@ -156,22 +158,23 @@ impl Surfaces {
         (facets, samples, Some(active))
     }
 
-    /// For a setup asked alone (or a modal solve whose fixes need no whole-part surface): the
-    /// part's facets where a fix's region may reach, sampled, the rest left out.
+    /// Sample only where a fix's region may reach. Returns true if the saved
+    /// surface must be discarded before a later whole-part read.
     /// A sample lies within half a step of its facet and its region's corners within 1.5 (`surface_samples`,
     /// `RegionSel::on_surface`), so a block whose box grown by two steps the region's bounds keep
     /// above 1e-9 h (both reads' tie) holds no facet any of them counts. Each kept facet is read as the
     /// whole surface's is, in its order.
-    pub(super) fn only_near_fixes(&mut self, st: &Study) {
+    pub(super) fn only_near_fixes(&mut self, st: &Study) -> bool {
         let Study { s, ctx, h, .. } = *st;
         let regions: Option<Vec<&Tape>> =
             s.fixes.iter().filter(|fx| !matches!(fx.boundary, Boundary::Mirror { .. })).map(|fx| if let RegionSel::Field(t) = &fx.region { Some(&**t) } else { None }).collect();
-        let Some(regions) = regions.filter(|_| self.facets.is_none()) else { return };
+        let Some(regions) = regions.filter(|_| self.facets.is_none()) else { return false };
         let facets = st.whole_surface_near(&self.split, &regions);
         let mask = fix_block_mask(&facets, &regions, ctx, h);
         let kept: Vec<Facet> = facets.into_iter().zip(mask).filter_map(|(f, keep)| keep.then_some(f)).collect();
         self.samples = Some(st.sample_faces(&kept));
         self.facets = Some(kept);
+        true
     }
 
     pub(super) fn measure<T: Placed>(

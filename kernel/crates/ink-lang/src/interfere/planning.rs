@@ -1,6 +1,7 @@
 use super::*;
 use crate::motion;
 use crate::pairs;
+use ink_core::graph::UnOp;
 use ink_kernel::query::max_extent;
 use ink_kernel::stop::reached;
 
@@ -13,16 +14,48 @@ pub fn default_items(v: &mut ModelView) -> Result<Vec<Item>, InkError> {
 }
 
 pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, res: Option<f64>, accuracy: Option<f64>) -> Result<Plan, InkError> {
+    plan_where(v, all, target, res, accuracy, &mut |_, _, _, _| Excuse::Stands)
+}
+
+/// What a declared contact zone does for a pair ([`plan_where`]).
+pub enum Excuse {
+    Stands,
+    /// It excuses nothing: the bare solids are asked.
+    SetAside,
+    /// It excuses nothing inside `not`, a placed field. Where `unread` says why nobody can tell what is there, a pair that
+    /// overlaps for want of the excuse is left undecided.
+    But {
+        not: u32,
+        unread: Option<&'static str>,
+    },
+}
+
+/// [`plan`], a declared contact zone excusing only what `excuse` says it may. That is asked of two items, and whether they
+/// keep one place to each other; a zone that excuses less marks its pair `set_aside`.
+pub fn plan_where(
+    v: &mut ModelView,
+    all: Vec<Item>,
+    target: Option<&crate::Target>,
+    res: Option<f64>,
+    accuracy: Option<f64>,
+    excuse: &mut dyn FnMut(&mut ModelView, &Item, &Item, bool) -> Excuse,
+) -> Result<Plan, InkError> {
     if all.len() < 2 {
         return Err(InkError::msg("interfere needs a target with at least two instances"));
     }
     if reached() {
-        return Ok(Plan { accuracy: accuracy.unwrap_or_else(|| v.accuracy()), planning_incomplete: true, ..Default::default() });
+        return Ok(Plan { accuracy: accuracy.unwrap_or_else(|| super::accuracy(v)), planning_incomplete: true, ..Default::default() });
     }
     v.scope_question()?;
-    let (planned_motion, planned_ctx) = (v.motion, v.ctx.clone());
+    // Before any part is boxed over it: a span past the range of numbers has no pieces.
+    if let Some(why) = crate::validity::numbers(&v.doc, &crate::validity::scope(v), &[]) {
+        return Err(InkError::msg(why));
+    }
+    // The one param a view adds to itself, when a search first ranges t: added now, so that any other is a change.
+    v.t_param();
+    let planned = Numbers::of(v);
     let given = accuracy;
-    let accuracy = accuracy.unwrap_or_else(|| v.accuracy());
+    let accuracy = accuracy.unwrap_or_else(|| super::accuracy(v));
     let stopped = || Ok(Plan { accuracy, planning_incomplete: true, ..Default::default() });
     let (mut items, mut unsolved_items, mut item_motion) = (Vec::new(), Vec::new(), Vec::new());
     for it in all {
@@ -76,10 +109,18 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
     crate::validity::refuse(&v.doc, &scope, &fields, bounds.iter().flatten().map(|b| (b.0, b.1)), res.unwrap_or(finest).min(finest))?;
     let exact: Vec<bool> = measured.iter().map(|m| !m).collect();
     let Some((candidates, boxed_apart, among)) = pairs::candidate_pairs(&bounds, &whole, &over, &[&exact]) else { return stopped() };
+    let stopped = || {
+        let unplanned = candidates.iter().map(|&(i, j)| [items[i].label.clone(), items[j].label.clone()]).collect();
+        Ok(Plan { accuracy, planning_incomplete: true, unplanned, ..Default::default() })
+    };
     if reached() {
         return stopped();
     }
-    drop(over);
+    let over = over.into_iter().zip(&bounds).zip(&whole).map(|((pieces, b), w)| match (b, *w && pieces.is_empty()) {
+        (Some(b), true) => vec![((f64::NEG_INFINITY, f64::INFINITY), (b.0, b.1))],
+        _ => pieces,
+    });
+    let over = over.map(std::sync::Arc::new).collect();
     let apart = among[0];
     let open: Vec<u32> = candidates.iter().filter(|&&(i, j)| !whole[i] && !whole[j]).map(|&pair| placed_intersection(v, &items, pair)).collect();
     v.reach_all(&open);
@@ -99,25 +140,14 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
     let boxed: Vec<bool> = candidates.iter().map(|&(i, j)| whole[i] || whole[j]).collect();
     let mut pair_relations = Vec::with_capacity(candidates.len());
     let mut pair_zones = Vec::with_capacity(candidates.len());
+    let mut set_aside = Vec::with_capacity(candidates.len());
+    let mut unread = Vec::with_capacity(candidates.len());
+    // What is taken from a contact is placed in the world: in a part's own frame the zone is as it was written.
+    let mut less = Vec::with_capacity(candidates.len());
     let mut pair_inputs: Vec<Vec<u32>> = Vec::with_capacity(candidates.len());
     let mut zones: Vec<Option<u32>> = Vec::with_capacity(candidates.len());
     let mut unsolved: Vec<Option<String>> = vec![None; candidates.len()];
-    let groups: Vec<Option<usize>> = match v.motion {
-        Some(span) => items.iter().zip(&item_motion).map(|(it, &m)| if m == motion::FieldMotion::UnboundedSpeed { None } else { motion::rigid_group(v, it, span) }).collect(),
-        None => vec![Some(0); items.len()],
-    };
-    let rides = |v: &mut ModelView, i: usize, j: usize| match (groups[i], groups[j]) {
-        (Some(m), Some(n)) if m > 0 && m == n => {
-            items[i].links[..m].iter().zip(&items[j].links).all(|(a, b)| a.path == b.path && a.at == b.at)
-                || (items[i].links[..m - 1].iter().zip(&items[j].links[..m - 1]).all(|(a, b)| a.path == b.path && a.at == b.at)
-                    && motion::riding::common_frame(&mut v.doc, &items[i].links[m - 1], &items[j].links[m - 1]).is_some_and(|last| {
-                        [&items[i].links[m - 1], &items[j].links[m - 1]]
-                            .into_iter()
-                            .all(|l| l.at == last || v.doc.frame_offset(&last, &l.at).is_some_and(|off| !claims::reads_t(v, &off.entries())))
-                    }))
-        }
-        _ => false,
-    };
+    let groups = carriers(v, &items, &item_motion);
     let mut moving: Vec<bool> = Vec::with_capacity(candidates.len());
     let mut riding: Vec<bool> = Vec::with_capacity(candidates.len());
     for (k, &(i, j)) in candidates.iter().enumerate() {
@@ -125,12 +155,24 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             return stopped();
         }
         let rs = relating(&items[i].label, &items[j].label);
-        let zs: Vec<_> = rs.iter().copied().filter(|&k| zone(k).is_some()).collect();
+        let mut zs: Vec<_> = rs.iter().copied().filter(|&k| zone(k).is_some()).collect();
+        moving.push(item_motion[i] != motion::FieldMotion::Still || item_motion[j] != motion::FieldMotion::Still);
+        riding.push(moving[k] && rides(v, &items, &groups, (i, j)));
+        let excused = if zs.is_empty() { Excuse::Stands } else { excuse(v, &items[i], &items[j], !moving[k] || riding[k]) };
+        planned.still(v)?;
+        set_aside.push(matches!(excused, Excuse::SetAside | Excuse::But { unread: None, .. }));
+        less.push(matches!(excused, Excuse::But { .. }));
+        unread.push(if let Excuse::But { unread, .. } = excused { unread } else { None });
+        if matches!(excused, Excuse::SetAside) {
+            zs.clear();
+        }
         let mut inputs = v.doc.placed_reads(&items[i..=i]);
         inputs.extend(v.doc.placed_reads(&items[j..=j]));
-        moving.push(item_motion[i] != motion::FieldMotion::Still || item_motion[j] != motion::FieldMotion::Still);
-        riding.push(moving[k] && rides(v, i, j));
-        let z = zs.iter().filter_map(|&k| zone(k)).reduce(|a, b| v.doc.g.min(a, b));
+        let mut z = zs.iter().filter_map(|&k| zone(k)).reduce(|a, b| v.doc.g.min(a, b));
+        if let (Some(zone), Excuse::But { not, .. }) = (z, excused) {
+            let out = v.doc.g.un(UnOp::Neg, not);
+            z = Some(v.doc.g.max(zone, out));
+        }
         if let Some(z) = z {
             let zone_moves = motion::FieldMotion::of(v, z) != motion::FieldMotion::Still;
             // A zone that moves may ride the carrier its parts ride. The frame below shows it, or declines:
@@ -185,6 +227,8 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             Facts {
                 items: [items[i].label.clone(), items[j].label.clone()],
                 zones: pair_zones[k].clone(),
+                set_aside: set_aside[k],
+                unread: unread[k],
                 relations: pair_relations[k].clone(),
                 inexact,
                 whole: pair_whole[k],
@@ -198,6 +242,7 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
     let mut plan = Plan {
         accuracy,
         planning_incomplete: false,
+        unplanned: Vec::new(),
         unsolved_items,
         unbounded_items: items.iter().zip(&whole).filter(|(_, w)| !**w).map(|(it, _)| it.label.clone()).collect(),
         apart,
@@ -207,65 +252,86 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         items,
         candidates,
         regions,
+        over,
         boxed,
         facts,
         zones,
         unsolved,
         riding,
-        banded_still: Vec::new(),
+        ready: HashMap::new(),
+        alone: Vec::new(),
         questions: Vec::new(),
         asks: Vec::with_capacity(still.len()),
         tols,
-        planned_motion,
-        planned_ctx: Some(planned_ctx),
+        planned: Some(planned),
     };
     let mut asked: HashMap<(u32, u64), usize> = HashMap::new();
+    let mut banded_questions = Vec::new();
+    let mut banded: std::collections::BTreeMap<usize, crate::Claim> = Default::default();
+    if !v.doc.allowances.is_empty() || !v.doc.solves.is_empty() {
+        for &k in still.iter().take_while(|_| !reached()) {
+            if !claims::banded_reads(v, &pair_inputs[k]).is_empty() {
+                let fields = placed_fields(v, &plan.items, plan.candidates[k]);
+                banded.insert(k, claims::pair_claim(&mut v.doc.g, fields, plan.zones[k]));
+            }
+        }
+        claims::Prepared::ways_ahead(v, &banded.values().cloned().collect::<Vec<_>>());
+    }
     for &k in &still {
         if reached() {
             break;
         }
-        // The shared search sees the nominal context. A placement, shape
-        // or contact zone with an outstanding error band needs the ordinary
-        // claim checker, even when both parts ride in one rigid frame.
-        if (!v.doc.allowances.is_empty() || !v.doc.solves.is_empty()) && !claims::banded_reads(v, &pair_inputs[k]).is_empty() {
+        // An allowance is ranged over its band, in the world: a frame's numbers and box are those of the values written.
+        let claim = banded.remove(&k);
+        let banded = claim.is_some();
+        if let Some(claim) = claim {
             plan.boxed[k] = false;
-            if !plan.riding[k] {
-                plan.banded_still.push(BandedPair { k, carried: None });
-            } else if plan.facts[k].whole && !plan.facts[k].inexact.any() {
-                let (i, j) = plan.candidates[k];
-                let parts: Option<Vec<(u32, &str)>> =
-                    plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none()).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
-                if let Some(parts) = parts
-                    && let Some(local) = motion::riding::carried_with_zones(v, &plan.items[i], &plan.items[j], &parts)
-                {
-                    plan.banded_still.push(BandedPair { k, carried: Some(local) });
+            let known = plan.facts[k].whole.then_some(plan.regions[k]).and_then(known_reach);
+            match claims::Prepared::of(v, vec![claim], claims::ClaimOptions { accuracy: Some(plan.tols[k]), res, ..Default::default() }, known) {
+                Some(ready) => _ = plan.ready.insert(k, Arc::new(ready)),
+                None => {
+                    if !plan.riding[k] {
+                        plan.alone.push(k);
+                    }
+                    continue;
                 }
             }
-            continue;
         }
         let world = plan.world_question(v, k);
         plan.facts[k].world = Some(world.node);
         let (i, j) = plan.candidates[k];
         let parts: Option<Vec<(u32, &str)>> =
-            plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none()).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
-        let frame = parts.filter(|_| plan.facts[k].whole && !plan.facts[k].inexact.any()).and_then(|p| pairs::framed(v, &plan.items[i], &plan.items[j], &p, plan.tols[k]));
+            plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none() && !less[k]).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
+        let frame =
+            parts.filter(|_| !banded && plan.facts[k].whole && !plan.facts[k].inexact.any()).and_then(|p| pairs::framed(v, &plan.items[i], &plan.items[j], &p, plan.tols[k]));
         let Some(fr) = frame else {
-            if plan.riding[k] {
+            // What rides one carrier keeps to itself as it stands at one moment, where what it reads is shown to
+            // (`Prepared`): the two parts, and a zone that stands still in a frame of theirs at the carrier or below.
+            let zone_rides = |z: &usize| {
+                let local = plan.relations[*z].local.filter(|l| l.b.is_none() && !less[k] && !v.doc.g.depends_on_t(l.a));
+                let placed = [i, j].into_iter().find_map(|i| plan.items[i].links.iter().position(|l| l.path == plan.relations[*z].a));
+                local.is_some() && placed.zip(groups[i]).is_some_and(|(at, carrier)| at + 1 >= carrier)
+            };
+            if plan.riding[k] && !(banded && plan.facts[k].zones.iter().all(zone_rides)) {
                 continue;
             }
-            let turn = if plan.facts[k].whole && !plan.facts[k].inexact.any() && plan.zones[k].is_none() && v.motion.is_none() && !v.ctx.p_spans.is_empty() {
+            let turn = if plan.facts[k].whole && !plan.facts[k].inexact.any() && plan.zones[k].is_none() && v.motion.is_none() && !banded && !v.ctx.p_spans.is_empty() {
                 turn::question(v, [&plan.items[i], &plan.items[j]], &world)
             } else {
                 None
             };
+            if banded {
+                banded_questions.push((k, world));
+                continue;
+            }
             plan.questions.push(turn.unwrap_or(world));
             plan.asks.push((k, plan.questions.len() - 1, None));
             continue;
         };
         let (fa, fb) = (fr.items[0].0, fr.items[1].0);
-        let f = v.doc.g.max(fa, fb);
-        let (node, except) = clipped_overlap(v, f, fr.zone, fr.region);
-        let question = Question { node, except, region: fr.region, tol: plan.tols[k], framed: true, turn: None };
+        let claim = claims::pair_claim(&mut v.doc.g, (fa, fb), fr.zone);
+        let (node, except) = clipped(v, &claim, fr.region);
+        let question = Question { node, except, region: fr.region, tol: plan.tols[k], framed: true, turn: None, ready: None, thinnest: None };
         if plan.riding[k] && claims::reads_t(v, &[question.node]) {
             continue;
         }
@@ -275,7 +341,35 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         });
         plan.asks.push((k, q, Some(fr)));
     }
+    // After the rest, in batches of their own: they take longer, and a stop is to leave the others answered.
+    for (k, q) in banded_questions {
+        plan.asks.push((k, plan.questions.len(), None));
+        plan.questions.push(q);
+    }
     Ok(plan)
+}
+
+/// How many of each item's links move it over the motion as one rigid body: None where they do not.
+pub(super) fn carriers(v: &mut ModelView, items: &[Item], item_motion: &[motion::FieldMotion]) -> Vec<Option<usize>> {
+    match v.motion {
+        Some(span) => items.iter().zip(item_motion).map(|(it, &m)| if m == motion::FieldMotion::UnboundedSpeed { None } else { motion::rigid_group(v, it, span) }).collect(),
+        None => vec![Some(0); items.len()],
+    }
+}
+
+/// Whether two items keep one place to each other all the while one rigid carrier moves them.
+pub(super) fn rides(v: &mut ModelView, items: &[Item], groups: &[Option<usize>], (i, j): (usize, usize)) -> bool {
+    let (Some(m), Some(n)) = (groups[i], groups[j]) else { return false };
+    if m == 0 || m != n {
+        return false;
+    }
+    let (a, b) = (&items[i].links, &items[j].links);
+    let same = |k: usize| a[..k].iter().zip(&b[..k]).all(|(a, b)| a.path == b.path && a.at == b.at);
+    same(m)
+        || same(m - 1)
+            && motion::riding::common_frame(&mut v.doc, &a[m - 1], &b[m - 1]).is_some_and(|last| {
+                [&a[m - 1], &b[m - 1]].into_iter().all(|l| l.at == last || v.doc.frame_offset(&last, &l.at).is_some_and(|off| !claims::reads_t(v, &off.entries())))
+            })
 }
 
 fn pair_region(v: &mut ModelView, items: &[Item], (i, j): (usize, usize), bounds: &[Option<(V3, V3, f64)>], whole: &[bool]) -> ((V3, V3), bool) {
@@ -321,4 +415,10 @@ pub fn at_one_moment(v: &mut ModelView) -> Vec<String> {
         }
     }
     out
+}
+
+/// The reach of a pair in a box both parts are known to meet in and nowhere else, over every number they read.
+fn known_reach((lo, hi): (V3, V3)) -> Option<crate::Reach> {
+    let whole = lo.iter().chain(&hi).all(|x| x.is_finite()) && (0..3).all(|d| lo[d] <= hi[d]);
+    whole.then_some(crate::Reach { lo, hi, whole, stopped: false })
 }

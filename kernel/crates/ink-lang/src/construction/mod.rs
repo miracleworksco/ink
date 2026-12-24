@@ -14,7 +14,7 @@ mod resolve;
 mod tests;
 
 pub use ir::{
-    AssemblyChildConstruction, AssemblyConstruction, Axis, BlendBoolean, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction,
+    AnalyticField, AssemblyChildConstruction, AssemblyConstruction, Axis, BlendBoolean, BodyConstruction, CONSTRUCTION_SCHEMA_VERSION, CablePiece, CableSection, DocConstruction,
     ExtrudeEndTreatment, FrameConstruction, InstanceConstruction, Mat4, MaterialInfo, MetricThreadInfo, PlacedFrameConstruction, PolygonDraft, PolygonVertex, Profile2D, ShapeNode,
     SweepKind, ThreadAnnotation, mat4_identity,
 };

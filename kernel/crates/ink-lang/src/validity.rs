@@ -9,7 +9,7 @@ use ink_kernel::query::REACH;
 const FINEST: f64 = 1e-6;
 const RELATIVE: f64 = 1e-9;
 
-pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, res: Option<f64>, scope: Ctx) -> Option<String> {
+pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, res: Option<f64>, scope: Ctx, known: Option<crate::Reach>) -> Option<String> {
     if let Some(why) = numbers_cached(v, &scope, roots) {
         return Some(why);
     }
@@ -31,15 +31,11 @@ pub(crate) fn outside(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64,
             {
                 finest = finest.min(d);
             }
+            let furthest = |reach: crate::Reach| reach.lo.iter().chain(&reach.hi).fold(0.0f64, |m, c| m.max(c.abs()));
             let check_one = |v: &mut ModelView, r: u32| -> f64 {
-                let (reach, upper_bound) = v.validity_reach(r);
-                let r_far = reach.lo.iter().chain(&reach.hi).fold(0.0f64, |m, c| m.max(c.abs()));
-                if upper_bound && scaled(r_far, finest).is_some() {
-                    let exact = v.reach(r);
-                    exact.lo.iter().chain(&exact.hi).fold(0.0f64, |m, c| m.max(c.abs()))
-                } else {
-                    r_far
-                }
+                let (reach, upper_bound) = known.map_or_else(|| v.validity_reach(r), |r| (r, true));
+                let r_far = furthest(reach);
+                if upper_bound && scaled(r_far, finest).is_some() { furthest(v.reach(r)) } else { r_far }
             };
             for &r in &targets {
                 let confirmed = if scope != v.ctx { v.at_point(scope.clone(), |v| check_one(v, r)) } else { check_one(v, r) };

@@ -6,21 +6,33 @@ use std::sync::Arc;
 
 /// One kind of value on disk: its file extension, and the magic its file starts with (bumped when
 /// its layout or the meaning of its key changes).
-pub(super) struct Kind {
+pub(in crate::ink_open) struct Kind {
     ext: &'static str,
-    magic: &'static [u8; 8],
+    pub(in crate::ink_open) magic: &'static [u8; 8],
 }
 
 impl Kind {
-    pub(super) fn body<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
-        &raw[self.magic.len()..]
+    // Cover the lookup key too, so a sound file under the wrong name is a miss.
+    pub(in crate::ink_open) fn checksum(&self, key: &Key, body: &[u8]) -> [u8; 4] {
+        let mut crc = flate2::Crc::new();
+        crc.update(self.magic);
+        crc.update(key);
+        crc.update(body);
+        crc.sum().to_le_bytes()
+    }
+
+    pub(in crate::ink_open) fn body<'a>(&self, key: &Key, raw: &'a [u8]) -> Option<&'a [u8]> {
+        let (sum, body) = raw.strip_prefix(self.magic)?.split_at_checked(4)?;
+        (sum == self.checksum(key, body)).then_some(body)
     }
 }
 
-pub(super) const FIT: &Kind = &Kind { ext: "fit", magic: b"INKFIT02" };
-pub(super) const MADE: &Kind = &Kind { ext: "made", magic: b"INKMAD01" };
-pub(super) const MOTION: &Kind = &Kind { ext: "motion", magic: b"INKMOT03" };
-pub(super) const PAINT: &Kind = &Kind { ext: "paint", magic: b"INKPNT01" };
+pub(super) const FIT: &Kind = &Kind { ext: "fit", magic: b"INKFIT03" };
+pub(super) const MADE: &Kind = &Kind { ext: "made", magic: b"INKMAD02" };
+pub(super) const MOTION: &Kind = &Kind { ext: "motion", magic: b"INKMOT04" };
+/// A whole open (`kept`), keyed by the build of Ink that wrote it: its layout is that build's.
+pub(in crate::ink_open) const OPEN: &Kind = &Kind { ext: "open", magic: b"INKOPEN\0" };
+pub(super) const PAINT: &Kind = &Kind { ext: "paint", magic: b"INKPNT02" };
 
 pub(super) fn key_path(dir: &Path, k: &Key, kind: &Kind) -> PathBuf {
     let mut hex = String::with_capacity(64);
@@ -180,8 +192,8 @@ pub(super) fn decode_made(raw: &[u8]) -> Option<Made> {
     r.0.is_empty().then_some(Made { s, whole, grids: Vec::new(), own, paint, leaves, sets })
 }
 
-/// `INKMOT03`: the table as it is kept, rigid groups and their leaders' tracks, never expanded.
-pub(super) fn encode_motion(m: &Motion) -> Vec<u8> {
+/// `INKMOT04`: the table as it is kept, rigid groups and their leaders' tracks, never expanded.
+pub(in crate::ink_open) fn encode_motion(m: &Motion) -> Vec<u8> {
     let t = &m.table;
     let mut buf = Vec::with_capacity(t.heap_bytes() + 64);
     write_pod_vec(&mut buf, &t.times);
@@ -198,7 +210,7 @@ pub(super) fn encode_motion(m: &Motion) -> Vec<u8> {
     buf
 }
 
-pub(super) fn decode_motion(raw: &[u8]) -> Option<Motion> {
+pub(in crate::ink_open) fn decode_motion(raw: &[u8]) -> Option<Motion> {
     let mut r = Reader(raw);
     let times: Vec<f64> = r.pod_vec()?;
     let base: Vec<[f32; 12]> = r.pod_vec()?;
@@ -218,7 +230,7 @@ pub(super) fn decode_motion(raw: &[u8]) -> Option<Motion> {
         .then(|| Motion { table: crate::motion::Table::from_rigid_groups(times, base, groups, group_xf), off })
 }
 
-pub(super) fn encode_paint(cells: &Option<Arc<crate::paint::Cells>>) -> Option<Vec<u8>> {
+pub(in crate::ink_open) fn encode_paint(cells: &Option<Arc<crate::paint::Cells>>) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(4096);
     match cells {
         None => buf.push(0),
@@ -261,7 +273,7 @@ pub(super) fn encode_paint(cells: &Option<Arc<crate::paint::Cells>>) -> Option<V
     Some(buf)
 }
 
-pub(super) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>>> {
+pub(in crate::ink_open) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>>> {
     let mut r = Reader(raw);
     match r.u8()? {
         0 => r.0.is_empty().then_some(None),
@@ -306,8 +318,12 @@ pub(super) fn decode_paint(raw: &[u8]) -> Option<Option<Arc<crate::paint::Cells>
     }
 }
 
-/// Written whole under a name of its own, then renamed in place, so a reader never sees half a file.
 pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::io::Result<()> {
+    save_file(dir, k, kind, &[kind.magic, &kind.checksum(k, body), body])
+}
+
+/// Written whole under a name of its own, then renamed in place, so a reader never sees half a file.
+pub(super) fn save_file(dir: &Path, k: &Key, kind: &Kind, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
     let path = key_path(dir, k, kind);
     if path.exists() {
@@ -319,10 +335,7 @@ pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::i
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(kind.magic)?;
-        f.write_all(body)
-    });
+    let write_res = std::fs::File::create(&tmp).and_then(|mut f| parts.iter().try_for_each(|part| f.write_all(part)));
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -331,20 +344,6 @@ pub(super) fn save_disk(dir: &Path, k: &Key, kind: &Kind, body: &[u8]) -> std::i
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
-}
-
-/// The raw file kept under `k` after verifying its magic prefix (slice starts at `kind.magic.len()`,
-/// avoiding an O(N) memmove on multi-MB cache entries); one of another magic is removed if `owned`.
-pub(super) fn read_disk_raw(dir: &Path, k: &Key, kind: &Kind, owned: bool) -> Option<Vec<u8>> {
-    let path = key_path(dir, k, kind);
-    let raw = std::fs::read(&path).ok()?;
-    if !raw.starts_with(kind.magic) {
-        if owned {
-            let _ = std::fs::remove_file(&path);
-        }
-        return None;
-    }
-    Some(raw)
 }
 
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
@@ -488,9 +487,6 @@ impl<'a> Blob<'a> {
     }
 
     pub(crate) fn save(&self, bytes: &[u8]) {
-        let mut checked = Vec::with_capacity(32 + bytes.len());
-        checked.extend_from_slice(&self.checksum(bytes));
-        checked.extend_from_slice(bytes);
-        let _ = save_disk(self.dir, &self.key, GPU, &checked);
+        let _ = save_file(self.dir, &self.key, GPU, &[GPU.magic, &self.checksum(bytes), bytes]);
     }
 }

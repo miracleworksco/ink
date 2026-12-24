@@ -4,6 +4,25 @@ pub fn check(v: &mut ModelView, claim: Claim, bound: Option<u32>, opts: ClaimOpt
     ask(v, claim, bound, opts)?.wait(v)
 }
 
+/// Whether two fields keep `gap` apart: at 0, that nothing deeper than the accuracy is inside both. The one way to ask
+/// it of a pair, since a yes here lets someone build: an estimate shows no gap, so what it would hold is unknown.
+pub fn stand_apart(v: &mut ModelView, a: u32, b: u32, gap: f64, opts: ClaimOptions) -> Result<Check, InkError> {
+    Ok(kept_apart(check(v, apart_by(a, b, gap), None, opts)?))
+}
+
+pub(crate) fn apart_by(a: u32, b: u32, gap: f64) -> Claim {
+    if gap > 0.0 { Claim::Clearance(a, b, gap) } else { Claim::Disjoint(a, b) }
+}
+
+/// An answer to `apart_by`, no yes of it an estimate.
+pub(crate) fn kept_apart(c: Check) -> Check {
+    if c.status == Status::Holds && !c.holds_guaranteed() {
+        Check { status: Status::Unknown, note: c.note.or(Some("a shape here is known only by samples, and those prove no gap")), ..c }
+    } else {
+        c
+    }
+}
+
 pub fn ask(v: &mut ModelView, claim: Claim, bound: Option<u32>, opts: ClaimOptions) -> Result<Asked<Check>, InkError> {
     ask_in(v, claim, bound, bound, opts, None)
 }
@@ -16,7 +35,61 @@ pub(super) fn ask_bounded(v: &mut ModelView, claim: Claim, bound: Option<u32>, o
     ask_in(v, claim, bound, original_bound, opts, None)
 }
 
+/// The tie of a claim, or of several that must all hold: of an answer that stopped at the gap asked, whether the gap is that.
+/// `ask` asks the same of another gap, by the way any answer to it is reached. Only its own yes, with no estimate in it,
+/// says the parts are never nearer than that.
+pub(crate) fn at_the_gap(
+    v: &mut ModelView,
+    c: &Check,
+    gap: f64,
+    mut ask: impl FnMut(&mut ModelView, f64) -> Result<Option<Check>, InkError>,
+) -> Result<Option<Box<AtGap>>, InkError> {
+    let Some(hair) = c.stuck() else { return Ok(None) };
+    // Each as the number it is written as, to be asked for again.
+    let written = |x: f64, digits: usize, round: fn(f64) -> f64| -> f64 {
+        let scale = 10f64.powi(digits as i32);
+        format!("{:.digits$}", round(x * scale) / scale).parse().expect("a number")
+    };
+    let digits = (-hair.log10()).round().max(0.0) as usize;
+    let proven = written(gap - hair + 1e-6 * hair, digits, f64::floor);
+    let holds = proven > 0.0 && proven < gap && ask(v, proven)?.is_some_and(|c| c.holds_guaranteed() && !c.unbounded);
+    if !holds {
+        return Ok(None);
+    }
+    for digits in [digits + 2, digits] {
+        let more = written(gap + 10f64.powi(-(digits as i32)), digits, f64::ceil);
+        if let Some(found) = ask(v, more)?.filter(|c| c.status == Status::Fails) {
+            return Ok(Some(Box::new(AtGap { asked: gap, proven, found })));
+        }
+    }
+    Ok(None)
+}
+
 fn ask_in(
+    v: &mut ModelView,
+    claim: Claim,
+    bound: Option<u32>,
+    original_bound: Option<u32>,
+    opts: ClaimOptions,
+    proven: Option<crate::motion::ProvenBox>,
+) -> Result<Asked<Check>, InkError> {
+    let Claim::Clearance(a, b, gap) = claim else { return ask_once(v, claim, bound, original_bound, opts, proven) };
+    if opts.level_gap != LevelGap::Say {
+        return ask_once(v, claim, bound, original_bound, opts, proven);
+    }
+    let pass = ClaimOptions { level_gap: LevelGap::Pass, ..opts };
+    ask_once(v, claim, bound, original_bound, ClaimOptions { level_gap: LevelGap::Stop, ..opts }, proven)?.then(v, move |v, c| {
+        if c.stuck().is_none() {
+            return Ok(Asked::Done(c));
+        }
+        let at = |v: &mut ModelView, gap: f64| ask_once(v, Claim::Clearance(a, b, gap), bound, original_bound, pass, None)?.wait(v);
+        let at_gap = at_the_gap(v, &c, gap, |v, gap| at(v, gap).map(Some))?;
+        // At one moment the search had nothing left to try.
+        Ok(Asked::Done(if at_gap.is_some() || c.motion.is_none() { Check { at_gap, ..c } } else { at(v, gap)? }))
+    })
+}
+
+fn ask_once(
     v: &mut ModelView,
     claim: Claim,
     bound: Option<u32>,
@@ -65,7 +138,7 @@ fn ask_in(
     if jump.is_none() && motion.is_none() && real_bound.is_none() && planar(v, &claim, &roots) {
         return v.in_plane(|v| {
             let (scope, span, _) = judged_scope(v, &roots, v.motion);
-            let c = match validate(v, &claim, &roots, tol, opts.res, scope, span) {
+            let c = match validate(v, &claim, &roots, tol, opts.res, scope, span, None) {
                 Some(c) => c,
                 None => decide(v, claim.clone(), opts)?,
             };
@@ -88,7 +161,7 @@ fn ask_in(
         Claim::Subset(a, b) => Claim::Subset(crate::motion::at_moment(v, a), crate::motion::at_moment(v, b)),
         other => other,
     };
-    let c = match (motion, validate(v, &claim, &roots, tol, opts.res, scope, span)) {
+    let c = match (motion, validate(v, &claim, &roots, tol, opts.res, scope, span, None)) {
         // A wide enclosure can exceed coordinate or precision limits even when
         // every pose is valid. Ask only validated subintervals in that case.
         (Some(s), Some(c))
@@ -122,6 +195,14 @@ fn ask_in(
                 return Ok(Asked::Done(done));
             }
         }
+        // Two shapes that ride one frame keep to each other through any jump of it.
+        if let Some(span) = motion {
+            let rides = crate::motion::exact_still(v, &claim, span, ClaimOptions { beside: false, ..opts });
+            v.set_moment(moment)?;
+            if let Some(c) = rides?.filter(|c| c.status != Status::Unknown) {
+                return Ok(Asked::Done(finished(v, &claim, &roots, c, tol, inexact)));
+            }
+        }
         Ok(Asked::Done(finished(v, &claim, &roots, unknown, tol, inexact)))
     })
 }
@@ -146,7 +227,16 @@ fn planar(v: &ModelView, claim: &Claim, roots: &[u32]) -> bool {
     same && roots.iter().all(|&r| !v.doc.g.value_depends_on(r, |x| x == Var::Z))
 }
 
-pub(crate) fn validate(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64, res: Option<f64>, scope: Ctx, motion: Option<(f64, f64)>) -> Option<Check> {
+pub(crate) fn validate(
+    v: &mut ModelView,
+    claim: &Claim,
+    roots: &[u32],
+    tol: f64,
+    res: Option<f64>,
+    scope: Ctx,
+    motion: Option<(f64, f64)>,
+    known: Option<crate::Reach>,
+) -> Option<Check> {
     if let Err(e) = v.doc.check_conditions(&scope, motion, &v.unsolved_solves(), false, Some(roots)) {
         return Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Unsolved(e)) });
     }
@@ -181,7 +271,7 @@ pub(crate) fn validate(v: &mut ModelView, claim: &Claim, roots: &[u32], tol: f64
         let e = InkError::msg(format!("it reads {what}, on which no claim is decided: {why}"));
         return Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Unsolved(e)) });
     }
-    let why = crate::validity::outside(v, claim, roots, tol, res, scope)?;
+    let why = crate::validity::outside(v, claim, roots, tol, res, scope, known)?;
     Some(Check { accuracy: None, ..checked(Status::Unknown, Evidence::Outside(why)) })
 }
 
@@ -210,6 +300,126 @@ pub(crate) fn finish_later(v: &ModelView, claim: &Claim, bound: Option<u32>, c: 
     let tol = claim_accuracy(v, claim, opts.accuracy);
     let inexact = v.inexact(&roots, &v.certified());
     finished(v, claim, &roots, c, tol, inexact)
+}
+
+/// What has to hold of a pair, made ready to be searched beside others, away from the view: the one way to a context such
+/// a search may prove from, and to the answer it makes. The fields all come from the claims, a contact zone's with the
+/// parts', so none a proof rests on is left out of either.
+pub(crate) struct Prepared {
+    /// Every one must hold.
+    claims: Vec<Claim>,
+    roots: Vec<u32>,
+    tol: f64,
+    /// Each allowance ranged over its band: a proof here is one at every value.
+    over: Ctx,
+    /// Whether it reads anything ranged: a failure found is at one value, and the claim says what that makes it.
+    at_one_value: bool,
+    /// Of one claim that nothing is deep inside a field: the field as it is at every value of the allowances.
+    inside: Option<(u32, Ctx)>,
+    /// The claim where its allowances add least to what breaks it, where each only ever adds: broken there, it is broken
+    /// at every value.
+    thinnest: Option<Claim>,
+}
+
+impl Prepared {
+    /// None where the claims themselves have to be asked: they read what no such search bounds (a solve, a shape known by
+    /// samples or an offset known only roughly), may jump, or lie outside what can be judged.
+    ///
+    /// `known`: a box all that could break the claims is in, at every value, where one is known.
+    pub(crate) fn of(v: &mut ModelView, claims: Vec<Claim>, opts: ClaimOptions, known: Option<crate::Reach>) -> Option<Prepared> {
+        let mut roots: Vec<u32> = claims.iter().flat_map(|c| v.doc.claim_roots(c)).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let bands = banded_reads(v, &roots);
+        if !v.doc.solves_read(&roots).is_empty() || !bands.iter().all(|b| b.1.is_finite()) || v.inexact(&roots, &v.certified()).any() {
+            return None;
+        }
+        let tol = claims.iter().map(|c| claim_accuracy(v, c, opts.accuracy)).reduce(f64::min)?;
+        let (scope, span, _) = judged_scope(v, &roots, v.motion);
+        for claim in &claims {
+            let inputs = v.doc.claim_motion_inputs(claim, None);
+            if crate::motion::jumps(v, claim, &inputs).is_some() || validate(v, claim, &roots, tol, opts.res, scope.clone(), span, known).is_some() {
+                return None;
+            }
+        }
+        let over = if bands.is_empty() { v.ctx.clone() } else { over_band(v, &bands) };
+        let at_one_value = !over.p_spans.is_empty();
+        let field = match &claims[..] {
+            [one] if !bands.is_empty() => breaking(v, one),
+            _ => None,
+        };
+        let inside = field.map(|f| (f, over.clone()));
+        // Where each allowance only ever adds to what breaks the claim, all of it at once is every value.
+        Some(match field.and_then(|f| extremes(v, &claims[0], f, &bands)) {
+            Some((full, thin)) => {
+                let thinnest = super::deciding::at_ends(v, &claims[0], &bands, &thin);
+                Prepared { claims: vec![full], roots, tol, over: v.ctx.clone(), at_one_value, inside, thinnest }
+            }
+            None => Prepared { claims, roots, tol, over, at_one_value, inside, thinnest: None },
+        })
+    }
+
+    /// Which way each allowance of each claim moves what breaks it, found for all of them at once: [`Prepared::of`] asks it
+    /// of one at a time, and it is most of what preparing a large shape takes.
+    pub(crate) fn ways_ahead(v: &mut ModelView, claims: &[Claim]) {
+        let mut asks = Vec::with_capacity(claims.len());
+        for claim in claims {
+            let bands = banded_reads(v, &v.doc.claim_roots(claim));
+            asks.extend(breaking(v, claim).map(|f| (f, bands.iter().map(|b| b.0 as u32).collect())));
+        }
+        v.param_ways_batch(&asks);
+    }
+
+    /// Whether what a search found breaks the one claim at every value of the allowances, not only at the one it was
+    /// found at.
+    pub(crate) fn at_every_value(&self, g: &ink_core::graph::Graph, found: &Verdict) -> bool {
+        let (Some((f, over)), Verdict::Disproven { witness, t, params, .. }) = (&self.inside, found) else { return false };
+        let ranged = params.iter().filter(|(k, _)| over.p_spans.get(*k).is_some() && !over.p_spans.is_derived(*k));
+        let at = ranged.fold(Ctx { t: *t, t_span: None, ..over.clone() }, |at, &(k, x)| at.with_param(k, (x, x)));
+        contains_ball(&Arc::new(Tape::new(g, *f)), &at, *witness, self.tol)
+    }
+
+    pub(crate) fn thinnest(&self) -> Option<&Claim> {
+        self.thinnest.as_ref()
+    }
+
+    pub(crate) fn claims(&self) -> &[Claim] {
+        &self.claims
+    }
+
+    pub(crate) fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    pub(crate) fn at_one_value(&self) -> bool {
+        self.at_one_value
+    }
+
+    pub(crate) fn moves(&self, v: &ModelView) -> bool {
+        v.motion.is_some() && self.roots.iter().any(|&f| v.doc.g.depends_on_t(f))
+    }
+
+    pub(crate) fn at(&self, t: f64) -> Ctx {
+        Ctx { t, t_span: None, ..self.over.clone() }
+    }
+
+    pub(crate) fn over(&self, span: (f64, f64)) -> Ctx {
+        Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..self.over.clone() }
+    }
+
+    /// What a search found, as the answer: it rests on every field of every claim.
+    pub(crate) fn finish(&self, v: &ModelView, c: Check) -> Check {
+        finished(v, &self.claims[0], &self.roots, c, self.tol, v.inexact(&self.roots, &v.certified()))
+    }
+}
+
+/// The field that nothing may be deep inside, of a claim that is one.
+fn breaking(v: &mut ModelView, claim: &Claim) -> Option<u32> {
+    match *claim {
+        Claim::Disjoint(a, b) => Some(v.doc.g.max(a, b)),
+        Claim::Subset(a, b) => Some(subset_field(&mut v.doc.g, a, b)),
+        _ => None,
+    }
 }
 
 pub(crate) fn answer(c: Check, tol: f64, inexact: crate::Inexact, quantity: Option<crate::units::Quantity>, ranged: Vec<(u32, (f64, f64))>) -> Check {

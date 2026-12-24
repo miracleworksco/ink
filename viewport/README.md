@@ -15,6 +15,13 @@ the display's rate.
   model. Their own compiled shader is made off the caller's thread and
   swapped in when ready. A formula too large for the interpreter's fast
   registers runs in a slower, wider set; the rest of the model stays fast.
+- **A belt or a chain that moves** is drawn as what it is made of, as its
+  drive says (std's `rigid-pieces`): teeth or links, and a belt's band as
+  slabs on its runs and ring sectors on its wraps, each fitted once and
+  placed (src/ink_open/pieces.rs). Only its path's own frames are kept over
+  the motion; where each piece is on it is worked out for each picture
+  (src/train.rs). It is one part still: picked and selected whole. A bundle
+  carries it as one shape, marched.
 - **A repeated shape** (std's `repeat-linear`, `repeat-polar`: n copies
   by a floor of the point's place) is taken a box at a time as the copy
   or two it is there (src/repeat.rs): fitted exactly, as its copies

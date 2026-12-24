@@ -97,6 +97,7 @@ fn a_files_requirements_are_answered_as_rows_and_in_words() {
     assert!(d["ok"] == true && d["all_yes"] == false && d["counts"] == json!({"yes": 4, "no": 1}) && d["all_proven"] == false, "{d}");
     let rows = d["requirements"].as_array().unwrap();
     assert_eq!(rows.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["apart", "wide", "narrow", "early", "plain"]);
+    assert_eq!([1, 2, 3].map(|i| rows[i]["proven"].as_bool()), [Some(true), Some(false), Some(false)]);
     let wide = &rows[1];
     let story = json!({"verdict": "yes", "strength": "proven", "covers": {"w": "every value"}, "from": format!("{m}:5"), "notes": ["(value w > 3)"]});
     assert!(story.as_object().unwrap().iter().all(|(k, v)| wide[k] == *v), "{wide}");
@@ -267,7 +268,7 @@ fn an_undecided_placement_pair_is_reported() {
         "fit.ink",
         "(import \"std\")\n(t-span 0 1s)\n\
          (body bush (shape (subtract (cylinder-z 10 12) (cylinder-z 5 20))))\n\
-         (body shaft (shape (min (cylinder-z 5.1 12) (move (cylinder-z 8 2) 0 0 12))))\n\
+         (body shaft (shape (min (cylinder-z 5.002 12) (move (cylinder-z 8 2) 0 0 12))))\n\
          (assembly root (instance b bush) (instance s shaft))\n(require ok (within-ratings root))\n",
     );
     let d = s.ink(["require", &m]).any();

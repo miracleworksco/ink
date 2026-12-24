@@ -2,6 +2,7 @@ use super::*;
 
 mod bolt_pattern;
 mod drive;
+mod harness;
 mod relate;
 
 #[derive(Clone, Default)]
@@ -397,7 +398,7 @@ impl Doc {
             {
                 return Err(self.err(a, "a body's or an assembly's arguments are values of params and t, not fields of x y z"));
             }
-            vals.push((v, a.to_string()));
+            vals.push((v, self.form_text(a)?));
         }
         let inputs = &mut self.building.as_mut().unwrap().asm.coordinate_inputs;
         inputs.extend(vals.iter().filter_map(|(v, _)| if let Value::Field(f, _) = v { Some(*f) } else { None }));
@@ -457,22 +458,18 @@ impl Doc {
         // A swapped build is its own; an unswapped one is keyed as its definition's (top.rs), which a call with its
         // defaults shares.
         let replacements = swaps.iter().map(|s| (s.which.clone(), s.child.clone())).collect();
-        let key = (child.to_string(), format!("{env:?}"), site, replacements);
+        let key = (child.to_string(), self.env_key(&env, c)?, site, replacements);
         if let Some(n) = self.built.get(&key) {
             return Ok(n.clone());
         }
         let name = format!("{}/{iname}", self.building.as_ref().unwrap().asm.name);
         self.calls.push((child.to_string(), self.file.clone(), c.line));
-        let built_env = self.par.as_ref().is_some_and(|p| p.track).then(|| env.clone());
         let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c, swaps);
         self.calls.pop();
         r.map_err(|mut e| {
             e.called_from.push((child.to_string(), self.file.to_string(), c.line, c.col));
             e
         })?;
-        if let (Some(par), Some(env)) = (&mut self.par, built_env) {
-            par.built_args.push(((child.to_string(), env, site, key.3.clone()), name.clone()));
-        }
         self.built.insert(key, name.clone());
         Ok(name)
     }
@@ -490,7 +487,7 @@ impl Doc {
     fn assembly_clauses(&mut self, clauses: &[Sexp]) -> R<()> {
         let owned: Vec<String> = self.registry.packages.iter().flat_map(|p| p.clauses().iter().map(|h| format!(", ({h} ...)"))).collect();
         let what = format!(
-            "assembly clauses are (instance ...), (frame name F), (contact A B ZONE), (relate A B KIND), (bolt-pattern ...), (drive ...){} or (attr mass M)",
+            "assembly clauses are (instance ...), (frame name F), (contact A B ZONE), (relate A B KIND), (bolt-pattern ...), (drive ...), (harness ...){} or (attr mass M)",
             owned.concat()
         );
         let what = what.as_str();
@@ -569,6 +566,7 @@ impl Doc {
                 }
                 Some("bolt-pattern") => self.bolt_pattern(c, parts)?,
                 Some("drive") if self.scoped("drive").is_none() => self.drive(c, parts)?,
+                Some("harness") if self.scoped("harness").is_none() => self.harness(c, parts)?,
                 Some(h) if let Some((package, head)) = self.registry.clause(h) => {
                     if self.drawing.is_some() && self.claim_has_no_reads(c) {
                         if let Some(draw) = &mut self.drawing {

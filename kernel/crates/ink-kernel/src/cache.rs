@@ -73,9 +73,10 @@ fn hash(bytes: &[u8]) -> u128 {
     fp.value()
 }
 
-fn checksum(bytes: &[u8]) -> [u8; 16] {
+/// Over whose it is, too: a file under another's name is none of its.
+fn checksum(kind: &str, key: u128, bytes: &[u8]) -> [u8; 16] {
     let mut fp = Fingerprint::default();
-    fp.word(bytes.len() as u64);
+    fp.str(kind).key(key).word(bytes.len() as u64);
     let (chunks, rem) = bytes.as_chunks::<8>();
     for &w in chunks {
         fp.word(u64::from_le_bytes(w));
@@ -88,17 +89,17 @@ fn checksum(bytes: &[u8]) -> [u8; 16] {
     fp.value().to_le_bytes()
 }
 
-fn encode(json: &[u8]) -> Vec<u8> {
+fn encode(kind: &str, key: u128, json: &[u8]) -> Vec<u8> {
     let body = miniz_oxide::deflate::compress_to_vec(json, 3);
     let mut out = Vec::with_capacity(16 + body.len());
-    out.extend_from_slice(&checksum(&body));
+    out.extend_from_slice(&checksum(kind, key, &body));
     out.extend_from_slice(&body);
     out
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+fn decode<T: serde::de::DeserializeOwned>(kind: &str, key: u128, bytes: &[u8]) -> Option<T> {
     let (tag, body) = bytes.split_at_checked(16)?;
-    if checksum(body) != tag {
+    if checksum(kind, key, body) != tag {
         return None;
     }
     let json = miniz_oxide::inflate::decompress_to_vec(body).ok()?;
@@ -111,7 +112,7 @@ pub fn load<T: serde::de::DeserializeOwned>(kind: &str, key: u128) -> Option<T> 
     if let Ok(f) = std::fs::File::options().append(true).open(&path) {
         _ = f.set_modified(std::time::SystemTime::now());
     }
-    decode(&bytes)
+    decode(kind, key, &bytes)
 }
 
 pub fn enabled() -> bool {
@@ -132,7 +133,7 @@ fn store_inner<T: serde::Serialize>(kind: &str, key: u128, value: &T, overwrite:
     }
     let Some(dir) = dir(kind) else { return };
     let Ok(json) = serde_json::to_vec(value) else { return };
-    let bytes = encode(&json);
+    let bytes = encode(kind, key, &json);
     // Write then publish atomically so concurrent readers never see a partial file.
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     let tmp = dir.join(format!("{key:032x}.{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
@@ -715,13 +716,14 @@ mod tests {
     fn a_single_bit_flip_in_a_cached_entry_is_rejected() {
         for value in [Some([0.0, 2.0, 3.0]), Some([1_419_222.0, 123_456_789.7, 141.0])] {
             let json = serde_json::to_vec(&value).unwrap();
-            let bytes = super::encode(&json);
-            assert_eq!(super::decode::<Option<[f64; 3]>>(&bytes), Some(value));
+            let bytes = super::encode("a", 7, &json);
+            assert_eq!(super::decode::<Option<[f64; 3]>>("a", 7, &bytes), Some(value));
+            assert!([("a", 8), ("b", 7)].iter().all(|(kind, key)| super::decode::<Option<[f64; 3]>>(kind, *key, &bytes).is_none()), "under another's name");
             for byte in 0..bytes.len() {
                 for bit in 0..8 {
                     let mut flipped = bytes.clone();
                     flipped[byte] ^= 1 << bit;
-                    assert_eq!(super::decode::<Option<[f64; 3]>>(&flipped), None, "bit flip at byte {byte} bit {bit} for {value:?} must be rejected");
+                    assert_eq!(super::decode::<Option<[f64; 3]>>("a", 7, &flipped), None, "bit flip at byte {byte} bit {bit} for {value:?} must be rejected");
                 }
             }
         }

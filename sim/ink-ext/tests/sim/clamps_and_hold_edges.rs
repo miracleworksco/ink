@@ -116,34 +116,31 @@ fn a_pressure_on_a_clamps_face_moves_nothing() {
 }
 
 #[test]
-fn a_hold_slab_within_one_sample_beside_a_sliver_is_split_or_refused_not_slipped() {
+fn a_hold_slab_within_one_sample_beside_a_sliver_reads_exactly_or_is_refused_with_no_face_inside() {
     let src = "(def bar (move (box 20 4 4) 10 0 0))
 (study s (shape bar) (elastic (E 1000MPa) (nu 0))
   (fix wall (- (abs (- x 0.07)) 0.04))
   (load tip (pressure -10MPa) (region (face bar (normal 1 0 0)))) (res 0.5))
 (require d (max-displacement s < 1000mm))";
-    let v = match try_solve(src, "s", Some(0.5)) {
-        Err(e) => {
-            assert!(format!("{e:?}").contains("holds a slab of the part thinner than its cells resolve"), "{e:?}");
-            return;
-        }
-        Ok(sol) => sol.max_nodal().unwrap().value,
-    };
+    let v = solve(src, "s", 0.5).max_nodal().unwrap().value;
     assert!((v / 0.1989 - 1.0).abs() < 1e-3, "{v} against 0.1989");
-    // On 1 and 2 mm grids, [0.03, 0.11] holds no sample centre (0.125 and 0.25): must be detected and refused, not slipped.
+    // On 1 and 2 mm grids, [0.03, 0.11] holds no sample centre (0.125 and 0.25) but does hold a face
+    // between samples: the cell is a piece on each side of it, exact, and nothing slips.
     for h in [1.0, 2.0] {
-        let e = solve_err(src, Some(h));
-        assert!(e.contains("holds a slab of the part thinner than its cells resolve"), "h={h}: {e}");
+        let v = solve(src, "s", h).max_nodal().unwrap().value;
+        assert!((v / 0.1989 - 1.0).abs() < 1e-6, "h={h}: {v} against 0.1989");
     }
     let claim = checks(src).remove(0).1;
-    assert!(claim.status == ink::claims::Status::Unknown && claim_band(&claim).is_err(), "{:?}: {:?}", claim.status, claim_band(&claim));
+    let (vc, lo, hi) = claim_band(&claim).unwrap_or_else(|e| panic!("{e} ({claim:?})"));
+    assert!(claim.status == ink::claims::Status::Holds && lo <= 0.1989 && 0.1989 <= hi, "{vc} in [{lo}, {hi}] against 0.1989");
     // A slightly wider slab [0.03, 0.27] still holds no sample centre on the 2 mm grid (first centre at 0.25? No, [0.03, 0.23] has first centre at 0.25 > 0.23)
     // and settles cleanly across grids with truth 0.1977 inside its band.
     let wider = src.replace("(- (abs (- x 0.07)) 0.04)", "(- (abs (- x 0.13)) 0.10)");
     let ck = checks(&wider).remove(0).1;
     let (vw, lo, hi) = claim_band(&ck).unwrap_or_else(|e| panic!("wider slab: {e} ({ck:?})"));
     assert!(ck.status == ink::claims::Status::Holds && lo <= 0.1977 && 0.1977 <= hi, "wider slab: {vw} in [{lo}, {hi}] against 0.1977");
-    let thin = src.replace("(- (abs (- x 0.07)) 0.04)", "(- (abs (- x 0.0625)) 0.0075)");
+    // Between two sample faces of the finest cells (0.0625 and 0.078125), nothing parts it.
+    let thin = src.replace("(- (abs (- x 0.07)) 0.04)", "(- (abs (- x 0.0703)) 0.0075)");
     let e = solve_err(&thin, Some(0.5));
     assert!(e.contains("extend the hold to the face"), "{e}");
 }

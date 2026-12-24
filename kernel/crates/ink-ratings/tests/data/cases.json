@@ -434,5 +434,99 @@
       ],
       "from": "10 N"
     }
+  },
+  "board": {
+    "supply-window": {
+      "ordered": [
+        {
+          "number": 8,
+          "unit": "V"
+        },
+        {
+          "read": "supply-voltage"
+        },
+        {
+          "number": 0.036,
+          "unit": "kV"
+        }
+      ],
+      "from": "8 to 36 V"
+    },
+    "current-limit": {
+      "ordered": [
+        {
+          "read": "current"
+        },
+        {
+          "table": {
+            "x": "V",
+            "y": "mA",
+            "line": true,
+            "points": [
+              [
+                8,
+                3000
+              ],
+              [
+                36,
+                1600
+              ]
+            ]
+          },
+          "at": {
+            "read": "supply-voltage"
+          }
+        }
+      ],
+      "from": "3 A at 8 V, falling to 1.6 A at 36 V"
+    },
+    "winding-limit": {
+      "ordered": [
+        {
+          "number": 500,
+          "unit": "mohm"
+        },
+        {
+          "read": "winding"
+        }
+      ],
+      "from": "0.5 ohm or more"
+    },
+    "power-limit": {
+      "ordered": [
+        {
+          "read": "watts"
+        },
+        {
+          "number": 30,
+          "unit": "W"
+        }
+      ],
+      "from": "30 W, worked out"
+    },
+    "pack-limit": {
+      "ordered": [
+        {
+          "read": "used"
+        },
+        {
+          "number": 2500,
+          "unit": "mAh"
+        }
+      ],
+      "from": "2500 mAh"
+    },
+    "energy-limit": {
+      "ordered": [
+        {
+          "read": "energy"
+        },
+        {
+          "number": 0.03,
+          "unit": "kWh"
+        }
+      ],
+      "from": "30 Wh"
+    }
   }
 }

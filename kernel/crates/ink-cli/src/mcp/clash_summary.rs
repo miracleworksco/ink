@@ -1,7 +1,7 @@
 //! Compact, high-signal grouped clash/interference summaries for MCP responses.
 //!
-//! Large assemblies can produce hundreds of raw pairwise rows from `ink interfere` or
-//! `ink verify check --json`, blowing up an agent's context window. Over MCP we return a
+//! Large assemblies can produce hundreds of raw pairwise rows from `ink interfere`,
+//! blowing up an agent's context window. Over MCP we return a
 //! grouped summary by default (counts, subsystem-pair groups, top 15 worst overlaps by
 //! penetration depth, and drill-down hints) while preserving exact full JSON on the CLI and
 //! when `details: true` is passed.
@@ -9,7 +9,7 @@
 use serde_json::{Map, Value as J, json};
 use std::collections::BTreeMap;
 
-/// Default pair count above which MCP switches `interfere` / `verify check` to grouped summary mode.
+/// Default pair count above which MCP switches `interfere` to grouped summary mode.
 pub const SUMMARY_THRESHOLD: usize = 15;
 const TOP_OVERLAPS: usize = 15;
 const TOP_UNDECIDED: usize = 5;
@@ -50,7 +50,8 @@ pub fn extract_opts(cmd: &str, opts: &mut Map<String, J>) -> Result<ClashFormatO
 pub fn format_clash_answer(cmd: &str, answer: &J, opts: &ClashFormatOpts) -> Option<J> {
     match cmd {
         "interfere" => format_interfere(answer.clone(), opts),
-        "verify" => format_verify_clash(answer.clone(), opts),
+        // A page of it answers with what it drew.
+        "verify" if answer["command"] == "report" => format_interfere(answer.clone(), opts),
         _ => None,
     }
 }
@@ -267,6 +268,7 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
 
     let mut overlaps = Vec::new();
     let mut undecided = Vec::new();
+    let mut too_close = Vec::new();
     let mut undecided_count = 0usize;
     let mut holding_pairs = 0usize;
     let mut estimated_holds = 0usize;
@@ -281,9 +283,13 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
             continue;
         }
         matched_total += 1;
+        // Rows come worst first, so the first of these are the ones to see.
+        if row["clearance"]["status"].as_str().is_some_and(|s| s != "holds") && too_close.len() < TOP_OVERLAPS {
+            too_close.push(json!({"pair": [a, b], "status": row["clearance"]["status"], "gap": row["clearance"]["gap"], "witness_pair": row["clearance"]["witness_pair"]}));
+        }
         match row.get("status").and_then(J::as_str) {
             Some("fails") => {
-                let depth_mm = row.get("value").and_then(J::as_f64).filter(|v| *v < 0.0).map(|v| -v).or_else(|| row.get("depth").and_then(J::as_f64));
+                let depth_mm = row.get("depth").and_then(J::as_f64).or_else(|| row.get("value").and_then(J::as_f64).filter(|v| *v < 0.0).map(|v| -v));
                 let overlap_mm3 = row.get("overlap_volume").and_then(|v| v.get("estimate")).and_then(J::as_f64);
                 let witness = row.get("witness").cloned();
                 let t = row.get("t").and_then(J::as_f64).or_else(|| row.get("one_moment").and_then(J::as_f64));
@@ -319,70 +325,12 @@ fn format_interfere(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
     if !undecided.is_empty() {
         obj.insert("top_undecided".into(), J::Array(undecided));
     }
+    if !too_close.is_empty() {
+        obj.insert("top_too_close".into(), J::Array(too_close));
+    }
     let hint = format!(
         "{matched_total} pairs: {n_overlaps} overlapping (top {} shown), {undecided_count} undecided, {holding_pairs} holding ({estimated_holds} estimated). \
          all_pairs_proven_clear reflects full scope. Drill down: {{\"details\": true}}, {{\"filter\": \"<part>\"}}, or {{\"target\": \"<subassembly>\"}}.",
-        n_overlaps.min(TOP_OVERLAPS),
-    );
-    obj.insert("hint".into(), json!(hint));
-    Some(answer)
-}
-
-fn format_verify_clash(mut answer: J, opts: &ClashFormatOpts) -> Option<J> {
-    let command = answer.get("command").and_then(J::as_str)?;
-    if !matches!(command, "check" | "poses") {
-        return None;
-    }
-    let pairs = answer.get("pairs")?.as_array()?.clone();
-    let filter_lower = opts.filter.as_deref().map(str::to_ascii_lowercase);
-
-    if opts.details {
-        let filter = opts.filter.as_deref()?;
-        return Some(filter_detail_pairs(answer, pairs, filter, |row| (row.get("part_a").and_then(J::as_str).unwrap_or(""), row.get("part_b").and_then(J::as_str).unwrap_or(""))));
-    }
-
-    if pairs.len() <= SUMMARY_THRESHOLD && filter_lower.is_none() {
-        return None;
-    }
-
-    let mut overlaps = Vec::new();
-    let mut passing_pairs = 0usize;
-    let mut matched_total = 0usize;
-
-    for row in &pairs {
-        let (Some(a), Some(b)) = (row.get("part_a").and_then(J::as_str), row.get("part_b").and_then(J::as_str)) else { continue };
-        if let Some(fl) = filter_lower.as_deref()
-            && !matches_filter(a, b, fl)
-        {
-            continue;
-        }
-        matched_total += 1;
-        let failed = row.get("passed").and_then(J::as_bool) == Some(false)
-            || row.get("is_penetrating").and_then(J::as_bool) == Some(true)
-            || row.get("signed_clearance_mm").and_then(J::as_f64).is_some_and(|d| d < 0.0);
-        if failed {
-            let depth_mm = row.get("signed_clearance_mm").and_then(J::as_f64).map(|d| (-d).max(0.0));
-            let overlap_mm3 = row.get("overlap_mm3").and_then(J::as_f64);
-            let witness = row.get("witness_a").cloned();
-            let t = row.get("worst_time_s").and_then(J::as_f64);
-            overlaps.push(OverlapRow { a: a.to_string(), b: b.to_string(), depth_mm, overlap_mm3, witness, parted_by: row.get("parted_by").cloned(), t });
-        } else {
-            passing_pairs += 1;
-        }
-    }
-
-    let obj = answer.as_object_mut()?;
-    if let Some(J::Array(probs)) = obj.get_mut("problems")
-        && probs.len() > TOP_OVERLAPS
-    {
-        let omitted = probs.len() - TOP_OVERLAPS;
-        probs.truncate(TOP_OVERLAPS);
-        obj.insert("problems_omitted".into(), json!(omitted));
-    }
-    let n_overlaps = apply_grouped_summary(obj, overlaps, pairs.len(), matched_total, opts, false);
-    obj.insert("passing_pairs".into(), json!(passing_pairs));
-    let hint = format!(
-        "{n_overlaps} failing, {passing_pairs} passing of {matched_total} pairs (top {} shown). Drill down: {{\"details\": true}} or {{\"filter\": \"<part>\"}}.",
         n_overlaps.min(TOP_OVERLAPS),
     );
     obj.insert("hint".into(), json!(hint));
@@ -470,34 +418,5 @@ mod tests {
         let filtered = format_clash_answer("interfere", &raw, &ClashFormatOpts { details: false, filter: Some("stage1".into()) }).expect("must filter");
         assert_eq!(filtered["filter"], "stage1");
         assert!(filtered["top_overlaps"].as_array().unwrap().iter().all(|r| r["pair"].to_string().contains("stage1")));
-    }
-
-    #[test]
-    fn large_verify_check_json_is_summarized_by_subsystem_and_depth() {
-        let mut pairs = Vec::new();
-        for i in 0..25 {
-            pairs.push(json!({
-                "part_a": format!("root/s1/bolt-{i}"),
-                "part_b": "root/s1/tube",
-                "signed_clearance_mm": -(0.05 + i as f64 * 0.1),
-                "overlap_mm3": 1.5,
-                "is_penetrating": true,
-                "passed": false,
-                "witness_a": [0.0, 0.0, i as f64],
-            }));
-        }
-        let raw = json!({
-            "command": "check",
-            "passed": false,
-            "n_parts": 30,
-            "n_clashes": 25,
-            "min_clearance_mm": -2.45,
-            "pairs": pairs,
-        });
-        let out = format_clash_answer("verify", &raw, &ClashFormatOpts::default()).expect("must summarize verify check");
-        assert_eq!(out["summary_mode"], true);
-        assert_eq!(out["top_overlaps"].as_array().unwrap().len(), TOP_OVERLAPS);
-        assert_eq!(out["top_overlaps"][0]["depth_mm"], 2.45);
-        assert_eq!(out["groups"][0]["overlaps"], 25);
     }
 }

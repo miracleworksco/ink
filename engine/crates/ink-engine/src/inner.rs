@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use crate::dto::{
     BoundsDto, BuildProgressDto, CatalogEntryDto, CheckDto, CheckStatusDto, ChecksMetaDto, DeclaredRequirementDto, DroppedParamDto, ENGINE_PROTOCOL_VERSION, EngineEvent,
     EngineStateDto, EvidenceState, PartDto, StudyDto, SubsystemDto, SweepDto,
 };
-use crate::load::{OpenInputs, PartBounds, Reads, Recent, Shown};
+use crate::load::{LoadedGeometry, OpenInputs, PartBounds, Reads, Recent, Shown};
 use crate::model_checks::{CheckRun, CheckStatus, ModelChecks, Requirements};
 use crate::model_mass::{MassStatus, ModelMass, PartMass, mass_summary};
 use crate::viewer_mcp::{BuildStatus, CameraPose, MassSummary, Selection, SlicePlane, Snapshot, Vec3, ViewPreset, ViewerState};
@@ -190,6 +190,8 @@ pub(crate) struct EngineInner {
     /// The current target has already shown an exact scene, so the viewer is warm and a reload
     /// only uploads a delta: its evidence need not wait out a cold first frame.
     pub(crate) warm_target: bool,
+    /// While a model is refined: the same one as it was last fitted whole, and its inputs.
+    pub(crate) before: Option<(LoadedGeometry, OpenInputs)>,
     pub(crate) checks_retried: bool,
     pub(crate) mass_retried: bool,
     pub(crate) pending_snapshots: HashMap<String, oneshot::Sender<anyhow::Result<Snapshot>>>,
@@ -345,6 +347,7 @@ impl EngineInner {
             evidence_defer: Duration::ZERO,
             deferred_evidence: None,
             warm_target: false,
+            before: None,
             checks_retried: false,
             mass_retried: false,
             pending_camera: None,
@@ -791,6 +794,27 @@ impl EngineInner {
             dropped_params: self.dropped_params.clone(),
             sse_json: OnceLock::new(),
         }
+    }
+
+    /// What is shown, which is `path`, to show again, and its inputs.
+    pub(crate) fn as_shown(&self, path: &Path) -> Option<(LoadedGeometry, OpenInputs)> {
+        let shown = self.shown.as_ref()?.again();
+        let (assembly, studies, part_bounds, watched) = (self.assembly.clone(), self.studies.clone(), self.part_bounds.clone(), self.watched.clone());
+        Some((
+            LoadedGeometry { path: path.to_path_buf(), assembly, studies, part_bounds, watched, boxes: self.boxes, pending_bodies: 0, load_ms: 0, shown },
+            self.shown_inputs.clone(),
+        ))
+    }
+
+    /// Shows the model as it was before what is shown now, where it still can be.
+    pub(crate) fn show_before(&mut self) {
+        self.warm_target &= !self.refining;
+        let Some((was, inputs)) = self.before.take().filter(|(was, _)| was.shown.drawable()) else { return };
+        self.warm_target = true;
+        (self.assembly, self.part_bounds, self.boxes, self.shown_inputs) = (was.assembly, was.part_bounds, was.boxes, inputs);
+        self.sync_assembly_dtos();
+        self.show(was.shown);
+        self.follow_selection(true);
     }
 
     /// A revision belongs to one bundle for this engine instance, even across project switches.

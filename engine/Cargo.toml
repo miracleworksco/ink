@@ -14,7 +14,7 @@ resolver = "3"
 # What every crate here states: rust-version is the kernel's (../kernel/Cargo.toml),
 # the oldest toolchain these build and test with.
 [workspace.package]
-version = "0.3.9"
+version = "0.3.10"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/miracleworksco/ink"
@@ -36,7 +36,7 @@ opt-level = 2
 
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+debug = false
 codegen-units = 16
 incremental = true
 debug-assertions = false

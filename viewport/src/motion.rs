@@ -1,3 +1,4 @@
+use crate::train::Trains;
 use std::sync::Arc;
 
 pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -27,6 +28,8 @@ pub struct Table {
     /// Flat `[frame * groups.len() + g]` leader transforms (`times.len() * groups.len()`).
     /// `Arc` makes `Table::clone()` O(1) with zero memory duplication.
     pub group_xf: Arc<[[f32; 12]]>,
+    /// Pieces placed along a moving path, whose own frames follow the placed instances in `base` and the groups.
+    pub trains: Arc<Trains>,
 }
 
 /// How far a member may stray from its leader times its offset and still ride with it: rotation
@@ -36,7 +39,7 @@ const MOVE_TOL: f32 = 1e-3;
 
 impl Table {
     pub fn n_instances(&self) -> usize {
-        self.base.len()
+        self.base.len() - self.trains.frames
     }
 
     pub fn n_frames(&self) -> usize {
@@ -45,7 +48,7 @@ impl Table {
 
     pub fn from_rigid_groups(times: Vec<f64>, base: Vec<[f32; 12]>, groups: Vec<RigidGroup>, group_xf: Vec<[f32; 12]>) -> Self {
         debug_assert_eq!(group_xf.len(), times.len() * groups.len());
-        Self { times, base, groups, group_xf: group_xf.into() }
+        Self { times, base, groups, group_xf: group_xf.into(), trains: Arc::default() }
     }
 
     /// A table of moving `tracks`, each instances sharing one transform per moment, factored into
@@ -121,6 +124,21 @@ impl Table {
         }
     }
 
+    /// `trains` placed too: a table made of the instances and then their frames, as they are first placed.
+    pub fn with_trains(mut self, trains: Arc<Trains>) -> Self {
+        self.trains = trains;
+        let n = self.n_instances();
+        self.trains.place(&mut self.base, n);
+        self
+    }
+
+    /// The trains' members where the frames now in `out` put them, and the frames dropped.
+    fn ride(&self, mut out: Vec<[f32; 12]>) -> Vec<[f32; 12]> {
+        self.trains.place(&mut out, self.n_instances());
+        out.truncate(self.n_instances());
+        out
+    }
+
     /// Every instance's transform at moment `frame`.
     pub fn frame_xf(&self, frame: usize) -> Vec<[f32; 12]> {
         let ng = self.groups.len();
@@ -128,7 +146,7 @@ impl Table {
         for (g, grp) in self.groups.iter().enumerate() {
             Self::place(&mut out, grp, &self.group_xf[frame * ng + g]);
         }
-        out
+        self.ride(out)
     }
 
     pub fn at(&self, t: f64) -> (usize, Vec<[f32; 12]>) {
@@ -147,12 +165,14 @@ impl Table {
             let lead = if a == b { *a } else { crate::blend::blend(&wide(a), &wide(b), s).0.map(|v| v as f32) };
             Self::place(&mut out, grp, &lead);
         }
-        (k, out)
+        (k, self.ride(out))
     }
 
     /// The instances that move, ascending.
     pub fn moving(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = self.groups.iter().flat_map(|g| g.members.iter().copied()).collect();
+        let n = self.n_instances();
+        let mut out: Vec<usize> = self.groups.iter().flat_map(|g| g.members.iter().copied()).filter(|&i| i < n).collect();
+        out.extend(self.trains.trains.iter().flat_map(|t| t.members.iter().map(|m| m.0)));
         out.sort_unstable();
         out
     }
@@ -161,7 +181,7 @@ impl Table {
         if self.times.is_empty() {
             return Err("a table of no moments".into());
         }
-        match self.base.len() {
+        match self.n_instances() {
             n if n == placed => Ok(()),
             n => Err(format!("a table of {n} placed bodies for a dump of {placed}: made from another model, or another revision of it")),
         }

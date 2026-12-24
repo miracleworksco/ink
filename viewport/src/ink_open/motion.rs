@@ -1,4 +1,4 @@
-use super::bodies::{Source, reads_t_any};
+use super::bodies::reads_t_any;
 use super::cache::{self, Keyed};
 use super::program::Program;
 use super::{IDENTITY, OpenCtx, V, corner};
@@ -483,7 +483,14 @@ pub(super) fn place(doc: &ink::lang::Doc, placed: &[(u32, Option<ink::lang::Xf>)
 }
 
 /// The motion's inputs, once every body has the bounds it is drawn with (its key and group boxes read them).
-pub(super) fn motion_inputs(doc: &ink::lang::Doc, p: Placing, placed: &[(u32, Option<ink::lang::Xf>)], bodies: &[Source], sources: u128, cx: &OpenCtx) -> MotionInputs {
+pub(super) fn motion_inputs(
+    doc: &ink::lang::Doc,
+    p: Placing,
+    placed: &[(u32, Option<ink::lang::Xf>)],
+    reach: &dyn Fn(usize) -> (V, V),
+    sources: u128,
+    cx: &OpenCtx,
+) -> MotionInputs {
     let (o, ctx0, t0, t1, cache, generation) = (cx.o, &cx.ctx0, cx.t0, cx.t1, cx.cache, cx.generation);
     let Placing { slots, nodes, varying, moving, const_vals, node_keys, keyed, has_on_t_solve } = p;
     let g = &doc.g;
@@ -500,8 +507,8 @@ pub(super) fn motion_inputs(doc: &ink::lang::Doc, p: Placing, placed: &[(u32, Op
             }
         }
         for &(i, _) in &moving {
-            let body = &bodies[placed[i].0 as usize];
-            h.u64(i as u64).f64s(&body.lo).f64s(&body.hi);
+            let (lo, hi) = reach(i);
+            h.u64(i as u64).f64s(&lo).f64s(&hi);
         }
         h.done()
     });
@@ -514,18 +521,18 @@ pub(super) fn motion_inputs(doc: &ink::lang::Doc, p: Placing, placed: &[(u32, Op
         let mut group_members: Vec<Vec<usize>> = Vec::new();
         let mut group_bounds: Vec<(V, V)> = Vec::new();
         for &(i, tuple) in &moving {
-            let body = &bodies[placed[i].0 as usize];
+            let (lo, hi) = reach(i);
             if let Some(&g) = group_idx.get(&tuple) {
                 group_members[g].push(i);
                 for j in 0..3 {
-                    group_bounds[g].0[j] = group_bounds[g].0[j].min(body.lo[j]);
-                    group_bounds[g].1[j] = group_bounds[g].1[j].max(body.hi[j]);
+                    group_bounds[g].0[j] = group_bounds[g].0[j].min(lo[j]);
+                    group_bounds[g].1[j] = group_bounds[g].1[j].max(hi[j]);
                 }
             } else {
                 group_idx.insert(tuple, group_tuples.len());
                 group_tuples.push(tuple);
                 group_members.push(vec![i]);
-                group_bounds.push((body.lo, body.hi));
+                group_bounds.push((lo, hi));
             }
         }
         // Only the moving groups need a track. Compile their varying entries together
@@ -664,7 +671,7 @@ pub(super) fn build_motion(inputs: MotionInputs, doc: Option<&ink::lang::Doc>, i
     BuiltMotion { motion, motion_off, motion_kept, motion_s }
 }
 
-pub(super) fn expand_motion_bounds(motion: &Table, placed: &[(u32, Option<ink::lang::Xf>)], bodies: &[Source], scene_lo: &mut V, scene_hi: &mut V) {
+pub(super) fn expand_motion_bounds(motion: &Table, reach: &dyn Fn(usize) -> (V, V), scene_lo: &mut V, scene_hi: &mut V) {
     // Each rigid group's members' boxes, in its leader's frame, boxed again: one swept box per
     // group and moment rather than one per moving instance.
     let ng = motion.groups.len();
@@ -674,10 +681,10 @@ pub(super) fn expand_motion_bounds(motion: &Table, placed: &[(u32, Option<ink::l
         .map(|g| {
             let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
             for (&i, rel) in g.members.iter().zip(&g.rel) {
-                let b = &bodies[placed[i].0 as usize];
+                let b = reach(i);
                 let rel = rel.map(|v| v as f64);
                 for c in 0..8 {
-                    let p = corner(b.lo, b.hi, c);
+                    let p = corner(b.0, b.1, c);
                     for j in 0..3 {
                         let q = rel[j * 4] * p[0] + rel[j * 4 + 1] * p[1] + rel[j * 4 + 2] * p[2] + rel[j * 4 + 3];
                         if q.is_finite() {

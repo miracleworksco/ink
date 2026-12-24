@@ -47,7 +47,11 @@ fn uncelled(e: Evidence) -> Evidence {
     }
 }
 
-pub(super) fn decided(c: Check, k: u32, span: (f64, f64), own: bool) -> Ranged {
+pub(super) fn decided(mut c: Check, k: u32, span: (f64, f64), own: bool) -> Ranged {
+    // Two points about the gap apart are of the frame it was asked in, not the world.
+    if let (Status::Unknown, Evidence::ClearanceSearch { pair, .. }) = (c.status, &mut c.evidence) {
+        *pair = None;
+    }
     match c.status {
         Status::Unknown => Ranged::Left(
             match own {
@@ -232,7 +236,7 @@ pub(super) fn ranged_exact_only(v: &mut ModelView, claim: &Claim, span: (f64, f6
     }
 }
 
-pub(super) fn exact_still(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: ClaimOptions) -> Result<Option<Check>, InkError> {
+pub(crate) fn exact_still(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: ClaimOptions) -> Result<Option<Check>, InkError> {
     let (Claim::Disjoint(a, b) | Claim::Clearance(a, b, _) | Claim::Touches(a, b) | Claim::Overlaps(a, b)) = *claim else { return Ok(None) };
     let roots = [a, b];
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
@@ -272,6 +276,51 @@ pub(super) fn exact_still(v: &mut ModelView, claim: &Claim, span: (f64, f64), op
         _ => Ok(None),
     }
 }
+
+/// A pair asked at one moment for all: what each shape stays within ([`standing`]), seen from the frame the pair moves
+/// least in. It holds, or is stuck at the gap asked; else None.
+pub(super) fn as_standing(v: &mut ModelView, claim: &Claim, span: (f64, f64), opts: ClaimOptions) -> Result<Option<Check>, InkError> {
+    let (Claim::Disjoint(a, b) | Claim::Clearance(a, b, _)) = *claim else { return Ok(None) };
+    let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+    let k = v.t_param();
+    let stands = over_bands(v, &[a, b], |v, _| {
+        let m = exact_moving_frame(v, claim, span, Some(tol)).filter(|m| m.2 == 0.0)?;
+        let read = [a, b].map(|f| v.doc.g.replace(f, &m.0));
+        let same = cancel_in_frame(v, &read, span, k, None);
+        let [a, b] = read.map(|f| v.doc.g.replace_equal(f, &same));
+        Some((standing::standing(&mut v.doc.g, a)?, standing::standing(&mut v.doc.g, b)?))
+    });
+    let Some((sa, sb)) = stands else { return Ok(None) };
+    let (motion, boxes) = (v.motion.take(), v.search_boxes);
+    v.search_boxes = STANDING_BOXES.min(boxes);
+    let alone = ClaimOptions { beside: false, ..opts };
+    let asked = match *claim {
+        Claim::Clearance(_, _, d) => Claim::Clearance(sa, sb, d),
+        _ => Claim::Disjoint(sa, sb),
+    };
+    let c = claims::check(v, asked, None, alone);
+    (v.motion, v.search_boxes) = (motion, boxes);
+    let c = c?;
+    let over = |m: Motion, c: Check| Check { motion: Some(Stepped { ranged: true, ..Stepped::of(m, true, None) }), note: Some(STANDING), ..c };
+    if c.status == Status::Holds {
+        // To the accuracy alone, it says where they touch: a point of what they stay within, not of them.
+        if matches!(claim, Claim::Disjoint(..)) && c.held != Some(claims::Held::Outright) {
+            return Ok(None);
+        }
+        return Ok(Some(over(Motion::none(ink_kernel::ranged::Status::Proven, span), c)));
+    }
+    // What they stay within is as near as asked and no nearer: no moment is a no, and what is left is to say so.
+    if opts.level_gap != claims::LevelGap::Stop || c.stuck().is_none() {
+        return Ok(None);
+    }
+    let c = Check { evidence: uncelled(c.evidence.clone()), ..c };
+    Ok(Some(over(Motion::none(ink_kernel::ranged::Status::Unknown, span), c)))
+}
+
+const STANDING: &str = "asked at one moment of what each shape stays within at all of them: without the cuts that move past the other, and with what slides as the strip it sweeps";
+
+/// Boxes such a search may read: what stays within more than a shape does may touch where the shape never comes.
+const STANDING_BOXES: usize = 1 << 20;
 
 pub(super) fn ranged_near(v: &mut ModelView, claim: &Claim, bound: Option<u32>, span: (f64, f64), opts: ClaimOptions) -> Result<Ranged, InkError> {
     let mut through = true;
